@@ -2,6 +2,16 @@
 
 Versions follow the [README Compatibility](README.md#compatibility) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## 4.14.4 - 2026-11-30
+
+### Removed & Cleaned
+
+- `delivery`: delete superseded `delivery run-cell` CLI subcommand (plus private `_run_cell` runner plumbing) and unused `--follow-redirects` flag on `delivery poll`; promote `CellOverrides` and `OverrideReason` into `delivery.__all__` (`58` -> `60` exports), and reject `200 {"ok": false}` in `_poll_until_healthy()`.
+- `config`: delete superseded `config validate` CLI subcommand (`export` and `check` remain; Python services use `assert_env()`).
+- `storage`: delete unused `--alembic-script-location` and `--precondition` CLI flags and readonly SQL precondition runner from `check-schema`.
+- `telemetry` / `llm` / `__init__.py`: make `TelemetryProviders._closed` non-init/non-repr, add `if _TYPE_CHECKING:` static module/version declarations in `infra2_sdk/__init__.py` with zero runtime import cost, and remove dead `.removeprefix("_HTTP")` calls in `llm.py`.
+- `canary` / `docs`: verify `todos` schema + enum cast and S3 `presign_get_url` / `redact_presigned_url` / `is_not_found` invariants in Canary Todo, add `delivery poll` health hook, document SemVer `z`-bump default in `CONTRIBUTING.md`, and make `tests/test_architecture_guards.py` pass in isolation.
+
 ## 4.14.3 - 2026-11-30
 
 ### Fixed & Improved

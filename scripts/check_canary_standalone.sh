@@ -196,5 +196,5 @@ fi
 echo "standalone Canary fault injection (503 -> 200): verified"
 
 python3 -m infra2_sdk.delivery check-hooks canary/todo/runtime-hooks.manifest.json
-APP_URL=http://127.0.0.1:8000 python3 -m infra2_sdk.delivery run-cell canary/todo/runtime-hooks.manifest.json --cell staging.operation
-echo "standalone Canary offline hooks & staging.operation check: verified"
+python3 -m infra2_sdk.delivery poll --url http://127.0.0.1:8000/api/health --timeout-seconds 15 --interval-seconds 1
+echo "standalone Canary offline hooks & health poll: verified"

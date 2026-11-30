@@ -203,12 +203,9 @@ def test_manifest_lifecycle_offline_checks_and_cli(
     with pytest.raises(RuntimeError, match="DATABASE_URL"):
         config.assert_env(loaded, environ={"DATABASE_URL": ""}, require_injected=True)
 
-    capsys.readouterr()
-    assert config._main(["validate", str(json_path)]) == 1
-    assert "error:" in capsys.readouterr().err
-    for k, v in good_env.items():
-        monkeypatch.setenv(k, v)
-    assert config._main(["validate", str(json_path)]) == 0
+    with pytest.raises(SystemExit) as cli_exit:
+        config._main(["validate", str(json_path)])
+    assert cli_exit.value.code == 2
 
     digest_ab = _core.canonical_sha256({"a": 1, "b": 2})
     assert len(digest_ab) == 64

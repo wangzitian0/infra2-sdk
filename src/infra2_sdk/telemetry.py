@@ -9,6 +9,7 @@ from collections.abc import Iterator as _Iterator
 from collections.abc import Mapping as _Mapping
 from contextlib import contextmanager as _contextmanager
 from dataclasses import dataclass as _dataclass
+from dataclasses import field as _field
 from typing import Any as _Any
 
 from infra2_sdk._core import (
@@ -107,7 +108,7 @@ class TelemetryProviders:
     logger_provider: _Any | None = None
     logging_instrumentor: _Any | None = None
     logging_handler: _logging.Handler | None = None
-    _closed: bool = False
+    _closed: bool = _field(default=False, init=False, repr=False)
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
         """Flush buffered spans, metrics, and logs across all attached providers."""

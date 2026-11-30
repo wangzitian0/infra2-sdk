@@ -344,15 +344,6 @@ def test_enum_diff_metadata_unwrapping_and_sql_safety_and_cli_import(tmp_path) -
         == storage._ROLLBACK_CLASS_A
     )
 
-    assert (
-        storage._validate_readonly_sql("SELECT 'a -- b' FROM todos;")
-        == "SELECT 'a -- b' FROM todos"
-    )
-    with pytest.raises(ValueError, match="dollar-quoted"):
-        storage._validate_readonly_sql("SELECT $$x$$")
-    with pytest.raises(ValueError, match="forbids keyword 'SET_CONFIG'"):
-        storage._validate_readonly_sql("SELECT set_config('a','b',false)")
-
     with pytest.raises(storage._GateNotEvaluated):
         storage._check_schema("postgresql://u:pw@127.0.0.1:1/db", connect_timeout=0.5)
     assert "check_schema_cli" in storage.__all__
@@ -573,9 +564,6 @@ def test_probe_and_check_schema_live(
     url, _schema, _ = enum_tables
     probe = storage.probe_postgres(url, verify_write=True)
     assert probe.status is service.DependencyStatus.PRESENT and "write verified" in probe.detail
-
-    bad_pre = storage._check_schema(url, preconditions=["SELECT 0"])
-    assert bad_pre.is_blocking is True and bad_pre.preconditions_passed is False
 
     missing_meta = _FakeMetadata(
         tables={"nonexistent_tbl": _MetaTable("nonexistent_tbl", (_MetaColumn("id", int),))}

@@ -60,10 +60,13 @@ from infra2_sdk.storage import (
     PostgresSettings,
     RedisSettings,
     S3Settings,
+    is_not_found,
+    presign_get_url,
     probe_postgres,
     probe_redis,
     probe_s3,
     redact_postgres_error,
+    redact_presigned_url,
     redact_redis_error,
 )
 from infra2_sdk.telemetry import current_request_id, get_meter, get_tracer
@@ -338,7 +341,28 @@ def _check_postgres(raw_url: str) -> dict[str, Any]:
     cleaned = raw_url.strip()
     if not cleaned:
         return _unconfigured(started, "DATABASE_URL is not configured")
-    return _to_outcome(probe_postgres(cleaned, connect_timeout=2.0, verify_write=True))
+    res = probe_postgres(cleaned, connect_timeout=2.0, verify_write=True)
+    if res.status is not DependencyStatus.PRESENT:
+        return _to_outcome(res)
+    try:
+        pg = PostgresSettings(url=cleaned, connect_timeout_seconds=2.0)
+        import psycopg
+
+        with psycopg.connect(
+            pg.url, connect_timeout=2, options="-c statement_timeout=2000"
+        ) as conn:
+            _ensure_todos_schema(conn)
+            cap = conn.execute(f"SELECT 'postgres'::{CANARY_CAPABILITY_ENUM_NAME}::text").fetchone()
+            cnt = conn.execute("SELECT count(*) FROM todos").fetchone()
+            if not cap or cap[0] != "postgres" or cnt is None:
+                return _outcome(
+                    FAIL,
+                    "todos schema verification returned unexpected row",
+                    latency_ms=_elapsed_ms(started),
+                )
+    except Exception as exc:  # noqa: BLE001
+        return _outcome(FAIL, redact_postgres_error(exc, cleaned), latency_ms=_elapsed_ms(started))
+    return _outcome(PASS, "ok (write + schema verified)", latency_ms=_elapsed_ms(started))
 
 
 def _check_redis(raw_url: str) -> dict[str, Any]:
@@ -385,12 +409,39 @@ def _check_s3(cfg: CanarySettings) -> dict[str, Any]:
             access_key_id=cfg.s3_access_key,
             secret_access_key=cfg.s3_secret_key,
             use_path_style=True,
+            public_endpoint_url=cfg.s3_public_endpoint or None,
             connect_timeout_seconds=3.0,
             read_timeout_seconds=3.0,
         )
     except ValueError as exc:
         return _outcome(FAIL, str(exc), latency_ms=_elapsed_ms(started))
-    return _to_outcome(probe_s3(settings, key_prefix=cfg.s3_key_prefix, round_trip=True))
+    res = probe_s3(settings, key_prefix=cfg.s3_key_prefix, round_trip=True)
+    if res.status is not DependencyStatus.PRESENT:
+        return _to_outcome(res)
+    try:
+        signed_url = presign_get_url(
+            settings,
+            key=f"{cfg.s3_key_prefix}presign-check",
+            expires_in=60,
+            public=bool(cfg.s3_public_endpoint),
+        )
+        redacted = redact_presigned_url(signed_url)
+        sig_vals = urllib.parse.parse_qs(urllib.parse.urlsplit(signed_url).query).get(
+            "X-Amz-Signature", []
+        )
+        if (
+            not signed_url.startswith(("http://", "https://"))
+            or any(sig and sig in redacted for sig in sig_vals)
+            or is_not_found(ValueError("probe"))
+        ):
+            return _outcome(
+                FAIL,
+                "S3 presign or error redaction invariant failed",
+                latency_ms=_elapsed_ms(started),
+            )
+    except Exception as exc:  # noqa: BLE001
+        return _outcome(FAIL, f"{type(exc).__name__}: {exc}", latency_ms=_elapsed_ms(started))
+    return _outcome(PASS, "ok (round-trip + presign verified)", latency_ms=_elapsed_ms(started))
 
 
 async def _check_http(label: str, url: str, *, with_retry: bool = False) -> dict[str, Any]:
@@ -440,6 +491,8 @@ def _capability_summary(cfg: CanarySettings) -> dict[str, Any]:
         "browser_otel_configured": bool(cfg.next_public_otel_exporter_otlp_endpoint),
         "browser_deployment_environment": cfg.next_public_deployment_environment or None,
         "browser_git_sha": cfg.next_public_git_sha or None,
+        "llm_configured": bool(cfg.llm_api_key),
+        "s3_public_endpoint_set": bool(cfg.s3_public_endpoint),
         "schema_enum": CANARY_CAPABILITY_ENUM_NAME,
     }
 

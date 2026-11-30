@@ -167,18 +167,6 @@ WHERE a.attnum > 0
 ORDER BY en.nspname, et.typname, tn.nspname, c.relname;
 """
 
-_DISALLOWED_SQL_RE = _re.compile(
-    r"\b(?:INSERT|UPDATE|DELETE|MERGE|UPSERT|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|"
-    r"COPY|CALL|DO|EXECUTE|PREPARE|LOCK|VACUUM|ANALYZE|REINDEX|CLUSTER|COMMENT|"
-    r"SET|RESET|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|NEXTVAL|SETVAL|"
-    r"PG_TERMINATE_BACKEND|PG_CANCEL_BACKEND|SET_CONFIG)\b",
-    _re.IGNORECASE,
-)
-_LINE_COMMENT_RE = _re.compile(r"--[^\n]*")
-_BLOCK_COMMENT_RE = _re.compile(r"/\*.*?\*/", _re.DOTALL)
-_STRING_LITERAL_RE = _re.compile(r"'(?:''|[^'])*'")
-_FALSY_SCALAR_STRINGS = frozenset({"false", "f", "0", "no", "none", ""})
-
 
 class _GateNotEvaluated(RuntimeError):
     """Raised when the schema gate cannot evaluate database or migration state."""
@@ -520,35 +508,6 @@ def probe_redis(
                     handle.close()
 
 
-def _validate_readonly_sql(sql: str) -> str:
-    """Validate that a precondition statement is a single read-only SELECT/WITH query."""
-    if "$$" in sql:
-        raise ValueError("precondition SQL forbids dollar-quoted blocks")
-    placeholder_tokens: list[str] = []
-
-    def _stash_literal(match: _re.Match[str]) -> str:
-        placeholder_tokens.append(match.group(0))
-        return f"__SQL_LIT_{len(placeholder_tokens) - 1}__"
-
-    stashed = _STRING_LITERAL_RE.sub(_stash_literal, sql)
-    stripped = _BLOCK_COMMENT_RE.sub(" ", _LINE_COMMENT_RE.sub(" ", stashed)).strip()
-    if stripped.endswith(";"):
-        stripped = stripped[:-1].strip()
-    if not stripped:
-        raise ValueError("precondition SQL must not be empty")
-    if ";" in stripped:
-        raise ValueError("precondition SQL must contain a single statement")
-    upper = stripped.lstrip().upper()
-    if not (upper.startswith("SELECT ") or upper.startswith("WITH ")):
-        raise ValueError("precondition SQL must begin with SELECT or WITH")
-    if match := _DISALLOWED_SQL_RE.search(stripped):
-        raise ValueError(f"precondition SQL forbids keyword {match.group(0).upper()!r}")
-    restored = stripped
-    for idx, literal in enumerate(placeholder_tokens):
-        restored = restored.replace(f"__SQL_LIT_{idx}__", literal, 1)
-    return restored
-
-
 def _fetch_db_enums(cur: _Any) -> dict[tuple[str, str], tuple[str, ...]]:
     cur.execute(_DB_ENUMS_SQL)
     grouped: dict[tuple[str, str], list[str]] = {}
@@ -575,33 +534,12 @@ def _fetch_db_enum_tables(cur: _Any) -> dict[tuple[str, str], frozenset[tuple[st
     return {k: frozenset(v) for k, v in mapping.items()}
 
 
-def _run_preconditions(cur: _Any, queries: _Sequence[str]) -> tuple[bool, list[str]]:
-    failures: list[str] = []
-    for raw in queries:
-        stmt = _validate_readonly_sql(raw)
-        cur.execute(stmt)
-        rows = cur.fetchall()
-        if not rows:
-            failures.append(f"precondition returned 0 rows: {stmt}")
-            continue
-        if len(rows) == 1 and len(rows[0]) == 1:
-            scalar = rows[0][0]
-            if (
-                scalar is None
-                or scalar is False
-                or str(scalar).strip().lower() in _FALSY_SCALAR_STRINGS
-            ):
-                failures.append(f"precondition evaluated false ({scalar!r}): {stmt}")
-    return (not failures, failures)
-
-
 def _check_alembic_pending(
     cur: _Any,
     *,
     alembic_config_path: str | None = None,
-    alembic_script_location: str | None = None,
 ) -> bool:
-    if not alembic_config_path and not alembic_script_location:
+    if not alembic_config_path:
         return False
     try:
         alembic_cfg_mod = _require_optional("alembic.config", extra="postgres")
@@ -611,13 +549,8 @@ def _check_alembic_pending(
             "alembic is required in the application environment to evaluate pending migrations"
         ) from None
 
-    if alembic_config_path:
-        cfg = alembic_cfg_mod.Config(alembic_config_path)
-        if alembic_script_location:
-            cfg.set_main_option("script_location", alembic_script_location)
-        script = alembic_script_mod.ScriptDirectory.from_config(cfg)
-    else:
-        script = alembic_script_mod.ScriptDirectory(alembic_script_location)
+    cfg = alembic_cfg_mod.Config(alembic_config_path)
+    script = alembic_script_mod.ScriptDirectory.from_config(cfg)
 
     expected_heads = tuple(sorted(script.get_heads()))
     cur.execute("SELECT to_regclass('public.alembic_version')")
@@ -746,16 +679,12 @@ class _SchemaDiffReport(_ContractModel):
     dropped_tables: tuple[tuple[str, str], ...] = ()
     enum_discrepancies: tuple[_EnumDiscrepancy, ...] = ()
     migrations_pending: bool = False
-    preconditions_passed: bool = True
-    precondition_failures: tuple[str, ...] = ()
     rollback_class: _Literal["A", "C"] = _ROLLBACK_CLASS_A
 
     @property
     def is_blocking(self) -> bool:
-        return (
-            self.rollback_class == _ROLLBACK_CLASS_C
-            or not self.preconditions_passed
-            or (not self.migrations_pending and bool(self.enum_discrepancies))
+        return self.rollback_class == _ROLLBACK_CLASS_C or (
+            not self.migrations_pending and bool(self.enum_discrepancies)
         )
 
 
@@ -893,8 +822,6 @@ def _check_schema(
     expected_tables: _Mapping[tuple[str, str], _Mapping[str, str]] | None = None,
     expected_enums: _Sequence[_EnumSchemaSpec] = (),
     alembic_config_path: str | None = None,
-    alembic_script_location: str | None = None,
-    preconditions: _Sequence[str] = (),
     default_schema: str = "public",
     connect_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> _SchemaDiffReport:
@@ -926,11 +853,9 @@ def _check_schema(
             live_enums = _fetch_db_enums(cur)
             live_tables = _fetch_db_columns(cur)
             db_enum_tables = _fetch_db_enum_tables(cur)
-            pre_ok, pre_failures = _run_preconditions(cur, preconditions)
             pending = _check_alembic_pending(
                 cur,
                 alembic_config_path=alembic_config_path,
-                alembic_script_location=alembic_script_location,
             )
     except Exception as exc:  # noqa: BLE001
         raise _GateNotEvaluated(redact_postgres_error(exc, database_url)) from exc
@@ -991,8 +916,6 @@ def _check_schema(
         dropped_tables=tuple(dropped_tables),
         enum_discrepancies=enum_diffs,
         migrations_pending=pending,
-        preconditions_passed=pre_ok,
-        precondition_failures=tuple(pre_failures),
         rollback_class=rollback_class,
     )
 
@@ -1276,8 +1199,6 @@ def check_schema_cli(argv: _Sequence[str] | None = None) -> int:
     gate.add_argument("--metadata", help="Dotted module:ATTR pointing to MetaData or enum stub")
     gate.add_argument("--label", default="", help="Optional service label for output")
     gate.add_argument("--alembic-config")
-    gate.add_argument("--alembic-script-location")
-    gate.add_argument("--precondition", action="append", default=[])
     gate.add_argument(
         "--timeout",
         type=float,
@@ -1301,8 +1222,6 @@ def check_schema_cli(argv: _Sequence[str] | None = None) -> int:
             args.database_url,
             metadata=metadata,
             alembic_config_path=args.alembic_config,
-            alembic_script_location=args.alembic_script_location,
-            preconditions=args.precondition,
             connect_timeout=args.timeout,
         )
     except (_GateNotEvaluated, RuntimeError, ValueError, ImportError, AttributeError) as exc:

@@ -452,7 +452,7 @@ def _handle_export_or_check(args: _argparse.Namespace, *, check_only: bool) -> i
 
 
 def _main(argv: _Sequence[str] | None = None) -> int:
-    """CLI entrypoint: ``python -m infra2_sdk.config {export|check|validate} ...``."""
+    """CLI entrypoint: ``python -m infra2_sdk.config {export|check} ...``."""
     parser = _argparse.ArgumentParser(prog="python -m infra2_sdk.config")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -462,21 +462,8 @@ def _main(argv: _Sequence[str] | None = None) -> int:
         sp.add_argument("--source", default=None, help="manifest source label")
         sp.add_argument("--json", type=_Path, required=True, help="manifest JSON path")
 
-    vp = sub.add_parser("validate")
-    vp.add_argument("manifest", type=_Path, help="env.manifest.json path")
-    vp.add_argument("--no-require-injected", action="store_true")
-
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.command in ("export", "check"):
-        return _handle_export_or_check(args, check_only=(args.command == "check"))
-
-    try:
-        assert_env(args.manifest, require_injected=not args.no_require_injected)
-    except (RuntimeError, ValueError, OSError) as exc:
-        print(f"error: {exc}", file=_sys.stderr)
-        return 1
-    print("environment ok")
-    return 0
+    return _handle_export_or_check(args, check_only=(args.command == "check"))
 
 
 def __dir__() -> list[str]:
