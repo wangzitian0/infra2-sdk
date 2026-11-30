@@ -1,4 +1,3 @@
-version: 2
 stages:
   local.advisory:
     order: 0
@@ -18,12 +17,6 @@ stages:
   prod.release_integrity:
     order: 5
     definition: Production release integrity and post-deploy runtime proof.
-  ops.scheduled_cleanup:
-    order: 6
-    definition: Scheduled operational reconcile, cleanup, and drift detection.
-  manual.adjudication:
-    order: 7
-    definition: Human adjudication or manually triggered evidence gates.
 policy_version: 1
 bootstrap_cap_seconds: 120
 cells:

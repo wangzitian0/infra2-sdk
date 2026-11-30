@@ -1,4 +1,4 @@
-"""Delivery pipeline cell policies, runtime hooks manifest validation, and health polling."""
+"""Delivery stage cell policies, runtime hooks manifest validation, and health polling."""
 
 from __future__ import annotations
 
@@ -7,13 +7,13 @@ import functools as _functools
 import json as _json
 import math as _math
 import re as _re
+import sys as _sys
 import time as _time
 from collections.abc import Callable as _Callable
 from collections.abc import Mapping as _Mapping
 from collections.abc import Sequence as _Sequence
 from datetime import UTC as _UTC
 from datetime import datetime as _datetime
-from importlib import metadata as _importlib_metadata
 from importlib import resources as _importlib_resources
 from pathlib import Path as _Path
 from types import MappingProxyType as _MappingProxyType
@@ -23,25 +23,28 @@ from typing import Literal as _Literal
 from urllib import error as _urllib_error
 from urllib import request as _urllib_request
 
-import yaml as _yaml
-from pydantic import (
-    Field as _Field,
-)
-from pydantic import (
-    field_validator as _field_validator,
-)
-from pydantic import (
-    model_validator as _model_validator,
-)
+from pydantic import Field as _Field
+from pydantic import field_validator as _field_validator
+from pydantic import model_validator as _model_validator
 
+from infra2_sdk import _schema_gate
 from infra2_sdk._core import (
     ContractModel as _ContractModel,
+)
+from infra2_sdk._core import (
+    default_user_agent as _default_user_agent,
 )
 from infra2_sdk._core import (
     parse_iso_utc as _parse_iso_utc,
 )
 from infra2_sdk._core import (
+    redact_value as _redact_value,
+)
+from infra2_sdk._core import (
     require_contract_version as _require_contract_version,
+)
+from infra2_sdk._core import (
+    sensitive_shared_env_names as _sensitive_shared_env_names,
 )
 from infra2_sdk._core import (
     validate_http_url as _validate_http_url,
@@ -51,18 +54,10 @@ _POLICY_VERSION = 1
 _HOOKS_SCHEMA_VERSION = 3
 _HEX_SHA_RE = _re.compile(r"^[0-9a-fA-F]{7,64}$")
 
-_FORBIDDEN_HOOK_ENV_NAMES: frozenset[str] = frozenset(
+_INFRA_FORBIDDEN_HOOK_ENV_NAMES: frozenset[str] = frozenset(
     {
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "DATABASE_URL",
         "GITHUB_TOKEN",
         "GH_TOKEN",
-        "LLM_API_KEY",
-        "OP_SERVICE_ACCOUNT_TOKEN",
-        "REDIS_URL",
-        "S3_ACCESS_KEY",
-        "S3_SECRET_KEY",
     }
 )
 _FORBIDDEN_HOOK_ENV_PREFIXES: tuple[str, ...] = (
@@ -89,7 +84,12 @@ _CODE_ONLY_NEEDS: frozenset[str] = frozenset({"code", "recorded_llm"})
 _ENV_NAME_RE = _re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 
 
+def _forbidden_hook_env_names() -> frozenset[str]:
+    return _INFRA_FORBIDDEN_HOOK_ENV_NAMES | _sensitive_shared_env_names()
+
+
 def _validate_hook_env_names(names: tuple[str, ...], *, label: str = "manifest") -> tuple[str, ...]:
+    forbidden = _forbidden_hook_env_names()
     seen: set[str] = set()
     for name in names:
         if not _ENV_NAME_RE.fullmatch(name):
@@ -97,13 +97,13 @@ def _validate_hook_env_names(names: tuple[str, ...], *, label: str = "manifest")
         if name in seen:
             raise ValueError(f"duplicate env var {name!r} in runtime hooks {label}")
         seen.add(name)
-        if name in _FORBIDDEN_HOOK_ENV_NAMES or name.startswith(_FORBIDDEN_HOOK_ENV_PREFIXES):
+        if name in forbidden or name.startswith(_FORBIDDEN_HOOK_ENV_PREFIXES):
             raise ValueError(f"forbidden sensitive env var {name!r} in runtime hooks manifest")
     return names
 
 
 class CellPolicy(_ContractModel):
-    """Typed delivery policy definition for one pipeline cell from stages.yaml."""
+    """Typed delivery policy definition for one pipeline cell from ``stages.yaml``."""
 
     stage: str
     phase: str
@@ -127,12 +127,14 @@ class CellPolicy(_ContractModel):
 
 @_functools.cache
 def _load_stages_cached() -> tuple[_Mapping[str, _Any], _Mapping[str, CellPolicy]]:
+    import yaml
+
     raw_text = (
-        _importlib_resources.files("infra2_sdk")
-        .joinpath("data/stages.yaml")
+        _importlib_resources.files("infra2_sdk.data")
+        .joinpath("stages.yaml")
         .read_text(encoding="utf-8")
     )
-    doc = _yaml.safe_load(raw_text)
+    doc = yaml.safe_load(raw_text)
     if not isinstance(doc, dict):
         raise ValueError("stages.yaml root must be a mapping")
     _require_contract_version(
@@ -171,7 +173,9 @@ def __getattr__(name: str) -> _Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-class OverrideReason(_ContractModel):
+class _OverrideReason(_ContractModel):
+    """Structured exception metadata explaining an explicit cell override or deactivation."""
+
     reason: str
     issue: str = ""
     expires_at: _datetime | None = None
@@ -201,13 +205,15 @@ class OverrideReason(_ContractModel):
         return self.expires_at > current
 
 
-class CellOverrides(_ContractModel):
-    add: dict[str, OverrideReason] = _Field(default_factory=dict)
-    remove: dict[str, OverrideReason] = _Field(default_factory=dict)
+class _CellOverrides(_ContractModel):
+    """Explicit cell additions and removals for one CheckRow."""
+
+    add: dict[str, _OverrideReason] = _Field(default_factory=dict)
+    remove: dict[str, _OverrideReason] = _Field(default_factory=dict)
 
     @_field_validator("add", "remove")
     @classmethod
-    def _validate_cells(cls, value: dict[str, OverrideReason]) -> dict[str, OverrideReason]:
+    def _validate_cells(cls, value: dict[str, _OverrideReason]) -> dict[str, _OverrideReason]:
         known = _cell_policies()
         unknown = sorted(set(value) - set(known))
         if unknown:
@@ -215,7 +221,7 @@ class CellOverrides(_ContractModel):
         return value
 
     @_model_validator(mode="after")
-    def _disjoint_add_remove(self) -> CellOverrides:
+    def _disjoint_add_remove(self) -> _CellOverrides:
         overlap = sorted(set(self.add) & set(self.remove))
         if overlap:
             raise ValueError(f"cells cannot both add and remove: {', '.join(overlap)}")
@@ -235,8 +241,12 @@ class CheckRow(_ContractModel):
     required_env: tuple[str, ...] = ()
     optional_env: tuple[str, ...] = ()
     checkout_lineage: bool = False
-    cells: CellOverrides = _Field(default_factory=CellOverrides)
-    off: OverrideReason | None = None
+    cells: _CellOverrides = _Field(default_factory=_CellOverrides)
+    off: _OverrideReason | None = None
+
+    def resolve_cells(self, *, now: _datetime | None = None) -> tuple[str, ...]:
+        """Derive the ordered delivery cells in which this CheckRow should execute."""
+        return _resolve_check_cells(self, now=now)
 
     @_field_validator("id")
     @classmethod
@@ -256,14 +266,22 @@ class CheckRow(_ContractModel):
     @_field_validator("timeout_seconds")
     @classmethod
     def _validate_timeout(cls, value: int) -> int:
-        if value <= 0:
-            raise ValueError("timeout_seconds must be positive")
-        return int(value)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError("timeout_seconds must be a positive integer")
+        return value
 
     @_field_validator("required_env", "optional_env")
     @classmethod
     def _validate_env_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return _validate_hook_env_names(value, label="check")
+
+    @_model_validator(mode="after")
+    def _validate_env_overlap(self) -> CheckRow:
+        if overlap := sorted(set(self.required_env) & set(self.optional_env)):
+            raise ValueError(
+                f"check {self.id!r} env var(s) in both required and optional: {overlap}"
+            )
+        return self
 
 
 class RuntimeHooksManifest(_ContractModel):
@@ -314,7 +332,7 @@ class RuntimeHooksManifest(_ContractModel):
         return cls.model_validate(raw)
 
 
-def resolve_check_cells(
+def _resolve_check_cells(
     check: CheckRow,
     *,
     now: _datetime | None = None,
@@ -342,7 +360,7 @@ def resolve_check_cells(
             continue
         if check.writes and policy.scale == "read_only":
             continue
-        if not check.accepts_scale and policy.scale == "full" and policy.stage != "schedule":
+        if not check.accepts_scale and policy.scale == "full":
             continue
         resolved.add(cell_name)
 
@@ -385,12 +403,7 @@ class _NoRedirectHandler(_urllib_request.HTTPRedirectHandler):
         return None
 
 
-def _default_user_agent() -> str:
-    try:
-        pkg_version = _importlib_metadata.version("infra2-sdk")
-    except _importlib_metadata.PackageNotFoundError:  # pragma: no cover
-        pkg_version = "0.0.0"
-    return f"infra2-sdk/{pkg_version}"
+_MAX_HEALTH_BODY_BYTES = 1_048_576
 
 
 def _default_http_get(url: str, timeout_seconds: float) -> tuple[int, bytes]:
@@ -405,10 +418,11 @@ def _default_http_get(url: str, timeout_seconds: float) -> tuple[int, bytes]:
     opener = _urllib_request.build_opener(_NoRedirectHandler())
     try:
         with opener.open(req, timeout=timeout_seconds) as resp:  # noqa: S310
-            return (int(resp.status), resp.read())
+            return (int(resp.status), resp.read(_MAX_HEALTH_BODY_BYTES))
     except _urllib_error.HTTPError as exc:
-        body = exc.read() if hasattr(exc, "read") else b""
-        return (int(exc.code), body)
+        with exc:
+            body = exc.read(_MAX_HEALTH_BODY_BYTES) if hasattr(exc, "read") else b""
+            return (int(exc.code), body)
 
 
 def _version_matches(expected: str, candidates: _Sequence[str]) -> bool:
@@ -447,7 +461,7 @@ def _poll_until_healthy(
         ("request_timeout_seconds", request_timeout_seconds),
         ("interval_seconds", interval_seconds),
     ):
-        if not _math.isfinite(val) or val <= 0:
+        if isinstance(val, bool) or not _math.isfinite(val) or val <= 0:
             raise ValueError(f"{label} must be positive")
 
     getter: _HttpGet = _default_http_get if http_get is None else http_get
@@ -498,7 +512,7 @@ def _poll_until_healthy(
                 last_detail = f"HTTP {status_code}"
         except Exception as exc:  # noqa: BLE001
             last_status = None
-            last_detail = f"{type(exc).__name__}: {exc}"
+            last_detail = _redact_value(exc)
 
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -513,7 +527,11 @@ def _poll_until_healthy(
 
 
 def _main(argv: _Sequence[str] | None = None) -> int:
-    """CLI entrypoint for runtime hooks manifest validation and health polling."""
+    """CLI entrypoint for ``python -m infra2_sdk.delivery`` subcommands."""
+    arg_list = list(_sys.argv[1:] if argv is None else argv)
+    if arg_list and arg_list[0] == "check-schema":
+        return _schema_gate.run_check_schema_cli(arg_list[1:])
+
     parser = _argparse.ArgumentParser(prog="python -m infra2_sdk.delivery")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -526,21 +544,27 @@ def _main(argv: _Sequence[str] | None = None) -> int:
     poll_p.add_argument("--timeout-seconds", type=float, default=60.0)
     poll_p.add_argument("--interval-seconds", type=float, default=2.0)
 
-    args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.command == "check-hooks":
-        manifest = RuntimeHooksManifest.from_file(args.manifest)
-        resolved = {c.id: resolve_check_cells(c) for c in manifest.checks}
-        print(_json.dumps({"service": manifest.service, "checks": resolved}, sort_keys=True))
-        return 0
+    sub.add_parser("check-schema", help="Run PostgreSQL schema/enum/Alembic pre-deploy gate.")
 
-    res = _poll_until_healthy(
-        args.url,
-        expected_version=args.expected_version,
-        timeout_seconds=args.timeout_seconds,
-        interval_seconds=args.interval_seconds,
-    )
-    print(_json.dumps(res.to_dict(), sort_keys=True))
-    return 0 if res.ok else 1
+    args = parser.parse_args(arg_list)
+    try:
+        if args.command == "check-hooks":
+            manifest = RuntimeHooksManifest.from_file(args.manifest)
+            resolved = {c.id: c.resolve_cells() for c in manifest.checks}
+            print(_json.dumps({"service": manifest.service, "checks": resolved}, sort_keys=True))
+            return 0
+
+        res = _poll_until_healthy(
+            args.url,
+            expected_version=args.expected_version,
+            timeout_seconds=args.timeout_seconds,
+            interval_seconds=args.interval_seconds,
+        )
+        print(_json.dumps(res.to_dict(), sort_keys=True))
+        return 0 if res.ok else 1
+    except (ValueError, OSError) as exc:
+        print(f"error: {_redact_value(exc)}", file=_sys.stderr)
+        return 1
 
 
 def __dir__() -> list[str]:
@@ -549,12 +573,9 @@ def __dir__() -> list[str]:
 
 __all__ = (
     "CELL_POLICIES",
-    "CellOverrides",
     "CellPolicy",
     "CheckRow",
-    "OverrideReason",
     "RuntimeHooksManifest",
-    "resolve_check_cells",
 )
 
 if __name__ == "__main__":  # pragma: no cover

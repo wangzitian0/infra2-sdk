@@ -1,4 +1,4 @@
-"""Code-side PostgreSQL enum and table contract for Canary Todo (`infra2_sdk.storage`)."""
+"""Code-side PostgreSQL enum and table contract for Canary Todo (`infra2_sdk.delivery`)."""
 
 from __future__ import annotations
 

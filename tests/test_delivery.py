@@ -1,337 +1,409 @@
-"""Tests for infra2_sdk.delivery."""
+"""Black-box tests for `infra2_sdk.delivery` and `_schema_gate` CLI."""
 
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from typing import Any
+from urllib import error as urllib_error
+from urllib import request as urllib_request
 
+import psycopg
 import pytest
 
-from infra2_sdk import delivery
+from infra2_sdk import _schema_gate, delivery
+from infra2_sdk.delivery import (
+    CELL_POLICIES,
+    CellPolicy,
+    CheckRow,
+    RuntimeHooksManifest,
+)
 
 
-def test_stages_and_hooks_manifest_and_cli(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    assert "staging.operation" in delivery.CELL_POLICIES
-    assert isinstance(delivery.CELL_POLICIES["staging.operation"], delivery.CellPolicy)
+def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> None:
+    assert "staging.operation" in CELL_POLICIES
+    assert isinstance(CELL_POLICIES["staging.operation"], CellPolicy)
 
-    smoke_row = delivery.CheckRow(
-        id="smoke", argv=("echo", "ok"), needs=("code", "running_service"), writes=False
-    )
-    assert delivery.resolve_check_cells(smoke_row) == (
-        "preview.operation",
-        "staging.operation",
-        "prod.operation",
-    )
-
-    now = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
-    v3_dict = {
-        "schema_version": 3,
-        "service": "finance_report/app",
-        "artifacts_dir": ".artifacts/custom",
-        "checks": [
-            {
-                "id": "e2e-write",
-                "argv": ["echo", "write"],
-                "needs": ["code", "running_service"],
-                "writes": True,
-                "accepts_scale": False,
-                "timeout_seconds": 90,
-                "bootstrap": "scripts/boot.py",
-                "optional_env": ["OPT_VAR"],
-                "checkout_lineage": True,
-                "cells": {
-                    "remove": {"preview.post": {"reason": "skip preview write", "issue": "repo#1"}}
-                },
-            },
-            {
-                "id": "unit",
-                "argv": ["pytest"],
-                "needs": ["code", "recorded_llm"],
-                "cells": {
-                    "add": {
-                        "preview.post": {
-                            "reason": "expired addition",
-                            "expires_at": "2026-11-25T00:00:00Z",
-                        }
-                    }
-                },
-            },
-            {
-                "id": "muted",
-                "argv": ["echo", "muted"],
-                "needs": ["code", "running_service"],
-                "off": {"reason": "temp mute", "issue": "repo#2"},
-            },
-        ],
-    }
-    v3_manifest = delivery.RuntimeHooksManifest.model_validate(v3_dict)
-    defs = sorted(delivery.RuntimeHooksManifest.model_json_schema().get("$defs", {}))
-    assert "CellOverrides" in defs and "OverrideReason" in defs
-    assert not any(name.startswith("_") for name in defs)
-
-    rw_cells = delivery.resolve_check_cells(v3_manifest.checks[0], now=now)
-    assert "preview.post" not in rw_cells
-    assert "prod.post" not in rw_cells
-    assert "staging.post" in rw_cells and "scheduled_audit" in rw_cells
-
-    assert set(delivery.resolve_check_cells(v3_manifest.checks[1], now=now)) == {
-        "local.pre",
-        "local.post",
-        "ci.pre",
-        "ci.post",
-    }
-
-    bad_prod = delivery.CheckRow(
-        id="unsafe",
-        argv=("echo", "x"),
-        needs=("code", "running_service"),
-        writes=True,
-        cells=delivery.CellOverrides(add={"prod.post": delivery.OverrideReason(reason="unsafe")}),
-    )
-    with pytest.raises(ValueError, match="cannot run in prod"):
-        delivery.resolve_check_cells(bad_prod)
-
-    manifest = delivery.RuntimeHooksManifest(
-        schema_version=delivery._HOOKS_SCHEMA_VERSION,
-        service="demo/svc",
+    manifest = RuntimeHooksManifest(
+        service="demo-app",
         required_env=("APP_URL",),
         optional_env=("TARGET_URL",),
-        checks=(smoke_row,),
-    )
-    m_path = tmp_path / "hooks.json"
-    m_path.write_text(manifest.to_json(), encoding="utf-8")
-    assert delivery._main(["check-hooks", str(m_path)]) == 0
-    chk_out = json.loads(capsys.readouterr().out)
-    assert chk_out["service"] == "demo/svc"
-    assert "staging.operation" in chk_out["checks"]["smoke"]
-
-    with pytest.raises(SystemExit) as cli_exit:
-        delivery._main(["run-cell", str(m_path), "--cell", "staging.operation"])
-    assert cli_exit.value.code == 2
-
-
-def test_health_polling_and_cli() -> None:
-    rolling_responses = [
-        (200, b'{"ok":false,"version":"v4.14.4"}'),
-        *[(200, b'{"version":"old-tag","git_sha":"0000000000000000000000000000000000000000"}')] * 6,
-        (200, b'{"version":"v4.12.0","git_sha":"abcdef1234567890"}'),
-    ]
-    now = [0.0]
-
-    res = delivery._poll_until_healthy(
-        "https://todo.zitian.party/api/health",
-        expected_version="abcdef1",
-        timeout_seconds=30.0,
-        interval_seconds=1.0,
-        http_get=lambda _u, _t: rolling_responses.pop(0),
-        monotonic=lambda: now[0],
-        sleep=lambda s: now.__setitem__(0, now[0] + s),
-    )
-    assert res.ok is True and res.attempts == 8
-    assert delivery._version_matches("v4.14.1", ["v4.14.10"]) is False
-    assert delivery._version_matches("v4.14.10", ["v4.14.1"]) is False
-    assert delivery._version_matches("03ca473", ["03ca473abcdef0123456"]) is True
-
-    smoke_writes = delivery.CheckRow(
-        id="smoke", argv=("echo", "ok"), needs=("code", "running_service"), writes=True
-    )
-    assert "prod.operation" not in delivery.resolve_check_cells(smoke_writes)
-
-    seen_timeouts: list[float] = []
-    poll_now = [0.0]
-    delivery._poll_until_healthy(
-        "https://todo.zitian.party/api/health",
-        timeout_seconds=1.5,
-        request_timeout_seconds=5.0,
-        http_get=lambda _u, t: (seen_timeouts.append(t), (200, b"{}"))[1],
-        monotonic=lambda: poll_now[0],
-        sleep=lambda s: poll_now.__setitem__(0, poll_now[0] + s),
-    )
-    assert seen_timeouts == [1.5]
-
-    unhealthy_now = [0.0]
-    unhealthy = delivery._poll_until_healthy(
-        "https://todo.zitian.party/api/health",
-        timeout_seconds=1.0,
-        interval_seconds=1.0,
-        http_get=lambda _u, _t: (200, b'{"ok":false}'),
-        monotonic=lambda: unhealthy_now[0],
-        sleep=lambda s: unhealthy_now.__setitem__(0, unhealthy_now[0] + s),
-    )
-    assert unhealthy.ok is False and unhealthy.detail == "ok=false"
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/redir":
-                self.send_response(302)
-                self.send_header("Location", "/ok")
-                self.end_headers()
-                return
-            body = b"plain-ok" if self.path == "/text" else b'{"service_version":"v4.12.0"}'
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args: object) -> None:
-            return None
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        assert (
-            delivery._default_http_get(f"http://127.0.0.1:{srv.server_port}/redir", 2.0)[0] == 302
-        )
-        assert (
-            delivery._main(
-                [
-                    "poll",
-                    "--url",
-                    f"http://127.0.0.1:{srv.server_port}/text",
-                    "--timeout-seconds",
-                    "2",
-                ]
-            )
-            == 0
-        )
-        assert (
-            delivery._main(
-                [
-                    "poll",
-                    "--url",
-                    f"http://127.0.0.1:{srv.server_port}/ok",
-                    "--expected-version",
-                    "v4.12.0",
-                    "--timeout-seconds",
-                    "2",
-                ]
-            )
-            == 0
-        )
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def test_default_http_get_sends_sdk_user_agent() -> None:
-    seen_headers: list[tuple[str, str]] = []
-
-    class _WafHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            ua = self.headers.get("User-Agent", "")
-            accept = self.headers.get("Accept", "")
-            seen_headers.append((ua, accept))
-            if not ua or ua.startswith("Python-urllib"):
-                self.send_response(403)
-                self.end_headers()
-                self.wfile.write(b"cloudflare 403 blocked")
-                return
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b'{"status":"healthy","version":"v4.13.0"}')
-
-        def log_message(self, *args: object) -> None:
-            return None
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _WafHandler)
-    Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        status, body = delivery._default_http_get(
-            f"http://127.0.0.1:{srv.server_port}/api/health",
-            2.0,
-        )
-        assert status == 200
-        assert b'"healthy"' in body
-        assert len(seen_headers) == 1
-        ua, accept = seen_headers[0]
-        assert ua.startswith("infra2-sdk/"), f"unexpected User-Agent: {ua!r}"
-        assert accept == "application/json"
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def test_resolve_check_cells_respects_active_off_override() -> None:
-    check_off = delivery.CheckRow(
-        id="staging_gate",
-        argv=("echo", "gate"),
-        needs=("code", "running_service"),
-        off=delivery.OverrideReason(reason="paused", issue="wangzitian0/infra2#1823"),
-    )
-    assert delivery.resolve_check_cells(check_off) == ()
-
-    expired = delivery.CheckRow(
-        id="staging_gate",
-        argv=("echo", "gate"),
-        needs=("code", "running_service"),
-        off=delivery.OverrideReason(
-            reason="paused",
-            expires_at=datetime(2020, 1, 1, tzinfo=UTC),
-        ),
-    )
-    assert "staging.post" in delivery.resolve_check_cells(
-        expired, now=datetime(2026, 11, 26, tzinfo=UTC)
-    )
-
-
-def test_resolve_check_cells_override_expires_at() -> None:
-    now = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
-    future = now + timedelta(hours=1)
-    past = now - timedelta(seconds=1)
-
-    add_remove_active = delivery.CheckRow(
-        id="unit",
-        argv=("pytest",),
-        needs=("code",),
-        cells=delivery.CellOverrides(
-            add={"preview.post": delivery.OverrideReason(reason="temp preview", expires_at=future)},
-            remove={"ci.pre": delivery.OverrideReason(reason="temp mute ci", expires_at=future)},
-        ),
-    )
-    active_cells = delivery.resolve_check_cells(add_remove_active, now=now)
-    assert "preview.post" in active_cells
-    assert "ci.pre" not in active_cells
-
-    off_active = delivery.CheckRow(
-        id="unit",
-        argv=("pytest",),
-        needs=("code",),
-        off=delivery.OverrideReason(reason="temp off", expires_at=future),
-    )
-    assert delivery.resolve_check_cells(off_active, now=now) == ()
-
-    for expired_at in (past, now):
-        add_remove_expired = delivery.CheckRow(
-            id="unit",
-            argv=("pytest",),
-            needs=("code",),
-            cells=delivery.CellOverrides(
-                add={
-                    "preview.post": delivery.OverrideReason(
-                        reason="expired add", expires_at=expired_at
-                    )
-                },
-                remove={
-                    "ci.pre": delivery.OverrideReason(
-                        reason="expired remove", expires_at=expired_at
-                    )
-                },
+        checks=(
+            CheckRow(
+                id="smoke",
+                argv=("echo", "ok"),
+                bootstrap="echo prep",
+                needs=("running_service",),
+                writes=False,
+                checkout_lineage=True,
             ),
-        )
-        expired_cells = delivery.resolve_check_cells(
-            add_remove_expired, now=now.replace(tzinfo=None)
-        )
-        assert "preview.post" not in expired_cells
-        assert "ci.pre" in expired_cells
+            CheckRow(
+                id="db-write",
+                argv=("echo", "write"),
+                needs=("running_service",),
+                writes=True,
+                cells={"remove": {"staging.operation": {"reason": "temp"}}},
+            ),
+        ),
+    )
+    assert manifest.checks[0].checkout_lineage is True
+    mfile = tmp_path / "runtime-hooks.manifest.json"
+    mfile.write_text(manifest.to_json(), encoding="utf-8")
+    loaded = RuntimeHooksManifest.from_file(mfile)
+    assert loaded == manifest
 
-        off_expired = delivery.CheckRow(
-            id="unit",
-            argv=("pytest",),
-            needs=("code",),
-            off=delivery.OverrideReason(reason="expired off", expires_at=expired_at),
+    smoke_cells = manifest.checks[0].resolve_cells()
+    assert {"preview.operation", "staging.operation", "prod.operation"} <= set(smoke_cells)
+
+    # writes=True forbids prod cells automatically.
+    write_smoke = CheckRow(id="smoke", argv=("echo", "w"), needs=("running_service",), writes=True)
+    assert not any(c.startswith("prod.") for c in write_smoke.resolve_cells())
+
+    # accepts_scale governs scale="full" (scheduled_audit).
+    no_scale = CheckRow(id="audit-a", argv=("echo", "a"), needs=("real_provider",))
+    with_scale = CheckRow(
+        id="audit-b", argv=("echo", "b"), needs=("real_provider",), accepts_scale=True
+    )
+    assert "scheduled_audit" not in no_scale.resolve_cells()
+    assert "scheduled_audit" in with_scale.resolve_cells()
+
+    past = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    future = (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    timed_check = CheckRow(
+        id="smoke",
+        argv=("echo", "ok"),
+        needs=("running_service",),
+        cells={"remove": {"staging.operation": {"reason": "soak", "expires_at": future}}},
+    )
+    assert "staging.operation" not in timed_check.resolve_cells()
+    expired_check = CheckRow(
+        id="smoke",
+        argv=("echo", "ok"),
+        needs=("running_service",),
+        cells={"remove": {"staging.operation": {"reason": "done", "expires_at": past}}},
+    )
+    assert "staging.operation" in expired_check.resolve_cells()
+
+    with pytest.raises(ValueError, match="both add and remove"):
+        CheckRow(
+            id="smoke",
+            argv=("echo", "ok"),
+            cells={
+                "add": {"staging.operation": {"reason": "a"}},
+                "remove": {"staging.operation": {"reason": "b"}},
+            },
         )
-        assert "ci.pre" in delivery.resolve_check_cells(off_expired, now=now)
+    with pytest.raises(ValueError, match="both required and optional"):
+        CheckRow(
+            id="smoke",
+            argv=("echo", "ok"),
+            required_env=("APP_URL",),
+            optional_env=("APP_URL",),
+        )
+
+
+def test_check_hooks_cli_and_deleted_subcommands(tmp_path: Path) -> None:
+    assert "CellOverrides" not in dir(delivery) and "OverrideReason" not in dir(delivery)
+    with pytest.raises(ValueError, match="forbidden"):
+        RuntimeHooksManifest(
+            service="s",
+            required_env=("DATABASE_URL",),
+            checks=(CheckRow(id="smoke", argv=("echo", "ok")),),
+        )
+
+    mfile = tmp_path / "hooks.json"
+    mfile.write_text(
+        RuntimeHooksManifest(
+            service="cli-demo",
+            checks=(CheckRow(id="smoke", argv=("true",), needs=("running_service",)),),
+        ).to_json(),
+        encoding="utf-8",
+    )
+    chk = subprocess.run(
+        [sys.executable, "-m", "infra2_sdk.delivery", "check-hooks", str(mfile)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert chk.returncode == 0 and "staging.operation" in json.loads(chk.stdout)["checks"]["smoke"]
+    assert delivery._main(["check-hooks", str(tmp_path / "missing.json")]) == 1
+
+    # Deleted run-cell subcommand & --follow-redirects flag fail argparse cleanly with exit 2.
+    bad_sub = subprocess.run(
+        [sys.executable, "-m", "infra2_sdk.delivery", "run-cell"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_sub.returncode == 2
+
+
+def test_poll_until_healthy_retry_ok_false_user_agent_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    attempts = {"n": 0}
+
+    class _Resp(AbstractContextManager["_Resp"]):
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        status = 200
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def read(self, _limit: int = -1) -> bytes:
+            return self._body
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: float) -> _Resp:
+            attempts["n"] += 1
+            calls.append(req.get_header("User-agent"))
+            if attempts["n"] == 1:
+                raise urllib_error.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+            if attempts["n"] == 2:
+                return _Resp(json.dumps({"ok": False, "version": "abcdef1234"}).encode())
+            return _Resp(json.dumps({"ok": True, "version": "abcdef1234"}).encode())
+
+    monkeypatch.setattr(urllib_request, "build_opener", lambda *_handlers: _FakeOpener())
+
+    assert (
+        delivery._main(
+            [
+                "poll",
+                "--url",
+                "https://app.example.test/health",
+                "--expected-version",
+                "abcdef1",
+                "--timeout-seconds",
+                "2.0",
+                "--interval-seconds",
+                "0.01",
+            ]
+        )
+        == 0
+    )
+    assert attempts["n"] == 3 and calls[0].startswith("infra2-sdk/")
+
+    # HTTP 200 {"ok": false} is rejected as unhealthy when budget expires.
+    unhealthy_200 = delivery._poll_until_healthy(
+        "https://app.example.test/health",
+        timeout_seconds=0.05,
+        interval_seconds=0.02,
+        http_get=lambda _u, _t: (200, b'{"ok": false}'),
+        sleep=lambda _s: None,
+    )
+    assert unhealthy_200.ok is False and unhealthy_200.detail == "ok=false"
+
+    fail_res = delivery._poll_until_healthy(
+        "https://app.example.test/health",
+        timeout_seconds=0.05,
+        interval_seconds=0.02,
+        http_get=lambda _u, _t: (_ for _ in ()).throw(
+            RuntimeError("connect failed Bearer sk-poll-secret-777")
+        ),
+        sleep=lambda _s: None,
+    )
+    assert fail_res.ok is False and "sk-poll-secret-777" not in fail_res.detail
+
+
+def test_schema_gate_scoping_alembic_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @dataclass(frozen=True)
+    class _BaseEnum:
+        name: str
+        enums: tuple[str, ...]
+        native_enum: bool = True
+
+    @dataclass(frozen=True)
+    class _ArrayType:
+        item_type: _BaseEnum
+
+    @dataclass(frozen=True)
+    class _DecorType:
+        impl_instance: _BaseEnum
+
+    @dataclass(frozen=True)
+    class _Col:
+        name: str
+        type: Any
+
+    @dataclass(frozen=True)
+    class _Table:
+        name: str
+        columns: tuple[_Col, ...]
+        schema: str | None = None
+
+    @dataclass(frozen=True)
+    class _Meta:
+        tables: dict[str, _Table]
+
+    meta = _Meta(
+        tables={
+            "todos": _Table(
+                name="todos",
+                columns=(
+                    _Col("caps", _ArrayType(_BaseEnum("cap_e", ("a", "b")))),
+                    _Col("state", _DecorType(_BaseEnum("state_e", ("open", "done")))),
+                    _Col("ignored", _BaseEnum("skip_e", ("x",), native_enum=False)),
+                ),
+            )
+        }
+    )
+    assert [(e.name, e.labels) for e in _schema_gate._enums_from_metadata(meta)] == [
+        ("cap_e", ("a", "b")),
+        ("state_e", ("open", "done")),
+    ]
+
+    spec = _schema_gate.EnumSchemaSpec(schema_name="public", name="cap_e", labels=("a", "b", "c"))
+    diff = _schema_gate.check_enums([spec], {("public", "cap_e"): ("a", "b")})
+    assert diff[0].kind == "additive_labels"
+    assert _schema_gate.classify_rollback(enum_discrepancies=diff) == _schema_gate.ROLLBACK_CLASS_A
+    assert (
+        _schema_gate.classify_rollback(
+            dropped_columns=(
+                _schema_gate.TableColumn(
+                    schema_name="public",
+                    table_name="todos",
+                    column_name="legacy",
+                    data_type="text",
+                ),
+            )
+        )
+        == _schema_gate.ROLLBACK_CLASS_C
+    )
+
+    # Delivery CLI routes check-schema cleanly when DATABASE_URL missing.
+    empty_proc = subprocess.run(
+        [sys.executable, "-m", "infra2_sdk.delivery", "check-schema", "--database-url", ""],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert empty_proc.returncode == _schema_gate.EXIT_NOT_EVALUATED
+
+    # Fake psycopg verifies schema scoping (sibling schemas ignored) and CLI verdicts.
+    canary_dir = Path(__file__).resolve().parents[1] / "canary" / "todo"
+    assert canary_dir.is_dir()
+    monkeypatch.syspath_prepend(str(canary_dir))
+    from canary_schema import (  # type: ignore[import-not-found]
+        CANARY_CAPABILITY_ENUM_NAME,
+        CANARY_CAPABILITY_LABELS,
+    )
+
+    state = {"enum_labels": list(CANARY_CAPABILITY_LABELS), "alembic_rev": "rev-1"}
+
+    class _FakeCur(AbstractContextManager["_FakeCur"]):
+        def __init__(self) -> None:
+            self._rows: list[tuple[Any, ...]] = []
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execute(self, sql: str) -> None:
+            if "pg_enum" in sql:
+                self._rows = [
+                    ("public", CANARY_CAPABILITY_ENUM_NAME, lbl) for lbl in state["enum_labels"]
+                ]
+            elif "pg_class" in sql and "format_type" in sql:
+                self._rows = [
+                    ("public", "todos", "id", "integer"),
+                    ("public", "todos", "title", "text"),
+                    ("public", "todos", "completed", "boolean"),
+                    ("public", "todos", "capability", CANARY_CAPABILITY_ENUM_NAME),
+                    ("public", "todos", "created_at", "timestamp with time zone"),
+                    ("other_app", "unrelated", "id", "integer"),
+                ]
+            elif "to_regclass" in sql:
+                self._rows = [("public.alembic_version",)]
+            elif "alembic_version" in sql:
+                self._rows = [(state["alembic_rev"],)]
+            elif "type_closure" in sql:
+                self._rows = [("public", CANARY_CAPABILITY_ENUM_NAME, "public", "todos")]
+            else:
+                self._rows = [(1,)]
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._rows)
+
+        def fetchone(self) -> tuple[Any, ...]:
+            return self._rows[0]
+
+    class _FakeConn(AbstractContextManager["_FakeConn"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def cursor(self) -> _FakeCur:
+            return _FakeCur()
+
+    monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: _FakeConn())
+
+    # Matching schema + matching canary_schema:METADATA -> exact EXIT_OK and JSON verdict.
+    buf: list[str] = []
+    monkeypatch.setattr("builtins.print", lambda *a, **_k: buf.append(" ".join(str(x) for x in a)))
+    rc_ok = delivery._main(
+        [
+            "check-schema",
+            "--database-url",
+            "postgresql://u:p@127.0.0.1:5432/db",
+            "--metadata",
+            "canary_schema:METADATA",
+            "--json",
+        ]
+    )
+    assert rc_ok == _schema_gate.EXIT_OK
+    parsed_json = json.loads(buf[-1])
+    assert parsed_json["rollback_class"] == "A" and parsed_json["dropped_tables"] == []
+
+    # Missing enum label in DB -> exact EXIT_BLOCKED.
+    state["enum_labels"] = ["general"]
+    rc_blocked = delivery._main(
+        [
+            "check-schema",
+            "--database-url",
+            "postgresql://u:p@127.0.0.1:5432/db",
+            "--metadata",
+            "canary_schema:METADATA",
+        ]
+    )
+    assert rc_blocked == _schema_gate.EXIT_BLOCKED
+    state["enum_labels"] = list(CANARY_CAPABILITY_LABELS)
+
+    # Fake alembic module exercises _check_alembic_pending cleanly.
+    fake_alembic_cfg = type("_CfgMod", (), {"Config": lambda p: type("_C", (), {})()})
+    fake_script = type("_Scr", (), {"get_heads": lambda self: ["rev-2"]})
+    fake_dir = type("_SD", (), {"from_config": staticmethod(lambda _c: fake_script())})
+    fake_alembic_script = type("_ScrMod", (), {"ScriptDirectory": fake_dir})
+    orig_import_module = _schema_gate.importlib.import_module
+    monkeypatch.setattr(
+        _schema_gate.importlib,
+        "import_module",
+        lambda name: (
+            fake_alembic_cfg
+            if name == "alembic.config"
+            else (fake_alembic_script if name == "alembic.script" else orig_import_module(name))
+        ),
+    )
+    alembic_ini = tmp_path / "alembic.ini"
+    alembic_ini.write_text("[alembic]\n", encoding="utf-8")
+    pending_rep = _schema_gate.check_schema(
+        "postgresql://u:p@127.0.0.1:5432/db", alembic_config_path=str(alembic_ini)
+    )
+    assert pending_rep.migrations_pending is True
+
+    # Driver connection error scrubs bare password.
+    monkeypatch.setattr(
+        psycopg,
+        "connect",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("auth fail pg-cli-secret-99")),
+    )
+    with pytest.raises(_schema_gate.GateNotEvaluated) as ge:
+        _schema_gate.check_schema("postgresql://u:pg-cli-secret-99@127.0.0.1:5432/db")
+    assert "pg-cli-secret-99" not in str(ge.value)
