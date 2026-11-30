@@ -34,24 +34,18 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
         "resolve_tier",
     ),
     "telemetry": (
-        "ProbeResult",
-        "TelemetryProviders",
+        "Telemetry",
         "bind_log_context",
         "current_request_id",
-        "get_meter",
-        "get_tracer",
-        "init_worker",
         "redact",
-        "worker_run",
     ),
     "http": (
         "RateLimitWindow",
-        "async_request_with_retry",
         "create_async_http_client",
         "create_http_client",
-        "request_with_retry",
     ),
     "service": (
+        "ProbeResult",
         "init_service",
         "serve",
         "sse_response",
@@ -68,7 +62,6 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
         "CellPolicy",
         "CheckRow",
         "RuntimeHooksManifest",
-        "resolve_check_cells",
     ),
 }
 
@@ -79,8 +72,8 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "telemetry": {"_core", "config"},
     "http": {"_core", "telemetry"},
     "service": {"_core", "config", "telemetry"},
-    "storage": {"_core", "config", "telemetry"},
-    "llm": {"_core", "config", "telemetry", "http"},
+    "storage": {"_core"},
+    "llm": {"_core", "telemetry", "http"},
     "delivery": {"_core", "_schema_gate"},
 }
 
@@ -89,7 +82,7 @@ EXPECTED_EXTRAS = frozenset(
 )
 
 
-def test_package_layout_version_and_36_exports() -> None:
+def test_package_layout_version_and_29_exports() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == EXPECTED_VERSION
 
@@ -121,7 +114,7 @@ def test_package_layout_version_and_36_exports() -> None:
         for name in expected:
             assert hasattr(mod, name)
         total += len(expected)
-    assert total == 36
+    assert total == 29
 
 
 def test_public_functions_have_no_private_parameters() -> None:
@@ -149,7 +142,7 @@ def test_runtime_env_key_matches_shared_env_yaml() -> None:
 
     groups = _core.shared_env_contract()["groups"]
     yaml_keys = [str(entry["name"]) for entries in groups.values() for entry in entries]
-    assert len(yaml_keys) == 29
+    assert len(yaml_keys) == 30
     assert [(k.name, k.value) for k in config.RuntimeEnvKey] == [(k, k) for k in yaml_keys]
     assert set(config.SHARED_ENV) == set(yaml_keys)
 

@@ -21,6 +21,8 @@ groups:
       sensitive: false
     - name: OTEL_EXPORTER_OTLP_ENDPOINT
       sensitive: false
+    - name: OTEL_EXPORTER_OTLP_HEADERS
+      sensitive: true
     - name: OTEL_RESOURCE_ATTRIBUTES
       sensitive: false
     - name: OTEL_SDK_DISABLED

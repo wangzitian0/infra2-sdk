@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import httpx
@@ -176,6 +177,9 @@ async def test_create_llm_agent_spans_metrics_transport_retries_and_redaction(
             decoding=DecodingSpec(decoding_version="unit.v1", thinking=False),
             usage_limits=UsageLimits(request_limit=2),
         )
+        fake_sl = ModuleType("structlog.contextvars")
+        fake_sl.get_contextvars = lambda: {"infra.llm.batch_id": "batch-7"}  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "structlog.contextvars", fake_sl)
         with bind_log_context(**{"infra.llm.prompt_sha256": "abc123"}):
             res = await agent.run("summarize secret payload SECRET_TEXT_99")
         assert res.output == "ok-result"
@@ -185,6 +189,7 @@ async def test_create_llm_agent_spans_metrics_transport_retries_and_redaction(
         chat_spans = [s for s in spans if s.name.startswith("chat ")]
         assert len(invoke_spans) >= 1 and len(chat_spans) >= 1
         assert dict(invoke_spans[0].attributes or {})["infra.llm.prompt_sha256"] == "abc123"
+        assert dict(invoke_spans[0].attributes or {})["infra.llm.batch_id"] == "batch-7"
         attrs = dict(chat_spans[0].attributes or {})
         assert attrs["infra.llm.call_site"] == "unit.summary"
         assert attrs["infra.llm.decoding_version"] == "unit.v1"

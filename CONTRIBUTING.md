@@ -1,6 +1,6 @@
 # Contributing
 
-[README.md](README.md) defines the 7-module public contract; [`pyproject.toml`](pyproject.toml) defines the package version and core dependencies (`pydantic`, `pyyaml`).
+[README.md](README.md) defines the 7-module public contract; [`pyproject.toml`](pyproject.toml) defines the package version and core dependencies (`pydantic`, `pyyaml`, `opentelemetry-api`).
 
 ## Architecture Rules
 

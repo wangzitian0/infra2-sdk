@@ -1,21 +1,21 @@
-"""Outbound httpx client factories, correlation propagation, retries, and rate limiting."""
+"""Outbound httpx client factories with correlation propagation, retries, and rate limiting."""
 
 from __future__ import annotations
 
 import asyncio as _asyncio
 import math as _math
-import sys as _sys
 import threading as _threading
 import time as _time
 from collections import deque as _deque
 from collections.abc import Callable as _Callable
 from collections.abc import Collection as _Collection
 from collections.abc import Mapping as _Mapping
-from contextlib import suppress as _suppress
 from datetime import UTC as _UTC
 from datetime import datetime as _datetime
 from email.utils import parsedate_to_datetime as _parsedate_to_datetime
 from typing import Any as _Any
+
+from opentelemetry import propagate as _otel_propagate
 
 from infra2_sdk._core import (
     TRANSIENT_HTTP_STATUSES as _DEFAULT_RETRY_STATUSES,
@@ -37,13 +37,130 @@ _IDEMPOTENT_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "PUT", "DELETE",
 def _inject_correlation_headers(headers: _Any) -> None:
     if "X-Request-ID" not in headers and (rid := _current_request_id()):
         headers["X-Request-ID"] = rid
-    if _sys.modules.get("opentelemetry.trace") is not None:
-        prop = _sys.modules.get("opentelemetry.propagate")
-        if prop is None:
-            with _suppress(ImportError):
-                import opentelemetry.propagate as prop  # noqa: PLC0415
-        if prop is not None:
-            prop.inject(headers)
+    _otel_propagate.inject(headers)
+
+
+def _retry_delay(
+    headers: _Any,
+    attempt: int,
+    *,
+    backoff_base: float,
+    max_backoff: float,
+) -> float:
+    raw = (
+        str(headers.get("retry-after") or headers.get("Retry-After") or "").strip()
+        if headers is not None
+        else ""
+    )
+    if raw:
+        try:
+            delay_val = float(raw)
+            if _math.isfinite(delay_val):
+                return min(max_backoff, max(0.0, delay_val))
+        except ValueError:
+            try:
+                dt = _parsedate_to_datetime(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=_UTC)
+                return min(max_backoff, max(0.0, (dt - _datetime.now(_UTC)).total_seconds()))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return min(max_backoff, backoff_base * (2 ** min(attempt, 60)))
+
+
+def _effective_attempts(
+    httpx: _Any,
+    request: _Any,
+    max_attempts: int,
+    retry_non_idempotent: bool,
+) -> int:
+    if max_attempts <= 1:
+        return 1
+    if not isinstance(request.stream, httpx.ByteStream):
+        return 1
+    if retry_non_idempotent or request.method.strip().upper() in _IDEMPOTENT_METHODS:
+        return max_attempts
+    return 1
+
+
+def _build_retry_transport(
+    httpx: _Any,
+    inner: _Any,
+    *,
+    async_client: bool,
+    max_attempts: int,
+    retry_statuses: _Collection[int],
+    backoff_base: float,
+    max_backoff: float,
+    retry_non_idempotent: bool,
+) -> _Any:
+    statuses = frozenset(int(code) for code in retry_statuses)
+
+    if async_client:
+
+        class _AsyncRetryTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: _Any) -> _Any:
+                attempts = _effective_attempts(httpx, request, max_attempts, retry_non_idempotent)
+                for attempt in range(attempts):
+                    try:
+                        resp = await inner.handle_async_request(request)
+                    except Exception as exc:
+                        if not _is_transient_transport_error(exc) or attempt + 1 >= attempts:
+                            raise
+                        await _asyncio.sleep(
+                            _retry_delay(
+                                None, attempt, backoff_base=backoff_base, max_backoff=max_backoff
+                            )
+                        )
+                        continue
+                    if int(resp.status_code) not in statuses or attempt + 1 >= attempts:
+                        return resp
+                    wait = _retry_delay(
+                        resp.headers,
+                        attempt,
+                        backoff_base=backoff_base,
+                        max_backoff=max_backoff,
+                    )
+                    await resp.aclose()
+                    await _asyncio.sleep(wait)
+                raise AssertionError("unreachable")  # pragma: no cover
+
+            async def aclose(self) -> None:
+                await inner.aclose()
+
+        return _AsyncRetryTransport()
+
+    class _SyncRetryTransport(httpx.BaseTransport):
+        def handle_request(self, request: _Any) -> _Any:
+            attempts = _effective_attempts(httpx, request, max_attempts, retry_non_idempotent)
+            for attempt in range(attempts):
+                try:
+                    resp = inner.handle_request(request)
+                except Exception as exc:
+                    if not _is_transient_transport_error(exc) or attempt + 1 >= attempts:
+                        raise
+                    _time.sleep(
+                        _retry_delay(
+                            None, attempt, backoff_base=backoff_base, max_backoff=max_backoff
+                        )
+                    )
+                    continue
+                if int(resp.status_code) not in statuses or attempt + 1 >= attempts:
+                    return resp
+                wait = _retry_delay(
+                    resp.headers,
+                    attempt,
+                    backoff_base=backoff_base,
+                    max_backoff=max_backoff,
+                )
+                resp.close()
+                _time.sleep(wait)
+            raise AssertionError("unreachable")  # pragma: no cover
+
+        def close(self) -> None:
+            inner.close()
+
+    return _SyncRetryTransport()
 
 
 def _build_httpx_client(
@@ -59,6 +176,12 @@ def _build_httpx_client(
     verify: _Any,
     follow_redirects: bool,
     propagate_trace: bool,
+    max_attempts: int,
+    retry_statuses: _Collection[int],
+    backoff_base: float,
+    max_backoff: float,
+    retry_non_idempotent: bool,
+    transport: _Any | None,
 ) -> _Any:
     if isinstance(timeout, bool) or not _math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
@@ -73,6 +196,12 @@ def _build_httpx_client(
         or max_keepalive_connections > max_connections
     ):
         raise ValueError("max_keepalive_connections must be between 0 and max_connections")
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
+    if isinstance(backoff_base, bool) or not _math.isfinite(backoff_base) or backoff_base < 0:
+        raise ValueError("backoff_base must be non-negative")
+    if isinstance(max_backoff, bool) or not _math.isfinite(max_backoff) or max_backoff < 0:
+        raise ValueError("max_backoff must be non-negative")
 
     httpx = _require_optional("httpx", extra="http")
     limits = httpx.Limits(
@@ -109,6 +238,28 @@ def _build_httpx_client(
         client_kw["base_url"] = base_url
     if event_hooks is not None:
         client_kw["event_hooks"] = event_hooks
+    if max_attempts > 1:
+        base_transport = (
+            transport
+            if transport is not None
+            else (
+                httpx.AsyncHTTPTransport(verify=verify, limits=limits)
+                if async_client
+                else httpx.HTTPTransport(verify=verify, limits=limits)
+            )
+        )
+        client_kw["transport"] = _build_retry_transport(
+            httpx,
+            base_transport,
+            async_client=async_client,
+            max_attempts=max_attempts,
+            retry_statuses=retry_statuses,
+            backoff_base=backoff_base,
+            max_backoff=max_backoff,
+            retry_non_idempotent=retry_non_idempotent,
+        )
+    elif transport is not None:
+        client_kw["transport"] = transport
     return client_cls(**client_kw)
 
 
@@ -124,8 +275,14 @@ def create_http_client(
     verify: _Any = True,
     follow_redirects: bool = False,
     propagate_trace: bool = True,
+    max_attempts: int = 1,
+    retry_statuses: _Collection[int] = _DEFAULT_RETRY_STATUSES,
+    backoff_base: float = 0.5,
+    max_backoff: float = 30.0,
+    retry_non_idempotent: bool = False,
+    transport: _Any | None = None,
 ) -> _Any:
-    """Create a configured synchronous ``httpx.Client`` with strong infra defaults."""
+    """Create a configured ``httpx.Client`` with correlation and optional retry transport."""
     return _build_httpx_client(
         async_client=False,
         timeout=timeout,
@@ -138,6 +295,12 @@ def create_http_client(
         verify=verify,
         follow_redirects=follow_redirects,
         propagate_trace=propagate_trace,
+        max_attempts=max_attempts,
+        retry_statuses=retry_statuses,
+        backoff_base=backoff_base,
+        max_backoff=max_backoff,
+        retry_non_idempotent=retry_non_idempotent,
+        transport=transport,
     )
 
 
@@ -153,8 +316,14 @@ def create_async_http_client(
     verify: _Any = True,
     follow_redirects: bool = False,
     propagate_trace: bool = True,
+    max_attempts: int = 1,
+    retry_statuses: _Collection[int] = _DEFAULT_RETRY_STATUSES,
+    backoff_base: float = 0.5,
+    max_backoff: float = 30.0,
+    retry_non_idempotent: bool = False,
+    transport: _Any | None = None,
 ) -> _Any:
-    """Create a configured asynchronous ``httpx.AsyncClient`` with strong infra defaults."""
+    """Create a configured ``httpx.AsyncClient`` with correlation and optional retry transport."""
     return _build_httpx_client(
         async_client=True,
         timeout=timeout,
@@ -167,139 +336,13 @@ def create_async_http_client(
         verify=verify,
         follow_redirects=follow_redirects,
         propagate_trace=propagate_trace,
+        max_attempts=max_attempts,
+        retry_statuses=retry_statuses,
+        backoff_base=backoff_base,
+        max_backoff=max_backoff,
+        retry_non_idempotent=retry_non_idempotent,
+        transport=transport,
     )
-
-
-def _retry_delay(
-    headers: _Any,
-    attempt: int,
-    *,
-    backoff_base: float,
-    max_backoff: float,
-) -> float:
-    raw = (
-        str(headers.get("retry-after") or headers.get("Retry-After") or "").strip()
-        if headers is not None
-        else ""
-    )
-    if raw:
-        try:
-            delay_val = float(raw)
-            if _math.isfinite(delay_val):
-                return min(max_backoff, max(0.0, delay_val))
-        except ValueError:
-            try:
-                dt = _parsedate_to_datetime(raw)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=_UTC)
-                return min(max_backoff, max(0.0, (dt - _datetime.now(_UTC)).total_seconds()))
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return min(max_backoff, backoff_base * (2 ** min(attempt, 60)))
-
-
-def _prepare_retry(
-    method: str,
-    max_attempts: int,
-    backoff_base: float,
-    max_backoff: float,
-    retry_non_idempotent: bool,
-) -> int:
-    if isinstance(max_attempts, bool) or max_attempts < 1:
-        raise ValueError("max_attempts must be at least 1")
-    if isinstance(backoff_base, bool) or not _math.isfinite(backoff_base) or backoff_base < 0:
-        raise ValueError("backoff_base must be non-negative")
-    if isinstance(max_backoff, bool) or not _math.isfinite(max_backoff) or max_backoff < 0:
-        raise ValueError("max_backoff must be non-negative")
-    _require_optional("httpx", extra="http")
-    if not retry_non_idempotent and method.strip().upper() not in _IDEMPOTENT_METHODS:
-        return 1
-    return max_attempts
-
-
-def _next_retry_wait(
-    resp: _Any,
-    attempt: int,
-    eff_attempts: int,
-    retry_statuses: _Collection[int],
-    backoff_base: float,
-    max_backoff: float,
-) -> float | None:
-    if int(resp.status_code) not in retry_statuses or attempt + 1 >= eff_attempts:
-        return None
-    return _retry_delay(resp.headers, attempt, backoff_base=backoff_base, max_backoff=max_backoff)
-
-
-def request_with_retry(
-    client: _Any,
-    method: str,
-    url: str,
-    *,
-    max_attempts: int = 3,
-    retry_statuses: _Collection[int] = _DEFAULT_RETRY_STATUSES,
-    backoff_base: float = 0.5,
-    max_backoff: float = 30.0,
-    retry_non_idempotent: bool = False,
-    **kwargs: _Any,
-) -> _Any:
-    """Execute a synchronous httpx request honoring Retry-After and exponential backoff."""
-    eff_attempts = _prepare_retry(
-        method, max_attempts, backoff_base, max_backoff, retry_non_idempotent
-    )
-    for attempt in range(eff_attempts):
-        try:
-            resp = client.request(method, url, **kwargs)
-        except Exception as exc:
-            if not _is_transient_transport_error(exc) or attempt + 1 >= eff_attempts:
-                raise
-            _time.sleep(
-                _retry_delay(None, attempt, backoff_base=backoff_base, max_backoff=max_backoff)
-            )
-            continue
-        if (
-            wait := _next_retry_wait(
-                resp, attempt, eff_attempts, retry_statuses, backoff_base, max_backoff
-            )
-        ) is None:
-            return resp
-        _time.sleep(wait)
-    raise AssertionError("unreachable")  # pragma: no cover
-
-
-async def async_request_with_retry(
-    client: _Any,
-    method: str,
-    url: str,
-    *,
-    max_attempts: int = 3,
-    retry_statuses: _Collection[int] = _DEFAULT_RETRY_STATUSES,
-    backoff_base: float = 0.5,
-    max_backoff: float = 30.0,
-    retry_non_idempotent: bool = False,
-    **kwargs: _Any,
-) -> _Any:
-    """Execute an async httpx request honoring Retry-After and exponential backoff."""
-    eff_attempts = _prepare_retry(
-        method, max_attempts, backoff_base, max_backoff, retry_non_idempotent
-    )
-    for attempt in range(eff_attempts):
-        try:
-            resp = await client.request(method, url, **kwargs)
-        except Exception as exc:
-            if not _is_transient_transport_error(exc) or attempt + 1 >= eff_attempts:
-                raise
-            await _asyncio.sleep(
-                _retry_delay(None, attempt, backoff_base=backoff_base, max_backoff=max_backoff)
-            )
-            continue
-        if (
-            wait := _next_retry_wait(
-                resp, attempt, eff_attempts, retry_statuses, backoff_base, max_backoff
-            )
-        ) is None:
-            return resp
-        await _asyncio.sleep(wait)
-    raise AssertionError("unreachable")  # pragma: no cover
 
 
 class RateLimitWindow:
@@ -361,8 +404,6 @@ def __dir__() -> list[str]:
 
 __all__ = (
     "RateLimitWindow",
-    "async_request_with_retry",
     "create_async_http_client",
     "create_http_client",
-    "request_with_retry",
 )

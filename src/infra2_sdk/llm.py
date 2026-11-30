@@ -21,13 +21,12 @@ from typing import Any as _Any
 from typing import Literal as _Literal
 from weakref import WeakKeyDictionary as _WeakKeyDictionary
 
+from opentelemetry import metrics as _otel_metrics
+from opentelemetry import trace as _otel_trace
 from pydantic import Field as _Field
 from pydantic import field_validator as _field_validator
 from pydantic import model_validator as _model_validator
 
-from infra2_sdk._core import (
-    LOG_CONTEXT_VAR as _LOG_CONTEXT_VAR,
-)
 from infra2_sdk._core import (
     TRANSIENT_HTTP_STATUSES as _TRANSIENT_HTTP_STATUSES,
 )
@@ -36,6 +35,9 @@ from infra2_sdk._core import (
 )
 from infra2_sdk._core import (
     is_transient_http_transport_error as _is_transient_http_transport_error,
+)
+from infra2_sdk._core import (
+    merged_log_context as _merged_log_context,
 )
 from infra2_sdk._core import (
     redact_value as _redact_value,
@@ -54,7 +56,6 @@ from infra2_sdk._core import (
 )
 from infra2_sdk.http import create_async_http_client as _create_async_http_client
 from infra2_sdk.telemetry import bind_log_context as _bind_log_context
-from infra2_sdk.telemetry import get_meter as _get_meter
 
 _PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
     "zai": "https://api.z.ai/api/coding/paas/v4",
@@ -347,10 +348,7 @@ class DecodingSpec(_ContractModel):
 
 
 def _stamp_current_span(attrs: _Mapping[str, _Any], *, agent_call_site: str | None = None) -> None:
-    otel_trace = _sys.modules.get("opentelemetry.trace")
-    if otel_trace is None:
-        return
-    span = otel_trace.get_current_span()
+    span = _otel_trace.get_current_span()
     if span is not None and span.is_recording():
         span.set_attributes(dict(attrs))
         if agent_call_site and getattr(span, "name", "").startswith("invoke_agent"):
@@ -358,14 +356,11 @@ def _stamp_current_span(attrs: _Mapping[str, _Any], *, agent_call_site: str | No
 
 
 def _record_llm_duration(duration_seconds: float, attrs: _Mapping[str, str]) -> None:
-    otel_metrics = _sys.modules.get("opentelemetry.metrics")
-    if otel_metrics is None:
-        return
-    provider = otel_metrics.get_meter_provider()
+    provider = _otel_metrics.get_meter_provider()
     with _HIST_LOCK:
         hist = _DURATION_HISTOGRAMS.get(provider)
         if hist is None:
-            hist = _get_meter("infra2_sdk.llm").create_histogram(
+            hist = _otel_metrics.get_meter("infra2_sdk.llm").create_histogram(
                 "gen_ai.client.operation.duration",
                 unit="s",
                 description="Duration of LLM client operations",
@@ -385,6 +380,7 @@ def _build_provider_model(
     openai_mod = _require_optional("openai", extra="llm")
     http_client = _create_async_http_client(
         timeout=(timeout if timeout is not None else 60.0),
+        max_attempts=1,
         propagate_trace=False,
     )
     client_kw: dict[str, _Any] = {
@@ -466,7 +462,7 @@ def _guarded_model_class() -> type[_Any]:
         ) -> _AsyncIterator[None]:
             ctx_extras = {
                 k: v
-                for k, v in (_LOG_CONTEXT_VAR.get() or {}).items()
+                for k, v in _merged_log_context().items()
                 if k.startswith(("infra.llm.", "code.")) and isinstance(v, (str, int, float, bool))
             }
             attrs = {
@@ -671,7 +667,7 @@ def create_llm_agent(
         async def wrap_run(self, _ctx: _Any, *, handler: _Any) -> _Any:
             ctx_extras = {
                 k: v
-                for k, v in (_LOG_CONTEXT_VAR.get() or {}).items()
+                for k, v in _merged_log_context().items()
                 if k.startswith(("infra.llm.", "code.")) and isinstance(v, (str, int, float, bool))
             }
             attrs = {

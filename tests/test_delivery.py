@@ -22,7 +22,6 @@ from infra2_sdk.delivery import (
     CellPolicy,
     CheckRow,
     RuntimeHooksManifest,
-    resolve_check_cells,
 )
 
 
@@ -41,6 +40,7 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
                 bootstrap="echo prep",
                 needs=("running_service",),
                 writes=False,
+                checkout_lineage=True,
             ),
             CheckRow(
                 id="db-write",
@@ -51,26 +51,26 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
             ),
         ),
     )
+    assert manifest.checks[0].checkout_lineage is True
     mfile = tmp_path / "runtime-hooks.manifest.json"
     mfile.write_text(manifest.to_json(), encoding="utf-8")
     loaded = RuntimeHooksManifest.from_file(mfile)
     assert loaded == manifest
 
     smoke_cells = manifest.checks[0].resolve_cells()
-    assert smoke_cells == resolve_check_cells(manifest.checks[0])
     assert {"preview.operation", "staging.operation", "prod.operation"} <= set(smoke_cells)
 
     # writes=True forbids prod cells automatically.
     write_smoke = CheckRow(id="smoke", argv=("echo", "w"), needs=("running_service",), writes=True)
-    assert not any(c.startswith("prod.") for c in resolve_check_cells(write_smoke))
+    assert not any(c.startswith("prod.") for c in write_smoke.resolve_cells())
 
     # accepts_scale governs scale="full" (scheduled_audit).
     no_scale = CheckRow(id="audit-a", argv=("echo", "a"), needs=("real_provider",))
     with_scale = CheckRow(
         id="audit-b", argv=("echo", "b"), needs=("real_provider",), accepts_scale=True
     )
-    assert "scheduled_audit" not in resolve_check_cells(no_scale)
-    assert "scheduled_audit" in resolve_check_cells(with_scale)
+    assert "scheduled_audit" not in no_scale.resolve_cells()
+    assert "scheduled_audit" in with_scale.resolve_cells()
 
     past = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     future = (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -80,14 +80,14 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
         needs=("running_service",),
         cells={"remove": {"staging.operation": {"reason": "soak", "expires_at": future}}},
     )
-    assert "staging.operation" not in resolve_check_cells(timed_check)
+    assert "staging.operation" not in timed_check.resolve_cells()
     expired_check = CheckRow(
         id="smoke",
         argv=("echo", "ok"),
         needs=("running_service",),
         cells={"remove": {"staging.operation": {"reason": "done", "expires_at": past}}},
     )
-    assert "staging.operation" in resolve_check_cells(expired_check)
+    assert "staging.operation" in expired_check.resolve_cells()
 
     with pytest.raises(ValueError, match="both add and remove"):
         CheckRow(

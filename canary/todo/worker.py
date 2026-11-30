@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canary Todo background worker proving `worker_run`, `assert_env`, and `request_with_retry`."""
+"""Canary Todo background worker proving `Telemetry`, `assert_env`, and `create_http_client`."""
 
 from __future__ import annotations
 
@@ -13,9 +13,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from opentelemetry import trace as otel_trace
+
 from infra2_sdk.config import EnvironmentManifest, assert_env
-from infra2_sdk.http import create_http_client, request_with_retry
-from infra2_sdk.telemetry import bind_log_context, get_tracer, redact, worker_run
+from infra2_sdk.http import create_http_client
+from infra2_sdk.telemetry import Telemetry, bind_log_context, redact
 
 try:
     from canary_settings import CanarySettings
@@ -38,24 +40,22 @@ def run_once(
     client: Any | None = None,
     tracer: Any | None = None,
 ) -> dict[str, Any]:
-    """Probe the web health endpoint once with `request_with_retry` inside an OTel span."""
-    active_tracer = tracer if tracer is not None else get_tracer(DEFAULT_SERVICE_NAME)
+    """Probe the web health endpoint once with retrying `httpx.Client` inside an OTel span."""
+    active_tracer = tracer if tracer is not None else otel_trace.get_tracer(DEFAULT_SERVICE_NAME)
     client_cm: Any = (
         contextlib.nullcontext(client)
         if client is not None
-        else create_http_client(timeout=timeout)
+        else create_http_client(
+            timeout=timeout,
+            max_attempts=max_attempts,
+            backoff_base=backoff_base,
+        )
     )
 
     with active_tracer.start_as_current_span("canary.worker.tick") as span:
         try:
             with client_cm as http_client:
-                response = request_with_retry(
-                    http_client,
-                    "GET",
-                    health_url,
-                    max_attempts=max_attempts,
-                    backoff_base=backoff_base,
-                )
+                response = http_client.get(health_url)
             status_code = int(response.status_code)
             payload = response.json() if hasattr(response, "json") else {}
             service = payload.get("service") if isinstance(payload, Mapping) else None
@@ -106,7 +106,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cfg = CanarySettings.from_environ(os.environ)
     health_url = args.health_url.strip() or f"http://127.0.0.1:{cfg.port}/readyz"
-    with worker_run(
+    with Telemetry.init(
         f"{cfg.canary_service_name}-worker",
         environ=os.environ,
         manifest=manifest,

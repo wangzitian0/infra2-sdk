@@ -9,48 +9,47 @@ Standalone runtime contracts and open-protocol adapters for `infra2`, consumer a
   - `config` (`_core`) -> `telemetry` (`_core`, `config`)
   - `http` (`_core`, `telemetry`)
   - `service` (`_core`, `config`, `telemetry`)
-  - `storage` (`_core`, `config`, `telemetry`)
-  - `llm` (`_core`, `config`, `telemetry`, `http`)
+  - `storage` (`_core`)
+  - `llm` (`_core`, `telemetry`, `http`)
   - `delivery` (`_core`, `_schema_gate`)
-- **Minimal zero-I/O core (`infra2_sdk._core`)**: depends only on `pydantic>=2.7,<3` and `pyyaml>=6.0,<7`. Importing any module performs zero disk, network, or global provider I/O.
-- **Standard open-protocol packages**: wraps `opentelemetry`, `httpx`, `fastapi`, `uvicorn`, `psycopg[binary]`, `redis`, `boto3`, and `pydantic-ai-slim[openai,openrouter,zai]` lazily without reimplementing wire protocols.
+- **Minimal zero-I/O core (`infra2_sdk._core`)**: depends only on `pydantic>=2.7,<3`, `pyyaml>=6.0,<7`, and `opentelemetry-api>=1.24,<2`. Importing any module performs zero disk, network, or global provider I/O.
+- **Unchanged open-source interfaces**: callers use `opentelemetry` (`trace`, `metrics`), `logging`, `structlog`, `httpx`, `FastAPI`, `psycopg`, `redis`, `boto3`, and `pydantic-ai` directly while the SDK injects `infra` schemas, redaction, and correlation.
 - **Single-direction derivation**: process configuration derives once from environment variables and manifests and flows forward through telemetry, HTTP, FastAPI service, storage, LLM, and delivery hooks.
 
 ## 2. Installation Extras
 
 | Install Spec | Packages Added | Capabilities Unlocked |
 |---|---|---|
-| `infra2-sdk==4.15.0` | `pydantic`, `pyyaml` | All 7 modules: pure contracts (`config`, `delivery`), `ProbeResult`, `config` and `delivery` CLIs, no-op tracers/meters, stdout JSON logs when OTLP is unset |
-| `infra2-sdk[telemetry]==4.15.0` | `opentelemetry-api/sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs) for `init_worker`, `worker_run`, `get_tracer`, `get_meter`, `TelemetryProviders`, `redact` |
-| `infra2-sdk[http]==4.15.0` | `httpx` | `create_http_client`, `create_async_http_client`, `request_with_retry`, `async_request_with_retry`, `RateLimitWindow` |
-| `infra2-sdk[fastapi]==4.15.0` | `fastapi`, `uvicorn[standard]`, `telemetry`, `http` | `service.init_service` (`/livez`, `/readyz`, `/health`, OTel lifespan, `X-Request-ID`), `service.sse_response`, `service.serve` |
+| `infra2-sdk==4.15.0` | `pydantic`, `pyyaml`, `opentelemetry-api` | All 7 modules: `config` & `delivery` contracts/CLIs, `service.ProbeResult`, native OTel proxy/no-op API, stdout JSON logs when OTLP is unset |
+| `infra2-sdk[telemetry]==4.15.0` | `opentelemetry-sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs + `OTEL_EXPORTER_OTLP_HEADERS`) for `Telemetry.init`, `bind_log_context`, `current_request_id`, `redact` |
+| `infra2-sdk[http]==4.15.0` | `httpx` | `create_http_client`, `create_async_http_client` (with transport retries and trace/request-ID propagation), `RateLimitWindow` |
+| `infra2-sdk[fastapi]==4.15.0` | `fastapi`, `uvicorn[standard]`, `telemetry`, `http` | `service.init_service` (`/livez`, `/readyz`, `/health`, OTel `_telemetry` lifespan, probe exclusion, `X-Request-ID`), `service.sse_response`, `service.serve` |
 | `infra2-sdk[postgres]==4.15.0` | `psycopg[binary]` | `storage.Postgres` (`.dsn`, `.connect()`, `.probe()`), `python -m infra2_sdk.delivery check-schema` |
 | `infra2-sdk[redis]==4.15.0` | `redis` | `storage.Redis` (`.client()`, `.probe()`) |
-| `infra2-sdk[s3]==4.15.0` | `boto3` | `storage.S3` (`.raw`, `.ensure_bucket()`, `.put()`, `.get()`, `.delete()`, `.presign_get()`, `.probe()`) |
+| `infra2-sdk[s3]==4.15.0` | `boto3` | `storage.S3` (`.client()`, `.ensure_bucket()`, `.presign_get()`, `.probe()`) |
 | `infra2-sdk[llm]==4.15.0` | `pydantic-ai-slim[openai,openrouter,zai]`, `http`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()` |
 | `infra2-sdk[all]==4.15.0` | All optional extras | Full SDK runtime surface |
 
-## 3. Public Module Surface (MECE 7-Module Contract — 36 Exports)
+## 3. Public Module Surface (MECE 7-Module Contract — 29 Exports)
 
 | Module | Ownership | Exports & CLI Entrypoints |
 |---|---|---|
-| `infra2_sdk.config` | Canonical environment tiers, 29-key `RuntimeEnvKey` & `SHARED_ENV`, v3 `EnvironmentManifest`, and startup checks | `EnvironmentField`, `EnvironmentManifest`, `EnvironmentTier`, `RuntimeEnvKey`, `SHARED_ENV`, `assert_env`, `resolve_tier`; CLI `python -m infra2_sdk.config {export\|check}` |
-| `infra2_sdk.telemetry` | `ProbeResult`, `TelemetryProviders`, tracer/meter helpers, log context binding, scrubbing, and worker lifecycle | `ProbeResult`, `TelemetryProviders`, `bind_log_context`, `current_request_id`, `get_meter`, `get_tracer`, `init_worker`, `redact`, `worker_run` |
-| `infra2_sdk.http` | Outbound `httpx` client factories, trace/request-ID propagation, sync/async retries, and sliding-window rate limiter | `RateLimitWindow`, `async_request_with_retry`, `create_async_http_client`, `create_http_client`, `request_with_retry` |
-| `infra2_sdk.service` | Inbound FastAPI `/livez`/`/readyz`/`/health` bootstrap, fail-before-headers SSE responses, and uvicorn runner | `init_service`, `serve`, `sse_response` |
-| `infra2_sdk.storage` | Symmetrical PostgreSQL, Redis, and S3 standard-package adapters and readiness probes | `Postgres`, `Redis`, `S3` |
+| `infra2_sdk.config` | Canonical environment tiers, 30-key `RuntimeEnvKey` & `SHARED_ENV`, v3 `EnvironmentManifest`, and startup checks | `EnvironmentField`, `EnvironmentManifest`, `EnvironmentTier`, `RuntimeEnvKey`, `SHARED_ENV`, `assert_env`, `resolve_tier`; CLI `python -m infra2_sdk.config {export\|check}` |
+| `infra2_sdk.telemetry` | OTLP bootstrap/lifecycle (`Telemetry.init`), context propagation, and secret scrubbing | `Telemetry`, `bind_log_context`, `current_request_id`, `redact` |
+| `infra2_sdk.http` | Outbound `httpx` client factories with transport retries, correlation headers, and sliding-window rate limiter | `RateLimitWindow`, `create_async_http_client`, `create_http_client` |
+| `infra2_sdk.service` | FastAPI `/livez`/`/readyz`/`/health` bootstrap (`ProbeResult`), fail-before-headers SSE responses, and uvicorn runner | `ProbeResult`, `init_service`, `serve`, `sse_response` |
+| `infra2_sdk.storage` | Symmetrical PostgreSQL, Redis, and S3 standard-package client adapters and readiness probes | `Postgres`, `Redis`, `S3` |
 | `infra2_sdk.llm` | `LlmSettings`, `DecodingSpec`, explicit call-site `create_llm_agent()` (`propagate_trace=False` HTTP), and delta streaming | `DecodingSpec`, `LlmSettings`, `create_llm_agent`, `stream_text` |
-| `infra2_sdk.delivery` | Lazy `stages.yaml` policy (`CELL_POLICIES`), schema v3 `RuntimeHooksManifest`, cell routing, poll & schema gate CLI | `CELL_POLICIES`, `CellPolicy`, `CheckRow`, `RuntimeHooksManifest`, `resolve_check_cells`; CLI `python -m infra2_sdk.delivery {check-hooks\|poll\|check-schema}` |
+| `infra2_sdk.delivery` | Lazy `stages.yaml` policy (`CELL_POLICIES`), schema v3 `RuntimeHooksManifest`, `CheckRow.resolve_cells()`, poll & schema gate CLI | `CELL_POLICIES`, `CellPolicy`, `CheckRow`, `RuntimeHooksManifest`; CLI `python -m infra2_sdk.delivery {check-hooks\|poll\|check-schema}` |
 
 ## 4. Quickstart
 
-### HTTP Service (`config` + `telemetry` + `service`)
+### HTTP Service (`config` + `service`)
 
 ```python
 from fastapi import FastAPI
 from infra2_sdk.config import EnvironmentManifest, assert_env
-from infra2_sdk.service import init_service, serve
-from infra2_sdk.telemetry import ProbeResult
+from infra2_sdk.service import ProbeResult, init_service, serve
 
 manifest = EnvironmentManifest.from_model(Settings, source="app/api")
 assert_env(manifest)
@@ -68,19 +67,21 @@ serve(app)
 ### Worker Lifecycle, Storage & Outbound HTTP (`telemetry` + `storage` + `http`)
 
 ```python
-from infra2_sdk.http import create_http_client, request_with_retry
+from infra2_sdk.http import create_http_client
 from infra2_sdk.storage import Postgres, Redis, S3
-from infra2_sdk.telemetry import bind_log_context, redact, worker_run
+from infra2_sdk.telemetry import Telemetry, bind_log_context, redact
 
-with worker_run("my-worker"), bind_log_context(job="sync"):
+with Telemetry.init("my-worker"), bind_log_context(job="sync"):
     pg = Postgres.from_env()
     rds = Redis.from_env()
     assert pg.probe().ok and rds.probe().ok
     with S3.from_env() as s3:
+        s3.ensure_bucket()
+        s3.client().put_object(Bucket=s3.bucket, Key="reports/latest.pdf", Body=b"pdf")
         signed = s3.presign_get("reports/latest.pdf", public=True)
     try:
-        with create_http_client(timeout=5.0) as client:
-            request_with_retry(client, "GET", f"https://api.example.com/health?signed={signed}")
+        with create_http_client(timeout=5.0, max_attempts=3) as client:
+            client.get(f"https://api.example.com/health?signed={signed}")
     except Exception as exc:
         raise RuntimeError(redact(exc)) from exc
 ```
@@ -115,7 +116,7 @@ return await sse_response(
 
 ## 5. Data Contracts & Environment Knobs
 
-- **Canonical variable registry**: [`src/infra2_sdk/data/shared_env.yaml`](src/infra2_sdk/data/shared_env.yaml) (Schema v3) defines the 29 shared Python SDK variables across `runtime_identity`, `telemetry`, `storage`, and `llm` (matched 1:1 by `config.RuntimeEnvKey` and lazy `config.SHARED_ENV`).
+- **Canonical variable registry**: [`src/infra2_sdk/data/shared_env.yaml`](src/infra2_sdk/data/shared_env.yaml) (Schema v3) defines the 30 shared Python SDK variables across `runtime_identity`, `telemetry`, `storage`, and `llm` (matched 1:1 by `config.RuntimeEnvKey` and lazy `config.SHARED_ENV`).
 - **Delivery stage budgets**: [`src/infra2_sdk/data/stages.yaml`](src/infra2_sdk/data/stages.yaml) is the single source of stage cells, budgets, and capabilities (`delivery.CELL_POLICIES`).
 - **Additional runtime knob**:
   - HTTP server (`service.serve()`): `PORT` (defaults to `8000` when unset).

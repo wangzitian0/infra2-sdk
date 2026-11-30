@@ -70,10 +70,11 @@ SECRET_LOG_KEY_RE = re.compile(
 )
 
 PROBE_PATHS: frozenset[str] = frozenset({"/livez", "/readyz", "/health", "/api/health"})
-_REQUIRED_STANDARD_IDENTITY_ATTRIBUTES: tuple[str, ...] = (
-    "OTEL_SERVICE_NAME",
+_REQUIRED_ISSUED_ATTRIBUTES: tuple[str, ...] = (
     "deployment.environment.name",
+    "infra.service.id",
     "service.version",
+    "infra.iac.ref",
 )
 _INTERVAL_MESSAGE = "export_interval_millis must be positive"
 _INVALID_PERCENT_RE = re.compile(r"%(?![0-9a-fA-F]{2})")
@@ -88,7 +89,7 @@ _TRACES_SAMPLER_NAMES = (
     "parentbased_traceidratio",
 )
 _DEFAULT_SAMPLER = "parentbased_always_on"
-_DEFAULT_NOISY_LOGGERS: tuple[str, ...] = ("httpx", "httpcore", "botocore.credentials")
+_DEFAULT_NOISY_LOGGERS: tuple[str, ...] = ("httpx", "httpx2", "httpcore", "botocore.credentials")
 
 _EXPLICIT_SECRET_MIN_LEN = 4
 _HEURISTIC_SECRET_MIN_LEN = 8
@@ -132,6 +133,7 @@ class RuntimeEnvKey(StrEnum):
     GITHUB_ACTIONS = "GITHUB_ACTIONS"
     OTEL_SERVICE_NAME = "OTEL_SERVICE_NAME"
     OTEL_EXPORTER_OTLP_ENDPOINT = "OTEL_EXPORTER_OTLP_ENDPOINT"
+    OTEL_EXPORTER_OTLP_HEADERS = "OTEL_EXPORTER_OTLP_HEADERS"
     OTEL_RESOURCE_ATTRIBUTES = "OTEL_RESOURCE_ATTRIBUTES"
     OTEL_SDK_DISABLED = "OTEL_SDK_DISABLED"
     OTEL_TRACES_SAMPLER = "OTEL_TRACES_SAMPLER"
@@ -450,6 +452,25 @@ def _extract_url_secrets(raw_url: str) -> set[str]:
     return {s for s in secrets if len(s) >= _EXPLICIT_SECRET_MIN_LEN}
 
 
+def _extract_header_secrets(raw_headers: str) -> set[str]:
+    secrets: set[str] = set()
+    for item in raw_headers.split(","):
+        if "=" not in item:
+            continue
+        raw_key, raw_val = item.split("=", 1)
+        is_sensitive_name = bool(_SENSITIVE_HEADER_RE.search(raw_key.strip()))
+        for cand in (raw_val.strip(), unquote(raw_val.strip())):
+            parts = cand.split(None, 1)
+            has_auth_scheme = len(parts) == 2 and parts[0].lower() in {"bearer", "basic"}
+            if has_auth_scheme:
+                tok = parts[1].strip()
+                if len(tok) >= _EXPLICIT_SECRET_MIN_LEN:
+                    secrets.add(tok)
+            if (is_sensitive_name or has_auth_scheme) and len(cand) >= _EXPLICIT_SECRET_MIN_LEN:
+                secrets.add(cand)
+    return secrets
+
+
 def _collect_secret_values(
     environ: Mapping[str, str],
     *,
@@ -468,6 +489,8 @@ def _collect_secret_values(
             if len(cleaned) >= _EXPLICIT_SECRET_MIN_LEN:
                 vals.add(cleaned)
             vals.update(_extract_url_secrets(cleaned))
+            if key == RuntimeEnvKey.OTEL_EXPORTER_OTLP_HEADERS.value:
+                vals.update(_extract_header_secrets(cleaned))
         elif _SECRET_ENV_RE.search(key):
             if len(cleaned) >= _HEURISTIC_SECRET_MIN_LEN:
                 vals.add(cleaned)
@@ -620,8 +643,26 @@ def resolve_environment(
     return RuntimeEnvironment(name=name, tier=tier)
 
 
+def merged_log_context() -> dict[str, Any]:
+    """Return active context combining loaded ``structlog.contextvars`` and SDK context."""
+    ctx: dict[str, Any] = {}
+    if (sl := sys.modules.get("structlog.contextvars")) is not None:
+        getter = getattr(sl, "get_contextvars", None)
+        if callable(getter):
+            raw = getter()
+            if isinstance(raw, Mapping):
+                ctx.update(raw)
+    ctx.update(LOG_CONTEXT_VAR.get() or {})
+    return ctx
+
+
 def current_request_id() -> str | None:
-    return REQUEST_ID_VAR.get()
+    if (rid := REQUEST_ID_VAR.get()) is not None:
+        return rid
+    raw = merged_log_context().get("request_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return str(raw).strip() or None if raw is not None else None
 
 
 @contextmanager
@@ -647,9 +688,18 @@ def bind_log_context(**fields: Any) -> Iterator[dict[str, Any]]:
     prev = dict(LOG_CONTEXT_VAR.get() or {})
     merged = {**prev, **clean}
     tok = LOG_CONTEXT_VAR.set(merged)
+    rid_tok: Any | None = None
+    raw_rid = clean.get("request_id")
+    if raw_rid is not None and (rid_text := str(raw_rid).strip()):
+        rid_tok = REQUEST_ID_VAR.set(rid_text)
     try:
         yield merged
     finally:
+        if rid_tok is not None:
+            try:
+                REQUEST_ID_VAR.reset(rid_tok)
+            except ValueError:
+                REQUEST_ID_VAR.set(None)
         try:
             LOG_CONTEXT_VAR.reset(tok)
         except ValueError:
@@ -702,7 +752,7 @@ class JsonLogFormatter(logging.Formatter):
         self._identity = dict(identity or {})
 
     def format(self, record: logging.LogRecord) -> str:
-        ctx = dict(LOG_CONTEXT_VAR.get() or {})
+        ctx = merged_log_context()
 
         tid, sid = record.__dict__.get("otelTraceID"), record.__dict__.get("otelSpanID")
         if tid and set(str(tid)) != {"0"}:
@@ -804,27 +854,37 @@ def configure_logging(
             access.addFilter(_AccessFilter(paths))
 
 
-def _parse_resource_attributes(value: str) -> dict[str, str]:
+def _parse_key_value_csv(value: str, *, env_name: str, allow_empty_value: bool) -> dict[str, str]:
     if not value.strip():
         return {}
-    attributes: dict[str, str] = {}
+    parsed: dict[str, str] = {}
     for item in value.split(","):
         if "=" not in item:
-            raise ValueError("OTEL_RESOURCE_ATTRIBUTES entries must use key=value")
+            raise ValueError(f"{env_name} entries must use key=value")
         ek, raw = (part.strip() for part in item.split("=", 1))
         if _INVALID_PERCENT_RE.search(ek) or _INVALID_PERCENT_RE.search(raw):
-            raise ValueError("OTEL_RESOURCE_ATTRIBUTES contains an invalid percent escape")
+            raise ValueError(f"{env_name} contains an invalid percent escape")
         try:
             key = unquote_to_bytes(ek).decode("utf-8")
             decoded = unquote_to_bytes(raw).decode("utf-8")
         except UnicodeDecodeError:
-            raise ValueError("OTEL_RESOURCE_ATTRIBUTES contains invalid UTF-8") from None
-        if not key or not decoded:
-            raise ValueError("OTEL_RESOURCE_ATTRIBUTES entries must be non-empty")
-        if key in attributes:
-            raise ValueError(f"OTEL_RESOURCE_ATTRIBUTES repeats {key!r}")
-        attributes[key] = decoded
-    return attributes
+            raise ValueError(f"{env_name} contains invalid UTF-8") from None
+        if not key or (not allow_empty_value and not decoded):
+            raise ValueError(f"{env_name} entries must be non-empty")
+        if key in parsed:
+            raise ValueError(f"{env_name} repeats {key!r}")
+        parsed[key] = decoded
+    return parsed
+
+
+def _parse_resource_attributes(value: str) -> dict[str, str]:
+    return _parse_key_value_csv(value, env_name="OTEL_RESOURCE_ATTRIBUTES", allow_empty_value=False)
+
+
+def _parse_otlp_headers(value: str) -> dict[str, str]:
+    return _parse_key_value_csv(
+        value, env_name="OTEL_EXPORTER_OTLP_HEADERS", allow_empty_value=True
+    )
 
 
 def _parse_otel_boolean(value: str | None, *, default: bool = False) -> bool:
@@ -888,6 +948,7 @@ class OtelSettings(ContractModel):
 
     service_name: str
     endpoint: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict, repr=False)
     service_version: str = "unknown"
     environment: str = "local_dev"
     deployment_environment: str = ""
@@ -983,7 +1044,7 @@ class OtelSettings(ContractModel):
                     del attrs[k]
         dep_env = attrs.get("deployment.environment.name", "").strip() or None
 
-        if dep_env and not env_raw:
+        if dep_env:
             try:
                 inferred = resolve_tier(dep_env, github_actions=github_actions)
             except ValueError as exc:
@@ -991,11 +1052,22 @@ class OtelSettings(ContractModel):
                     f"invalid deployment.environment.name {dep_env!r}: {exc}"
                 ) from None
             dep_env = _normalize_deployment_env(dep_env, inferred)
+            if (
+                env_raw
+                and rt.tier is not inferred
+                and not (rt.tier is EnvironmentTier.STAGING and inferred is EnvironmentTier.PREVIEW)
+            ):
+                raise ValueError("deployment_environment disagrees with environment tier")
             rt = RuntimeEnvironment(name=dep_env, tier=inferred)
-        elif dep_env:
-            dep_env = _normalize_deployment_env(dep_env, rt.tier)
 
         endpoint = read_runtime_env(RuntimeEnvKey.OTEL_EXPORTER_OTLP_ENDPOINT, values) or None
+        raw_headers = read_runtime_env(RuntimeEnvKey.OTEL_EXPORTER_OTLP_HEADERS, values)
+        headers = _strict_or_warn(
+            lambda: _parse_otlp_headers(raw_headers),
+            fallback={},
+            strict=strict,
+            prefix="invalid OTEL_EXPORTER_OTLP_HEADERS",
+        )
         disabled = _strict_or_warn(
             lambda: _parse_otel_boolean(values.get(RuntimeEnvKey.OTEL_SDK_DISABLED.value)),
             fallback=False,
@@ -1006,23 +1078,21 @@ class OtelSettings(ContractModel):
 
         enforce_identity = rt.tier in platform_owned_tiers()
         if enforce_identity and eff_ep:
-            checks = {
-                RuntimeEnvKey.OTEL_SERVICE_NAME.value: bool(
-                    read_runtime_env(RuntimeEnvKey.OTEL_SERVICE_NAME, values)
-                ),
-                "deployment.environment.name": bool(
-                    attrs.get("deployment.environment.name", "").strip()
-                ),
-                "service.version": bool(
-                    attrs.get("service.version", "").strip()
-                    or read_runtime_env(RuntimeEnvKey.SERVICE_VERSION, values)
-                ),
-            }
-            missing = [k for k in _REQUIRED_STANDARD_IDENTITY_ATTRIBUTES if not checks[k]]
+            missing: list[str] = []
+            if not read_runtime_env(RuntimeEnvKey.OTEL_SERVICE_NAME, values):
+                missing.append(RuntimeEnvKey.OTEL_SERVICE_NAME.value)
+            for attr_key in _REQUIRED_ISSUED_ATTRIBUTES:
+                has_attr = bool(attrs.get(attr_key, "").strip())
+                if attr_key == "service.version":
+                    has_attr = has_attr or bool(
+                        read_runtime_env(RuntimeEnvKey.SERVICE_VERSION, values)
+                    )
+                if not has_attr:
+                    missing.append(attr_key)
             if missing:
                 raise ValueError(
-                    "telemetry requires standard OTel identity attributes in deployed "
-                    f"environments when OTLP endpoint is set; missing: {', '.join(missing)}"
+                    "telemetry requires issued identity attributes when OTLP endpoint is set; "
+                    f"missing: {', '.join(missing)}"
                 )
 
         service_name = (
@@ -1069,6 +1139,7 @@ class OtelSettings(ContractModel):
         return cls(
             service_name=service_name,
             endpoint=eff_ep,
+            headers=headers,
             service_version=service_version,
             environment=rt.tier.value,
             deployment_environment=dep_env or rt.name,
@@ -1139,9 +1210,9 @@ class _RedactingLogRecordProcessor:
         rec = getattr(record, "log_record", record)
         if rec.body is not None:
             rec.body = scrub_log_value(rec.body)
-        log_ctx = dict(LOG_CONTEXT_VAR.get() or {})
+        log_ctx = merged_log_context()
         rid = current_request_id()
-        if rid and "request_id" not in log_ctx:
+        if rid:
             log_ctx["request_id"] = rid
         if rec.attributes or log_ctx:
             merged = log_ctx | dict(rec.attributes or {})
@@ -1230,13 +1301,15 @@ def _build_providers(
         else None
     )
     res = _ot("sdk.resources").Resource.create(settings.resolved_resource_attributes())
+    exporter_headers = settings.headers or None
     tp = _ot("sdk.trace").TracerProvider(
         resource=res, sampler=_build_sampler(_ot("sdk.trace.sampling"), settings)
     )
     tp.add_span_processor(
         _ot("sdk.trace.export").BatchSpanProcessor(
             _ot("exporter.otlp.proto.http.trace_exporter").OTLPSpanExporter(
-                endpoint=signal_endpoint(settings.endpoint, "traces")
+                endpoint=signal_endpoint(settings.endpoint, "traces"),
+                headers=exporter_headers,
             )
         )
     )
@@ -1245,7 +1318,8 @@ def _build_providers(
         metric_readers=[
             _ot("sdk.metrics.export").PeriodicExportingMetricReader(
                 _ot("exporter.otlp.proto.http.metric_exporter").OTLPMetricExporter(
-                    endpoint=signal_endpoint(settings.endpoint, "metrics")
+                    endpoint=signal_endpoint(settings.endpoint, "metrics"),
+                    headers=exporter_headers,
                 ),
                 export_interval_millis=settings.export_interval_millis,
             )
@@ -1262,7 +1336,8 @@ def _build_providers(
     lp.add_log_record_processor(
         _ot("sdk._logs.export").BatchLogRecordProcessor(
             _ot("exporter.otlp.proto.http._log_exporter").OTLPLogExporter(
-                endpoint=signal_endpoint(settings.endpoint, "logs")
+                endpoint=signal_endpoint(settings.endpoint, "logs"),
+                headers=exporter_headers,
             )
         )
     )

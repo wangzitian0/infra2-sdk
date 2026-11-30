@@ -9,13 +9,13 @@
    - Domain adapters (`Postgres`, `Redis`, `S3` in `storage`; `LlmSettings` in `llm`) read their canonical environment variables only when `.from_env()` is called.
    - `infra2_sdk` carries zero Vault, Traefik, Compose, or deployment control-plane logic; those stay in `infra2`.
 2. **Strict bottom-up DAG and zero-I/O lazy core (P2)**:
-   - Core depends only on `pydantic>=2.7,<3` and `pyyaml>=6.0,<7`.
-   - Internal dependencies flow strictly bottom-up with zero lateral or reverse imports across the 7 public modules (`config`, `telemetry`, `http`, `service`, `storage`, `llm`, `delivery`): `_core` -> `_schema_gate`, `config` -> `telemetry` -> `http` / `service` / `storage`, `http` -> `llm`, and `delivery` -> (`_core`, `_schema_gate`).
-   - All seven public modules load optional drivers (`opentelemetry`, `httpx`, `fastapi`, `uvicorn`, `psycopg`, `redis`, `boto3`, `pydantic-ai-slim`) lazily with zero import-time filesystem, network, or global OTel mutation.
+   - Core depends only on `pydantic>=2.7,<3`, `pyyaml>=6.0,<7`, and `opentelemetry-api>=1.24,<2`.
+   - Internal dependencies flow strictly bottom-up with zero lateral or reverse imports across the 7 public modules (`config`, `telemetry`, `http`, `service`, `storage`, `llm`, `delivery`): `_core` -> `_schema_gate`, `config` -> `telemetry` -> `http` / `service`, `storage` -> `_core`, `http` -> `llm`, and `delivery` -> (`_core`, `_schema_gate`).
+   - All seven public modules load optional drivers (`opentelemetry-sdk`, `httpx`, `fastapi`, `uvicorn`, `psycopg`, `redis`, `boto3`, `pydantic-ai-slim`) lazily with zero import-time filesystem, network, or global OTel mutation.
 3. **One contract base (P3)**:
    - Shared configuration and manifest models inherit `infra2_sdk._core.ContractModel` (`frozen=True`, `extra="forbid"`, `populate_by_name=True`).
 4. **Minimal MECE public surface (P4)**:
-   - Every symbol in each module's `__all__` (`36` total exports across `7` modules) serves a distinct concern across `infra2`, `finance_report`, `truealpha`, or `canary/todo`.
+   - Every symbol in each module's `__all__` (`29` total exports across `7` modules) injects `infra` schemas or policies while leaving open-source package interfaces unchanged across `infra2`, `finance_report`, `truealpha`, and `canary/todo`.
    - `tests/test_architecture_guards.py` enforces `__all__` parity, `vars(mod)` hygiene, strict DAG AST imports, 1:1 test module parity, OpenAPI schema naming, optional-extra alignment, and `README.md` table accuracy.
 5. **End-to-end Canary proof (P5)**:
    - `canary/todo` exercises all seven modules against real PostgreSQL, Redis, RustFS S3, OTLP HTTP, worker `SIGTERM` lifecycle, `delivery check-schema`, delivery hooks, and VCR LLM cassettes (`scripts/check_canary_standalone.sh`).

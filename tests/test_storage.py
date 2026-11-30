@@ -10,6 +10,7 @@ import botocore.exceptions
 import psycopg
 import pytest
 import redis
+from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -81,7 +82,7 @@ def test_postgres_from_env_dsn_connect_and_probe(monkeypatch: pytest.MonkeyPatch
     exporter = InMemorySpanExporter()
     tp = TracerProvider()
     tp.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr("infra2_sdk.storage._get_tracer", lambda name: tp.get_tracer(name))
+    monkeypatch.setattr(otel_trace, "get_tracer", lambda name: tp.get_tracer(name))
     monkeypatch.setattr(
         psycopg,
         "connect",
@@ -244,37 +245,51 @@ def test_s3_from_env_close_reopen_operations_and_redaction(
     with s3:
         s3.ensure_bucket()
         assert "canary-bucket" in buckets
-        assert s3.put("reports/a.txt", b"hello", content_type="text/plain") == "etag-1"
-        assert s3.get("reports/a.txt") == b"hello"
-        assert s3.get("missing.txt", missing_ok=True) is None
+        internal_cli = s3.client()
+        assert (
+            internal_cli.put_object(
+                Bucket="canary-bucket", Key="reports/a.txt", Body=b"hello", ContentType="text/plain"
+            )["ETag"].strip('"')
+            == "etag-1"
+        )
+        assert (
+            internal_cli.get_object(Bucket="canary-bucket", Key="reports/a.txt")["Body"].read()
+            == b"hello"
+        )
         with pytest.raises(botocore.exceptions.ClientError):
-            s3.get("missing.txt", missing_ok=False)
+            internal_cli.get_object(Bucket="canary-bucket", Key="missing.txt")
         with pytest.raises(ValueError, match="bucket"):
-            s3.put("k", b"x", bucket="   ")
+            s3.ensure_bucket("   ")
         with pytest.raises(ValueError, match="key"):
-            s3.put("   ", b"x")
+            s3.presign_get("   ")
         assert s3.presign_get("reports/a.txt", expires_in=120, public=False).startswith(
             "http://platform-s3:9000/"
         )
         assert s3.presign_get("reports/a.txt", expires_in=120, public=True).startswith(
             "https://files.zitian.party/"
         )
+        assert s3.client(public=True).endpoint_url == "https://files.zitian.party"
         probe_res = s3.probe(write=True, key_prefix="canary/s3/")
         assert probe_res.ok is True and probe_res.detail == "ok (write verified)"
-        s3.delete("reports/a.txt")
+        internal_cli.delete_object(Bucket="canary-bucket", Key="reports/a.txt")
 
     # Re-opening S3 after close() creates fresh clients cleanly instead of crashing with None.
     assert s3._internal_client is None and s3._public_client is None
-    assert s3.put("reports/reopen.txt", b"again") == "etag-1"
+    assert (
+        s3.client().put_object(Bucket="canary-bucket", Key="reports/reopen.txt", Body=b"again")[
+            "ETag"
+        ]
+        == '"etag-1"'
+    )
     s3.close()
 
     # Failed S3 probe scrubs secret access key and sets ERROR span status.
     exporter = InMemorySpanExporter()
     tp = TracerProvider()
     tp.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr("infra2_sdk.storage._get_tracer", lambda name: tp.get_tracer(name))
+    monkeypatch.setattr(otel_trace, "get_tracer", lambda name: tp.get_tracer(name))
     monkeypatch.setattr(
-        s3.raw,
+        s3.client(),
         "head_bucket",
         lambda **_k: (_ for _ in ()).throw(RuntimeError("AccessDenied secret=sk-topsecret-777")),
     )

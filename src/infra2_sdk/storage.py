@@ -7,7 +7,6 @@ import math as _math
 import os as _os
 import re as _re
 import secrets as _secrets
-import sys as _sys
 import threading as _threading
 import time as _time
 from collections.abc import Mapping as _Mapping
@@ -15,12 +14,16 @@ from typing import Any as _Any
 from typing import Self as _Self
 from urllib.parse import urlsplit as _urlsplit
 
+from opentelemetry import trace as _otel_trace
 from pydantic import Field as _Field
 from pydantic import PrivateAttr as _PrivateAttr
 from pydantic import field_validator as _field_validator
 
 from infra2_sdk._core import (
     ContractModel as _ContractModel,
+)
+from infra2_sdk._core import (
+    ProbeResult as _ProbeResult,
 )
 from infra2_sdk._core import (
     normalize_postgres_dsn as _normalize_postgres_dsn,
@@ -37,8 +40,6 @@ from infra2_sdk._core import (
 from infra2_sdk._core import (
     validate_http_url as _validate_http_url,
 )
-from infra2_sdk.telemetry import ProbeResult as _ProbeResult
-from infra2_sdk.telemetry import get_tracer as _get_tracer
 
 _DEFAULT_CONNECT_TIMEOUT = 5.0
 _PROBE_TABLE_RE = _re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
@@ -53,8 +54,7 @@ def _storage_env_key(name: str) -> str:
 
 def _mark_span_error(span: _Any, detail: str) -> None:
     span.set_attribute("error.detail", detail)
-    if (ot := _sys.modules.get("opentelemetry.trace")) is not None:
-        span.set_status(ot.StatusCode.ERROR, detail)
+    span.set_status(_otel_trace.StatusCode.ERROR, detail)
 
 
 def _validate_positive_timeout(value: float, *, label: str) -> float:
@@ -142,7 +142,7 @@ class Postgres(_ContractModel):
         if self.statement_timeout is not None and "options" not in connect_kw:
             stmt_ms = max(1, int(_math.ceil(self.statement_timeout * 1000)))
             connect_kw["options"] = f"-c statement_timeout={stmt_ms}"
-        tracer = _get_tracer("infra2_sdk.storage")
+        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
         with tracer.start_as_current_span("postgres.connect"):
             return psycopg.connect(self.dsn, **connect_kw)
 
@@ -158,7 +158,7 @@ class Postgres(_ContractModel):
             raise ValueError("probe_table must be a valid SQL identifier")
         psycopg = _require_optional("psycopg", extra="postgres")
         started = _time.perf_counter()
-        tracer = _get_tracer("infra2_sdk.storage")
+        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
         timeout_arg = max(1, int(_math.ceil(self.connect_timeout)))
         eff_stmt = (
             self.statement_timeout if self.statement_timeout is not None else float(timeout_arg)
@@ -288,7 +288,7 @@ class Redis(_ContractModel):
         """Verify Redis connectivity with PING and optional SETEX/GET/DEL round-trip."""
         redis_mod = _require_optional("redis", extra="redis")
         started = _time.perf_counter()
-        tracer = _get_tracer("infra2_sdk.storage")
+        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
         client: _Any | None = None
         with tracer.start_as_current_span("redis.probe") as span:
             span.set_attribute("db.system.name", "redis")
@@ -442,21 +442,17 @@ class S3(_ContractModel):
             config=cfg,
         )
 
-    @property
-    def raw(self) -> _Any:
-        """Return lazily cached internal ``boto3`` S3 client."""
-        with self._lock:
-            if self._internal_client is None:
-                self._internal_client = self._build_client(self.endpoint_url)
-            return self._internal_client
-
-    def _presign_client(self, *, public: bool) -> _Any:
+    def client(self, *, public: bool = False) -> _Any:
+        """Return lazily cached internal or public-endpoint ``boto3`` S3 client."""
         if (
             not public
             or not self.public_endpoint_url
             or self.public_endpoint_url == self.endpoint_url
         ):
-            return self.raw
+            with self._lock:
+                if self._internal_client is None:
+                    self._internal_client = self._build_client(self.endpoint_url)
+                return self._internal_client
         with self._lock:
             if self._public_client is None:
                 self._public_client = self._build_client(self.public_endpoint_url)
@@ -494,8 +490,8 @@ class S3(_ContractModel):
     def ensure_bucket(self, bucket: str | None = None) -> None:
         """Create the configured (or given) bucket idempotently."""
         target = self._resolve_bucket(bucket)
-        client = self.raw
-        tracer = _get_tracer("infra2_sdk.storage")
+        client = self.client()
+        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
         with tracer.start_as_current_span("s3.ensure_bucket"):
             try:
                 client.head_bucket(Bucket=target)
@@ -515,59 +511,6 @@ class S3(_ContractModel):
                 )
                 if code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
                     raise
-
-    def put(
-        self,
-        key: str,
-        data: bytes,
-        *,
-        bucket: str | None = None,
-        content_type: str = "application/octet-stream",
-    ) -> str:
-        """Upload raw bytes to S3 and return the unquoted ETag."""
-        target = self._resolve_bucket(bucket)
-        cleaned_key = self._require_key(key)
-        tracer = _get_tracer("infra2_sdk.storage")
-        with tracer.start_as_current_span("s3.put"):
-            resp = self.raw.put_object(
-                Bucket=target, Key=cleaned_key, Body=data, ContentType=content_type
-            )
-            return str(resp.get("ETag", "")).strip('"')
-
-    def get(
-        self,
-        key: str,
-        *,
-        bucket: str | None = None,
-        missing_ok: bool = False,
-    ) -> bytes | None:
-        """Download object bytes; return ``None`` when ``missing_ok=True`` and key is absent."""
-        target = self._resolve_bucket(bucket)
-        cleaned_key = self._require_key(key)
-        tracer = _get_tracer("infra2_sdk.storage")
-        with tracer.start_as_current_span("s3.get"):
-            try:
-                resp = self.raw.get_object(Bucket=target, Key=cleaned_key)
-            except Exception as exc:
-                if missing_ok and _is_s3_not_found(exc):
-                    return None
-                raise
-            body = resp["Body"]
-            try:
-                return bytes(body.read())
-            finally:
-                close_fn = getattr(body, "close", None)
-                if callable(close_fn):
-                    with _contextlib.suppress(Exception):
-                        close_fn()
-
-    def delete(self, key: str, *, bucket: str | None = None) -> None:
-        """Delete one object key from S3."""
-        target = self._resolve_bucket(bucket)
-        cleaned_key = self._require_key(key)
-        tracer = _get_tracer("infra2_sdk.storage")
-        with tracer.start_as_current_span("s3.delete"):
-            self.raw.delete_object(Bucket=target, Key=cleaned_key)
 
     def presign_get(
         self,
@@ -595,10 +538,10 @@ class S3(_ContractModel):
         if response_content_type is not None:
             params["ResponseContentType"] = response_content_type
 
-        tracer = _get_tracer("infra2_sdk.storage")
+        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
         with tracer.start_as_current_span("s3.presign_get"):
             return str(
-                self._presign_client(public=public).generate_presigned_url(
+                self.client(public=public).generate_presigned_url(
                     "get_object",
                     Params=params,
                     ExpiresIn=expires_in,
@@ -615,20 +558,34 @@ class S3(_ContractModel):
         """Verify S3 bucket reachability and optional put/get/delete round-trip."""
         _require_optional("boto3", extra="s3")
         started = _time.perf_counter()
-        tracer = _get_tracer("infra2_sdk.storage")
+        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
+        client = self.client()
         with tracer.start_as_current_span("s3.probe") as span:
             span.set_attribute("rpc.system", "aws-api")
             try:
-                self.raw.head_bucket(Bucket=self.bucket)
+                client.head_bucket(Bucket=self.bucket)
                 if write:
-                    key = f"{key_prefix}{_secrets.token_hex(8)}.txt"
+                    key = self._require_key(f"{key_prefix}{_secrets.token_hex(8)}.txt")
                     payload = _secrets.token_hex(8).encode("utf-8")
-                    self.put(key, payload, content_type="text/plain")
+                    client.put_object(
+                        Bucket=self.bucket,
+                        Key=key,
+                        Body=payload,
+                        ContentType="text/plain",
+                    )
                     try:
-                        got = self.get(key)
+                        resp = client.get_object(Bucket=self.bucket, Key=key)
+                        body = resp["Body"]
+                        try:
+                            got = bytes(body.read())
+                        finally:
+                            close_fn = getattr(body, "close", None)
+                            if callable(close_fn):
+                                with _contextlib.suppress(Exception):
+                                    close_fn()
                     finally:
                         with _contextlib.suppress(Exception):
-                            self.delete(key)
+                            client.delete_object(Bucket=self.bucket, Key=key)
                     if got != payload:
                         raise RuntimeError("S3 round-trip content mismatch")
                 return _ProbeResult(

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import sys
 import threading
@@ -47,7 +46,7 @@ def _check_core() -> None:
         assert infra2_sdk.__version__ == expected_version
 
     assert resolve_tier("staging") is EnvironmentTier.STAGING
-    assert len(SHARED_ENV) == 29 and len(RuntimeEnvKey) == 29
+    assert len(SHARED_ENV) == 30 and len(RuntimeEnvKey) == 30
     manifest = EnvironmentManifest(
         source="wheel-smoke",
         fields=[
@@ -67,61 +66,73 @@ def _check_core() -> None:
 
 
 def _check_telemetry() -> None:
-    from infra2_sdk.telemetry import ProbeResult, bind_log_context, init_worker, redact
+    from opentelemetry import metrics, trace
 
-    assert ProbeResult(name="smoke", ok=True, detail="ok").ok is True
+    from infra2_sdk.telemetry import Telemetry, bind_log_context, redact
+
+    with trace.get_tracer("wheel-noop").start_as_current_span("s"):
+        pass
+    metrics.get_meter("wheel-noop").create_counter("c").add(1)
+
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Ok200Handler)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
-    providers = None
+    tel = None
     try:
-        providers = init_worker(
+        tel = Telemetry.init(
             "wheel-smoke-worker",
             environ={
                 "ENVIRONMENT": "staging",
                 "OTEL_SERVICE_NAME": "wheel-smoke-worker",
                 "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
                 "OTEL_RESOURCE_ATTRIBUTES": (
-                    "deployment.environment.name=staging,service.version=wheel"
+                    "deployment.environment.name=staging,"
+                    "infra.service.id=platform/wheel,"
+                    "service.version=wheel,"
+                    "infra.iac.ref=0123456789abcdef0123456789abcdef01234567"
                 ),
             },
             log_level=None,
         )
-        assert providers is not None
-        assert providers.tracer_provider is not None
-        assert providers.meter_provider is not None
-        assert providers.logger_provider is not None
+        assert tel.enabled is True
+        assert tel.tracer_provider is not None
+        assert tel.meter_provider is not None
+        assert tel.logger_provider is not None
         with bind_log_context(smoke="ok"):
             scrubbed = redact("Bearer sk-smoke-secret-123456")
             assert "sk-smoke-secret" not in scrubbed
     finally:
-        if providers is not None:
-            providers.shutdown()
+        if tel is not None:
+            tel.shutdown()
         srv.shutdown()
         srv.server_close()
 
 
 def _check_http() -> None:
+    import asyncio
+
     import httpx
 
-    from infra2_sdk.http import (
-        RateLimitWindow,
-        async_request_with_retry,
-        create_async_http_client,
-        create_http_client,
-        request_with_retry,
-    )
+    from infra2_sdk.http import RateLimitWindow, create_async_http_client, create_http_client
 
     assert RateLimitWindow(max_requests=2, window_seconds=1.0).acquire()[0] is True
-    with create_http_client(timeout=2.0) as client:
-        client._transport = httpx.MockTransport(lambda req: httpx.Response(200, request=req))
+    with create_http_client(
+        timeout=2.0,
+        max_attempts=2,
+        backoff_base=0.0,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, request=req)),
+    ) as client:
         assert client.headers["user-agent"].startswith("infra2-sdk/")
-        assert request_with_retry(client, "GET", "https://example.test/ok").status_code == 200
-    async_client = create_async_http_client(timeout=2.0)
-    async_client._transport = httpx.MockTransport(lambda req: httpx.Response(200, request=req))
+        assert client.get("https://example.test/ok").status_code == 200
+    async_client = create_async_http_client(
+        timeout=2.0,
+        max_attempts=2,
+        backoff_base=0.0,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, request=req)),
+    )
     try:
         assert async_client.headers["user-agent"].startswith("infra2-sdk/")
-        resp = asyncio.run(async_request_with_retry(async_client, "GET", "https://example.test/ok"))
+        resp = asyncio.run(async_client.get("https://example.test/ok"))
         assert resp.status_code == 200
     finally:
         asyncio.run(async_client.aclose())
@@ -132,10 +143,10 @@ def _check_fastapi() -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from infra2_sdk.service import init_service, serve, sse_response
-    from infra2_sdk.telemetry import ProbeResult
+    from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
 
     assert callable(serve)
+    assert ProbeResult(name="smoke", ok=True, detail="ok").ok is True
     app = FastAPI()
     init_service(
         app,
@@ -189,6 +200,7 @@ def _check_s3() -> None:
         public_endpoint_url="https://files.example.test",
     )
     try:
+        assert s3.client(public=True) is not None
         signed = s3.presign_get("health/probe.txt", public=True)
         assert signed.startswith("https://files.example.test/")
     finally:
@@ -196,6 +208,8 @@ def _check_s3() -> None:
 
 
 def _check_llm() -> None:
+    import asyncio
+
     from pydantic_ai.models.test import TestModel
 
     from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text

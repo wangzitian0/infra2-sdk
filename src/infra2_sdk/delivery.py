@@ -240,12 +240,13 @@ class CheckRow(_ContractModel):
     bootstrap: str = ""
     required_env: tuple[str, ...] = ()
     optional_env: tuple[str, ...] = ()
+    checkout_lineage: bool = False
     cells: _CellOverrides = _Field(default_factory=_CellOverrides)
     off: _OverrideReason | None = None
 
     def resolve_cells(self, *, now: _datetime | None = None) -> tuple[str, ...]:
         """Derive the ordered delivery cells in which this CheckRow should execute."""
-        return resolve_check_cells(self, now=now)
+        return _resolve_check_cells(self, now=now)
 
     @_field_validator("id")
     @classmethod
@@ -331,7 +332,7 @@ class RuntimeHooksManifest(_ContractModel):
         return cls.model_validate(raw)
 
 
-def resolve_check_cells(
+def _resolve_check_cells(
     check: CheckRow,
     *,
     now: _datetime | None = None,
@@ -549,7 +550,7 @@ def _main(argv: _Sequence[str] | None = None) -> int:
     try:
         if args.command == "check-hooks":
             manifest = RuntimeHooksManifest.from_file(args.manifest)
-            resolved = {c.id: resolve_check_cells(c) for c in manifest.checks}
+            resolved = {c.id: c.resolve_cells() for c in manifest.checks}
             print(_json.dumps({"service": manifest.service, "checks": resolved}, sort_keys=True))
             return 0
 
@@ -575,7 +576,6 @@ __all__ = (
     "CellPolicy",
     "CheckRow",
     "RuntimeHooksManifest",
-    "resolve_check_cells",
 )
 
 if __name__ == "__main__":  # pragma: no cover

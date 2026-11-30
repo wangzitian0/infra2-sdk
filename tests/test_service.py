@@ -3,17 +3,30 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from opentelemetry import trace as otel_trace
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from infra2_sdk.config import EnvironmentField, EnvironmentManifest
-from infra2_sdk.service import init_service, serve, sse_response
-from infra2_sdk.telemetry import ProbeResult
+from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
+
+
+def test_probe_result_contract_validation() -> None:
+    ok_res = ProbeResult(name="redis", ok=True, detail="ok", duration_ms=1.5)
+    assert ok_res.to_dict() == {"name": "redis", "ok": True, "detail": "ok", "duration_ms": 1.5}
+    with pytest.raises(ValueError, match="probe name"):
+        ProbeResult(name="   ", ok=True)
+    with pytest.raises(ValueError, match="duration_ms"):
+        ProbeResult(name="redis", ok=True, duration_ms=-1.0)
+    with pytest.raises(ValueError, match="duration_ms"):
+        ProbeResult(name="redis", ok=True, duration_ms=float("nan"))
 
 
 def test_init_service_checks_timeouts_redaction_and_health_extra(
@@ -91,11 +104,26 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
         checks={"db": lambda: ProbeResult(name="db", ok=True, detail="ok")},
         log_level=None,
     )
-    with TestClient(ok_app) as client:
+    exclude_fn = ok_app._telemetry.get("exclude")
+    assert callable(exclude_fn)
+    assert exclude_fn({"path": "/livez"}) is True
+    assert exclude_fn({"path": "/readyz"}) is True
+    assert exclude_fn({"path": "/health"}) is True
+    assert exclude_fn({"path": "/api/health"}) is True
+    assert exclude_fn({"path": "/api/todos"}) is False
+
+    @ok_app.get("/boom")
+    def _boom() -> dict[str, str]:
+        raise RuntimeError("unhandled boom")
+
+    with TestClient(ok_app, raise_server_exceptions=False) as client:
         assert client.get("/readyz").status_code == 200
         health_body = client.get("/health").json()
         assert health_body["status"] == "healthy"
         assert health_body["checks"]["db"]["duration_ms"] > 0
+        boom_resp = client.get("/boom", headers={"X-Request-ID": "outer-500-rid"})
+        assert boom_resp.status_code == 500
+        assert boom_resp.headers["X-Request-ID"] == "outer-500-rid"
 
 
 async def test_sse_response_ok_429_503_midstream_and_custom_error(
@@ -197,4 +225,92 @@ def test_serve_port_derivation(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(ValueError, match="between 1 and 65535"):
         serve(app, port=0)
-    assert otel_trace.get_current_span() is not None
+
+
+def test_init_service_attaches_fastapi_telemetry_excludes_probes_and_filters_access() -> None:
+    class _OkHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        app = FastAPI()
+        init_service(
+            app,
+            "otel-service-test",
+            environ={
+                "ENVIRONMENT": "staging",
+                "OTEL_SERVICE_NAME": "otel-service-test",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
+                "OTEL_RESOURCE_ATTRIBUTES": (
+                    "deployment.environment.name=staging,"
+                    "infra.service.id=platform/test-svc,"
+                    "service.version=4.15.0,"
+                    "infra.iac.ref=0123456789abcdef0123456789abcdef01234567"
+                ),
+            },
+            strict_otel=True,
+            log_level=logging.INFO,
+        )
+        providers = app.state.telemetry_providers
+        assert app._telemetry["tracer_provider"] is providers.tracer_provider
+        assert app._telemetry["meter_provider"] is providers.meter_provider
+        assert app._telemetry["logger_provider"] is providers.logger_provider
+
+        span_exporter = InMemorySpanExporter()
+        providers.tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+
+        @app.get("/ping")
+        def _ping() -> dict[str, bool]:
+            return {"ok": True}
+
+        with TestClient(app) as client:
+            assert client.get("/livez").status_code == 200
+            assert client.get("/readyz").status_code == 200
+            assert client.get("/health").status_code == 200
+            assert span_exporter.get_finished_spans() == ()
+
+            ping = client.get("/ping", headers={"X-Request-ID": "svc-trace-rid"})
+            assert ping.status_code == 200
+            assert ping.headers["X-Request-ID"] == "svc-trace-rid"
+            finished = span_exporter.get_finished_spans()
+            assert any("/ping" in s.name for s in finished)
+            assert any(
+                dict(s.attributes or {}).get("request_id") == "svc-trace-rid" for s in finished
+            )
+
+        assert providers._closed is True
+
+        access_logger = logging.getLogger("uvicorn.access")
+        probe_rec = logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            "",
+            0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1", "GET", "/readyz", "1.1", 200),
+            None,
+        )
+        api_rec = logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            "",
+            0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1", "GET", "/ping", "1.1", 200),
+            None,
+        )
+        assert access_logger.filter(probe_rec) is False
+        assert bool(access_logger.filter(api_rec)) is True
+    finally:
+        srv.shutdown()
+        srv.server_close()

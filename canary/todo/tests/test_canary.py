@@ -18,8 +18,9 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from starlette.testclient import TestClient
 
 from infra2_sdk.config import EnvironmentManifest
-from infra2_sdk.delivery import RuntimeHooksManifest, resolve_check_cells
-from infra2_sdk.telemetry import ProbeResult
+from infra2_sdk.delivery import RuntimeHooksManifest
+from infra2_sdk.http import create_http_client
+from infra2_sdk.service import ProbeResult
 
 
 def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
@@ -183,14 +184,13 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
         ),
     ]
 
-    class _Client:
-        def request(self, method: str, url: str, **_k: Any) -> httpx.Response:
-            return responses.pop(0)
-
     out = worker.run_once(
         health_url="http://127.0.0.1:8000/readyz",
-        backoff_base=0.0,
-        client=_Client(),
+        client=create_http_client(
+            max_attempts=3,
+            backoff_base=0.0,
+            transport=httpx.MockTransport(lambda _req: responses.pop(0)),
+        ),
         tracer=tracer,
     )
     assert out["ok"] is True and out["service"] == "platform-todo"
@@ -204,7 +204,7 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
     hooks = RuntimeHooksManifest.from_file(Path(TODO_DIR) / "runtime-hooks.manifest.json")
-    assert set(resolve_check_cells(hooks.checks[0])) >= {
+    assert set(hooks.checks[0].resolve_cells()) >= {
         "preview.operation",
         "staging.operation",
         "prod.operation",

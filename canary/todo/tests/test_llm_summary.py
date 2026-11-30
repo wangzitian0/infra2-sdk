@@ -38,7 +38,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from starlette.testclient import TestClient
 
-from infra2_sdk.telemetry import init_worker, redact
+from infra2_sdk.telemetry import Telemetry, redact
 
 models.ALLOW_MODEL_REQUESTS = False
 
@@ -168,19 +168,22 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
 
-    providers = init_worker(
+    telemetry = Telemetry.init(
         "platform-todo",
         environ={
             "ENVIRONMENT": "staging",
             "OTEL_SERVICE_NAME": "platform-todo",
             "OTEL_RESOURCE_ATTRIBUTES": (
-                "deployment.environment.name=staging,service.version=4.15.0"
+                "deployment.environment.name=staging,"
+                "infra.service.id=platform/todo,"
+                "service.version=4.15.0,"
+                "infra.iac.ref=0123456789abcdef0123456789abcdef01234567"
             ),
             "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
         },
         log_level=logging.INFO,
     )
-    assert providers is not None
+    assert telemetry.enabled is True
     span_exporter = InMemorySpanExporter()
     tracer_provider = TracerProvider()
     tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
@@ -196,8 +199,8 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
     otel_metrics.set_meter_provider(meter_provider)
 
     log_exporter = InMemoryLogRecordExporter()
-    assert providers.logger_provider is not None
-    providers.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    assert telemetry.logger_provider is not None
+    telemetry.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
 
     stream_buf = io.StringIO()
     json_handler = logging.StreamHandler(stream_buf)
@@ -221,7 +224,7 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
         logger.setLevel(prev_level)
         tracer_provider.shutdown()
         meter_provider.shutdown()
-        providers.shutdown()
+        telemetry.shutdown()
         otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
         otel_trace._TRACER_PROVIDER = None
         otel_metrics._internal._METER_PROVIDER_SET_ONCE._done = False

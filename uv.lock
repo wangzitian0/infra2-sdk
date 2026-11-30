@@ -523,6 +523,7 @@ name = "infra2-sdk"
 version = "4.15.0"
 source = { editable = "." }
 dependencies = [
+    { name = "opentelemetry-api" },
     { name = "pydantic", version = "2.13.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
     { name = "pydantic", version = "2.14.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
     { name = "pyyaml" },
@@ -609,6 +610,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'fastapi'", specifier = ">=0.27,<1" },
     { name = "httpx", marker = "extra == 'http'", specifier = ">=0.27,<1" },
     { name = "httpx", marker = "extra == 'llm'", specifier = ">=0.27,<1" },
+    { name = "opentelemetry-api", specifier = ">=1.24,<2" },
     { name = "opentelemetry-api", marker = "extra == 'all'", specifier = ">=1.24,<2" },
     { name = "opentelemetry-api", marker = "extra == 'fastapi'", specifier = ">=1.24,<2" },
     { name = "opentelemetry-api", marker = "extra == 'llm'", specifier = ">=1.24,<2" },

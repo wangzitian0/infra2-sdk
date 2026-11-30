@@ -59,7 +59,6 @@ if _TYPE_CHECKING:
 
 _MANIFEST_CONTRACT_VERSION: _Final[int] = 3
 _ENV_VAR_RE = _re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
-_CORE_EXTRA_KEYS: _Final[frozenset[str]] = frozenset({"group", "sensitive", "empty_ok"})
 _MERGE_KEYS = ("required", "has_default", "sensitive", "empty_ok")
 
 

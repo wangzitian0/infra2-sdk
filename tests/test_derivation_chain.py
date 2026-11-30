@@ -28,9 +28,9 @@ from infra2_sdk.config import (
 from infra2_sdk.delivery import CheckRow, RuntimeHooksManifest
 from infra2_sdk.http import create_http_client
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent
-from infra2_sdk.service import init_service
+from infra2_sdk.service import ProbeResult, init_service
 from infra2_sdk.storage import S3, Postgres, Redis
-from infra2_sdk.telemetry import ProbeResult, init_worker, redact
+from infra2_sdk.telemetry import Telemetry, redact
 
 
 class _Ok200Handler(BaseHTTPRequestHandler):
@@ -55,7 +55,13 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
         "ENVIRONMENT": "staging",
         "OTEL_SERVICE_NAME": "chain-svc",
         "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
-        "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment.name=staging,service.version=4.15.0",
+        "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer chain-otel-secret-42",
+        "OTEL_RESOURCE_ATTRIBUTES": (
+            "deployment.environment.name=staging,"
+            "infra.service.id=platform/chain,"
+            "service.version=4.15.0,"
+            "infra.iac.ref=0123456789abcdef0123456789abcdef01234567"
+        ),
         "DATABASE_URL": "postgresql+asyncpg://app:pgpass99@db.internal:5432/app",
         "REDIS_URL": "redis://:redispass99@cache.internal:6379/0",
         "S3_ENDPOINT": "http://s3.internal:9000",
@@ -106,17 +112,25 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
         # 1. config: tier resolution + env assertion + shared secret snapshot registration.
         assert resolve_tier(environ["ENVIRONMENT"]) is EnvironmentTier.STAGING
         assert_env(manifest, environ)
-        for leaked in ("pgpass99", "redispass99", "s3secret99", "llmpass99"):
+        for leaked in (
+            "chain-otel-secret-42",
+            "pgpass99",
+            "redispass99",
+            "s3secret99",
+            "llmpass99",
+        ):
             assert leaked not in redact(f"leaked value: {leaked}")
 
-        # 2. telemetry: worker providers + ProbeResult derive identity and snapshot.
-        providers = init_worker("chain-svc", environ=environ, manifest=manifest)
-        assert providers is not None
-        res_attrs = dict(providers.tracer_provider.resource.attributes)
+        # 2. telemetry: Telemetry lifecycle derives issued identity and snapshot.
+        telemetry = Telemetry.init("chain-svc", environ=environ, manifest=manifest)
+        assert telemetry.enabled is True
+        assert telemetry.tracer_provider is not None
+        res_attrs = dict(telemetry.tracer_provider.resource.attributes)
         assert res_attrs["service.name"] == "chain-svc"
         assert res_attrs["deployment.environment.name"] == "staging"
+        assert res_attrs["infra.service.id"] == "platform/chain"
         assert res_attrs["service.version"] == "4.15.0"
-        providers.shutdown()
+        telemetry.shutdown()
 
         # 3. http + 4. service: httpx UA and FastAPI health derive cleanly.
         for k, v in environ.items():
@@ -146,6 +160,7 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
         monkeypatch.setattr(
             boto3, "client", lambda _svc, **kw: captured_boto.append(kw) or _DummyClient()
         )
+        assert s3.client(public=True) is not None
         s3.presign_get("k.txt", public=True)
         assert captured_boto[0]["endpoint_url"] == "https://s3.example.test"
         monkeypatch.setattr(

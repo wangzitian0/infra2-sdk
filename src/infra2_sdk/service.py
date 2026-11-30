@@ -8,7 +8,6 @@ import json as _json
 import logging as _logging
 import math as _math
 import os as _os
-import sys as _sys
 import time as _time
 from collections.abc import AsyncIterator as _AsyncIterator
 from collections.abc import Awaitable as _Awaitable
@@ -23,13 +22,20 @@ from threading import Thread as _Thread
 from typing import Any as _Any
 from weakref import WeakKeyDictionary as _WeakKeyDictionary
 
+from opentelemetry import trace as _otel_trace
 from pydantic import ConfigDict as _ConfigDict
 
+from infra2_sdk._core import (
+    PROBE_PATHS as _PROBE_PATHS,
+)
 from infra2_sdk._core import (
     ContractModel as _ContractModel,
 )
 from infra2_sdk._core import (
     OtelSettings as _OtelSettings,
+)
+from infra2_sdk._core import (
+    ProbeResult,
 )
 from infra2_sdk._core import (
     bind_request_id as _bind_request_id,
@@ -44,7 +50,6 @@ from infra2_sdk._core import (
     require_optional as _require_optional,
 )
 from infra2_sdk.config import EnvironmentManifest as _EnvironmentManifest
-from infra2_sdk.telemetry import ProbeResult as _ProbeResult
 from infra2_sdk.telemetry import redact as _redact
 
 _HTTP_OK, _HTTP_UNAVAILABLE = 200, 503
@@ -62,7 +67,7 @@ class _HealthStatus(_StrEnum):
     UNHEALTHY = "unhealthy"
 
 
-_CheckOutcome = _ProbeResult | tuple[bool, str] | bool
+_CheckOutcome = ProbeResult | tuple[bool, str] | bool
 _ProbeFn = _Callable[[], _CheckOutcome | _Awaitable[_CheckOutcome]]
 
 
@@ -124,11 +129,11 @@ async def _run_sync_probe(probe: _Callable[[], _Any], *, name: str) -> _Any:
             fut.cancel()
 
 
-def _normalize_probe_outcome(name: str, outcome: _Any, elapsed_ms: float) -> _ProbeResult:
-    if isinstance(outcome, _ProbeResult):
+def _normalize_probe_outcome(name: str, outcome: _Any, elapsed_ms: float) -> ProbeResult:
+    if isinstance(outcome, ProbeResult):
         eff_ms = outcome.duration_ms if outcome.duration_ms > 0 else elapsed_ms
         if outcome.name != name or outcome.duration_ms <= 0:
-            return _ProbeResult(
+            return ProbeResult(
                 name=name,
                 ok=outcome.ok,
                 detail=outcome.detail,
@@ -137,9 +142,9 @@ def _normalize_probe_outcome(name: str, outcome: _Any, elapsed_ms: float) -> _Pr
         return outcome
     if isinstance(outcome, tuple) and len(outcome) == 2:
         ok, detail = bool(outcome[0]), str(outcome[1] or ("ok" if outcome[0] else "failed"))
-        return _ProbeResult(name=name, ok=ok, detail=detail, duration_ms=elapsed_ms)
+        return ProbeResult(name=name, ok=ok, detail=detail, duration_ms=elapsed_ms)
     if isinstance(outcome, bool):
-        return _ProbeResult(
+        return ProbeResult(
             name=name,
             ok=outcome,
             detail="ok" if outcome else "failed",
@@ -164,7 +169,7 @@ async def _evaluate_health(
     if not entries:
         return _HTTP_OK, {"status": _HealthStatus.HEALTHY.value, "checks": {}, "reasons": []}
 
-    async def execute(name: str, fn: _ProbeFn) -> _ProbeResult:
+    async def execute(name: str, fn: _ProbeFn) -> ProbeResult:
         started = _time.perf_counter()
         try:
             raw = fn() if _inspect.iscoroutinefunction(fn) else await _run_sync_probe(fn, name=name)
@@ -173,18 +178,18 @@ async def _evaluate_health(
             elapsed_ms = (_time.perf_counter() - started) * 1000
             return _normalize_probe_outcome(name, raw, elapsed_ms)
         except Exception as exc:  # noqa: BLE001
-            return _ProbeResult(
+            return ProbeResult(
                 name=name,
                 ok=False,
                 detail=_redact(exc),
                 duration_ms=(_time.perf_counter() - started) * 1000,
             )
 
-    async def bounded(name: str, fn: _ProbeFn) -> _ProbeResult:
+    async def bounded(name: str, fn: _ProbeFn) -> ProbeResult:
         try:
             return await _asyncio.wait_for(execute(name, fn), timeout=timeout_seconds)
         except TimeoutError:
-            return _ProbeResult(
+            return ProbeResult(
                 name=name,
                 ok=False,
                 detail=f"probe timed out after {timeout_seconds:g}s",
@@ -246,10 +251,9 @@ async def _rid_middleware(inner: _Any, scope: _Any, receive: _Any, send: _Any) -
     raw = next((v for k, v in scope.get("headers") or () if k.lower() == b"x-request-id"), b"")
     with _bind_request_id(raw.decode("latin1").strip() or None) as rid:
         scope.setdefault("state", {})["request_id"] = rid
-        if (ot := _sys.modules.get("opentelemetry.trace")) is not None:
-            span = ot.get_current_span()
-            if span is not None and span.is_recording():
-                span.set_attribute("request_id", rid)
+        span = _otel_trace.get_current_span()
+        if span is not None and span.is_recording():
+            span.set_attribute("request_id", rid)
         hdr = (b"x-request-id", rid.encode("latin1"))
 
         async def _send(msg: _Any) -> None:
@@ -265,6 +269,10 @@ def _attach_telemetry(app: _Any, settings: _OtelSettings, *, strict: bool) -> No
     try:
         providers = _configure_telemetry(settings, set_global=True)
         app.state.telemetry_providers = providers
+        if isinstance(tel := getattr(app, "_telemetry", None), dict):
+            tel["tracer_provider"] = providers.tracer_provider
+            tel["meter_provider"] = providers.meter_provider
+            tel["logger_provider"] = providers.logger_provider
         original = app.router.lifespan_context
 
         @_asynccontextmanager
@@ -273,6 +281,8 @@ def _attach_telemetry(app: _Any, settings: _OtelSettings, *, strict: bool) -> No
                 async with original(scope_app) as state:
                     yield state
             finally:
+                with _suppress(Exception):
+                    providers.force_flush()
                 providers.shutdown()
 
         app.router.lifespan_context = _lifespan
@@ -292,6 +302,7 @@ def init_service(
     checks: _Mapping[str, _ProbeFn] | None = None,
     manifest: _EnvironmentManifest | None = None,
     health_extra: _Callable[[], _Mapping[str, _Any]] | None = None,
+    environ: _Mapping[str, str] | None = None,
     strict_otel: bool = True,
     check_timeout_seconds: float = 10.0,
     log_level: int | None = _logging.INFO,
@@ -313,6 +324,7 @@ def init_service(
     extra_keys = manifest._sensitive_env_names() if manifest is not None else ()
     _parsed, active_settings, _tier, release_info = _bootstrap_telemetry(
         name,
+        environ=environ,
         strict_otel=strict_otel,
         suppress_probes=True,
         log_level=log_level,
@@ -322,20 +334,21 @@ def init_service(
         strict_hint="pass strict_otel=False only for emergency alerting bridges",
     )
 
+    if isinstance(tel := getattr(app, "_telemetry", None), dict):
+        prev_exclude = tel.get("exclude")
+        tel["exclude"] = lambda scope, p=prev_exclude: (
+            (scope.get("path") in _PROBE_PATHS) or bool(p and p(scope))
+        )
+
     if active_settings is not None:
         _attach_telemetry(app, active_settings, strict=strict_otel)
 
     app.state.service_release = release_info
     setattr(app.state, _INITIALIZED_ATTR, name)
 
-    class _RequestIdMiddleware:
-        def __init__(self, asgi_app: _Any) -> None:
-            self._asgi_app = asgi_app
-
-        async def __call__(self, scope: _Any, receive: _Any, send: _Any) -> None:
-            await _rid_middleware(self._asgi_app, scope, receive, send)
-
-    app.add_middleware(_RequestIdMiddleware)
+    orig_stack = app.build_middleware_stack
+    app.build_middleware_stack = lambda: _partial(_rid_middleware, orig_stack())
+    app.middleware_stack = None
 
     async def report() -> tuple[int, dict[str, _Any]]:
         return await _evaluate_health(all_entries, timeout_seconds=check_timeout_seconds)
@@ -505,6 +518,7 @@ def __dir__() -> list[str]:
 
 
 __all__ = (
+    "ProbeResult",
     "init_service",
     "serve",
     "sse_response",

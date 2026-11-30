@@ -24,26 +24,17 @@ from fastapi import Body, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
+from opentelemetry import metrics as otel_metrics
+from opentelemetry import trace as otel_trace
 from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 from infra2_sdk import __version__ as _SDK_VERSION
 from infra2_sdk.config import EnvironmentManifest, assert_env
-from infra2_sdk.http import (
-    RateLimitWindow,
-    async_request_with_retry,
-    create_async_http_client,
-)
+from infra2_sdk.http import RateLimitWindow, create_async_http_client
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
-from infra2_sdk.service import init_service, serve, sse_response
+from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
 from infra2_sdk.storage import S3, Postgres, Redis
-from infra2_sdk.telemetry import (
-    ProbeResult,
-    bind_log_context,
-    current_request_id,
-    get_meter,
-    get_tracer,
-    redact,
-)
+from infra2_sdk.telemetry import bind_log_context, current_request_id, redact
 
 try:
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME, ENSURE_SCHEMA_SQL
@@ -361,11 +352,9 @@ async def _check_http(label: str, url: str) -> dict[str, Any]:
     started = time.perf_counter()
     if not url:
         return _unconfigured(started, f"{label} is not configured")
-    async with create_async_http_client(timeout=3.0) as client:
+    async with create_async_http_client(timeout=3.0, max_attempts=2, backoff_base=0.05) as client:
         try:
-            resp = await async_request_with_retry(
-                client, "GET", url, max_attempts=2, backoff_base=0.05
-            )
+            resp = await client.get(url)
         except Exception as exc:  # noqa: BLE001
             return _outcome(FAIL, redact(exc), latency_ms=_elapsed_ms(started))
         ok = 200 <= resp.status_code < 400
@@ -376,7 +365,7 @@ async def _check_http(label: str, url: str) -> dict[str, Any]:
 
 def _record_probe_telemetry(name: str, result: dict[str, Any]) -> None:
     global _METER_INSTRUMENTS
-    meter = get_meter(SERVICE_TRACER_NAME)
+    meter = otel_metrics.get_meter(SERVICE_TRACER_NAME)
     with _METER_LOCK:
         if _METER_INSTRUMENTS is None or _METER_INSTRUMENTS[0] is not meter:
             _METER_INSTRUMENTS = (
@@ -395,7 +384,7 @@ def _record_probe_telemetry(name: str, result: dict[str, Any]) -> None:
 def run_all_checks() -> dict[str, Any]:
     """Execute all gating and informational dependency probes concurrently with bounded timeouts."""
     cfg = _settings()
-    tracer = get_tracer(SERVICE_TRACER_NAME)
+    tracer = otel_trace.get_tracer(SERVICE_TRACER_NAME)
 
     async def _run_one(
         name: str, fn: Callable[[], Any], *, is_async: bool = False
