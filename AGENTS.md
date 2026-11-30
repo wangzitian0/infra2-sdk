@@ -16,23 +16,23 @@ The single definition of the production reservation. Other tiers, skills and gat
 
 The `infra2-sdk` repository owns the public code contract between `infra2` and downstream applications (`finance_report`, `truealpha`).
 
-1. **Contract and open-protocol adapter boundary (P1):** Own pure data contracts, offline validators, and explicitly invoked open-protocol adapters (`boto3`, `psycopg`, `httpx`, `opentelemetry`). Never add import-time I/O, network calls, or global provider configuration (`tests/test_architecture_guards.py`). Applications must run and pass CI with plain environment variables and zero `infra2` runtime dependency.
-2. **One source per fact and Manifest v2 supply chain (P2):** Every environment field declares one `source` class (`bootstrap`, `human`, `runtime`, `release`, `decision`, `code`). Cross-repository generic libraries (`config`, `telemetry`, `service`, `storage`, `llm`, `delivery`) live here so applications do not duplicate infrastructure logic. `LlmSettings` in `src/infra2_sdk/llm.py` owns default `large_model`, `small_model`, and `multimodal_model` strings.
+1. **Contract and open-protocol adapter boundary (P1):** Own pure data contracts, offline validators, and explicitly invoked open-protocol adapters (`boto3`, `psycopg`, `redis`, `httpx`, `fastapi`, `uvicorn`, `opentelemetry`, `pydantic-ai-slim`). Never add import-time I/O, network calls, or global provider configuration (`tests/test_architecture_guards.py`). Applications must run and pass CI with plain environment variables and zero `infra2` runtime dependency.
+2. **One source per fact and Manifest v3 supply chain (P2):** `EnvironmentManifest` (`contract_version == 3`) holds a pure 8-field application variable schema (`field`, `env`, `required`, `has_default`, `sensitive`, `empty_ok`, `group`, `description`) with platform supply metadata kept in `infra2`. Cross-repository generic libraries (`config`, `telemetry`, `http`, `service`, `storage`, `llm`, `delivery`) live here so applications do not duplicate infrastructure logic. `LlmSettings.from_env()` reads `LLM_*_MODEL` roles directly from `shared_env.yaml` with no hardcoded model defaults.
 3. **100% consumer-reachable public surface (P3):** Every public symbol has a production caller across `infra2`, `finance_report`, or `truealpha`. Package public attributes match `__all__` under `tests/test_architecture_guards.py`. Prefix internal helpers with `_`.
-4. **Locked environment reads and bidirectional guards (P4):** `tests/test_config.py` guards `RuntimeEnvKey` reads and retired aliases (`APP_ENV`, `IMAGE_TAG`, `SERVICE_NAME`); `tests/test_architecture_guards.py` guards package exports, lazy imports, and README parity. Keep `README.md` module tables accurate.
+4. **Locked environment reads and bidirectional guards (P4):** `tests/test_config.py` and `tests/test_architecture_guards.py` guard `RuntimeEnvKey` 1:1 parity with `shared_env.yaml`, package exports, lazy imports, and README parity. Keep `README.md` module tables accurate.
 5. **Pragmatic compatibility and release hygiene (P5):** Runtime and schema contracts subclass `ContractModel` (`_core.py`); keep additive config/field changes backwards-compatible where consumers depend on them. Do not add compatibility shims for unused symbols. A change under `src/infra2_sdk/` does not need a release. A release PR updates `pyproject.toml`, `uv.lock`, `CHANGELOG.md`, `README.md`, `docs/app-integration-contract.md`, and `tests/test_architecture_guards.py` together (`CONTRIBUTING.md`).
 
 ## Merge gate and release lifecycle
 
 - Weight unresolved review findings by literal `severity: <level>` label: high=1.0, middle=0.5, low=0.25, unlabeled=middle. A total of 1.0 or more blocks merge.
-- Required CI jobs in `.github/workflows/ci.yml` (`test` across Python 3.11–3.13, `package`, `extras-smoke` across `core`, `telemetry`, `http`, `fastapi`, `postgres`, `s3`, `llm`, `all`, and `canary-todo`) must pass on the current `head SHA`.
+- Required CI jobs in `.github/workflows/ci.yml` (`test` across Python 3.11–3.13, `package`, `extras-smoke` across `core`, `telemetry`, `http`, `fastapi`, `postgres`, `redis`, `s3`, `llm`, `all`, and `canary-todo`) must pass on the current `head SHA`.
 - Merging to `main` is Stage 1 (Code Landed). The agent pushes a `vX.Y.Z` tag when a consumer needs the change. The tag triggers `.github/workflows/release.yml`, which publishes the wheel with no approval.
 
 ## Load on demand
 
 | Task | Read |
 |---|---|
-| Read architectural charter and 6-module scope | [`init.md`](init.md) |
+| Read architectural charter and 7-module scope | [`init.md`](init.md) |
 | Check installation extras and public module surface | [`README.md`](README.md) |
 | Check application integration contract | [`docs/app-integration-contract.md`](docs/app-integration-contract.md) |
 | Follow development and release procedures | [`CONTRIBUTING.md`](CONTRIBUTING.md) |

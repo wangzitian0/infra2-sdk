@@ -1,47 +1,275 @@
-"""Wheel installation smoke checks across core and all optional extras."""
+#!/usr/bin/env python3
+"""No-network wheel smoke checks executed inside isolated `uv venv` per extra."""
 
 from __future__ import annotations
 
-import importlib
+import asyncio
+import os
 import sys
+import threading
+import tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-import infra2_sdk
-
-EXPECTED_PUBLIC_MODULES = ("config", "telemetry", "service", "storage", "llm", "delivery")
-
-EXTRA_IMPORTS: dict[str, tuple[str, ...]] = {
-    "core": (),
-    "telemetry": ("opentelemetry.trace", "opentelemetry.sdk.trace", "opentelemetry.metrics"),
-    "http": ("httpx",),
-    "fastapi": (
-        "fastapi",
-        "httpx",
-        "uvicorn",
-        "opentelemetry.trace",
-        "opentelemetry.sdk.trace",
-        "opentelemetry.instrumentation.logging",
-    ),
-    "postgres": ("psycopg",),
-    "s3": ("boto3", "botocore"),
-    "llm": ("pydantic_ai", "openai", "httpx", "opentelemetry.trace"),
-}
-EXTRA_IMPORTS["all"] = tuple(
-    sorted({mod for key, mods in EXTRA_IMPORTS.items() if key != "core" for mod in mods})
-)
+_SUPPORTED = ("core", "telemetry", "http", "fastapi", "postgres", "redis", "s3", "llm", "all")
 
 
-def main(extra: str) -> int:
-    if extra not in EXTRA_IMPORTS:
-        raise ValueError(f"unknown extra {extra!r}; expected one of {sorted(EXTRA_IMPORTS)}")
-    assert tuple(infra2_sdk.__all__) == EXPECTED_PUBLIC_MODULES, infra2_sdk.__all__
-    for name in EXPECTED_PUBLIC_MODULES:
-        importlib.import_module(f"infra2_sdk.{name}")
-    for mod_name in EXTRA_IMPORTS[extra]:
-        importlib.import_module(mod_name)
-    print(f"wheel_smoke ok for extra={extra} version={infra2_sdk.__version__}")
-    return 0
+class _Ok200Handler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length:
+            self.rfile.read(length)
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+
+def _check_core() -> None:
+    import infra2_sdk
+    from infra2_sdk.config import (
+        SHARED_ENV,
+        EnvironmentField,
+        EnvironmentManifest,
+        EnvironmentTier,
+        RuntimeEnvKey,
+        assert_env,
+        resolve_tier,
+    )
+    from infra2_sdk.delivery import CELL_POLICIES, CheckRow
+
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    if pyproject_path.is_file():
+        expected_version = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"][
+            "version"
+        ]
+        assert infra2_sdk.__version__ == expected_version
+
+    assert resolve_tier("staging") is EnvironmentTier.STAGING
+    assert len(SHARED_ENV) == 29 and len(RuntimeEnvKey) == 29
+    manifest = EnvironmentManifest(
+        source="wheel-smoke",
+        fields=[
+            EnvironmentField(
+                field="service_name",
+                env=RuntimeEnvKey.OTEL_SERVICE_NAME.value,
+                required=True,
+                empty_ok=False,
+            ),
+            EnvironmentField(field="api_secret", env="API_SECRET", sensitive=True),
+        ],
+    )
+    validated = assert_env(manifest, {RuntimeEnvKey.OTEL_SERVICE_NAME.value: "wheel-smoke"})
+    assert validated._sensitive_env_names() == frozenset({"API_SECRET"})
+    assert "staging.operation" in CELL_POLICIES
+    assert CheckRow(id="smoke", argv=("echo", "ok"), needs=("running_service",)).resolve_cells()
+
+
+def _check_telemetry() -> None:
+    from infra2_sdk.telemetry import ProbeResult, bind_log_context, init_worker, redact
+
+    assert ProbeResult(name="smoke", ok=True, detail="ok").ok is True
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Ok200Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    providers = None
+    try:
+        providers = init_worker(
+            "wheel-smoke-worker",
+            environ={
+                "ENVIRONMENT": "staging",
+                "OTEL_SERVICE_NAME": "wheel-smoke-worker",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
+                "OTEL_RESOURCE_ATTRIBUTES": (
+                    "deployment.environment.name=staging,service.version=wheel"
+                ),
+            },
+            log_level=None,
+        )
+        assert providers is not None
+        assert providers.tracer_provider is not None
+        assert providers.meter_provider is not None
+        assert providers.logger_provider is not None
+        with bind_log_context(smoke="ok"):
+            scrubbed = redact("Bearer sk-smoke-secret-123456")
+            assert "sk-smoke-secret" not in scrubbed
+    finally:
+        if providers is not None:
+            providers.shutdown()
+        srv.shutdown()
+        srv.server_close()
+
+
+def _check_http() -> None:
+    import httpx
+
+    from infra2_sdk.http import (
+        RateLimitWindow,
+        async_request_with_retry,
+        create_async_http_client,
+        create_http_client,
+        request_with_retry,
+    )
+
+    assert RateLimitWindow(max_requests=2, window_seconds=1.0).acquire()[0] is True
+    with create_http_client(timeout=2.0) as client:
+        client._transport = httpx.MockTransport(lambda req: httpx.Response(200, request=req))
+        assert client.headers["user-agent"].startswith("infra2-sdk/")
+        assert request_with_retry(client, "GET", "https://example.test/ok").status_code == 200
+    async_client = create_async_http_client(timeout=2.0)
+    async_client._transport = httpx.MockTransport(lambda req: httpx.Response(200, request=req))
+    try:
+        assert async_client.headers["user-agent"].startswith("infra2-sdk/")
+        resp = asyncio.run(async_request_with_retry(async_client, "GET", "https://example.test/ok"))
+        assert resp.status_code == 200
+    finally:
+        asyncio.run(async_client.aclose())
+
+
+def _check_fastapi() -> None:
+    import uvicorn  # noqa: F401
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from infra2_sdk.service import init_service, serve, sse_response
+    from infra2_sdk.telemetry import ProbeResult
+
+    assert callable(serve)
+    app = FastAPI()
+    init_service(
+        app,
+        "wheel-smoke-api",
+        checks={"self": lambda: ProbeResult(name="self", ok=True, detail="ok")},
+        log_level=None,
+    )
+
+    @app.get("/sse")
+    async def _sse():
+        async def _chunks():
+            yield "stream-ok"
+
+        return await sse_response(_chunks(), meta={"service": "wheel-smoke"})
+
+    with TestClient(app) as client:
+        assert client.get("/livez").status_code == 200
+        assert client.get("/readyz").status_code == 200
+        assert client.get("/health").json()["status"] == "healthy"
+        sse = client.get("/sse")
+        assert sse.status_code == 200 and "stream-ok" in sse.text
+
+
+def _check_postgres() -> None:
+    import psycopg  # noqa: F401
+
+    from infra2_sdk.storage import Postgres
+
+    pg = Postgres(url="postgresql+asyncpg://user:pass@127.0.0.1:5432/appdb")
+    assert pg.dsn == "postgresql://user:pass@127.0.0.1:5432/appdb"
+
+
+def _check_redis() -> None:
+    import redis  # noqa: F401
+
+    from infra2_sdk.storage import Redis
+
+    rds = Redis(url="redis://:secret@127.0.0.1:6379/0")
+    client = rds.client()
+    client.close()
+
+
+def _check_s3() -> None:
+    from infra2_sdk.storage import S3
+
+    s3 = S3(
+        endpoint_url="http://127.0.0.1:9000",
+        bucket="smoke-bucket",
+        access_key_id="minioadmin",
+        secret_access_key="minioadmin",
+        public_endpoint_url="https://files.example.test",
+    )
+    try:
+        signed = s3.presign_get("health/probe.txt", public=True)
+        assert signed.startswith("https://files.example.test/")
+    finally:
+        s3.close()
+
+
+def _check_llm() -> None:
+    from pydantic_ai.models.test import TestModel
+
+    from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
+
+    settings = LlmSettings(
+        provider="zai",
+        api_key="test-key",
+        small_model="glm-5.3-flash",
+    )
+    assert settings.role_model("small") == "glm-5.3-flash"
+    decoding = DecodingSpec(decoding_version="v1", thinking=False, temperature=0.2, timeout=12.0)
+    assert decoding._to_model_settings()["temperature"] == 0.2
+    zai_agent = create_llm_agent("smoke.zai", role="small", settings=settings, decoding=decoding)
+    assert zai_agent is not None
+    agent = create_llm_agent("smoke.llm", model=TestModel(custom_output_text="ok"))
+    assert agent.run_sync("ping").output == "ok"
+
+    async def _collect() -> str:
+        return "".join([c async for c in stream_text(agent, "ping")])
+
+    assert asyncio.run(_collect()) == "ok"
+
+
+def _check_all() -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from pydantic_ai.models.test import TestModel
+
+    from infra2_sdk.llm import create_llm_agent, stream_text
+    from infra2_sdk.service import sse_response
+
+    app = FastAPI()
+    agent = create_llm_agent("smoke.all", model=TestModel(custom_output_text="stream-ok"))
+
+    @app.get("/sse")
+    async def _sse():
+        return await sse_response(stream_text(agent, "ping"), meta={"model": "test"})
+
+    with TestClient(app) as client:
+        resp = client.get("/sse")
+        assert resp.status_code == 200 and "stream-ok" in resp.text
+
+
+def main(extra: str) -> None:
+    os.environ.setdefault("ENVIRONMENT", "local_test")
+    if extra not in _SUPPORTED:
+        raise SystemExit(f"Unsupported extra {extra!r}; expected one of {_SUPPORTED}")
+    checks = {
+        "core": (_check_core,),
+        "telemetry": (_check_core, _check_telemetry),
+        "http": (_check_core, _check_http),
+        "fastapi": (_check_core, _check_fastapi),
+        "postgres": (_check_core, _check_postgres),
+        "redis": (_check_core, _check_redis),
+        "s3": (_check_core, _check_s3),
+        "llm": (_check_core, _check_llm),
+        "all": (
+            _check_core,
+            _check_telemetry,
+            _check_http,
+            _check_fastapi,
+            _check_postgres,
+            _check_redis,
+            _check_s3,
+            _check_llm,
+            _check_all,
+        ),
+    }
+    for fn in checks[extra]:
+        fn()
+    print(f"wheel smoke ok: {extra}")
 
 
 if __name__ == "__main__":
-    target = sys.argv[1] if len(sys.argv) > 1 else "core"
-    raise SystemExit(main(target))
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: wheel_smoke.py <extra>")
+    main(sys.argv[1])

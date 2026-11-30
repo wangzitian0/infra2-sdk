@@ -2,6 +2,32 @@
 
 Versions follow the [README Compatibility](README.md#compatibility) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## 4.15.0 - 2026-11-30
+
+### Changed & Redesigned (60 -> 36 Exports Across 7 MECE Modules, Strict Bottom-Up DAG)
+
+- **Strict module DAG (`7` public modules)**: split outbound HTTP into dedicated `infra2_sdk.http` and enforced one-way layering `_core` -> `_schema_gate`, `config` -> `telemetry` -> `http` / `service` / `storage`, `http` -> `llm`, and `delivery` -> (`_core`, `_schema_gate`) in AST architecture guards with zero lateral or reverse imports.
+- **`_core` & data contracts**: bumped `shared_env.yaml` to `schema_version: 3` (29 Python SDK keys, removing 9 frontend-only keys); cleaned `stages.yaml`; removed unused `structlog` probing and `_OTLP_KEY_RE`; derived the 3-attribute OTel identity gate (`OTEL_SERVICE_NAME`, `deployment.environment.name`, `service.version`) automatically from `EnvironmentTier` in deployed tiers; unified init-snapshot secret redaction (`_SECRET_KV_RE` + URL/token/email + manifest snapshot); quieted `httpx`/`httpcore`/`botocore.credentials`.
+- **`config` (7 exports)**: bumped `EnvironmentManifest.contract_version` to `3` with the pure 8-field `EnvironmentField` schema (removing `x_platform` and `_RETIRED_ENV_NAMES`); expanded `RuntimeEnvKey` (`OTEL_SERVICE_NAME` + all `storage`/`llm` keys) to all 29 `shared_env.yaml` keys; exported lazy read-only `SHARED_ENV`; unified `assert_env()` without `require_injected` split.
+- **`telemetry` (9 exports)**: exported `redact()` and `ProbeResult`; unified `strict: bool = True` and optional `manifest` parameter on `init_worker()` and `worker_run()`; removed `require_issued_identity` and internal-only flags.
+- **`http` (5 exports)**: extracted outbound HTTP concerns from `service` into dedicated `infra2_sdk.http` (`create_http_client()`, `create_async_http_client()`, symmetrical `request_with_retry()` + `async_request_with_retry()`, and `RateLimitWindow`).
+- **`service` (3 exports: `init_service`, `serve`, `sse_response`)**: removed `Dependency*`, `CallableCheck`, `HttpClientSettings`, and `probe_http()`; consolidated SSE into `service.sse_response()`; `init_service()` accepts `Mapping` probes and exposes `CheckDetail.ok: bool`; `serve()` defaults `port` from `PORT`.
+- **`storage` (3 exports: `Postgres`, `Redis`, `S3`)**: replaced 12 function/settings helpers and the custom raw-socket Redis parser with three symmetrical standard-package adapters (`psycopg`, `redis` via new `[redis]` extra, `boto3`) exposing `.from_env()`, `.probe(write=...) -> ProbeResult`, lazy internal/public S3 clients, and OTel spans.
+- **`llm` (4 exports: `DecodingSpec`, `LlmSettings`, `create_llm_agent`, `stream_text`)**: removed stack-frame walking, `_LLM_CONTEXT`, `_PENDING_SYNC_CALLER`, hardcoded `"glm-5.3-flash"` fallbacks, and FastAPI dependency; wired `http.create_async_http_client(propagate_trace=False)` into `AsyncOpenAI(max_retries=0)`; `LlmSettings.from_env()` reads `shared_env.yaml` keys directly and fails fast on missing `LLM_PROVIDER`/`LLM_API_KEY`; `create_llm_agent(call_site, ...)` requires explicit `call_site`, forwards `**agent_kwargs`, and propagates `LOG_CONTEXT_VAR` `infra.llm.*` attributes.
+- **`delivery` (5 exports)**: moved the PostgreSQL schema/enum/Alembic gate from `storage` into private `_schema_gate` exposed via `python -m infra2_sdk.delivery check-schema`; kept internal override models private; added `CheckRow.resolve_cells()` alongside `CELL_POLICIES`, `CellPolicy`, `CheckRow`, `RuntimeHooksManifest`, and `resolve_check_cells`.
+
+### Removed / Moved -> Replacement
+
+| Removed / Moved in `4.15.0` | Replacement in `4.15.0` |
+|---|---|
+| `config.RuntimeEnvKey.SERVICE_NAME`, `x_platform`, `require_injected`, `sensitive_env_names` | `config.RuntimeEnvKey.OTEL_SERVICE_NAME`, `config.SHARED_ENV`, pure 8-field `EnvironmentField`, `config.assert_env(manifest)` |
+| `telemetry.require_issued_identity`, `telemetry.redact_text`, `service.ProbeResult` | `telemetry.init_worker(..., strict=True)`, `telemetry.redact()`, `telemetry.ProbeResult` |
+| `service.create_*_http_client`, `service.request_with_retry`, `service.async_request_with_retry`, `service.RateLimitWindow`, `service.HttpClientSettings`, `service.sse_stream_response`, `llm.llm_sse_response` | `infra2_sdk.http` (`create_http_client`, `create_async_http_client`, `request_with_retry`, `async_request_with_retry`, `RateLimitWindow`) & `service.sse_response()` |
+| `service.DependencyCheck`, `DependencySpec`, `DependencyReport`, `CallableCheck`, `probe_http` | `service.init_service(..., checks=...)`, `telemetry.ProbeResult` |
+| `storage.PostgresSettings`, `RedisSettings`, `S3Settings`, `S3EndpointSettings`, `probe_postgres`, `probe_redis`, `probe_s3`, `*s3*` helpers, `check_schema_cli` | `storage.Postgres`, `storage.Redis`, `storage.S3` (`.from_env()`, `.probe()`, `.connect()`, `.client()`, `.raw`, `.presign_get()`), `python -m infra2_sdk.delivery check-schema` |
+| `llm.llm_call_context`, `llm.redact_llm_error`, `llm.is_retryable_llm_error`, `llm.schema_sha256`, `DecodingSpec.to_model_settings` | `llm.create_llm_agent(call_site, ...)` + `telemetry.bind_log_context()` |
+| `delivery.build_hook_env`, `delivery.run_cell`, `delivery.poll_until_healthy`, `delivery.OverrideReason`, `delivery.CellOverrides` | `python -m infra2_sdk.delivery {check-hooks\|poll\|check-schema}`, `CheckRow.resolve_cells()` |
+
 ## 4.14.4 - 2026-11-30
 
 ### Removed & Cleaned

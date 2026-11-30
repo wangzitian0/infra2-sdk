@@ -1,7 +1,7 @@
-# Single source of truth for cross-repository shared environment variable names.
-schema_version: 2
+# Single source of truth for Python SDK runtime, telemetry, storage, and LLM environment keys.
+schema_version: 3
 groups:
-  runtime:
+  runtime_identity:
     - name: ENVIRONMENT
       sensitive: false
     - name: SERVICE_VERSION
@@ -14,18 +14,28 @@ groups:
       sensitive: false
     - name: RELEASE_ID
       sensitive: false
+    - name: GITHUB_ACTIONS
+      sensitive: false
+  telemetry:
     - name: OTEL_SERVICE_NAME
       sensitive: false
     - name: OTEL_EXPORTER_OTLP_ENDPOINT
       sensitive: false
     - name: OTEL_RESOURCE_ATTRIBUTES
       sensitive: false
-  postgres_redis:
+    - name: OTEL_SDK_DISABLED
+      sensitive: false
+    - name: OTEL_TRACES_SAMPLER
+      sensitive: false
+    - name: OTEL_TRACES_SAMPLER_ARG
+      sensitive: false
+    - name: OTEL_METRIC_EXPORT_INTERVAL
+      sensitive: false
+  storage:
     - name: DATABASE_URL
       sensitive: true
     - name: REDIS_URL
       sensitive: true
-  s3:
     - name: S3_ENDPOINT
       sensitive: false
     - name: S3_BUCKET
@@ -36,8 +46,9 @@ groups:
       sensitive: true
     - name: S3_REGION
       sensitive: false
-      # Public origin for browser presigned URLs.
     - name: S3_PUBLIC_ENDPOINT
+      sensitive: false
+    - name: S3_USE_PATH_STYLE
       sensitive: false
   llm:
     - name: LLM_PROVIDER
@@ -51,23 +62,4 @@ groups:
     - name: LLM_SMALL_MODEL
       sensitive: false
     - name: LLM_MULTIMODAL_MODEL
-      sensitive: false
-  frontend_telemetry:
-    - name: NEXT_PUBLIC_APP_URL
-      sensitive: false
-    - name: NEXT_PUBLIC_API_URL
-      sensitive: false
-    - name: NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT
-      sensitive: false
-    - name: NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT
-      sensitive: false
-    - name: NEXT_PUBLIC_GIT_SHA
-      sensitive: false
-    - name: OPENPANEL_API_URL
-      sensitive: false
-    - name: OPENPANEL_CLIENT_ID
-      sensitive: false
-    - name: OPENPANEL_ENVIRONMENT
-      sensitive: false
-    - name: OPENPANEL_SCRIPT_URL
       sensitive: false

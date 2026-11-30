@@ -1,0 +1,626 @@
+"""Internal pre-deploy PostgreSQL schema, enum, and Alembic gate engine."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import math
+import os
+import re
+import sys
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from typing import Any, Literal
+
+from pydantic import field_validator
+
+from infra2_sdk._core import (
+    ContractModel,
+    load_dotted_symbol,
+    normalize_postgres_dsn,
+    redact_value,
+    require_optional,
+    shared_env_group_names,
+)
+
+EXIT_OK = 0
+EXIT_BLOCKED = 1
+EXIT_NOT_EVALUATED = 3
+
+ROLLBACK_CLASS_A = "A"
+ROLLBACK_CLASS_C = "C"
+
+_DEFAULT_TIMEOUT_SECONDS = 5.0
+
+_DB_ENUMS_SQL = """
+SELECT n.nspname AS schema_name,
+       t.typname AS enum_name,
+       e.enumlabel AS enum_label
+FROM pg_type t
+JOIN pg_namespace n ON n.oid = t.typnamespace
+JOIN pg_enum e ON e.enumtypid = t.oid
+WHERE t.typtype = 'e'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_%'
+ORDER BY n.nspname, t.typname, e.enumsortorder;
+"""
+
+_DB_TABLES_SQL = """
+SELECT n.nspname AS table_schema,
+       c.relname AS table_name,
+       a.attname AS column_name,
+       format_type(a.atttypid, a.atttypmod) AS udt_name
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_attribute a ON a.attrelid = c.oid
+WHERE c.relkind IN ('r', 'p')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_%'
+  AND c.relname <> 'alembic_version'
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+ORDER BY n.nspname, c.relname, a.attnum;
+"""
+
+_DB_ENUM_TABLES_SQL = """
+WITH RECURSIVE type_closure(base_enum_oid, type_oid, visited) AS (
+    SELECT t.oid, t.oid, ARRAY[t.oid]
+    FROM pg_type t
+    JOIN pg_namespace n ON n.oid = t.typnamespace
+    WHERE t.typtype = 'e'
+      AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+      AND n.nspname NOT LIKE 'pg_%'
+
+    UNION ALL
+
+    SELECT tc.base_enum_oid, next_oid, tc.visited || next_oid
+    FROM type_closure tc
+    CROSS JOIN LATERAL (
+        SELECT arr.oid AS next_oid
+        FROM pg_type arr
+        WHERE arr.typelem = tc.type_oid
+          AND arr.typtype = 'b'
+          AND NOT (arr.oid = ANY(tc.visited))
+        UNION
+        SELECT dom.oid AS next_oid
+        FROM pg_type dom
+        WHERE dom.typtype = 'd'
+          AND dom.typbasetype = tc.type_oid
+          AND NOT (dom.oid = ANY(tc.visited))
+        UNION
+        SELECT rng.rngtypid AS next_oid
+        FROM pg_range rng
+        WHERE rng.rngsubtype = tc.type_oid
+          AND NOT (rng.rngtypid = ANY(tc.visited))
+        UNION
+        SELECT mrng.rngmultitypid AS next_oid
+        FROM pg_range mrng
+        WHERE (mrng.rngsubtype = tc.type_oid OR mrng.rngtypid = tc.type_oid)
+          AND mrng.rngmultitypid <> 0
+          AND NOT (mrng.rngmultitypid = ANY(tc.visited))
+        UNION
+        SELECT comp.oid AS next_oid
+        FROM pg_attribute ca
+        JOIN pg_class cc ON cc.oid = ca.attrelid
+        JOIN pg_type comp ON comp.oid = cc.reltype
+        WHERE cc.relkind IN ('c', 'r', 'p')
+          AND ca.attnum > 0
+          AND NOT ca.attisdropped
+          AND ca.atttypid = tc.type_oid
+          AND NOT (comp.oid = ANY(tc.visited))
+    ) sub
+)
+SELECT DISTINCT en.nspname AS enum_schema,
+                et.typname AS enum_name,
+                tn.nspname AS table_schema,
+                c.relname AS table_name
+FROM type_closure tc
+JOIN pg_type et ON et.oid = tc.base_enum_oid
+JOIN pg_namespace en ON en.oid = et.typnamespace
+JOIN pg_attribute a ON a.atttypid = tc.type_oid
+JOIN pg_class c ON c.oid = a.attrelid
+JOIN pg_namespace tn ON tn.oid = c.relnamespace
+WHERE a.attnum > 0
+  AND NOT a.attisdropped
+  AND c.relkind IN ('r', 'p')
+  AND tn.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND tn.nspname NOT LIKE 'pg_%'
+ORDER BY en.nspname, et.typname, tn.nspname, c.relname;
+"""
+
+_SQL_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+class GateNotEvaluated(RuntimeError):
+    """Raised when the schema gate cannot evaluate database or migration state."""
+
+
+def _fetch_db_enums(cur: Any) -> dict[tuple[str, str], tuple[str, ...]]:
+    cur.execute(_DB_ENUMS_SQL)
+    grouped: dict[tuple[str, str], list[str]] = {}
+    for schema_name, enum_name, enum_label in cur.fetchall():
+        grouped.setdefault((str(schema_name), str(enum_name)), []).append(str(enum_label))
+    return {k: tuple(v) for k, v in grouped.items()}
+
+
+def _fetch_db_columns(cur: Any) -> dict[tuple[str, str], dict[str, str]]:
+    cur.execute(_DB_TABLES_SQL)
+    tables: dict[tuple[str, str], dict[str, str]] = {}
+    for schema_name, table_name, column_name, udt_name in cur.fetchall():
+        tables.setdefault((str(schema_name), str(table_name)), {})[str(column_name)] = str(udt_name)
+    return tables
+
+
+def _fetch_db_enum_tables(cur: Any) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+    cur.execute(_DB_ENUM_TABLES_SQL)
+    mapping: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for enum_schema, enum_name, table_schema, table_name in cur.fetchall():
+        mapping.setdefault((str(enum_schema), str(enum_name)), set()).add(
+            (str(table_schema), str(table_name))
+        )
+    return {k: frozenset(v) for k, v in mapping.items()}
+
+
+def _check_alembic_pending(
+    cur: Any,
+    *,
+    alembic_config_path: str | None = None,
+    default_schema: str = "public",
+) -> bool:
+    if not alembic_config_path:
+        return False
+    if not _SQL_IDENT_RE.fullmatch(default_schema):
+        raise ValueError(f"invalid schema identifier {default_schema!r}")
+    try:
+        alembic_cfg_mod = importlib.import_module("alembic.config")
+        alembic_script_mod = importlib.import_module("alembic.script")
+    except ImportError:
+        raise RuntimeError(
+            "alembic is required in the application environment to evaluate pending migrations"
+        ) from None
+
+    cfg = alembic_cfg_mod.Config(alembic_config_path)
+    script = alembic_script_mod.ScriptDirectory.from_config(cfg)
+
+    expected_heads = tuple(sorted(script.get_heads()))
+    ver_table = f"{default_schema}.alembic_version"
+    cur.execute(f"SELECT to_regclass('{ver_table}')")
+    reg = cur.fetchone()
+    if not reg or reg[0] is None:
+        return bool(expected_heads)
+    cur.execute(f'SELECT version_num FROM "{default_schema}"."alembic_version"')
+    current_heads = tuple(sorted(str(row[0]) for row in cur.fetchall() if row and row[0]))
+    return expected_heads != current_heads
+
+
+def _unwrap_native_enum(column_type: Any) -> Any | None:
+    """Unwrap Enum, ARRAY(Enum), or TypeDecorator(Enum) when backed by PostgreSQL native ENUM."""
+    for candidate in (
+        column_type,
+        getattr(column_type, "item_type", None),
+        getattr(column_type, "impl_instance", None),
+    ):
+        if candidate is None:
+            continue
+        enums = getattr(candidate, "enums", None)
+        enum_name = getattr(candidate, "name", None)
+        if (
+            isinstance(enums, (list, tuple))
+            and enums
+            and enum_name
+            and getattr(candidate, "native_enum", True)
+        ):
+            return candidate
+    return None
+
+
+def _iter_metadata_enum_columns(
+    metadata: Any, *, default_schema: str = "public"
+) -> Iterator[tuple[str, str, str, str, tuple[str, ...]]]:
+    if metadata is None or not hasattr(metadata, "tables"):
+        raise ValueError("metadata with a .tables mapping is required")
+    for table_key, table in metadata.tables.items():
+        table_schema = str(getattr(table, "schema", None) or default_schema)
+        table_name = str(getattr(table, "name", None) or str(table_key).rsplit(".", 1)[-1])
+        for col in table.columns:
+            enum_type = _unwrap_native_enum(col.type)
+            if enum_type is None:
+                continue
+            enum_schema = str(getattr(enum_type, "schema", None) or table_schema)
+            labels = tuple(str(label) for label in enum_type.enums)
+            yield table_schema, table_name, enum_schema, str(enum_type.name), labels
+
+
+def _normalize_expected_tables(
+    expected_tables: Mapping[tuple[str, str], Mapping[str, str]] | None,
+    metadata: Any = None,
+    *,
+    default_schema: str = "public",
+) -> dict[tuple[str, str], dict[str, str]]:
+    out: dict[tuple[str, str], dict[str, str]] = {}
+    if metadata is not None and hasattr(metadata, "tables"):
+        for table_key, table in metadata.tables.items():
+            schema_name = str(getattr(table, "schema", None) or default_schema)
+            table_name = str(getattr(table, "name", None) or str(table_key).rsplit(".", 1)[-1])
+            out[(schema_name, table_name)] = {
+                str(getattr(col, "name", None) or str(col)): str(
+                    getattr(col.type, "name", None) or type(col.type).__name__
+                )
+                for col in table.columns
+            }
+    if expected_tables:
+        for table_key, cols in expected_tables.items():
+            schema_name, table_name = str(table_key[0]), str(table_key[1])
+            out[(schema_name, table_name)] = {str(k): str(v) for k, v in cols.items()}
+    return out
+
+
+class EnumSchemaSpec(ContractModel):
+    schema_name: str = "public"
+    name: str
+    labels: tuple[str, ...]
+
+    @field_validator("schema_name", "name")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("schema_name and name must be non-empty")
+        return text
+
+    @field_validator("labels")
+    @classmethod
+    def _validate_labels(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value:
+            raise ValueError("enum labels must not be empty")
+        if len(value) != len(set(value)):
+            raise ValueError("enum labels must be unique")
+        return value
+
+
+EnumDiscrepancyKind = Literal[
+    "missing_type",
+    "extra_type",
+    "additive_labels",
+    "destructive_labels",
+]
+
+
+class EnumDiscrepancy(ContractModel):
+    schema_name: str = "public"
+    name: str
+    kind: EnumDiscrepancyKind
+    expected: tuple[str, ...] = ()
+    actual: tuple[str, ...] = ()
+    missing_in_db: tuple[str, ...] = ()
+    missing_in_code: tuple[str, ...] = ()
+
+
+class TableColumn(ContractModel):
+    schema_name: str = "public"
+    table_name: str
+    column_name: str
+    data_type: str = ""
+
+
+class SchemaDiffReport(ContractModel):
+    additive_columns: tuple[TableColumn, ...] = ()
+    dropped_columns: tuple[TableColumn, ...] = ()
+    new_tables: tuple[tuple[str, str], ...] = ()
+    dropped_tables: tuple[tuple[str, str], ...] = ()
+    enum_discrepancies: tuple[EnumDiscrepancy, ...] = ()
+    migrations_pending: bool = False
+    rollback_class: Literal["A", "C"] = ROLLBACK_CLASS_A
+
+    @property
+    def is_blocking(self) -> bool:
+        return self.rollback_class == ROLLBACK_CLASS_C or (
+            not self.migrations_pending and bool(self.enum_discrepancies)
+        )
+
+
+def _enums_from_metadata(
+    metadata: Any, *, default_schema: str = "public"
+) -> tuple[EnumSchemaSpec, ...]:
+    specs: dict[tuple[str, str], tuple[str, ...]] = {}
+    for _t_schema, _t_name, enum_schema, enum_name, labels in _iter_metadata_enum_columns(
+        metadata, default_schema=default_schema
+    ):
+        key = (enum_schema, enum_name)
+        if key in specs and set(specs[key]) != set(labels):
+            raise ValueError(f"conflicting enum definitions for {enum_schema}.{enum_name}")
+        specs.setdefault(key, labels)
+    return tuple(
+        EnumSchemaSpec(schema_name=k[0], name=k[1], labels=v) for k, v in sorted(specs.items())
+    )
+
+
+def _enum_tables_from_metadata(
+    metadata: Any, *, default_schema: str = "public"
+) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+    refs: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for t_schema, t_name, enum_schema, enum_name, _labels in _iter_metadata_enum_columns(
+        metadata, default_schema=default_schema
+    ):
+        refs.setdefault((enum_schema, enum_name), set()).add((t_schema, t_name))
+    return {k: frozenset(v) for k, v in refs.items()}
+
+
+def check_enums(
+    expected: Sequence[EnumSchemaSpec],
+    actual: Mapping[tuple[str, str], Sequence[str]],
+) -> tuple[EnumDiscrepancy, ...]:
+    out: list[EnumDiscrepancy] = []
+    expected_keys: set[tuple[str, str]] = set()
+    for spec in expected:
+        key = (spec.schema_name, spec.name)
+        expected_keys.add(key)
+        if key not in actual:
+            out.append(
+                EnumDiscrepancy(
+                    schema_name=spec.schema_name,
+                    name=spec.name,
+                    kind="missing_type",
+                    expected=spec.labels,
+                    actual=(),
+                    missing_in_db=spec.labels,
+                    missing_in_code=(),
+                )
+            )
+            continue
+        live = tuple(str(item) for item in actual[key])
+        live_set = set(live)
+        exp_set = set(spec.labels)
+        if live_set == exp_set:
+            continue
+        missing_in_db = tuple(label for label in spec.labels if label not in live_set)
+        missing_in_code = tuple(label for label in live if label not in exp_set)
+        kind: EnumDiscrepancyKind = (
+            "additive_labels" if not missing_in_code else "destructive_labels"
+        )
+        out.append(
+            EnumDiscrepancy(
+                schema_name=spec.schema_name,
+                name=spec.name,
+                kind=kind,
+                expected=spec.labels,
+                actual=live,
+                missing_in_db=missing_in_db,
+                missing_in_code=missing_in_code,
+            )
+        )
+    for key in sorted(set(actual) - expected_keys):
+        live = tuple(str(item) for item in actual[key])
+        out.append(
+            EnumDiscrepancy(
+                schema_name=key[0],
+                name=key[1],
+                kind="extra_type",
+                expected=(),
+                actual=live,
+                missing_in_db=(),
+                missing_in_code=live,
+            )
+        )
+    return tuple(out)
+
+
+def classify_rollback(
+    *,
+    dropped_columns: Sequence[TableColumn] = (),
+    new_tables: Collection[tuple[str, str]] = (),
+    dropped_tables: Collection[tuple[str, str]] = (),
+    enum_discrepancies: Sequence[EnumDiscrepancy] = (),
+    enum_tables: Mapping[tuple[str, str], Collection[tuple[str, str]]] | None = None,
+    code_tables: Collection[tuple[str, str]] | None = None,
+    migrations_pending: bool = False,
+) -> Literal["A", "C"]:
+    dropped_table_set = {(str(s), str(t)) for s, t in dropped_tables}
+    new_table_set = {(str(s), str(t)) for s, t in new_tables}
+    code_table_set = {(str(s), str(t)) for s, t in code_tables} if code_tables is not None else None
+    if dropped_table_set or dropped_columns:
+        return ROLLBACK_CLASS_C
+    enum_ref_map = enum_tables or {}
+    for diff in enum_discrepancies:
+        if diff.kind == "additive_labels":
+            continue
+        refs = {(str(s), str(t)) for s, t in enum_ref_map.get((diff.schema_name, diff.name), ())}
+        if diff.kind == "missing_type":
+            if (refs and refs <= new_table_set) or (not refs and new_table_set):
+                continue
+            return ROLLBACK_CLASS_C
+        if diff.kind == "extra_type":
+            if not migrations_pending or not refs:
+                return ROLLBACK_CLASS_C
+            if code_table_set is not None and not (refs & code_table_set):
+                continue
+            return ROLLBACK_CLASS_C
+        return ROLLBACK_CLASS_C
+    return ROLLBACK_CLASS_A
+
+
+def check_schema(
+    database_url: str,
+    *,
+    metadata: Any = None,
+    expected_tables: Mapping[tuple[str, str], Mapping[str, str]] | None = None,
+    expected_enums: Sequence[EnumSchemaSpec] = (),
+    alembic_config_path: str | None = None,
+    default_schema: str = "public",
+    connect_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+) -> SchemaDiffReport:
+    if (
+        isinstance(connect_timeout, bool)
+        or not math.isfinite(connect_timeout)
+        or connect_timeout <= 0
+    ):
+        raise ValueError("connect_timeout must be finite and positive")
+    psycopg = require_optional("psycopg", extra="postgres")
+    dsn = normalize_postgres_dsn(database_url)
+    target_tables = _normalize_expected_tables(
+        expected_tables, metadata=metadata, default_schema=default_schema
+    )
+    merged_enums = list(expected_enums)
+    code_enum_tables: dict[tuple[str, str], frozenset[tuple[str, str]]] = {}
+    if metadata is not None:
+        by_key = {(e.schema_name, e.name): e for e in merged_enums}
+        for spec in _enums_from_metadata(metadata, default_schema=default_schema):
+            by_key.setdefault((spec.schema_name, spec.name), spec)
+        merged_enums = list(by_key.values())
+        code_enum_tables = _enum_tables_from_metadata(metadata, default_schema=default_schema)
+
+    timeout_arg = max(1, int(math.ceil(connect_timeout)))
+    opts = f"-c statement_timeout={timeout_arg * 1000} -c default_transaction_read_only=on"
+    try:
+        conn = psycopg.connect(dsn, connect_timeout=timeout_arg, options=opts)
+    except Exception as exc:  # noqa: BLE001
+        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from exc
+
+    try:
+        with conn, conn.cursor() as cur:
+            live_enums = _fetch_db_enums(cur)
+            live_tables = _fetch_db_columns(cur)
+            db_enum_tables = _fetch_db_enum_tables(cur)
+            pending = _check_alembic_pending(
+                cur,
+                alembic_config_path=alembic_config_path,
+                default_schema=default_schema,
+            )
+    except Exception as exc:  # noqa: BLE001
+        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from exc
+
+    additive_cols: list[TableColumn] = []
+    dropped_cols: list[TableColumn] = []
+    new_tables: list[tuple[str, str]] = []
+    dropped_tables: list[tuple[str, str]] = []
+    scoped_schemas = (
+        {s for s, _ in target_tables}
+        | {e.schema_name for e in merged_enums}
+        | ({default_schema} if (target_tables or merged_enums) else set())
+    )
+    scoped_live_tables = (
+        {k: v for k, v in live_tables.items() if k[0] in scoped_schemas}
+        if scoped_schemas
+        else live_tables
+    )
+    scoped_live_enums = (
+        {k: v for k, v in live_enums.items() if k[0] in scoped_schemas}
+        if scoped_schemas
+        else live_enums
+    )
+
+    if target_tables:
+        new_tables = sorted(set(target_tables) - set(scoped_live_tables))
+        dropped_tables = sorted(set(scoped_live_tables) - set(target_tables))
+        for table_key in sorted(set(target_tables) & set(scoped_live_tables)):
+            exp_cols = target_tables[table_key]
+            act_cols = scoped_live_tables[table_key]
+            for cname in sorted(set(exp_cols) - set(act_cols)):
+                additive_cols.append(
+                    TableColumn(
+                        schema_name=table_key[0],
+                        table_name=table_key[1],
+                        column_name=cname,
+                        data_type=exp_cols[cname],
+                    )
+                )
+            for cname in sorted(set(act_cols) - set(exp_cols)):
+                dropped_cols.append(
+                    TableColumn(
+                        schema_name=table_key[0],
+                        table_name=table_key[1],
+                        column_name=cname,
+                        data_type=act_cols[cname],
+                    )
+                )
+
+    enum_diffs: tuple[EnumDiscrepancy, ...] = ()
+    if merged_enums or metadata is not None:
+        enum_diffs = check_enums(merged_enums, scoped_live_enums)
+
+    combined_enum_tables: dict[tuple[str, str], set[tuple[str, str]]] = {
+        k: set(v) for k, v in db_enum_tables.items()
+    }
+    for key, tables in code_enum_tables.items():
+        combined_enum_tables.setdefault(key, set()).update(tables)
+
+    rollback_class = classify_rollback(
+        dropped_columns=dropped_cols,
+        new_tables=new_tables,
+        dropped_tables=dropped_tables,
+        enum_discrepancies=enum_diffs,
+        enum_tables=combined_enum_tables,
+        code_tables=set(target_tables) if target_tables else None,
+        migrations_pending=pending,
+    )
+    return SchemaDiffReport(
+        additive_columns=tuple(additive_cols),
+        dropped_columns=tuple(dropped_cols),
+        new_tables=tuple(new_tables),
+        dropped_tables=tuple(dropped_tables),
+        enum_discrepancies=enum_diffs,
+        migrations_pending=pending,
+        rollback_class=rollback_class,
+    )
+
+
+def run_check_schema_cli(argv: Sequence[str] | None = None) -> int:
+    """Execute the ``check-schema`` subcommand arguments."""
+    parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery check-schema")
+    db_env_key = "DATABASE_URL"
+    assert db_env_key in shared_env_group_names("storage")
+    parser.add_argument(
+        "--database-url",
+        "--db-url",
+        dest="database_url",
+        default=os.environ.get(db_env_key, ""),
+    )
+    parser.add_argument(
+        "--import",
+        action="append",
+        dest="import_modules",
+        default=[],
+        help="Dotted module name to import before loading --metadata",
+    )
+    parser.add_argument("--metadata", help="Dotted module:ATTR pointing to MetaData or enum stub")
+    parser.add_argument("--label", default="", help="Optional service label for output")
+    parser.add_argument("--alembic-config")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="Connection and statement timeout in seconds (default: 15.0)",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json")
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if not args.database_url:
+        print("DATABASE_URL is required", file=sys.stderr)
+        return EXIT_NOT_EVALUATED
+    try:
+        if args.import_modules:
+            if "" not in sys.path:
+                sys.path.insert(0, "")
+            for mod_name in args.import_modules:
+                importlib.import_module(mod_name)
+        metadata = load_dotted_symbol(args.metadata) if args.metadata else None
+        report = check_schema(
+            args.database_url,
+            metadata=metadata,
+            alembic_config_path=args.alembic_config,
+            connect_timeout=args.timeout,
+        )
+    except (GateNotEvaluated, RuntimeError, ValueError, ImportError, AttributeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_NOT_EVALUATED
+    payload = report.to_dict()
+    if args.label:
+        payload["label"] = args.label
+    if args.as_json:
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        prefix = f"[{args.label}] " if args.label else ""
+        print(
+            f"{prefix}ROLLBACK_CLASS: {report.rollback_class} pending={report.migrations_pending}"
+        )
+    return EXIT_BLOCKED if report.is_blocking else EXIT_OK

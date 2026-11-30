@@ -65,7 +65,7 @@ jobs:
       - name: Smoke-test wheel across core and all extras
         run: |
           wheel="$(find dist -name '*.whl' -print -quit)"
-          for extra in core telemetry http fastapi postgres s3 llm all; do
+          for extra in core telemetry http fastapi postgres redis s3 llm all; do
             venv=".wheel-smoke-${extra}"
             uv venv "$venv"
             if [ "$extra" = core ]; then

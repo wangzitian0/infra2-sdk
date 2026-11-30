@@ -1,32 +1,33 @@
-"""OpenTelemetry OTLP worker bootstrap, structured contextvars, and instrumentation helpers."""
+"""OpenTelemetry OTLP worker bootstrap, structured contextvars, instrumentation, and redaction."""
 
 from __future__ import annotations
 
 import atexit as _atexit
 import contextlib as _contextlib
 import logging as _logging
+from collections.abc import Callable as _Callable
+from collections.abc import Collection as _Collection
 from collections.abc import Iterator as _Iterator
 from collections.abc import Mapping as _Mapping
 from contextlib import contextmanager as _contextmanager
-from dataclasses import dataclass as _dataclass
-from dataclasses import field as _field
 from typing import Any as _Any
 
-from infra2_sdk._core import (
-    bind_log_context as _bind_log_context,
-)
-from infra2_sdk._core import (
-    bootstrap_telemetry as _bootstrap_telemetry,
-)
-from infra2_sdk._core import (
-    clear_active_global as _clear_active_global,
-)
-from infra2_sdk._core import (
-    configure_telemetry as _configure_telemetry,
-)
-from infra2_sdk._core import (
-    current_request_id as _current_request_id,
-)
+from infra2_sdk._core import ProbeResult, TelemetryProviders
+from infra2_sdk._core import bind_log_context as _bind_log_context
+from infra2_sdk._core import bootstrap_telemetry as _bootstrap_telemetry
+from infra2_sdk._core import configure_telemetry as _configure_telemetry
+from infra2_sdk._core import current_request_id as _current_request_id
+from infra2_sdk._core import redact_value as _redact_value
+from infra2_sdk.config import EnvironmentManifest as _EnvironmentManifest
+
+
+class _NoopSpanContext:
+    is_valid: bool = False
+    trace_id: int = 0
+    span_id: int = 0
+
+
+_NOOP_SPAN_CONTEXT = _NoopSpanContext()
 
 
 class _NoopSpan:
@@ -39,8 +40,43 @@ class _NoopSpan:
     def set_attribute(self, key: str, value: _Any) -> None:
         return None
 
+    def set_attributes(self, attributes: _Mapping[str, _Any]) -> None:
+        return None
+
+    def add_event(
+        self, name: str, attributes: _Mapping[str, _Any] | None = None, timestamp: int | None = None
+    ) -> None:
+        return None
+
+    def record_exception(
+        self,
+        exception: BaseException,
+        attributes: _Mapping[str, _Any] | None = None,
+        timestamp: int | None = None,
+        escaped: bool = False,
+    ) -> None:
+        return None
+
+    def set_status(self, status: _Any, description: str | None = None) -> None:
+        return None
+
+    def update_name(self, name: str) -> None:
+        return None
+
+    def end(self, end_time: int | None = None) -> None:
+        return None
+
+    def is_recording(self) -> bool:
+        return False
+
+    def get_span_context(self) -> _NoopSpanContext:
+        return _NOOP_SPAN_CONTEXT
+
 
 class _NoopTracer:
+    def start_span(self, name: str, **_kwargs: _Any) -> _NoopSpan:
+        return _NoopSpan()
+
     def start_as_current_span(self, name: str, **_kwargs: _Any) -> _NoopSpan:
         return _NoopSpan()
 
@@ -52,6 +88,9 @@ class _NoopMetric:
     def add(self, amount: int | float, attributes: _Mapping[str, _Any] | None = None) -> None:
         return None
 
+    def set(self, amount: int | float, attributes: _Mapping[str, _Any] | None = None) -> None:
+        return None
+
 
 class _NoopMeter:
     def create_histogram(self, *_args: _Any, **_kwargs: _Any) -> _NoopMetric:
@@ -61,6 +100,15 @@ class _NoopMeter:
         return _NoopMetric()
 
     def create_up_down_counter(self, *_args: _Any, **_kwargs: _Any) -> _NoopMetric:
+        return _NoopMetric()
+
+    def create_gauge(self, *_args: _Any, **_kwargs: _Any) -> _NoopMetric:
+        return _NoopMetric()
+
+    def create_observable_counter(self, *_args: _Any, **_kwargs: _Any) -> _NoopMetric:
+        return _NoopMetric()
+
+    def create_observable_up_down_counter(self, *_args: _Any, **_kwargs: _Any) -> _NoopMetric:
         return _NoopMetric()
 
     def create_observable_gauge(self, *_args: _Any, **_kwargs: _Any) -> _NoopMetric:
@@ -99,68 +147,38 @@ def bind_log_context(**fields: _Any) -> _Iterator[dict[str, _Any]]:
         yield bound
 
 
-@_dataclass(slots=True)
-class TelemetryProviders:
-    """Active OpenTelemetry trace, metric, and log providers with lifecycle controls."""
-
-    tracer_provider: _Any | None = None
-    meter_provider: _Any | None = None
-    logger_provider: _Any | None = None
-    logging_instrumentor: _Any | None = None
-    logging_handler: _logging.Handler | None = None
-    _closed: bool = _field(default=False, init=False, repr=False)
-
-    def force_flush(self, timeout_millis: int = 30_000) -> bool:
-        """Flush buffered spans, metrics, and logs across all attached providers."""
-        ok = True
-        for provider in (self.tracer_provider, self.meter_provider, self.logger_provider):
-            flush = getattr(provider, "force_flush", None)
-            if callable(flush):
-                try:
-                    if flush(timeout_millis) is False:
-                        ok = False
-                except Exception:  # noqa: BLE001
-                    ok = False
-        return ok
-
-    def shutdown(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        _clear_active_global(self)
-        if self.logging_handler is not None:
-            with _contextlib.suppress(Exception):
-                _logging.getLogger().removeHandler(self.logging_handler)
-            self.logging_handler = None
-        if self.logging_instrumentor is not None:
-            with _contextlib.suppress(Exception):
-                self.logging_instrumentor.uninstrument()
-        for provider in (self.logger_provider, self.meter_provider, self.tracer_provider):
-            if provider is not None:
-                with _contextlib.suppress(Exception):
-                    provider.shutdown()
+def redact(
+    value: str | BaseException,
+    *,
+    extra_secrets: _Collection[str] = (),
+) -> str:
+    """Redact credentials, URL passwords, tokens, emails, and init-cached secret values."""
+    return _redact_value(value, extra_secrets=extra_secrets)
 
 
-def init_worker(
+def _init_worker(
     name: str,
     *,
     environ: _Mapping[str, str] | None = None,
+    manifest: _EnvironmentManifest | None = None,
     strict: bool = True,
-    require_issued_identity: bool = False,
     log_level: int | None = _logging.INFO,
     set_global: bool = True,
+    clear_root_handlers: bool = True,
+    default_instance_id: str | None = None,
 ) -> TelemetryProviders | None:
-    """Configure JSON stdout logging and OTLP telemetry for a non-HTTP worker."""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("name must not be blank")
+    extra_keys = manifest._sensitive_env_names() if manifest is not None else ()
     _parsed, active_settings, _tier, _release_info = _bootstrap_telemetry(
         name,
         environ=environ,
-        enable_otel=True,
         strict_otel=strict,
-        require_issued_identity=require_issued_identity,
         suppress_probes=False,
         log_level=log_level,
+        clear_root_handlers=clear_root_handlers,
+        extra_sensitive_keys=extra_keys,
+        default_instance_id=default_instance_id,
     )
     if active_settings is None:
         return None
@@ -178,45 +196,50 @@ def init_worker(
     return providers
 
 
+def init_worker(
+    name: str,
+    *,
+    environ: _Mapping[str, str] | None = None,
+    manifest: _EnvironmentManifest | None = None,
+    strict: bool = True,
+    log_level: int | None = _logging.INFO,
+) -> TelemetryProviders | None:
+    """Configure JSON stdout logging, redaction snapshot, and global OTLP telemetry for a worker."""
+    return _init_worker(
+        name,
+        environ=environ,
+        manifest=manifest,
+        strict=strict,
+        log_level=log_level,
+    )
+
+
 @_contextmanager
 def worker_run(
     name: str,
     *,
     environ: _Mapping[str, str] | None = None,
-    strict: bool = False,
-    require_issued_identity: bool = False,
+    manifest: _EnvironmentManifest | None = None,
+    strict: bool = True,
     log_level: int | None = _logging.INFO,
-    set_global: bool = True,
-    clear_root_handlers: bool = False,
-    on_sigterm: _Any | None = None,
+    on_sigterm: _Callable[[], _Any] | None = None,
 ) -> _Iterator[TelemetryProviders | None]:
-    """Run a background worker task with unique instance ID, SIGTERM handling, and forced flush."""
-    import os
+    """Run a worker with strict init, unique instance ID, SIGTERM handling, and forced flush."""
     import signal
     import threading
     import uuid
 
-    from infra2_sdk.config import RuntimeEnvKey
-
-    if clear_root_handlers:
-        root = _logging.getLogger()
-        for handler in list(root.handlers):
-            root.removeHandler(handler)
-
-    merged_env = dict(os.environ if environ is None else environ)
-    raw_attrs = merged_env.get(RuntimeEnvKey.OTEL_RESOURCE_ATTRIBUTES.value, "").strip()
-    if "service.instance.id=" not in raw_attrs:
-        instance_attr = f"service.instance.id={uuid.uuid4()}"
-        merged_env[RuntimeEnvKey.OTEL_RESOURCE_ATTRIBUTES.value] = (
-            f"{raw_attrs},{instance_attr}" if raw_attrs else instance_attr
-        )
-
     prev_sigterm: _Any = None
     installed_sigterm = False
+    stopping = False
     if threading.current_thread() is threading.main_thread():
         prev_sigterm = signal.getsignal(signal.SIGTERM)
 
         def _handle_sigterm(signum: int, _frame: _Any) -> None:
+            nonlocal stopping
+            if stopping:
+                return
+            stopping = True
             if callable(on_sigterm):
                 on_sigterm()
             raise SystemExit(128 + signum)
@@ -226,23 +249,27 @@ def worker_run(
 
     providers: TelemetryProviders | None = None
     try:
-        providers = init_worker(
+        providers = _init_worker(
             name,
-            environ=merged_env,
+            environ=environ,
+            manifest=manifest,
             strict=strict,
-            require_issued_identity=require_issued_identity,
             log_level=log_level,
-            set_global=set_global,
+            default_instance_id=str(uuid.uuid4()),
         )
         yield providers
     finally:
-        if providers is not None:
-            with _contextlib.suppress(Exception):
-                providers.force_flush()
-            providers.shutdown()
-            _atexit.unregister(providers.shutdown)
-        if installed_sigterm:
-            signal.signal(signal.SIGTERM, prev_sigterm)
+        stopping = True
+        try:
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if providers is not None:
+                with _contextlib.suppress(Exception):
+                    providers.force_flush()
+                providers.shutdown()
+        finally:
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def __dir__() -> list[str]:
@@ -250,11 +277,13 @@ def __dir__() -> list[str]:
 
 
 __all__ = (
+    "ProbeResult",
     "TelemetryProviders",
     "bind_log_context",
     "current_request_id",
     "get_meter",
     "get_tracer",
     "init_worker",
+    "redact",
     "worker_run",
 )

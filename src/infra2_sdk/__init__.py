@@ -1,4 +1,4 @@
-"""Clean MECE runtime, telemetry, service, storage, LLM, and delivery contracts."""
+"""Clean MECE config, telemetry, HTTP, service, storage, LLM, and delivery contracts."""
 
 from __future__ import annotations
 
@@ -8,11 +8,21 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any as _Any
 
 if _TYPE_CHECKING:
-    from infra2_sdk import config, delivery, llm, service, storage, telemetry
+    from infra2_sdk import config, delivery, http, llm, service, storage, telemetry
 
     __version__: str
 
-_SUBMODULES = frozenset({"config", "telemetry", "service", "storage", "llm", "delivery"})
+__all__ = (
+    "config",
+    "telemetry",
+    "http",
+    "service",
+    "storage",
+    "llm",
+    "delivery",
+)
+
+_SUBMODULES = frozenset(__all__)
 
 
 def __getattr__(name: str) -> _Any:
@@ -34,13 +44,3 @@ def __getattr__(name: str) -> _Any:
 
 def __dir__() -> list[str]:
     return sorted([*__all__, "__version__"])
-
-
-__all__ = (
-    "config",
-    "telemetry",
-    "service",
-    "storage",
-    "llm",
-    "delivery",
-)

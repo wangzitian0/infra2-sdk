@@ -9,13 +9,13 @@ import json
 import logging
 import os
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from infra2_sdk.config import EnvironmentManifest, assert_env
-from infra2_sdk.service import HttpClientSettings, create_http_client, request_with_retry
-from infra2_sdk.telemetry import bind_log_context, get_tracer, worker_run
+from infra2_sdk.http import create_http_client, request_with_retry
+from infra2_sdk.telemetry import bind_log_context, get_tracer, redact, worker_run
 
 try:
     from canary_settings import CanarySettings
@@ -34,25 +34,28 @@ def run_once(
     health_url: str,
     timeout: float = 5.0,
     max_attempts: int = 3,
+    backoff_base: float = 0.5,
     client: Any | None = None,
     tracer: Any | None = None,
-    sleep: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """Probe the web health endpoint once with `request_with_retry` inside an OTel span."""
     active_tracer = tracer if tracer is not None else get_tracer(DEFAULT_SERVICE_NAME)
     client_cm: Any = (
         contextlib.nullcontext(client)
         if client is not None
-        else create_http_client(HttpClientSettings(timeout_seconds=timeout))
+        else create_http_client(timeout=timeout)
     )
 
     with active_tracer.start_as_current_span("canary.worker.tick") as span:
         try:
             with client_cm as http_client:
-                retry_kwargs: dict[str, Any] = {"max_attempts": max_attempts}
-                if sleep is not None:
-                    retry_kwargs["sleep"] = sleep
-                response = request_with_retry(http_client, "GET", health_url, **retry_kwargs)
+                response = request_with_retry(
+                    http_client,
+                    "GET",
+                    health_url,
+                    max_attempts=max_attempts,
+                    backoff_base=backoff_base,
+                )
             status_code = int(response.status_code)
             payload = response.json() if hasattr(response, "json") else {}
             service = payload.get("service") if isinstance(payload, Mapping) else None
@@ -72,7 +75,7 @@ def run_once(
             status_code = 0
             service = None
             ok = False
-            detail = f"{type(exc).__name__}: {exc}"
+            detail = redact(exc)
 
         span.set_attribute("canary.worker.health_url", health_url)
         span.set_attribute("canary.worker.status_code", status_code)
@@ -97,22 +100,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--validate-env", action="store_true")
     args = parser.parse_args(argv)
 
+    manifest = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
     if args.validate_env:
-        assert_env(
-            EnvironmentManifest.from_model(CanarySettings, source="canary/todo"),
-            environ=os.environ,
-            require_injected=True,
-        )
+        assert_env(manifest, environ=os.environ)
 
     cfg = CanarySettings.from_environ(os.environ)
     health_url = args.health_url.strip() or f"http://127.0.0.1:{cfg.port}/readyz"
     with worker_run(
         f"{cfg.canary_service_name}-worker",
         environ=os.environ,
+        manifest=manifest,
         strict=True,
-        require_issued_identity=True,
     ):
-        with bind_log_context(worker_mode="once"):
+        worker_mode = "once" if args.once else "single"
+        with bind_log_context(worker_mode=worker_mode):
             result = run_once(health_url=health_url)
         print(json.dumps(result))
         return 0 if result["ok"] else 1

@@ -15,7 +15,7 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
 
 COPY pyproject.toml uv.lock README.md LICENSE /tmp/sdk/
 RUN uv sync --locked --no-dev \
-      --extra fastapi --extra postgres --extra s3 --extra llm \
+      --extra fastapi --extra postgres --extra redis --extra s3 --extra llm \
       --no-install-project --project /tmp/sdk
 
 COPY src /tmp/sdk/src

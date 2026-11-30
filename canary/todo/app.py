@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canary Todo Service proving all six `infra2_sdk` modules end-to-end."""
+"""Canary Todo Service proving all seven `infra2_sdk` modules end-to-end."""
 
 from __future__ import annotations
 
@@ -27,49 +27,23 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 from infra2_sdk import __version__ as _SDK_VERSION
-from infra2_sdk.config import (
-    EnvironmentManifest,
-    EnvironmentTier,
-    assert_env,
-)
-from infra2_sdk.llm import (
-    DecodingSpec,
-    LlmSettings,
-    create_llm_agent,
-    llm_call_context,
-    redact_llm_error,
-    schema_sha256,
-    stream_text,
-)
-from infra2_sdk.service import (
-    Dependency,
-    DependencyKind,
-    DependencyManifest,
-    DependencyStatus,
-    HttpClientSettings,
-    ProbeResult,
+from infra2_sdk.config import EnvironmentManifest, assert_env
+from infra2_sdk.http import (
     RateLimitWindow,
     async_request_with_retry,
     create_async_http_client,
-    init_service,
-    probe_http,
-    serve,
-    sse_stream_response,
 )
-from infra2_sdk.storage import (
-    PostgresSettings,
-    RedisSettings,
-    S3Settings,
-    is_not_found,
-    presign_get_url,
-    probe_postgres,
-    probe_redis,
-    probe_s3,
-    redact_postgres_error,
-    redact_presigned_url,
-    redact_redis_error,
+from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
+from infra2_sdk.service import init_service, serve, sse_response
+from infra2_sdk.storage import S3, Postgres, Redis
+from infra2_sdk.telemetry import (
+    ProbeResult,
+    bind_log_context,
+    current_request_id,
+    get_meter,
+    get_tracer,
+    redact,
 )
-from infra2_sdk.telemetry import current_request_id, get_meter, get_tracer
 
 try:
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME, ENSURE_SCHEMA_SQL
@@ -89,16 +63,23 @@ SERVICE_TRACER_NAME = _BOOT_CFG.canary_service_name
 
 CHECK_DEADLINE_SECONDS = 8.0
 READINESS_TIMEOUT_SECONDS = CHECK_DEADLINE_SECONDS + 2.0
-
-PASS = "pass"
-FAIL = "fail"
-UNCONFIGURED = "unconfigured"
-
+PASS, FAIL, UNCONFIGURED = "pass", "fail", "unconfigured"
 GATING_CHECKS = ("postgres", "redis", "s3")
 INFORMATIONAL_CHECKS = ("signoz", "openpanel", "authentik")
+TODO_SUMMARY_CALL_SITE = "todo.summary"
+TODO_SUMMARY_DECODING = DecodingSpec(
+    decoding_version="todo.summary.v1",
+    thinking=False,
+    temperature=0.0,
+    max_tokens=512,
+    timeout=20.0,
+)
+SUMMARY_RATE_LIMIT = RateLimitWindow(max_requests=30, window_seconds=60.0)
 
 _STATUS_LOCK = threading.Lock()
 _STATUS_CACHE: tuple[float, dict[str, Any]] | None = None
+_METER_LOCK = threading.Lock()
+_METER_INSTRUMENTS: tuple[Any, Any, Any] | None = None
 SERVER_START_TIME = time.time()
 
 
@@ -119,53 +100,46 @@ def _outcome(status: str, detail: str, *, latency_ms: float) -> dict[str, Any]:
 
 
 def _to_outcome(res: ProbeResult) -> dict[str, Any]:
-    status = PASS if res.status is DependencyStatus.PRESENT else FAIL
-    return _outcome(status, res.detail, latency_ms=res.duration_ms)
+    return _outcome(PASS if res.ok else FAIL, res.detail, latency_ms=res.duration_ms)
 
 
 def _unconfigured(start: float, detail: str) -> dict[str, Any]:
     return _outcome(UNCONFIGURED, detail, latency_ms=_elapsed_ms(start))
 
 
-def _connect_todo_db() -> Any:
+def _with_todo_conn(fn: Callable[[Any], Any]) -> Any:
     raw = CanarySettings.read(os.environ, "database_url").strip()
     if not raw:
         raise _TodoStoreUnavailable("Missing PostgreSQL todo storage configuration")
     try:
-        pg = PostgresSettings(url=raw, connect_timeout_seconds=5.0)
+        conn = Postgres(url=raw, connect_timeout=5.0, statement_timeout=5.0).connect()
     except ValueError as exc:
-        raise _TodoStoreUnavailable(redact_postgres_error(exc, raw)) from None
-    import psycopg
-
-    return psycopg.connect(pg.url, connect_timeout=5, options="-c statement_timeout=5000")
-
-
-def _ensure_todos_schema(conn: Any) -> None:
-    exists_row = conn.execute("SELECT to_regclass('public.todos')").fetchone()
-    if not exists_row or not exists_row[0]:
-        conn.execute(ENSURE_SCHEMA_SQL)
-
-
-def _format_todo_timestamp(value: Any) -> str:
-    if isinstance(value, datetime):
-        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-        return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if value is None else str(value)
+        raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
+    with conn:
+        exists_row = conn.execute("SELECT to_regclass('public.todos')").fetchone()
+        if not exists_row or not exists_row[0]:
+            conn.execute(ENSURE_SCHEMA_SQL)
+        return fn(conn)
 
 
 def _row_to_todo(row: tuple[Any, ...]) -> dict[str, Any]:
+    val = row[4]
+    if isinstance(val, datetime):
+        dt = val if val.tzinfo is not None else val.replace(tzinfo=UTC)
+        ts = dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if val is None else str(val)
     return {
         "id": int(row[0]),
         "title": str(row[1]),
         "completed": bool(row[2]),
         "capability": str(row[3] or "general"),
-        "created_at": _format_todo_timestamp(row[4]),
+        "created_at": ts,
     }
 
 
 def _list_todos_db(limit: int | None = None) -> list[dict[str, Any]]:
-    with _connect_todo_db() as conn:
-        _ensure_todos_schema(conn)
+    def _query(conn: Any) -> list[dict[str, Any]]:
         if limit is None:
             rows = conn.execute(
                 "SELECT id, title, completed, capability, created_at FROM todos ORDER BY id ASC"
@@ -177,59 +151,7 @@ def _list_todos_db(limit: int | None = None) -> list[dict[str, Any]]:
             ).fetchall()
         return [_row_to_todo(r) for r in rows]
 
-
-def _create_todo_db(title: str, completed: bool, capability: str) -> dict[str, Any]:
-    with _connect_todo_db() as conn:
-        _ensure_todos_schema(conn)
-        row = conn.execute(
-            "INSERT INTO todos (title, completed, capability) VALUES (%s, %s, %s) "
-            "RETURNING id, title, completed, capability, created_at",
-            (title, completed, capability),
-        ).fetchone()
-        if not row:
-            raise _TodoStoreUnavailable("INSERT into todos returned no row")
-        return _row_to_todo(row)
-
-
-def _patch_todo_db(
-    todo_id: int,
-    *,
-    title: str | None = None,
-    completed: bool | None = None,
-    capability: str | None = None,
-) -> dict[str, Any] | None:
-    with _connect_todo_db() as conn:
-        _ensure_todos_schema(conn)
-        updates: list[str] = []
-        params: list[Any] = []
-        if title is not None:
-            updates.append("title = %s")
-            params.append(title)
-        if completed is not None:
-            updates.append("completed = %s")
-            params.append(completed)
-        if capability is not None:
-            updates.append("capability = %s")
-            params.append(capability)
-        if not updates:
-            updates.append("completed = NOT completed")
-        params.append(todo_id)
-        row = conn.execute(
-            f"UPDATE todos SET {', '.join(updates)} WHERE id = %s "
-            "RETURNING id, title, completed, capability, created_at",
-            tuple(params),
-        ).fetchone()
-        return _row_to_todo(row) if row else None
-
-
-def _delete_todo_db(todo_id: int) -> dict[str, Any] | None:
-    with _connect_todo_db() as conn:
-        _ensure_todos_schema(conn)
-        row = conn.execute(
-            "DELETE FROM todos WHERE id = %s RETURNING id, title, completed, capability, created_at",
-            (todo_id,),
-        ).fetchone()
-        return _row_to_todo(row) if row else None
+    return _with_todo_conn(_query)
 
 
 class TodoErrorResponse(BaseModel):
@@ -341,17 +263,15 @@ def _check_postgres(raw_url: str) -> dict[str, Any]:
     cleaned = raw_url.strip()
     if not cleaned:
         return _unconfigured(started, "DATABASE_URL is not configured")
-    res = probe_postgres(cleaned, connect_timeout=2.0, verify_write=True)
-    if res.status is not DependencyStatus.PRESENT:
-        return _to_outcome(res)
     try:
-        pg = PostgresSettings(url=cleaned, connect_timeout_seconds=2.0)
-        import psycopg
-
-        with psycopg.connect(
-            pg.url, connect_timeout=2, options="-c statement_timeout=2000"
-        ) as conn:
-            _ensure_todos_schema(conn)
+        pg = Postgres(url=cleaned, connect_timeout=2.0)
+        res = pg.probe(write=True)
+        if not res.ok:
+            return _to_outcome(res)
+        with pg.connect(autocommit=True) as conn:
+            exists_row = conn.execute("SELECT to_regclass('public.todos')").fetchone()
+            if not exists_row or not exists_row[0]:
+                conn.execute(ENSURE_SCHEMA_SQL)
             cap = conn.execute(f"SELECT 'postgres'::{CANARY_CAPABILITY_ENUM_NAME}::text").fetchone()
             cnt = conn.execute("SELECT count(*) FROM todos").fetchone()
             if not cap or cap[0] != "postgres" or cnt is None:
@@ -361,7 +281,9 @@ def _check_postgres(raw_url: str) -> dict[str, Any]:
                     latency_ms=_elapsed_ms(started),
                 )
     except Exception as exc:  # noqa: BLE001
-        return _outcome(FAIL, redact_postgres_error(exc, cleaned), latency_ms=_elapsed_ms(started))
+        return _outcome(
+            FAIL, redact(exc, extra_secrets=(cleaned,)), latency_ms=_elapsed_ms(started)
+        )
     return _outcome(PASS, "ok (write + schema verified)", latency_ms=_elapsed_ms(started))
 
 
@@ -371,21 +293,16 @@ def _check_redis(raw_url: str) -> dict[str, Any]:
     if not cleaned:
         return _unconfigured(started, "REDIS_URL is not configured")
     try:
-        settings = RedisSettings(url=cleaned, connect_timeout_seconds=2.0)
+        rds = Redis(url=cleaned, connect_timeout=2.0, socket_timeout=2.0)
     except ValueError as exc:
-        return _outcome(FAIL, redact_redis_error(exc, cleaned), latency_ms=_elapsed_ms(started))
-    if not urllib.parse.urlsplit(settings.url).password:
+        return _outcome(
+            FAIL, redact(exc, extra_secrets=(cleaned,)), latency_ms=_elapsed_ms(started)
+        )
+    if not urllib.parse.urlsplit(rds.url).password:
         return _unconfigured(
             started, "REDIS_URL has no password; the canary cannot prove an authenticated write"
         )
-    return _to_outcome(
-        probe_redis(
-            settings.url,
-            key_prefix=_settings().redis_key_prefix,
-            connect_timeout=2.0,
-            write_probe=True,
-        )
-    )
+    return _to_outcome(rds.probe(write=True, key_prefix=_settings().redis_key_prefix))
 
 
 def _check_s3(cfg: CanarySettings) -> dict[str, Any]:
@@ -403,98 +320,76 @@ def _check_s3(cfg: CanarySettings) -> dict[str, Any]:
     if missing:
         return _unconfigured(started, f"{', '.join(missing)} not configured")
     try:
-        settings = S3Settings(
+        with S3(
             endpoint_url=cfg.s3_endpoint,
             bucket=cfg.s3_bucket,
             access_key_id=cfg.s3_access_key,
             secret_access_key=cfg.s3_secret_key,
             use_path_style=True,
             public_endpoint_url=cfg.s3_public_endpoint or None,
-            connect_timeout_seconds=3.0,
-            read_timeout_seconds=3.0,
-        )
-    except ValueError as exc:
-        return _outcome(FAIL, str(exc), latency_ms=_elapsed_ms(started))
-    res = probe_s3(settings, key_prefix=cfg.s3_key_prefix, round_trip=True)
-    if res.status is not DependencyStatus.PRESENT:
-        return _to_outcome(res)
-    try:
-        signed_url = presign_get_url(
-            settings,
-            key=f"{cfg.s3_key_prefix}presign-check",
-            expires_in=60,
-            public=bool(cfg.s3_public_endpoint),
-        )
-        redacted = redact_presigned_url(signed_url)
-        sig_vals = urllib.parse.parse_qs(urllib.parse.urlsplit(signed_url).query).get(
-            "X-Amz-Signature", []
-        )
-        if (
-            not signed_url.startswith(("http://", "https://"))
-            or any(sig and sig in redacted for sig in sig_vals)
-            or is_not_found(ValueError("probe"))
-        ):
+            connect_timeout=3.0,
+            read_timeout=3.0,
+        ) as s3:
+            res = s3.probe(write=True, key_prefix=cfg.s3_key_prefix)
+            if not res.ok:
+                return _to_outcome(res)
+            signed_url = s3.presign_get(
+                f"{cfg.s3_key_prefix}presign-check",
+                expires_in=60,
+                public=bool(cfg.s3_public_endpoint),
+            )
+            redacted = redact(signed_url)
+            sig_vals = urllib.parse.parse_qs(urllib.parse.urlsplit(signed_url).query).get(
+                "X-Amz-Signature", []
+            )
+            if not signed_url.startswith(("http://", "https://")) or any(
+                s and s in redacted for s in sig_vals
+            ):
+                return _outcome(
+                    FAIL,
+                    "S3 presign or URL redaction invariant failed",
+                    latency_ms=_elapsed_ms(started),
+                )
             return _outcome(
-                FAIL,
-                "S3 presign or error redaction invariant failed",
-                latency_ms=_elapsed_ms(started),
+                PASS, "ok (round-trip + presign verified)", latency_ms=_elapsed_ms(started)
             )
     except Exception as exc:  # noqa: BLE001
-        return _outcome(FAIL, f"{type(exc).__name__}: {exc}", latency_ms=_elapsed_ms(started))
-    return _outcome(PASS, "ok (round-trip + presign verified)", latency_ms=_elapsed_ms(started))
+        return _outcome(FAIL, redact(exc), latency_ms=_elapsed_ms(started))
 
 
-async def _check_http(label: str, url: str, *, with_retry: bool = False) -> dict[str, Any]:
+async def _check_http(label: str, url: str) -> dict[str, Any]:
     started = time.perf_counter()
     if not url:
         return _unconfigured(started, f"{label} is not configured")
-    if with_retry:
-        async with create_async_http_client(HttpClientSettings(timeout_seconds=3.0)) as client:
-            try:
-                resp = await async_request_with_retry(client, "GET", url, max_attempts=2)
-            except Exception as exc:  # noqa: BLE001
-                return _outcome(
-                    FAIL, f"{type(exc).__name__}: {exc}", latency_ms=_elapsed_ms(started)
-                )
-            ok = 200 <= resp.status_code < 400
-            return _outcome(
-                PASS if ok else FAIL, f"HTTP {resp.status_code}", latency_ms=_elapsed_ms(started)
+    async with create_async_http_client(timeout=3.0) as client:
+        try:
+            resp = await async_request_with_retry(
+                client, "GET", url, max_attempts=2, backoff_base=0.05
             )
-    res = await probe_http(url, name=label, settings=HttpClientSettings(timeout_seconds=3.0))
-    ok = res.status is DependencyStatus.PRESENT and res.detail.startswith(("HTTP 2", "HTTP 3"))
-    return _outcome(PASS if ok else FAIL, res.detail, latency_ms=res.duration_ms)
+        except Exception as exc:  # noqa: BLE001
+            return _outcome(FAIL, redact(exc), latency_ms=_elapsed_ms(started))
+        ok = 200 <= resp.status_code < 400
+        return _outcome(
+            PASS if ok else FAIL, f"HTTP {resp.status_code}", latency_ms=_elapsed_ms(started)
+        )
 
 
-def _record_probe_telemetry(name: str, result: dict[str, Any]) -> ProbeResult:
+def _record_probe_telemetry(name: str, result: dict[str, Any]) -> None:
+    global _METER_INSTRUMENTS
     meter = get_meter(SERVICE_TRACER_NAME)
+    with _METER_LOCK:
+        if _METER_INSTRUMENTS is None or _METER_INSTRUMENTS[0] is not meter:
+            _METER_INSTRUMENTS = (
+                meter,
+                meter.create_histogram("canary.probe.duration_ms", unit="ms"),
+                meter.create_counter("canary.probe.outcomes", unit="1"),
+            )
+        hist, counter = _METER_INSTRUMENTS[1], _METER_INSTRUMENTS[2]
     attrs = {"canary.check": name, "canary.status": str(result.get("status", "unknown"))}
-    meter.create_histogram("canary.probe.duration_ms", unit="ms").record(
-        float(result.get("latency_ms") or 0.0), attrs
-    )
-    meter.create_counter("canary.probe.outcomes", unit="1").add(1, attrs)
+    hist.record(float(result.get("latency_ms") or 0.0), attrs)
+    counter.add(1, attrs)
     if result["status"] != PASS:
         LOGGER.warning("canary check %s is %s: %s", name, result["status"], result["detail"])
-    status = DependencyStatus.PRESENT if result["status"] == PASS else DependencyStatus.ABSENT
-    return ProbeResult(
-        name=name,
-        status=status,
-        detail=str(result["detail"]),
-        duration_ms=float(result.get("latency_ms") or 0.0),
-    )
-
-
-def _capability_summary(cfg: CanarySettings) -> dict[str, Any]:
-    return {
-        "openpanel_configured": bool(cfg.openpanel_client_id),
-        "openpanel_api_url_set": bool(cfg.openpanel_api_url),
-        "openpanel_script_url_set": bool(cfg.openpanel_script_url),
-        "browser_otel_configured": bool(cfg.next_public_otel_exporter_otlp_endpoint),
-        "browser_deployment_environment": cfg.next_public_deployment_environment or None,
-        "browser_git_sha": cfg.next_public_git_sha or None,
-        "llm_configured": bool(cfg.llm_api_key),
-        "s3_public_endpoint_set": bool(cfg.s3_public_endpoint),
-        "schema_enum": CANARY_CAPABILITY_ENUM_NAME,
-    }
 
 
 def run_all_checks() -> dict[str, Any]:
@@ -502,7 +397,7 @@ def run_all_checks() -> dict[str, Any]:
     cfg = _settings()
     tracer = get_tracer(SERVICE_TRACER_NAME)
 
-    async def _run_check(
+    async def _run_one(
         name: str, fn: Callable[[], Any], *, is_async: bool = False
     ) -> tuple[str, dict[str, Any]]:
         started = time.perf_counter()
@@ -511,8 +406,7 @@ def run_all_checks() -> dict[str, Any]:
         ) as span:
             try:
                 res = await asyncio.wait_for(
-                    fn() if is_async else asyncio.to_thread(fn),
-                    timeout=CHECK_DEADLINE_SECONDS,
+                    fn() if is_async else asyncio.to_thread(fn), timeout=CHECK_DEADLINE_SECONDS
                 )
             except TimeoutError:
                 res = _outcome(
@@ -521,9 +415,7 @@ def run_all_checks() -> dict[str, Any]:
                     latency_ms=CHECK_DEADLINE_SECONDS * 1000,
                 )
             except Exception as exc:  # noqa: BLE001
-                res = _outcome(
-                    FAIL, f"{type(exc).__name__}: {exc}", latency_ms=_elapsed_ms(started)
-                )
+                res = _outcome(FAIL, redact(exc), latency_ms=_elapsed_ms(started))
             span.set_attribute("canary.status", res["status"])
             span.set_attribute("canary.latency_ms", res["latency_ms"])
             _record_probe_telemetry(name, res)
@@ -545,18 +437,14 @@ def run_all_checks() -> dict[str, Any]:
             ),
             True,
         ),
-        (
-            "authentik",
-            lambda: _check_http("AUTHENTIK_ENDPOINT", cfg.authentik_endpoint, with_retry=True),
-            True,
-        ),
+        ("authentik", lambda: _check_http("AUTHENTIK_ENDPOINT", cfg.authentik_endpoint), True),
     )
 
-    async def _gather_all() -> list[tuple[str, dict[str, Any]]]:
-        return list(await asyncio.gather(*(_run_check(n, fn, is_async=a) for n, fn, a in specs)))
+    async def _gather_all() -> dict[str, dict[str, Any]]:
+        return dict(await asyncio.gather(*(_run_one(n, fn, is_async=a) for n, fn, a in specs)))
 
     with tracer.start_as_current_span("canary.run") as run_span:
-        final_checks = dict(asyncio.run(_gather_all()))
+        final_checks = asyncio.run(_gather_all())
         unconfigured = [n for n in GATING_CHECKS if final_checks[n]["status"] == UNCONFIGURED]
         failed = [n for n in GATING_CHECKS if final_checks[n]["status"] not in (PASS, UNCONFIGURED)]
         all_pass = not failed and not unconfigured
@@ -580,7 +468,17 @@ def run_all_checks() -> dict[str, Any]:
         "gating": list(GATING_CHECKS),
         "informational": list(INFORMATIONAL_CHECKS),
         "checks": final_checks,
-        "capabilities": _capability_summary(cfg),
+        "capabilities": {
+            "openpanel_configured": bool(cfg.openpanel_client_id),
+            "openpanel_api_url_set": bool(cfg.openpanel_api_url),
+            "openpanel_script_url_set": bool(cfg.openpanel_script_url),
+            "browser_otel_configured": bool(cfg.next_public_otel_exporter_otlp_endpoint),
+            "browser_deployment_environment": cfg.next_public_deployment_environment or None,
+            "browser_git_sha": cfg.next_public_git_sha or None,
+            "llm_configured": bool(cfg.llm_api_key),
+            "s3_public_endpoint_set": bool(cfg.s3_public_endpoint),
+            "schema_enum": CANARY_CAPABILITY_ENUM_NAME,
+        },
     }
 
 
@@ -598,45 +496,15 @@ def cached_canary_status() -> dict[str, Any]:
         return doc
 
 
-CANARY_DEPENDENCY_MANIFEST = DependencyManifest(
-    dependencies=(
-        Dependency(
-            name="postgres",
-            kind=DependencyKind.CODE_DOMINANT,
-            required_in=frozenset(EnvironmentTier),
-            env_vars=frozenset({"DATABASE_URL"}),
-        ),
-        Dependency(
-            name="redis",
-            kind=DependencyKind.CODE_DOMINANT,
-            required_in=frozenset(EnvironmentTier),
-            env_vars=frozenset({"REDIS_URL"}),
-        ),
-        Dependency(
-            name="s3",
-            kind=DependencyKind.CODE_DOMINANT,
-            required_in=frozenset(EnvironmentTier),
-            env_vars=frozenset({"S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY"}),
-        ),
+def _readiness_probe(dep_name: str) -> ProbeResult:
+    started = time.perf_counter()
+    entry = (cached_canary_status().get("checks") or {}).get(dep_name) or {}
+    return ProbeResult(
+        name=dep_name,
+        ok=(entry.get("status") == PASS),
+        detail=str(entry.get("detail") or entry.get("status") or "absent"),
+        duration_ms=max(0.0, float(entry.get("latency_ms") or _elapsed_ms(started))),
     )
-)
-
-
-class _CanaryDependencyCheck:
-    def __init__(self, dep_name: str) -> None:
-        self.name = dep_name
-
-    def probe(self) -> ProbeResult:
-        started = time.perf_counter()
-        report = cached_canary_status()
-        entry = (report.get("checks") or {}).get(self.name) or {}
-        present = entry.get("status") == PASS
-        return ProbeResult(
-            name=self.name,
-            status=DependencyStatus.PRESENT if present else DependencyStatus.ABSENT,
-            detail=str(entry.get("detail") or entry.get("status") or "absent"),
-            duration_ms=max(0.0, float(entry.get("latency_ms") or _elapsed_ms(started))),
-        )
 
 
 def _todo_health_extra(verdict: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -661,7 +529,7 @@ def _db_unavailable_response(exc: Exception) -> JSONResponse | None:
         or type(exc).__module__.startswith("psycopg")
     ):
         return None
-    scrubbed = redact_postgres_error(exc, CanarySettings.read(os.environ, "database_url"))
+    scrubbed = redact(exc, extra_secrets=(CanarySettings.read(os.environ, "database_url"),))
     LOGGER.warning("Todo PostgreSQL storage unavailable: %s", scrubbed)
     return JSONResponse(
         status_code=503, content={"error": "Todo database unavailable", "detail": scrubbed}
@@ -677,38 +545,27 @@ def _run_todo_db(fn: Callable[[], Response]) -> Response:
         raise
 
 
+CANARY_ENV_MANIFEST = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
 fastapi_app = FastAPI(
     title="Canary Todo", description="Canary Service", docs_url="/docs", redoc_url=None
 )
 fastapi_app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
-
 init_service(
     fastapi_app,
     name=_BOOT_CFG.canary_service_name,
-    checks=[_CanaryDependencyCheck(name) for name in GATING_CHECKS],
-    manifest=CANARY_DEPENDENCY_MANIFEST,
-    enable_otel=True,
-    strict_otel=True,
-    require_issued_identity=True,
+    checks={dep: (lambda name=dep: _readiness_probe(name)) for dep in GATING_CHECKS},
+    manifest=CANARY_ENV_MANIFEST,
     check_timeout_seconds=READINESS_TIMEOUT_SECONDS,
-    suppress_probe_telemetry=True,
     health_extra=_todo_health_extra,
 )
-
-for _library_logger in ("httpx", "httpcore"):
-    logging.getLogger(_library_logger).setLevel(logging.WARNING)
 
 
 @fastapi_app.exception_handler(RequestValidationError)
 async def validation_exception_handler(
-    request: Request, exc: RequestValidationError
+    _request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    del request
     first = exc.errors()[0] if exc.errors() else {}
     return JSONResponse(
         status_code=400, content={"error": first.get("msg", "Invalid request"), "detail": str(exc)}
@@ -776,12 +633,20 @@ def fastapi_create_todo(payload: TodoCreateRequest) -> Response:
     title = payload.title.strip() if payload.title is not None else f"Todo #{int(time.time())}"
     if not title:
         return JSONResponse(status_code=400, content={"error": "Field 'title' must not be blank"})
-    return _run_todo_db(
-        lambda: JSONResponse(
-            status_code=201,
-            content=_create_todo_db(title, bool(payload.completed), str(payload.capability)),
-        )
-    )
+
+    def _do() -> Response:
+        def _insert(conn: Any) -> dict[str, Any]:
+            row = conn.execute(
+                "INSERT INTO todos (title, completed, capability) VALUES (%s, %s, %s) RETURNING id, title, completed, capability, created_at",
+                (title, bool(payload.completed), str(payload.capability)),
+            ).fetchone()
+            if not row:
+                raise _TodoStoreUnavailable("INSERT into todos returned no row")
+            return _row_to_todo(row)
+
+        return JSONResponse(status_code=201, content=_with_todo_conn(_insert))
+
+    return _run_todo_db(_do)
 
 
 @fastapi_app.patch(
@@ -803,9 +668,26 @@ def fastapi_update_todo(
         return JSONResponse(status_code=400, content={"error": "Field 'title' must not be blank"})
 
     def _do() -> Response:
-        updated = _patch_todo_db(
-            todo_id, title=title, completed=patch.completed, capability=patch.capability
-        )
+        def _update(conn: Any) -> dict[str, Any] | None:
+            updates, params = [], []
+            for col, val in (
+                ("title", title),
+                ("completed", patch.completed),
+                ("capability", patch.capability),
+            ):
+                if val is not None:
+                    updates.append(f"{col} = %s")
+                    params.append(val)
+            if not updates:
+                updates.append("completed = NOT completed")
+            params.append(todo_id)
+            row = conn.execute(
+                f"UPDATE todos SET {', '.join(updates)} WHERE id = %s RETURNING id, title, completed, capability, created_at",
+                tuple(params),
+            ).fetchone()
+            return _row_to_todo(row) if row else None
+
+        updated = _with_todo_conn(_update)
         return (
             JSONResponse(status_code=200, content=updated)
             if updated
@@ -823,46 +705,45 @@ def fastapi_update_todo(
 )
 def fastapi_delete_todo(todo_id: int) -> Response:
     def _do() -> Response:
-        removed = _delete_todo_db(todo_id)
-        if removed:
-            return JSONResponse(
+        def _delete(conn: Any) -> dict[str, Any] | None:
+            row = conn.execute(
+                "DELETE FROM todos WHERE id = %s RETURNING id, title, completed, capability, created_at",
+                (todo_id,),
+            ).fetchone()
+            return _row_to_todo(row) if row else None
+
+        removed = _with_todo_conn(_delete)
+        return (
+            JSONResponse(
                 status_code=200, content={"ok": True, "deleted_id": todo_id, "item": removed}
             )
-        return JSONResponse(status_code=404, content={"error": "Todo not found"})
+            if removed
+            else JSONResponse(status_code=404, content={"error": "Todo not found"})
+        )
 
     return _run_todo_db(_do)
 
 
-TODO_SUMMARY_CALL_SITE = "todo.summary"
-TODO_SUMMARY_DECODING = DecodingSpec(
-    decoding_version="todo.summary.v1",
-    thinking=False,
-    temperature=0.0,
-    max_tokens=512,
-    timeout=20.0,
-)
-SUMMARY_RATE_LIMIT = RateLimitWindow(max_requests=30, window_seconds=60.0)
-
-
-async def summarize_recent_todos(
+def _prepare_todo_summary(
     *,
-    limit: int = 20,
-    stream: bool = False,
+    limit: int,
     model_override: Any | None = None,
     todos_loader: Callable[[int], list[dict[str, Any]]] | None = None,
-    tracer_provider: Any | None = None,
-    meter_provider: Any | None = None,
     max_attempts: int = 3,
     usage_limits: Any | None = None,
-) -> TodoSummaryResponse:
-    """Summarize recent persisted todos through `infra2_sdk.llm.create_llm_agent`."""
-    settings = LlmSettings.from_env(os.environ)
-    if model_override is None and not (settings.api_key and settings.api_key.strip()):
-        return TodoSummaryResponse(
-            status=UNCONFIGURED,
-            decoding_version=TODO_SUMMARY_DECODING.decoding_version,
-            detail="Missing LLM_API_KEY",
+    structured: bool = True,
+) -> tuple[LlmSettings, list[dict[str, Any]], str, str, str, Any] | None:
+    environ = os.environ
+    if not (environ.get("LLM_API_KEY") or "").strip():
+        return None
+    if model_override is not None:
+        settings = LlmSettings.from_env(
+            environ,
+            provider=(environ.get("LLM_PROVIDER") or "").strip() or "zai",
+            small_model=(environ.get("LLM_SMALL_MODEL") or "").strip() or "glm-5.3-flash",
         )
+    else:
+        settings = LlmSettings.from_env(environ)
 
     bounded = max(1, min(int(limit), 50))
     items = (todos_loader or _list_todos_db)(bounded)[:bounded]
@@ -872,21 +753,7 @@ async def summarize_recent_todos(
     ]
     prompt_text = "Recent todos:\n" + ("\n".join(lines) if lines else "(none)")
     p_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
-    s_sha = schema_sha256(TodoSummaryOutput)
     model_label = settings.role_model("small")
-    r_sha = hashlib.sha256(
-        json.dumps(
-            {
-                "model": model_label,
-                "prompt": p_sha,
-                "schema": s_sha,
-                "decoding": TODO_SUMMARY_DECODING.to_model_settings(),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-
     from pydantic_ai import UsageLimits
 
     eff_limits = usage_limits or UsageLimits(
@@ -895,43 +762,77 @@ async def summarize_recent_todos(
         total_tokens_limit=4096,
         cost_limit=Decimal("0.05"),
     )
-    providers = getattr(fastapi_app.state, "telemetry_providers", None)
-    eff_tp = (
-        tracer_provider
-        if tracer_provider is not None
-        else getattr(providers, "tracer_provider", None)
-    )
-    eff_mp = (
-        meter_provider if meter_provider is not None else getattr(providers, "meter_provider", None)
-    )
+    agent_kw: dict[str, Any] = {
+        "role": "small",
+        "settings": settings,
+        "model": model_override,
+        "decoding": TODO_SUMMARY_DECODING,
+        "instructions": "Summarize recent infrastructure todo items concisely. Report open_count, completed_count, a brief headline, and the next focus.",
+        "usage_limits": eff_limits,
+        "max_attempts": max_attempts,
+    }
+    if structured:
+        agent_kw["output_type"] = TodoSummaryOutput
+    agent = create_llm_agent(TODO_SUMMARY_CALL_SITE, **agent_kw)
+    return settings, items, prompt_text, p_sha, model_label, agent
 
-    agent = create_llm_agent(
-        settings,
-        role="small",
-        model=model_override,
-        call_site=TODO_SUMMARY_CALL_SITE,
-        decoding=TODO_SUMMARY_DECODING,
-        output_type=TodoSummaryOutput,
-        instructions="Summarize recent infrastructure todo items concisely. Report open_count, completed_count, a brief headline, and the next focus.",
-        usage_limits=eff_limits,
+
+async def summarize_recent_todos(
+    *,
+    limit: int = 20,
+    stream: bool = False,
+    model_override: Any | None = None,
+    todos_loader: Callable[[int], list[dict[str, Any]]] | None = None,
+    max_attempts: int = 3,
+    usage_limits: Any | None = None,
+) -> TodoSummaryResponse:
+    """Summarize recent persisted todos through `infra2_sdk.llm.create_llm_agent`."""
+    prepared = _prepare_todo_summary(
+        limit=limit,
+        model_override=model_override,
+        todos_loader=todos_loader,
         max_attempts=max_attempts,
-        tracer_provider=eff_tp,
-        meter_provider=eff_mp,
+        usage_limits=usage_limits,
+        structured=True,
     )
+    if prepared is None:
+        return TodoSummaryResponse(
+            status=UNCONFIGURED,
+            decoding_version=TODO_SUMMARY_DECODING.decoding_version,
+            detail="Missing LLM_API_KEY",
+        )
+    _settings_obj, items, prompt_text, p_sha, model_label, agent = prepared
+    s_sha = hashlib.sha256(
+        json.dumps(
+            TodoSummaryOutput.model_json_schema(), sort_keys=True, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+    r_sha = hashlib.sha256(
+        json.dumps(
+            {
+                "model": model_label,
+                "prompt": p_sha,
+                "schema": s_sha,
+                "decoding": TODO_SUMMARY_DECODING.model_dump(exclude_none=True),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
 
-    with llm_call_context(
-        call_site=TODO_SUMMARY_CALL_SITE,
-        decoding_version=TODO_SUMMARY_DECODING.decoding_version,
-        prompt_sha256=p_sha,
+    with bind_log_context(
+        **{
+            "infra.llm.call_site": TODO_SUMMARY_CALL_SITE,
+            "infra.llm.decoding_version": TODO_SUMMARY_DECODING.decoding_version,
+            "infra.llm.prompt_sha256": p_sha,
+        }
     ):
         if stream:
             async with agent.run_stream(prompt_text) as stream_res:
-                summary_out = await stream_res.get_output()
-                usage = stream_res.usage
+                summary_out, usage = await stream_res.get_output(), stream_res.usage
         else:
             run_res = await agent.run(prompt_text)
-            summary_out = run_res.output
-            usage = run_res.usage
+            summary_out, usage = run_res.output, run_res.usage
         LOGGER.info("todo summary ok: todos=%d stream=%s model=%s", len(items), stream, model_label)
 
     return TodoSummaryResponse(
@@ -987,10 +888,10 @@ async def fastapi_summarize_todos(
     except Exception as exc:  # noqa: BLE001
         if (db_resp := _db_unavailable_response(exc)) is not None:
             return db_resp
-        scrubbed = redact_llm_error(exc)
-        LOGGER.warning("todo summary failed: %s", scrubbed)
+        detail = redact(exc)
+        LOGGER.warning("todo summary failed: %s", detail)
         return JSONResponse(
-            status_code=502, content={"error": "LLM summary failed", "detail": str(scrubbed)}
+            status_code=502, content={"error": "LLM summary failed", "detail": detail}
         )
     return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
 
@@ -1001,63 +902,30 @@ async def _stream_todos_summary_sse(
     model_override: Any | None = None,
     todos_loader: Callable[[int], list[dict[str, Any]]] | None = None,
 ) -> Response:
-    settings = LlmSettings.from_env(os.environ)
-    if model_override is None and not (settings.api_key and settings.api_key.strip()):
-        return JSONResponse(
-            status_code=503,
-            content={"error": "LLM stream unavailable", "detail": "Missing LLM_API_KEY"},
-        )
-    bounded = max(1, min(int(limit), 50))
     try:
-        items = (todos_loader or _list_todos_db)(bounded)[:bounded]
+        prepared = _prepare_todo_summary(
+            limit=limit, model_override=model_override, todos_loader=todos_loader, structured=False
+        )
     except Exception as exc:  # noqa: BLE001
         if (db_resp := _db_unavailable_response(exc)) is not None:
             return db_resp
         raise
-    lines = [
-        f"- [{'done' if item.get('completed') else 'open'}] ({item.get('capability', 'general')}) {item.get('title', '')}"
-        for item in items
-    ]
-    prompt_text = "Recent todos:\n" + ("\n".join(lines) if lines else "(none)")
-    p_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
-    model_label = settings.role_model("small")
-    from pydantic_ai import UsageLimits
-
-    providers = getattr(fastapi_app.state, "telemetry_providers", None)
-    agent = create_llm_agent(
-        settings,
-        role="small",
-        model=model_override,
-        call_site=TODO_SUMMARY_CALL_SITE,
-        decoding=TODO_SUMMARY_DECODING,
-        instructions="Summarize recent infrastructure todo items concisely.",
-        usage_limits=UsageLimits(
-            request_limit=1,
-            output_tokens_limit=1024,
-            total_tokens_limit=4096,
-            cost_limit=Decimal("0.05"),
-        ),
-        max_attempts=3,
-        tracer_provider=getattr(providers, "tracer_provider", None),
-        meter_provider=getattr(providers, "meter_provider", None),
-    )
+    if prepared is None:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "LLM stream unavailable", "detail": "Missing LLM_API_KEY"},
+        )
+    _settings_obj, items, prompt_text, p_sha, model_label, agent = prepared
     usage_out: dict[str, int] = {}
-    return await sse_stream_response(
-        stream_text(
-            agent,
-            prompt_text,
-            call_site=TODO_SUMMARY_CALL_SITE,
-            decoding_version=TODO_SUMMARY_DECODING.decoding_version,
-            prompt_sha256=p_sha,
-            usage_out=usage_out,
-        ),
+    return await sse_response(
+        stream_text(agent, prompt_text, usage_out=usage_out),
         meta={
             "model": model_label,
             "todo_count": len(items),
             "decoding_version": TODO_SUMMARY_DECODING.decoding_version,
             "prompt_sha256": p_sha,
         },
-        usage_box=usage_out,
+        done=usage_out,
     )
 
 
@@ -1103,18 +971,14 @@ app = fastapi_app
 
 def validate_startup_environment(environ: Mapping[str, str] | None = None) -> None:
     """Fail closed at startup when any required variable in CanarySettings is missing."""
-    assert_env(
-        EnvironmentManifest.from_model(CanarySettings, source="canary/todo"),
-        environ=environ,
-        require_injected=True,
-    )
+    assert_env(CANARY_ENV_MANIFEST, environ=environ)
 
 
 def main() -> None:
     validate_startup_environment()
     port = _settings().port
     LOGGER.info("Canary Todo starting on port %d", port)
-    serve(fastapi_app, host="0.0.0.0", port=port)
+    serve(fastapi_app, port=port)
 
 
 if __name__ == "__main__":  # pragma: no cover

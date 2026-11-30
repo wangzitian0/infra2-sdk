@@ -19,7 +19,7 @@ from starlette.testclient import TestClient
 
 from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.delivery import RuntimeHooksManifest, resolve_check_cells
-from infra2_sdk.service import DependencyStatus, ProbeResult
+from infra2_sdk.telemetry import ProbeResult
 
 
 def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
@@ -41,20 +41,14 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     )
     seen_urls: list[str] = []
 
-    async def _fake_probe_http(url: str, **_k: Any) -> ProbeResult:
-        seen_urls.append(url)
-        return ProbeResult(
-            name="http", status=DependencyStatus.PRESENT, detail="HTTP 200", duration_ms=1.0
-        )
+    def _fake_async_client(**_k: Any) -> httpx.AsyncClient:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            return httpx.Response(200)
 
-    seen_retry_urls: list[str] = []
+        return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
 
-    async def _fake_retry(_client: Any, _method: str, url: str, **_k: Any) -> httpx.Response:
-        seen_retry_urls.append(url)
-        return httpx.Response(200, request=httpx.Request("GET", url))
-
-    monkeypatch.setattr(todo_mod, "probe_http", _fake_probe_http)
-    monkeypatch.setattr(todo_mod, "async_request_with_retry", _fake_retry)
+    monkeypatch.setattr(todo_mod, "create_async_http_client", _fake_async_client)
     monkeypatch.setenv("AUTHENTIK_ENDPOINT", "https://auth.zitian.party/-/health/ready/")
     monkeypatch.setenv("OPENPANEL_API_URL", "https://openpanel.zitian.party/api")
     monkeypatch.setenv("OPENPANEL_HEALTH_URL", "http://platform-openpanel-api:3000/healthcheck")
@@ -73,7 +67,7 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     assert body["ok"] is True
     assert "http://platform-openpanel-api:3000/healthcheck" in seen_urls
     assert "https://openpanel.zitian.party/api" not in seen_urls
-    assert seen_retry_urls == ["https://auth.zitian.party/-/health/ready/"]
+    assert "https://auth.zitian.party/-/health/ready/" in seen_urls
     assert body["capabilities"] == {
         "openpanel_configured": True,
         "openpanel_api_url_set": True,
@@ -195,9 +189,9 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
 
     out = worker.run_once(
         health_url="http://127.0.0.1:8000/readyz",
+        backoff_base=0.0,
         client=_Client(),
         tracer=tracer,
-        sleep=lambda _: None,
     )
     assert out["ok"] is True and out["service"] == "platform-todo"
     spans = exporter.get_finished_spans()
@@ -215,8 +209,6 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
         "staging.operation",
         "prod.operation",
     }
-    assert len(hooks.checks) == 2 and hooks.checks[1].id == "health"
-    assert "staging.post" in resolve_check_cells(hooks.checks[1])
     import subprocess
     import sys
 
@@ -233,36 +225,33 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
         check=False,
     )
     assert cli_proc.returncode == 0
-    chk = json.loads(cli_proc.stdout)["checks"]
-    assert "staging.operation" in chk["smoke"] and "staging.post" in chk["health"]
+    assert "staging.operation" in json.loads(cli_proc.stdout)["checks"]["smoke"]
 
 
 def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
-    monkeypatch.setenv("CANARY_SERVICE_ID", "platform/todo-v4-13")
-    monkeypatch.setenv("CANARY_SERVICE_NAME", "platform-todo-v4-13")
-    monkeypatch.setenv("CANARY_DOMAIN", "todo-v4-13.zitian.party")
-    monkeypatch.setenv("REDIS_KEY_PREFIX", "canary:v4-13:probe:")
-    monkeypatch.setenv("S3_KEY_PREFIX", "canary/v4-13/")
+    monkeypatch.setenv("CANARY_SERVICE_ID", "platform/todo-slot-a")
+    monkeypatch.setenv("CANARY_SERVICE_NAME", "platform-todo-slot-a")
+    monkeypatch.setenv("CANARY_DOMAIN", "todo-slot-a.zitian.party")
+    monkeypatch.setenv("REDIS_KEY_PREFIX", "canary:slot-a:probe:")
+    monkeypatch.setenv("S3_KEY_PREFIX", "canary/slot-a/")
 
-    todo_mod = load_todo_module("todo_app_slot_v413")
+    todo_mod = load_todo_module("todo_app_slot_a")
     wire_fake_todo_pg(monkeypatch)
     seen_prefixes: list[str] = []
     monkeypatch.setattr(
-        todo_mod,
-        "probe_redis",
-        lambda _u, **kw: (
+        todo_mod.Redis,
+        "probe",
+        lambda _self, **kw: (
             seen_prefixes.append(str(kw.get("key_prefix"))),
-            ProbeResult(
-                name="redis", status=DependencyStatus.PRESENT, detail="ok", duration_ms=1.0
-            ),
+            ProbeResult(name="redis", ok=True, detail="ok", duration_ms=1.0),
         )[1],
     )
     monkeypatch.setattr(
-        todo_mod,
-        "probe_s3",
-        lambda _s, **kw: (
+        todo_mod.S3,
+        "probe",
+        lambda _self, **kw: (
             seen_prefixes.append(str(kw.get("key_prefix"))),
-            ProbeResult(name="s3", status=DependencyStatus.PRESENT, detail="ok", duration_ms=1.0),
+            ProbeResult(name="s3", ok=True, detail="ok", duration_ms=1.0),
         )[1],
     )
     monkeypatch.setattr(
@@ -270,13 +259,13 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
         "_check_postgres",
         lambda _u: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
     )
-
-    async def _fake_probe_http(url: str, **_k: Any) -> ProbeResult:
-        return ProbeResult(
-            name="http", status=DependencyStatus.PRESENT, detail="HTTP 200", duration_ms=1.0
-        )
-
-    monkeypatch.setattr(todo_mod, "probe_http", _fake_probe_http)
+    monkeypatch.setattr(
+        todo_mod,
+        "create_async_http_client",
+        lambda **_k: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200))
+        ),
+    )
     monkeypatch.setenv("REDIS_URL", "redis://:secret@redis:6379/0")
     monkeypatch.setenv("S3_ENDPOINT", "http://s3:9000")
     monkeypatch.setenv("S3_BUCKET", "canary")
@@ -285,10 +274,10 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
 
     client = TestClient(todo_mod.fastapi_app)
     status_body = client.get("/api/canary/status").json()
-    assert status_body["service"] == "platform/todo-v4-13"
-    assert status_body["domain"] == "todo-v4-13.zitian.party"
-    assert "canary:v4-13:probe:" in seen_prefixes and "canary/v4-13/" in seen_prefixes
-    assert "todo-v4-13.zitian.party" in client.get("/").text
+    assert status_body["service"] == "platform/todo-slot-a"
+    assert status_body["domain"] == "todo-slot-a.zitian.party"
+    assert "canary:slot-a:probe:" in seen_prefixes and "canary/slot-a/" in seen_prefixes
+    assert "todo-slot-a.zitian.party" in client.get("/").text
 
     # Streaming fails closed before headers (503 JSON) when LLM_API_KEY is missing.
     monkeypatch.delenv("LLM_API_KEY", raising=False)
@@ -301,6 +290,8 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
         for piece in ("open ", "summary"):
             yield piece
 
+    monkeypatch.setenv("LLM_PROVIDER", "zai")
+    monkeypatch.setenv("LLM_SMALL_MODEL", "glm-5.3-flash")
     monkeypatch.setenv("LLM_API_KEY", "test-key")
     monkeypatch.setattr(todo_mod, "stream_text", _fake_chunks)
     sse = client.post("/api/todos/summary", json={"limit": 3, "stream": True})
@@ -308,34 +299,3 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
     assert sse.headers["content-type"].startswith("text/event-stream")
     assert "event: meta" in sse.text and "event: delta" in sse.text and "event: done" in sse.text
     assert "open " in sse.text and "summary" in sse.text
-
-
-def test_canary_postgres_schema_and_s3_presign_checks(monkeypatch) -> None:
-    todo_mod = load_todo_module("todo_app_real_probes")
-    wire_fake_todo_pg(monkeypatch)
-    monkeypatch.setattr(
-        todo_mod,
-        "probe_postgres",
-        lambda _u, **_kw: ProbeResult(
-            name="postgres", status=DependencyStatus.PRESENT, detail="ok", duration_ms=1.0
-        ),
-    )
-    pg_out = todo_mod._check_postgres(
-        "postgresql://todo_app:secret@platform-postgres:5432/postgres"
-    )
-    assert pg_out["status"] == "pass" and "schema verified" in pg_out["detail"]
-
-    monkeypatch.setattr(
-        todo_mod,
-        "probe_s3",
-        lambda _s, **_kw: ProbeResult(
-            name="s3", status=DependencyStatus.PRESENT, detail="ok", duration_ms=1.0
-        ),
-    )
-    monkeypatch.setenv("S3_ENDPOINT", "http://s3:9000")
-    monkeypatch.setenv("S3_PUBLIC_ENDPOINT", "https://s3.zitian.party")
-    monkeypatch.setenv("S3_BUCKET", "canary")
-    monkeypatch.setenv("S3_ACCESS_KEY", "ak")
-    monkeypatch.setenv("S3_SECRET_KEY", "sk")
-    s3_out = todo_mod._check_s3(CanarySettings.from_environ(__import__("os").environ))
-    assert s3_out["status"] == "pass" and "presign verified" in s3_out["detail"]

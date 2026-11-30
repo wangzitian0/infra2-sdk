@@ -70,7 +70,7 @@ if enum_name != "canary_todo_capability":
 print(f"standalone Canary: ok, {checks}")
 PY
 
-for path in /livez /readyz /api/health; do
+for path in /livez /readyz /health /api/health; do
   code="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' "http://127.0.0.1:8000${path}")"
   if [[ "$code" != "200" ]]; then
     echo "expected HTTP 200 on ${path}, got ${code}: $(cat "$body")" >&2
@@ -83,7 +83,7 @@ doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc.get("ok") is True and doc.get("status") == "healthy", doc
 assert doc.get("canary", {}).get("ok") is True, doc
 PY
-echo "standalone Canary /livez, /readyz, /api/health: verified"
+echo "standalone Canary /livez, /readyz, /health, /api/health: verified"
 
 crud_out="$(python3 - <<'PY'
 import json, urllib.request
@@ -137,9 +137,9 @@ assert any(
 PY
 echo "standalone Canary worker: verified"
 
-schema_out="$("${compose[@]}" exec -T todo python -m infra2_sdk.storage check-schema --metadata canary_schema:METADATA --db-url postgresql://todo:local-test-postgres@postgres:5432/todo --label canary/todo)"
+schema_out="$("${compose[@]}" exec -T todo python -m infra2_sdk.delivery check-schema --metadata canary_schema:METADATA --db-url postgresql://todo:local-test-postgres@postgres:5432/todo --label canary/todo)"
 echo "$schema_out" | grep -q "ROLLBACK_CLASS: A"
-echo "standalone Canary schema_check: verified"
+echo "standalone Canary check-schema: verified"
 
 otlp_ok="false"
 for _ in $(seq 1 15); do

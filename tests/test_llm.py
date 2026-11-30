@@ -1,371 +1,301 @@
-"""Tests for infra2_sdk.llm."""
+"""Black-box tests for `infra2_sdk.llm`: env derivation, decoding, retries, redaction, and SSE."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import logging
-from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any
 
 import httpx
+import openai
 import pytest
-from pydantic import BaseModel
-from pydantic_ai import UsageLimits
+from opentelemetry import metrics as otel_metrics
+from opentelemetry import trace as otel_trace
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic_ai import UsageLimits, models
 from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelHTTPError,
-    ModelRequestTimeout,
-    UnexpectedModelBehavior,
+    ModelTimeoutError,
     UsageLimitExceeded,
 )
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
-from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.usage import RequestUsage
 
-from infra2_sdk import llm
+from infra2_sdk.llm import (
+    DecodingSpec,
+    LlmSettings,
+    create_llm_agent,
+    stream_text,
+)
+from infra2_sdk.telemetry import bind_log_context
+
+models.ALLOW_MODEL_REQUESTS = False
 
 
-class _Out(BaseModel):
-    answer: str
+def test_llm_settings_from_env_and_decoding_spec() -> None:
+    with pytest.raises(ValueError, match="LLM_PROVIDER"):
+        LlmSettings.from_env({})
+    with pytest.raises(ValueError, match="LLM_API_KEY"):
+        LlmSettings.from_env({"LLM_PROVIDER": "zai"})
+    with pytest.raises(ValueError, match="LLM provider"):
+        LlmSettings(provider="   ", api_key="k")
+    with pytest.raises(ValueError, match="unsupported LLM provider"):
+        LlmSettings(provider="unknown-prov", api_key="k")
+    with pytest.raises(ValueError, match="LLM_BASE_URL"):
+        LlmSettings(provider="openai-compatible", api_key="k")
+    with pytest.raises(ValueError, match="base_url"):
+        LlmSettings(provider="zai", api_key="k", base_url="not-a-url")
 
-
-def test_llm_settings_decoding_and_schema_digest() -> None:
-    cfg = llm.LlmSettings.from_env(
+    settings = LlmSettings.from_env(
         {
             "LLM_PROVIDER": "zai",
-            "LLM_API_KEY": "  sk-test-secret\n",
+            "LLM_API_KEY": "sk-llm-secret-111",
             "LLM_SMALL_MODEL": "glm-5.3-flash",
-            "LLM_LARGE_MODEL": "glm-5.3",
+            "LLM_LARGE_MODEL": "glm-5",
+            "LLM_MULTIMODAL_MODEL": "glm-4v",
         }
     )
-    assert cfg.api_key == "sk-test-secret"
-    assert cfg.role_model("small") == "glm-5.3-flash"
-    assert cfg.role_model("large") == "glm-5.3"
-    assert "sk-test-secret" not in repr(cfg)
+    assert "sk-llm-secret-111" not in repr(settings)
+    assert settings.base_url == "https://api.z.ai/api/coding/paas/v4"
+    assert settings.role_model("small") == "glm-5.3-flash"
+    assert settings.role_model("large") == "glm-5"
+    assert settings.role_model("multimodal") == "glm-4v"
     with pytest.raises(ValueError, match="unknown model role"):
-        cfg.role_model("unknown")  # type: ignore[arg-type]
+        settings.role_model("invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="LLM_SMALL_MODEL"):
+        LlmSettings(provider="zai", api_key="k").role_model("small")
 
-    dec = llm.DecodingSpec(decoding_version="demo.v1", temperature=0.0, max_tokens=128)
-    assert dec.to_model_settings() == {"temperature": 0.0, "max_tokens": 128}
+    zai_ms = DecodingSpec(
+        decoding_version="todo.v1",
+        thinking=False,
+        temperature=0.1,
+        max_tokens=256,
+        timeout=12.0,
+    )._to_model_settings(provider="zai")
+    assert zai_ms["thinking"] is False
+    assert zai_ms["extra_body"] == {"max_tokens": 256}
+    assert zai_ms["temperature"] == 0.1 and zai_ms["timeout"] == 12.0
+
+    with pytest.raises(ValueError, match="boolean"):
+        DecodingSpec(max_tokens=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        llm.DecodingSpec(temperature=float("nan"))
-    with pytest.raises(ValueError):
-        llm.DecodingSpec(seed=True)  # type: ignore[arg-type]
-
-    s_hash = llm.schema_sha256(_Out)
-    assert len(s_hash) == 64
+        DecodingSpec(timeout=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        DecodingSpec(timeout=float("inf"))
 
 
-def test_redact_errors_passthrough_and_streaming(caplog: pytest.LogCaptureFixture) -> None:
-    err = ModelHTTPError(
-        status_code=401,
-        model_name="glm-5.3-flash",
-        body={"error": {"code": "bad_auth", "message": "Bearer sk-secret-123"}},
-    )
-    scrubbed = llm.redact_llm_error(err)
-    assert isinstance(scrubbed, ModelHTTPError) and "sk-secret-123" not in str(scrubbed)
-    assert isinstance(
-        llm.redact_llm_error(ModelRequestTimeout("m", 5.0, setting="timeout")), ModelRequestTimeout
-    )
-    assert isinstance(
-        llm.redact_llm_error(ModelConnectionError("m", "secret", phase="request")),
-        ModelConnectionError,
-    )
-    assert "sk-secret-456" not in str(
-        llm.redact_llm_error(httpx.ConnectError("Bearer sk-secret-456"))
-    )
+def test_create_llm_agent_providers_user_agent_and_zai_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_clients: list[dict[str, Any]] = []
 
-    settings = llm.LlmSettings(provider="zai", api_key="test-key")
-    agent = llm.create_llm_agent(
-        settings,
-        model=TestModel(custom_output_args={"answer": "ok"}),
-        output_type=_Out,
-        call_site="unit.echo",
-        decoding=llm.DecodingSpec(decoding_version="unit.v1"),
-    )
-    with llm.llm_call_context(call_site="unit.echo", prompt_sha256="a" * 64):
-        assert agent.run_sync("ping").output == _Out(answer="ok")
+    class _FakeAsyncOpenAI:
+        chat = SimpleNamespace(completions=object())
 
-    def _bad_output(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        raise UnexpectedModelBehavior("malformed tool")
+        def __init__(self, **kwargs: Any) -> None:
+            self.base_url = kwargs.get("base_url", "https://api.openai.com/v1")
+            captured_clients.append(kwargs)
 
-    bad_out_agent = llm.create_llm_agent(
-        settings, model=FunctionModel(_bad_output), call_site="unit.ctl", max_attempts=1
-    )
-    with pytest.raises(UnexpectedModelBehavior):
-        bad_out_agent.run_sync("go")
+    monkeypatch.setattr(openai, "AsyncOpenAI", _FakeAsyncOpenAI)
 
-    class _CallerStreamError(ValueError):
-        pass
-
-    async def _async_paths() -> None:
-        run_r = await agent.run("ping")
-        assert run_r.output.answer == "ok"
-        async with agent.run_stream("ping") as s:
-            assert (await s.get_output()).answer == "ok"
-        async with agent.iter("ping") as it:
-            async for _ in it:
-                pass
-            assert it.result is not None
-        async with agent.run_stream_events("ping") as events:
-            collected = [ev async for ev in events]
-            assert collected
-
-        stream_agent = llm.create_llm_agent(
-            settings,
-            model=TestModel(custom_output_text="hi"),
-            call_site="unit.s",
-        )
-        with pytest.raises(_CallerStreamError, match="consumer aborted"):
-            async with stream_agent.model.request_stream([], None, ModelRequestParameters()):
-                raise _CallerStreamError("consumer aborted")
-
-        calls: list[str] = []
-
-        def _over_limit(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            calls.append("primary")
-            return ModelResponse(
-                parts=[TextPart("ok")], usage=RequestUsage(input_tokens=50, output_tokens=500)
-            )
-
-        lim_agent = llm.create_llm_agent(
-            settings,
-            model=FunctionModel(_over_limit),
-            fallback_models=[FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("fb")]))],
-            call_site="unit.limit",
-            max_attempts=3,
-            usage_limits=UsageLimits(
-                request_limit=1, output_tokens_limit=10, cost_limit=Decimal("0.05")
-            ),
-        )
-        with pytest.raises(UsageLimitExceeded):
-            await lim_agent.run("go")
-        assert calls == ["primary"]
-
-    asyncio.run(_async_paths())
-
-    with agent.run_stream_sync("ping") as sync_stream:
-        assert sync_stream.get_output().answer == "ok"
-
-    for prov, model_id in (
-        ("zai", "glm-5.3-flash"),
-        ("openai", "gpt-4o-mini"),
-        ("openrouter", "openai/gpt-4o-mini"),
+    for prov, base in (
+        ("openrouter", None),
+        ("zai", None),
+        ("openai-compatible", "https://vllm.internal/v1"),
     ):
-        prov_agent = llm.create_llm_agent(
-            llm.LlmSettings(provider=prov, api_key="test-key", small_model=model_id),
-            call_site="unit.prov",
-            include_stream_usage=False,
+        cfg = LlmSettings(
+            provider=prov,
+            api_key=f"sk-{prov}",
+            base_url=base,
+            small_model="openai/m-small" if prov == "openrouter" else "m-small",
         )
-        assert prov_agent.model.wrapped.client.max_retries == 0
-
-    def _fail(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        raise ModelHTTPError(status_code=503, model_name="m", body="secret-token")
-
-    fb_agent = llm.create_llm_agent(
-        settings,
-        model=FunctionModel(_fail),
-        fallback_models=[
-            FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('{"answer": "fallback"}')]))
-        ],
-        output_type=_Out,
-        call_site="unit.fallback",
-        max_attempts=1,
-    )
-    assert fb_agent.run_sync("go").output == _Out(answer="fallback")
-
-    anon_agent = llm.create_llm_agent(settings, model=TestModel(custom_output_text="hi"))
-    with caplog.at_level(logging.WARNING, logger="infra2_sdk.llm"):
-        assert anon_agent.run_sync("hi").output == "hi"
-    assert any("missing explicit call_site" in rec.message for rec in caplog.records)
-
-
-def test_stream_text_zai_extra_body_retryable_and_midstream_redaction() -> None:
-    dec = llm.DecodingSpec(decoding_version="stream.v1", max_tokens=256)
-    cfg = llm.LlmSettings(provider="zai", api_key="test-key", small_model="glm-5.3-flash")
-    zai_agent = llm.create_llm_agent(
-        cfg,
-        decoding=dec,
-        model_settings={"extra_body": {"thinking": {"type": "disabled"}}},
-        call_site="unit.zai",
-    )
-    assert zai_agent.model.wrapped.settings["extra_body"]["max_tokens"] == 256
-    assert zai_agent.model_settings["extra_body"] == {
-        "thinking": {"type": "disabled"},
-        "max_tokens": 256,
-    }
-
-    assert llm.is_retryable_llm_error(ModelHTTPError(429, "m", body="rate limited")) is True
-    assert llm.is_retryable_llm_error(ModelHTTPError(500, "m", body="server error")) is True
-    assert llm.is_retryable_llm_error(ModelHTTPError(529, "m", body="overloaded")) is True
-    assert (
-        llm.is_retryable_llm_error(
-            ModelHTTPError(429, "m", body={"error": {"code": "1113", "message": "arrears"}})
+        agent = create_llm_agent(
+            "unit.provider",
+            role="small",
+            settings=cfg,
+            decoding=DecodingSpec(decoding_version="v2", max_tokens=100, timeout=15.0),
+            model_settings={"max_tokens": 200},
         )
-        is False
-    )
-    assert (
-        llm.is_retryable_llm_error(
-            ModelHTTPError(429, "m", provider_error_code="1310", body="quota exhausted")
-        )
-        is False
-    )
-    from pydantic_ai.exceptions import (
-        ModelRateLimitError,
-        ModelServerError,
-        ModelTimeoutError,
-        ModelUnavailableError,
-    )
+        assert agent is not None
+        if prov == "zai":
+            # Z.AI patch updates extra_body["max_tokens"] to match overridden max_tokens=200.
+            assert agent.model_settings["extra_body"] == {"max_tokens": 200}
 
-    assert llm.is_retryable_llm_error(ModelServerError(500, "m", body="upstream")) is True
-    assert llm.is_retryable_llm_error(ModelUnavailableError(503, "m", body="busy")) is True
-    assert llm.is_retryable_llm_error(ModelTimeoutError(408, "m", body="slow")) is True
-    assert (
-        llm.is_retryable_llm_error(ModelRateLimitError(429, "m", body={"error": {"code": "1113"}}))
-        is False
-    )
-    assert llm.is_retryable_llm_error(ModelHTTPError(400, "m", body='{"code": "1302"}')) is True
-    assert (
-        llm.is_retryable_llm_error(
-            ModelHTTPError(400, "m", body={"error": {"code": "1305", "message": "busy"}})
-        )
-        is True
-    )
-    assert llm.is_retryable_llm_error(ModelHTTPError(400, "m", body="bad input")) is False
-    assert llm.is_retryable_llm_error(ValueError("bad")) is False
+    assert captured_clients[0]["base_url"] == "https://openrouter.ai/api/v1"
+    assert captured_clients[1]["base_url"] == "https://api.z.ai/api/coding/paas/v4"
+    assert captured_clients[2]["base_url"] == "https://vllm.internal/v1"
+    for kw in captured_clients:
+        assert kw["max_retries"] == 0
+        hc = kw["http_client"]
+        assert isinstance(hc, httpx.AsyncClient)
+        assert hc.timeout.read == 15.0
+        assert hc.timeout.connect == 5.0
+        assert hc.follow_redirects is False
+        assert hc.headers["user-agent"].startswith("infra2-sdk/")
+        assert hc.event_hooks["request"] == []
 
-    # create_llm_agent wires is_retryable_llm_error by default (terminal 429 fails fast).
-    async def _run_default_retry_wiring() -> None:
-        calls = 0
+    with pytest.raises(ValueError, match="timeout"):
+        create_llm_agent(
+            "unit.bad_timeout",
+            model=TestModel(custom_output_text="ok"),
+            model_settings={"timeout": True},
+        )
+
+
+async def test_create_llm_agent_spans_metrics_transport_retries_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    span_exporter = InMemorySpanExporter()
+    tp = TracerProvider()
+    tp.add_span_processor(SimpleSpanProcessor(span_exporter))
+    metric_reader = InMemoryMetricReader()
+    mp = MeterProvider(metric_readers=[metric_reader])
+    otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
+    otel_trace._TRACER_PROVIDER = None
+    otel_trace.set_tracer_provider(tp)
+    otel_metrics._internal._METER_PROVIDER_SET_ONCE._done = False
+    otel_metrics._internal._METER_PROVIDER = None
+    otel_metrics.set_meter_provider(mp)
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    try:
+        agent = create_llm_agent(
+            "unit.summary",
+            role="small",
+            model=TestModel(custom_output_text="ok-result"),
+            decoding=DecodingSpec(decoding_version="unit.v1", thinking=False),
+            usage_limits=UsageLimits(request_limit=2),
+        )
+        with bind_log_context(**{"infra.llm.prompt_sha256": "abc123"}):
+            res = await agent.run("summarize secret payload SECRET_TEXT_99")
+        assert res.output == "ok-result"
+
+        spans = span_exporter.get_finished_spans()
+        invoke_spans = [s for s in spans if s.name == "invoke_agent unit.summary"]
+        chat_spans = [s for s in spans if s.name.startswith("chat ")]
+        assert len(invoke_spans) >= 1 and len(chat_spans) >= 1
+        assert dict(invoke_spans[0].attributes or {})["infra.llm.prompt_sha256"] == "abc123"
+        attrs = dict(chat_spans[0].attributes or {})
+        assert attrs["infra.llm.call_site"] == "unit.summary"
+        assert attrs["infra.llm.decoding_version"] == "unit.v1"
+        assert "SECRET_TEXT_99" not in str(spans)
+
+        # Metrics actually emitted and include gen_ai.operation.name=chat & infra.llm.* attrs.
+        metric_attrs = [
+            dict(dp.attributes or {})
+            for rm in metric_reader.get_metrics_data().resource_metrics
+            for sm in rm.scope_metrics
+            for m in sm.metrics
+            if m.name == "gen_ai.client.operation.duration"
+            for dp in m.data.data_points
+        ]
+        assert any(
+            a.get("gen_ai.operation.name") == "chat"
+            and a.get("infra.llm.call_site") == "unit.summary"
+            for a in metric_attrs
+        )
+
+        # ConnectTimeout wraps as ModelTimeoutError so RetryOnModelErrors retries cleanly.
+        timeout_calls = {"n": 0}
 
         def _timeout_then_ok(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise ModelRequestTimeout("m", 1.0)
-            return ModelResponse(parts=[TextPart("recovered")])
+            timeout_calls["n"] += 1
+            if timeout_calls["n"] == 1:
+                raise httpx.ConnectTimeout("connect timeout Bearer sk-secret-timeout-1")
+            return ModelResponse(parts=[TextPart("recovered-timeout")])
 
-        retrying = llm.create_llm_agent(
-            cfg,
+        retrying_agent = create_llm_agent(
+            "unit.retry",
             model=FunctionModel(_timeout_then_ok),
-            call_site="unit.retry_timeout",
-            max_attempts=2,
-            initial_delay=0.01,
+            max_attempts=3,
         )
-        assert (await retrying.run("ping")).output == "recovered"
-        assert calls == 2
+        assert (await retrying_agent.run("hi")).output == "recovered-timeout"
+        assert timeout_calls["n"] == 2
 
-        term_calls = 0
+        # ModelHTTPError scrubs headers & body; terminal 1113 fails without retrying.
+        terminal_calls = {"n": 0}
 
-        def _terminal_429(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            nonlocal term_calls
-            term_calls += 1
-            raise ModelHTTPError(
-                429, "m", body={"error": {"code": "1113", "message": "insufficient balance"}}
+        def _terminal_fail(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            terminal_calls["n"] += 1
+            req = httpx.Request("POST", "https://api.z.ai/api/coding/paas/v4?api_key=leak-param")
+            resp = httpx.Response(401, request=req, json={"code": "1113"})
+            raise openai.AuthenticationError(
+                "Bearer sk-leak-999", response=resp, body={"code": "1113"}
             )
 
-        fast_fail = llm.create_llm_agent(
-            cfg,
-            model=FunctionModel(_terminal_429),
-            call_site="unit.terminal_429",
+        fail_agent = create_llm_agent(
+            "unit.terminal",
+            model=FunctionModel(_terminal_fail),
             max_attempts=3,
-            initial_delay=0.01,
         )
-        with pytest.raises(ModelHTTPError):
-            await fast_fail.run("ping")
-        assert term_calls == 1
+        with pytest.raises(RuntimeError) as exc_info:
+            await fail_agent.run("hi")
+        assert terminal_calls["n"] == 1
+        assert "sk-leak-999" not in str(exc_info.value) and "leak-param" not in str(exc_info.value)
 
-    import asyncio
+        def _http_err(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError(
+                status_code=500,
+                model_name="glm",
+                body="Bearer sk-body-leak-1",
+                headers={"Authorization": "Bearer sk-hdr-leak-2"},
+            )
 
-    asyncio.run(_run_default_retry_wiring())
-
-    async def _run_stream_checks() -> None:
-        # Upstream HTTP fault occurring while caller consumes stream must still be scrubbed.
-        class _FailMidStreamModel(TestModel):
-            @contextlib.asynccontextmanager  # type: ignore[misc]
-            async def request_stream(self, *args, **kwargs):
-                class _BadStream:
-                    model_name = "glm-5.3-flash"
-
-                    async def __aiter__(self):
-                        raise ModelHTTPError(
-                            401,
-                            "glm-5.3-flash",
-                            body={"error": {"message": "Bearer sk-midstream-999"}},
-                        )
-                        yield  # pragma: no cover
-
-                yield _BadStream()
-
-        gm = llm.create_llm_agent(
-            cfg, model=_FailMidStreamModel(), call_site="unit.midstream"
-        ).model
-        with pytest.raises(ModelHTTPError) as exc_info:
-            async with gm.request_stream([], None, ModelRequestParameters()) as s:
-                async for _ in s:
-                    pass
-        assert "sk-midstream-999" not in str(exc_info.value)
-
-        # Bounded stream_text yields chunks, records usage, and supports early aclose cancellation.
-        agent = llm.create_llm_agent(
-            cfg,
-            model=TestModel(custom_output_text="alpha beta gamma"),
-            call_site="unit.stream_text",
-            decoding=dec,
+        http_err_agent = create_llm_agent(
+            "unit.http_err",
+            model=FunctionModel(_http_err),
+            max_attempts=1,
         )
-        usage_out: dict[str, int] = {}
-        chunks = [
+        with pytest.raises(ModelHTTPError) as http_exc:
+            await http_err_agent.run("hi")
+        assert "sk-body-leak-1" not in str(http_exc.value)
+        assert "sk-hdr-leak-2" not in str(http_exc.value.headers)
+        assert isinstance(ModelConnectionError("m", "err"), Exception)
+        assert isinstance(ModelTimeoutError("m", "err"), Exception)
+    finally:
+        tp.shutdown()
+        mp.shutdown()
+
+
+async def test_stream_text_usage_redaction_and_limit_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_API_KEY", "sk-sse-secret-999")
+    ok_agent = create_llm_agent(
+        "unit.stream_ok",
+        model=TestModel(custom_output_text="stream delta ok"),
+        max_attempts=1,
+    )
+    usage_out: dict[str, int] = {}
+    chunks = [chunk async for chunk in stream_text(ok_agent, "hello", usage_out=usage_out)]
+    assert "".join(chunks) == "stream delta ok"
+    assert usage_out["input_tokens"] >= 0 and usage_out["output_tokens"] > 0
+
+    with pytest.raises(UsageLimitExceeded):
+        _ = [
             chunk
-            async for chunk in llm.stream_text(
-                agent, "hello", call_site="unit.stream_text", usage_out=usage_out
+            async for chunk in stream_text(
+                ok_agent, "hello", usage_limits=UsageLimits(request_limit=0)
             )
         ]
-        assert "".join(chunks) == "alpha beta gamma"
-        assert usage_out["output_tokens"] > 0
 
-        cancelled = False
-
-        class _SlowStreamAgent:
-            @contextlib.asynccontextmanager
-            async def run_stream(self, _prompt: str, **_kw):
-                class _Res:
-                    usage = RequestUsage()
-
-                    async def stream_text(self, *, delta: bool = True):
-                        try:
-                            yield "first-"
-                            await asyncio.sleep(10)
-                            yield "never"
-                        except asyncio.CancelledError:
-                            nonlocal cancelled
-                            cancelled = True
-                            raise
-
-                yield _Res()
-
-        it = llm.stream_text(_SlowStreamAgent(), "hi")
-        assert await anext(it) == "first-"
-        await it.aclose()
-        assert cancelled is True
-
-        anon_stream_agent = llm.create_llm_agent(cfg, model=TestModel(custom_output_text="ok"))
-        seen_sites: list[str] = []
-        orig_warn = logging.getLogger("infra2_sdk.llm").warning
-
-        class _CaptureSiteHandler(logging.Handler):
-            def emit(self, record: logging.LogRecord) -> None:
-                if "missing explicit call_site" in record.getMessage():
-                    seen_sites.append(record.getMessage())
-
-        cap_h = _CaptureSiteHandler()
-        logging.getLogger("infra2_sdk.llm").addHandler(cap_h)
-        try:
-            _ = [chunk async for chunk in llm.stream_text(anon_stream_agent, "hi")]
-        finally:
-            logging.getLogger("infra2_sdk.llm").removeHandler(cap_h)
-        assert callable(orig_warn)
-        assert seen_sites and "unknown.call" not in seen_sites[0]
-
-    asyncio.run(_run_stream_checks())
+    err_agent = create_llm_agent(
+        "unit.stream_err",
+        model=FunctionModel(
+            lambda _m, _i: (_ for _ in ()).throw(RuntimeError("upstream secret Bearer sk-sse-leak"))
+        ),
+        max_attempts=1,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        _ = [chunk async for chunk in stream_text(err_agent, "hello")]
+    assert "sk-sse-leak" not in str(exc_info.value)

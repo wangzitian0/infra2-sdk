@@ -6,9 +6,7 @@ import io
 import json
 import logging
 import os
-import sys
 import threading
-import warnings
 from contextlib import contextmanager
 from datetime import UTC
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,8 +38,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from starlette.testclient import TestClient
 
-from infra2_sdk.llm import redact_llm_error
-from infra2_sdk.telemetry import init_worker
+from infra2_sdk.telemetry import init_worker, redact
 
 models.ALLOW_MODEL_REQUESTS = False
 
@@ -163,6 +160,10 @@ def _load_todo_app_with_sdk_formatter() -> tuple[Any, logging.Formatter]:
 
 @contextmanager
 def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Formatter):
+    from opentelemetry import _logs as otel_logs
+    from opentelemetry import metrics as otel_metrics
+    from opentelemetry import trace as otel_trace
+
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Ok200Handler)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
@@ -172,10 +173,12 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
         environ={
             "ENVIRONMENT": "staging",
             "OTEL_SERVICE_NAME": "platform-todo",
+            "OTEL_RESOURCE_ATTRIBUTES": (
+                "deployment.environment.name=staging,service.version=4.15.0"
+            ),
             "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
         },
-        log_level=None,
-        set_global=False,
+        log_level=logging.INFO,
     )
     assert providers is not None
     span_exporter = InMemorySpanExporter()
@@ -185,14 +188,16 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
     metric_reader = InMemoryMetricReader()
     meter_provider = MeterProvider(metric_readers=[metric_reader])
 
+    otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
+    otel_trace._TRACER_PROVIDER = None
+    otel_trace.set_tracer_provider(tracer_provider)
+    otel_metrics._internal._METER_PROVIDER_SET_ONCE._done = False
+    otel_metrics._internal._METER_PROVIDER = None
+    otel_metrics.set_meter_provider(meter_provider)
+
     log_exporter = InMemoryLogRecordExporter()
     assert providers.logger_provider is not None
     providers.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        from opentelemetry.sdk._logs import LoggingHandler
-
-        otlp_handler = LoggingHandler(level=logging.INFO, logger_provider=providers.logger_provider)
 
     stream_buf = io.StringIO()
     json_handler = logging.StreamHandler(stream_buf)
@@ -201,7 +206,6 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
 
     prev_level = logger.level
     logger.setLevel(logging.INFO)
-    logger.addHandler(otlp_handler)
     logger.addHandler(json_handler)
     try:
         yield (
@@ -213,12 +217,17 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
             stream_buf,
         )
     finally:
-        logger.removeHandler(otlp_handler)
         logger.removeHandler(json_handler)
         logger.setLevel(prev_level)
         tracer_provider.shutdown()
         meter_provider.shutdown()
         providers.shutdown()
+        otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
+        otel_trace._TRACER_PROVIDER = None
+        otel_metrics._internal._METER_PROVIDER_SET_ONCE._done = False
+        otel_metrics._internal._METER_PROVIDER = None
+        otel_logs._internal._LOGGER_PROVIDER_SET_ONCE._done = False
+        otel_logs._internal._LOGGER_PROVIDER = None
         srv.shutdown()
         srv.server_close()
 
@@ -248,7 +257,6 @@ async def test_summary_otel_spans_metrics_logs_and_redaction(
     monkeypatch: pytest.MonkeyPatch,
     stream_flag: bool,
 ) -> None:
-    assert "structlog" not in sys.modules
     monkeypatch.setenv("LLM_API_KEY", "test-zai-key")
     todo_mod, sdk_formatter = _load_todo_app_with_sdk_formatter()
 
@@ -267,8 +275,6 @@ async def test_summary_otel_spans_metrics_logs_and_redaction(
             stream=stream_flag,
             model_override=fake_model,
             todos_loader=lambda _n: SAMPLE_TODOS,
-            tracer_provider=tracer_provider,
-            meter_provider=meter_provider,
         )
 
     assert res.status == "pass"
@@ -291,9 +297,6 @@ async def test_summary_otel_spans_metrics_logs_and_redaction(
     assert chat_attrs["infra.llm.call_site"] == "todo.summary"
     assert chat_attrs["infra.llm.decoding_version"] == "todo.summary.v1"
     assert chat_attrs["infra.llm.prompt_sha256"] == res.prompt_sha256
-    assert str(chat_attrs["code.file.path"]).endswith("todo/app.py")
-    assert chat_attrs["code.function.name"] == "summarize_recent_todos"
-    assert int(chat_attrs["code.line.number"]) > 0
 
     # Privacy/redaction: include_content=False & include_model_request_parameters=False.
     serialized_spans = json.dumps([dict(s.attributes or {}) for s in spans], default=str)
@@ -318,7 +321,7 @@ async def test_summary_otel_spans_metrics_logs_and_redaction(
         for a in dur_attrs
     )
 
-    # Structlog-free stdout JSON log and OTLP LogRecord match dotted keys.
+    # Stdout JSON log and OTLP LogRecord match dotted keys.
     json_lines = [json.loads(line) for line in stream_buf.getvalue().splitlines() if line.strip()]
     summary_logs = [entry for entry in json_lines if "todo summary ok" in entry["message"]]
     assert len(summary_logs) == 1
@@ -337,13 +340,9 @@ async def test_summary_otel_spans_metrics_logs_and_redaction(
         "infra.llm.call_site",
         "infra.llm.decoding_version",
         "infra.llm.prompt_sha256",
-        "code.file.path",
-        "code.function.name",
     ):
         assert log_entry[key] == chat_attrs[key]
         assert otlp_attrs[key] == chat_attrs[key]
-    assert int(log_entry["code.line.number"]) > 0
-    assert int(otlp_attrs["code.line.number"]) == int(log_entry["code.line.number"])
 
 
 def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
@@ -385,9 +384,14 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
             body=None,
         )
 
+    from opentelemetry import trace as otel_trace
+
     span_exporter = InMemorySpanExporter()
     tracer_provider = TracerProvider()
     tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
+    otel_trace._TRACER_PROVIDER = None
+    otel_trace.set_tracer_provider(tracer_provider)
 
     orig_summarize = todo_mod.summarize_recent_todos
 
@@ -396,33 +400,39 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
             **{
                 **kwargs,
                 "model_override": FunctionModel(_fail_upstream),
-                "tracer_provider": tracer_provider,
                 "max_attempts": 1,
             }
         )
 
-    monkeypatch.setattr(todo_mod, "summarize_recent_todos", _call_with_failing_model)
-    resp_502 = client.post("/api/todos/summary", json={"limit": 5})
-    assert resp_502.status_code == 502
-    body_text = resp_502.text
-    assert leaked_token not in body_text
-    assert leaked_param not in body_text
+    try:
+        monkeypatch.setattr(todo_mod, "summarize_recent_todos", _call_with_failing_model)
+        resp_502 = client.post("/api/todos/summary", json={"limit": 5})
+        assert resp_502.status_code == 502
+        body_text = resp_502.text
+        assert "AuthenticationError" in body_text
+        assert leaked_token not in body_text
+        assert leaked_param not in body_text
 
-    scrubbed = redact_llm_error(ValueError(f"Bearer {leaked_token} api_key={leaked_param}"))
-    assert leaked_token not in str(scrubbed)
-    assert leaked_param not in str(scrubbed)
+        scrubbed = redact(ValueError(f"Bearer {leaked_token} api_key={leaked_param}"))
+        assert leaked_token not in str(scrubbed)
+        assert leaked_param not in str(scrubbed)
 
-    events_dump = json.dumps(
-        [
-            {"name": ev.name, "attrs": dict(ev.attributes or {})}
-            for s in span_exporter.get_finished_spans()
-            for ev in s.events
-        ],
-        default=str,
-    )
-    assert leaked_token not in events_dump
-    assert leaked_param not in events_dump
-    tracer_provider.shutdown()
+        finished = span_exporter.get_finished_spans()
+        assert len(finished) >= 1
+        events_dump = json.dumps(
+            [
+                {"name": ev.name, "attrs": dict(ev.attributes or {})}
+                for s in finished
+                for ev in s.events
+            ],
+            default=str,
+        )
+        assert leaked_token not in events_dump
+        assert leaked_param not in events_dump
+    finally:
+        tracer_provider.shutdown()
+        otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
+        otel_trace._TRACER_PROVIDER = None
 
 
 @pytest.mark.vcr

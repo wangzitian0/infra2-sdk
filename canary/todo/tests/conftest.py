@@ -88,10 +88,6 @@ class FakeTodoPgConnection:
             if "CREATE TABLE IF NOT EXISTS todos" in normalized:
                 self._store.table_created = True
             return FakeTodoCursor()
-        if normalized.startswith("SELECT 'postgres'::canary_todo_capability"):
-            return FakeTodoCursor([("postgres",)])
-        if normalized.startswith("SELECT count(*) FROM todos"):
-            return FakeTodoCursor([(len(self._store.rows),)])
         if normalized.startswith("SELECT id, title, completed, capability, created_at FROM todos"):
             reverse = "ORDER BY id DESC" in normalized
             rows = sorted(self._store.rows, key=lambda r: r["id"], reverse=reverse)

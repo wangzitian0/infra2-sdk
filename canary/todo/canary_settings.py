@@ -25,14 +25,13 @@ class CanarySettings(BaseModel):
     # Postgres: one login for the todo store and for the Postgres check.
     database_url: str = Field(
         description="PostgreSQL URL with host, user and password.",
-        json_schema_extra={"source": "runtime", "sensitive": True, "group": "postgres"},
+        json_schema_extra={"sensitive": True, "group": "postgres"},
     )
 
     # Redis check.
     redis_url: str = _field(
         "",
         "Redis connection URL with credentials. The Redis check is unconfigured without it.",
-        source="runtime",
         sensitive=True,
         empty_ok=True,
         group="redis",
@@ -44,12 +43,8 @@ class CanarySettings(BaseModel):
         "", "Optional public S3 origin for presigned URLs.", empty_ok=True, group="s3"
     )
     s3_bucket: str = _field("", "Bucket of the S3 check.", empty_ok=True, group="s3")
-    s3_access_key: str = _field(
-        "", "S3 access key.", source="human", sensitive=True, empty_ok=True, group="s3"
-    )
-    s3_secret_key: str = _field(
-        "", "S3 secret key.", source="human", sensitive=True, empty_ok=True, group="s3"
-    )
+    s3_access_key: str = _field("", "S3 access key.", sensitive=True, empty_ok=True, group="s3")
+    s3_secret_key: str = _field("", "S3 secret key.", sensitive=True, empty_ok=True, group="s3")
 
     # Informational liveness checks. They never gate the verdict.
     signoz_otel_collector: str = _field(
@@ -141,7 +136,6 @@ class CanarySettings(BaseModel):
     llm_api_key: str = _field(
         "",
         "LLM API key. The todo summary is unconfigured without it.",
-        source="human",
         sensitive=True,
         empty_ok=True,
         group="sdk",
