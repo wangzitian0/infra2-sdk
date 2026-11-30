@@ -2,7 +2,7 @@
 
 Versions follow the [README Compatibility](README.md#compatibility) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## 4.15.0 - 2026-11-30
+## 4.14.3 - 2026-11-30
 
 ### Fixed & Improved
 
