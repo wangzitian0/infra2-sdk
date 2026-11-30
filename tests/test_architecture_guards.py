@@ -92,7 +92,7 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
 def test_package_metadata_and_module_surface() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
-    assert project["version"] == "4.14.2"
+    assert project["version"] == "4.15.0"
     assert infra2_sdk.__all__ == EXPECTED_MODULES
     assert [n for n in dir(infra2_sdk) if not n.startswith("_")] == sorted(infra2_sdk.__all__)
     assert sorted(
@@ -191,7 +191,7 @@ def test_no_unexported_public_defs_cross_private_imports_or_eager_io() -> None:
         "im.version = lambda n: (ver_calls.append(n), orig_ver(n))[1]; "
         "import infra2_sdk; "
         "assert opened == [] and ver_calls == [], (opened, ver_calls); "
-        "assert infra2_sdk.__version__ == '4.14.2'; "
+        "assert infra2_sdk.__version__ == '4.15.0'; "
         "assert len(ver_calls) == 1"
     )
     proc_root = subprocess.run(
@@ -223,9 +223,14 @@ def test_no_unexported_public_defs_cross_private_imports_or_eager_io() -> None:
 
 def test_readme_version_and_module_surface_table_parity() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "v4.14.2" in readme and "4.14.2" in readme
-    assert "v4.14.2" in (ROOT / "docs" / "app-integration-contract.md").read_text(encoding="utf-8")
-    assert "4.13." not in readme and "4.12." not in readme and "4.11." not in readme
+    assert "v4.15.0" in readme and "4.15.0" in readme
+    assert "v4.15.0" in (ROOT / "docs" / "app-integration-contract.md").read_text(encoding="utf-8")
+    assert (
+        "4.14." not in readme
+        and "4.13." not in readme
+        and "4.12." not in readme
+        and "4.11." not in readme
+    )
 
     table_rows = re.findall(r"^\|\s*`infra2_sdk\.([a-z]+)`\s*\|[^|]+\|\s*([^|]+)\|", readme, re.M)
     by_mod = {mod: cols for mod, cols in table_rows}
@@ -239,6 +244,18 @@ def test_readme_version_and_module_surface_table_parity() -> None:
         assert listed == set(expected), (
             f"README.md {mod_name}: got {sorted(listed)}, expected {sorted(expected)}"
         )
+
+
+def test_readme_anchor_links_resolve_to_headings() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    anchors = {
+        re.sub(r"[^\w\- ]", "", heading.strip().lower()).replace(" ", "-")
+        for heading in re.findall(r"^#{1,6}\s+(.+)$", readme, re.M)
+    }
+    assert "compatibility" in anchors
+    for doc in [ROOT / "CHANGELOG.md", *sorted((ROOT / "docs").glob("*.md"))]:
+        for anchor in re.findall(r"README\.md#([\w-]+)", doc.read_text(encoding="utf-8")):
+            assert anchor in anchors, f"{doc.name} links missing README.md#{anchor}"
 
 
 def test_optional_extra_parity_and_public_openapi_schemas() -> None:
