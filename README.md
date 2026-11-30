@@ -1,4 +1,4 @@
-# infra2-sdk (`v4.14.2`)
+# infra2-sdk (`v4.15.0`)
 
 Standalone runtime contracts and open-protocol adapters for `infra2`, consumer applications, and `canary/todo`.
 
@@ -13,14 +13,14 @@ Standalone runtime contracts and open-protocol adapters for `infra2`, consumer a
 
 | Install Spec | Packages Added | Capabilities Unlocked |
 |---|---|---|
-| `infra2-sdk==4.14.2` | `pydantic`, `pyyaml` | All 6 modules: pure contracts, `probe_redis`, `config` and `delivery` CLIs, no-op tracers/meters, stdout JSON logs when OTLP is unset |
-| `infra2-sdk[telemetry]==4.14.2` | `opentelemetry-api/sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs) for `init_worker`, `worker_run`, `get_tracer`, `get_meter`, `TelemetryProviders` |
-| `infra2-sdk[http]==4.14.2` | `httpx` | `create_http_client`, `create_async_http_client`, `request_with_retry`, `async_request_with_retry`, `probe_http` |
-| `infra2-sdk[fastapi]==4.14.2` | `fastapi`, `uvicorn[standard]`, `telemetry` extra, `http` extra | `service.init_service` (`/livez`, `/readyz`, `/health`, OTel lifespan, probe exclusion on `/livez`/`/readyz`/`/health`/`/api/health`, `X-Request-ID`), `service.sse_stream_response`, `service.serve` |
-| `infra2-sdk[postgres]==4.14.2` | `psycopg[binary]` | `storage.probe_postgres`, `storage.check_schema_cli`, `python -m infra2_sdk.storage check-schema` (consumer `alembic` required only with `--alembic-config` / `--alembic-script-location`) |
-| `infra2-sdk[s3]==4.14.2` | `boto3` | `storage.create_s3_client`, `storage.ensure_bucket`, `storage.probe_s3`, `storage.put_object_bytes`, `storage.read_object_bytes`, `storage.presign_get_url` |
-| `infra2-sdk[llm]==4.14.2` | `pydantic-ai-slim[zai]`, `http` extra, `telemetry` extra | `llm.create_llm_agent` (`LlmSettings`, `DecodingSpec`, `stream_text`, `llm_call_context`, `is_retryable_llm_error`, `redact_llm_error`, and `schema_sha256` import from core) |
-| `infra2-sdk[all]==4.14.2` | All optional extras | Full SDK runtime surface |
+| `infra2-sdk==4.15.0` | `pydantic`, `pyyaml` | All 6 modules: pure contracts, `probe_redis`, `config` and `delivery` CLIs, no-op tracers/meters, stdout JSON logs when OTLP is unset |
+| `infra2-sdk[telemetry]==4.15.0` | `opentelemetry-api/sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs) for `init_worker`, `worker_run`, `get_tracer`, `get_meter`, `TelemetryProviders` |
+| `infra2-sdk[http]==4.15.0` | `httpx` | `create_http_client`, `create_async_http_client`, `request_with_retry`, `async_request_with_retry`, `probe_http` |
+| `infra2-sdk[fastapi]==4.15.0` | `fastapi`, `uvicorn[standard]`, `telemetry` extra, `http` extra | `service.init_service` (`/livez`, `/readyz`, `/health`, OTel lifespan, probe exclusion on `/livez`/`/readyz`/`/health`/`/api/health`, `X-Request-ID`), `service.sse_stream_response`, `service.serve` |
+| `infra2-sdk[postgres]==4.15.0` | `psycopg[binary]` | `storage.probe_postgres`, `storage.check_schema_cli`, `python -m infra2_sdk.storage check-schema` (consumer `alembic` required only with `--alembic-config` / `--alembic-script-location`) |
+| `infra2-sdk[s3]==4.15.0` | `boto3` | `storage.create_s3_client`, `storage.ensure_bucket`, `storage.probe_s3`, `storage.put_object_bytes`, `storage.read_object_bytes`, `storage.presign_get_url` |
+| `infra2-sdk[llm]==4.15.0` | `pydantic-ai-slim[zai]`, `http` extra, `telemetry` extra | `llm.create_llm_agent` (`LlmSettings`, `DecodingSpec`, `stream_text`, `llm_call_context`, `is_retryable_llm_error`, `redact_llm_error`, and `schema_sha256` import from core) |
+| `infra2-sdk[all]==4.15.0` | All optional extras | Full SDK runtime surface |
 
 ## 3. Public Module Surface (MECE 6-Module Contract — 58 Exports)
 
@@ -111,3 +111,11 @@ return await sse_stream_response(
 - Architectural charter and P1–P5 boundaries: [init.md](init.md)
 - Development and release guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Canary Todo reference app: [canary/todo/README.md](canary/todo/README.md) (`pytest canary/todo/tests -q` and `scripts/check_canary_standalone.sh`)
+
+## Compatibility
+
+- Semantic versions govern the public Python and serialized JSON contracts.
+- Additive fields and enum values require a minor release; removing or changing an existing field requires a major release.
+- While `infra2`, `finance_report`, and `truealpha` are the only consumers, a minor release may remove a public symbol or change a keyword default after a census across production and test code of all three consumers confirms zero reliance.
+- Receivers validate each serialized contract's documented integer version field (`EnvironmentManifest.contract_version`, `DependencyManifest.contract_version`, `RuntimeHooksManifest.schema_version`), rejecting booleans and unsupported values before side effects.
+- Removed symbols and replacements are recorded in [CHANGELOG.md](CHANGELOG.md).

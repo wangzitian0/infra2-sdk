@@ -1,6 +1,18 @@
 # Changelog
 
-Versions follow `README.md`. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
+Versions follow the [README Compatibility](README.md#compatibility) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## 4.15.0 - 2026-11-30
+
+### Fixed & Improved
+
+- `docs`: revise core documentation (`README.md`, `init.md`, `docs/app-integration-contract.md`, `CONTRIBUTING.md`), restore `README.md#compatibility` (`#315`), and de-project `AGENTS.md` (`#314`, `#316`).
+- `storage`: compare enum labels as sets in `_check_enums` so `ALTER TYPE ... ADD VALUE` order differences no longer trigger `ROLLBACK_CLASS: C` (`#304`), validate finite positive `connect_timeout`, add `--timeout` (default `15.0`) to `check-schema`, and exit `3` (`_EXIT_NOT_EVALUATED`) when `psycopg` is missing (`#316`).
+- `delivery`: limit `_version_matches` prefix matching to 7–64 char hex SHAs, block `writes=True` `smoke` checks in `prod`, and clamp per-request poll timeouts to remaining deadline (`#316`).
+- `service`: make `/livez` async, mark `/health` `status="unhealthy"` with `reasons` when `health_extra` raises, and reject non-finite or boolean limits in `HttpClientSettings` and `RateLimitWindow` (`#316`).
+- `telemetry` / `_core`: restore `SIGTERM` and unregister `atexit` in `worker_run` even if `init_worker` fails, and preserve `ENVIRONMENT` when `require_issued_identity=True` without OTLP (`#316`).
+- `llm`: preserve `zai` `extra_body["max_tokens"]` across agent-level `model_settings` merges, strip `LLM_API_KEY`, and capture caller frame info before `stream_text` spawns its producer task (`#316`).
+- `canary`: remove redundant `canary` dependency group and `--extra http` from `canary/todo/Dockerfile` (`#314`).
 
 ## 4.14.2 - 2026-11-27
 
