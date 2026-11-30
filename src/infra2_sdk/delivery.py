@@ -1,4 +1,4 @@
-"""Delivery pipeline cell policies, runtime hooks manifest/runner, and health polling."""
+"""Delivery pipeline cell policies, runtime hooks manifest validation, and health polling."""
 
 from __future__ import annotations
 
@@ -6,9 +6,7 @@ import argparse as _argparse
 import functools as _functools
 import json as _json
 import math as _math
-import os as _os
 import re as _re
-import subprocess as _subprocess
 import time as _time
 from collections.abc import Callable as _Callable
 from collections.abc import Mapping as _Mapping
@@ -41,9 +39,6 @@ from infra2_sdk._core import (
 )
 from infra2_sdk._core import (
     parse_iso_utc as _parse_iso_utc,
-)
-from infra2_sdk._core import (
-    redact_secrets as _redact_secrets,
 )
 from infra2_sdk._core import (
     require_contract_version as _require_contract_version,
@@ -80,30 +75,6 @@ _FORBIDDEN_HOOK_ENV_PREFIXES: tuple[str, ...] = (
     "SECRET_",
     "SSH_",
     "VAULT_",
-)
-
-_HOOK_PASSTHROUGH_KEYS: frozenset[str] = frozenset(
-    {
-        "APP_URL",
-        "ENVIRONMENT",
-        "HOME",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_RESOURCE_ATTRIBUTES",
-        "OTEL_SERVICE_NAME",
-        "PATH",
-        "PLAYWRIGHT_BROWSERS_PATH",
-        "PYTHONPATH",
-        "TARGET_URL",
-        "TERM",
-        "TMPDIR",
-        "TZ",
-        "USER",
-        "UV_CACHE_DIR",
-        "VIRTUAL_ENV",
-    }
 )
 
 _NeedKind = _Literal[
@@ -157,8 +128,8 @@ class CellPolicy(_ContractModel):
 @_functools.cache
 def _load_stages_cached() -> tuple[_Mapping[str, _Any], _Mapping[str, CellPolicy]]:
     raw_text = (
-        _importlib_resources.files("infra2_sdk.data")
-        .joinpath("stages.yaml")
+        _importlib_resources.files("infra2_sdk")
+        .joinpath("data/stages.yaml")
         .read_text(encoding="utf-8")
     )
     doc = _yaml.safe_load(raw_text)
@@ -200,7 +171,7 @@ def __getattr__(name: str) -> _Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-class _OverrideReason(_ContractModel):
+class OverrideReason(_ContractModel):
     reason: str
     issue: str = ""
     expires_at: _datetime | None = None
@@ -230,13 +201,13 @@ class _OverrideReason(_ContractModel):
         return self.expires_at > current
 
 
-class _CellOverrides(_ContractModel):
-    add: dict[str, _OverrideReason] = _Field(default_factory=dict)
-    remove: dict[str, _OverrideReason] = _Field(default_factory=dict)
+class CellOverrides(_ContractModel):
+    add: dict[str, OverrideReason] = _Field(default_factory=dict)
+    remove: dict[str, OverrideReason] = _Field(default_factory=dict)
 
     @_field_validator("add", "remove")
     @classmethod
-    def _validate_cells(cls, value: dict[str, _OverrideReason]) -> dict[str, _OverrideReason]:
+    def _validate_cells(cls, value: dict[str, OverrideReason]) -> dict[str, OverrideReason]:
         known = _cell_policies()
         unknown = sorted(set(value) - set(known))
         if unknown:
@@ -244,7 +215,7 @@ class _CellOverrides(_ContractModel):
         return value
 
     @_model_validator(mode="after")
-    def _disjoint_add_remove(self) -> _CellOverrides:
+    def _disjoint_add_remove(self) -> CellOverrides:
         overlap = sorted(set(self.add) & set(self.remove))
         if overlap:
             raise ValueError(f"cells cannot both add and remove: {', '.join(overlap)}")
@@ -264,8 +235,8 @@ class CheckRow(_ContractModel):
     required_env: tuple[str, ...] = ()
     optional_env: tuple[str, ...] = ()
     checkout_lineage: bool = False
-    cells: _CellOverrides = _Field(default_factory=_CellOverrides)
-    off: _OverrideReason | None = None
+    cells: CellOverrides = _Field(default_factory=CellOverrides)
+    off: OverrideReason | None = None
 
     @_field_validator("id")
     @classmethod
@@ -343,23 +314,6 @@ class RuntimeHooksManifest(_ContractModel):
         return cls.model_validate(raw)
 
 
-class _CheckVerdict(_ContractModel):
-    id: str
-    cell: str
-    passed: bool
-    exit_code: int
-    duration_seconds: float
-    stdout: str = ""
-    stderr: str = ""
-
-
-class _HookRunResult(_ContractModel):
-    cell: str
-    service: str
-    passed: bool
-    verdicts: tuple[_CheckVerdict, ...]
-
-
 def resolve_check_cells(
     check: CheckRow,
     *,
@@ -415,207 +369,6 @@ def resolve_check_cells(
     return tuple(sorted(resolved, key=order.index))
 
 
-def _build_hook_env(
-    manifest: RuntimeHooksManifest,
-    environ: _Mapping[str, str] | None = None,
-    checks: _Sequence[CheckRow] = (),
-    *,
-    cell: str | None = None,
-) -> dict[str, str]:
-    source = _os.environ if environ is None else environ
-    required_keys = tuple(
-        dict.fromkeys(
-            [*manifest.required_env, *(k for check in checks for k in check.required_env)]
-        )
-    )
-    optional_keys = tuple(
-        dict.fromkeys(
-            [*manifest.optional_env, *(k for check in checks for k in check.optional_env)]
-        )
-    )
-    allowed_keys = set(_HOOK_PASSTHROUGH_KEYS) | set(required_keys) | set(optional_keys)
-    missing = [k for k in required_keys if not str(source.get(k, "")).strip()]
-    if missing:
-        raise ValueError(f"missing required hook env vars: {', '.join(missing)}")
-    out: dict[str, str] = {}
-    for key in sorted(allowed_keys):
-        if key in _FORBIDDEN_HOOK_ENV_NAMES or key.startswith(_FORBIDDEN_HOOK_ENV_PREFIXES):
-            raise ValueError(f"forbidden hook env var requested: {key!r}")
-        if key in source:
-            out[key] = str(source[key])
-    out["HOOK_ARTIFACTS_DIR"] = manifest.artifacts_dir
-    if cell is not None and cell in (policies := _cell_policies()):
-        out["HOOK_CELL"] = cell
-        out["HOOK_SCALE"] = policies[cell].scale
-    return out
-
-
-def _decode_stream(raw: str | bytes | None) -> str:
-    if raw is None:
-        return ""
-    if isinstance(raw, bytes):
-        return raw.decode("utf-8", errors="replace")
-    return raw
-
-
-def _run_cell(
-    manifest: RuntimeHooksManifest,
-    cell: str,
-    *,
-    environ: _Mapping[str, str] | None = None,
-    cwd: str | _Path | None = None,
-    runner: _Callable[..., _subprocess.CompletedProcess[str]] | None = None,
-    now: _datetime | None = None,
-    monotonic: _Callable[[], float] = _time.monotonic,
-) -> _HookRunResult:
-    policies = _cell_policies()
-    if cell not in policies:
-        raise ValueError(f"unknown delivery cell {cell!r}")
-    policy = policies[cell]
-    current_time = now or _datetime.now(_UTC)
-    selected = [
-        c
-        for c in manifest.checks
-        if cell in resolve_check_cells(c, now=current_time)
-        and (c.off is None or not c.off.is_active(current_time))
-    ]
-    if not selected:
-        return _HookRunResult(
-            cell=cell,
-            service=manifest.service,
-            passed=False,
-            verdicts=(
-                _CheckVerdict(
-                    id=cell,
-                    cell=cell,
-                    passed=False,
-                    exit_code=1,
-                    duration_seconds=0.0,
-                    stderr=f"cell {cell!r} matched 0 checks in {manifest.service!r}",
-                ),
-            ),
-        )
-    env = _build_hook_env(manifest, environ, checks=selected, cell=cell)
-    exec_fn = _subprocess.run if runner is None else runner
-    source_env = _os.environ if environ is None else environ
-    bootstrap_cap = float(_load_stages_cached()[0]["bootstrap_cap_seconds"])
-    cell_deadline = monotonic() + policy.budget_seconds
-
-    def _exec_step(
-        check_id: str,
-        argv: list[str],
-        *,
-        timeout: float,
-        started: float,
-        prefix: str = "",
-    ) -> _CheckVerdict:
-        try:
-            proc = exec_fn(
-                argv,
-                cwd=str(cwd) if cwd is not None else None,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            rc = int(proc.returncode)
-            err_text = _redact_secrets(_decode_stream(proc.stderr), source_env)
-            if prefix and rc != 0:
-                stripped = err_text.strip()
-                err_text = (
-                    f"{prefix}failed: {stripped}"
-                    if stripped
-                    else f"{prefix}failed with exit code {rc}"
-                )
-            return _CheckVerdict(
-                id=check_id,
-                cell=cell,
-                passed=rc == 0,
-                exit_code=rc,
-                duration_seconds=_time.perf_counter() - started,
-                stdout=_redact_secrets(_decode_stream(proc.stdout), source_env),
-                stderr=err_text,
-            )
-        except _subprocess.TimeoutExpired as exc:
-            err_tail = _redact_secrets(_decode_stream(exc.stderr), source_env)
-            timeout_note = f"{prefix}timed out after {timeout:g}s"
-            combined_err = f"{timeout_note}\n{err_tail}".strip() if err_tail else timeout_note
-            return _CheckVerdict(
-                id=check_id,
-                cell=cell,
-                passed=False,
-                exit_code=124,
-                duration_seconds=_time.perf_counter() - started,
-                stdout=_redact_secrets(_decode_stream(exc.stdout), source_env),
-                stderr=combined_err,
-            )
-        except OSError as exc:
-            return _CheckVerdict(
-                id=check_id,
-                cell=cell,
-                passed=False,
-                exit_code=127,
-                duration_seconds=_time.perf_counter() - started,
-                stderr=_redact_secrets(f"{prefix}{type(exc).__name__}: {exc}", source_env),
-            )
-
-    verdicts: list[_CheckVerdict] = []
-    for check in selected:
-        remaining = cell_deadline - monotonic()
-        if remaining <= 0:
-            verdicts.append(
-                _CheckVerdict(
-                    id=check.id,
-                    cell=cell,
-                    passed=False,
-                    exit_code=124,
-                    duration_seconds=0.0,
-                    stderr=f"cell {cell!r} exhausted {policy.budget_seconds}s budget",
-                )
-            )
-            break
-        started = _time.perf_counter()
-        if check.bootstrap.strip():
-            boot_verdict = _exec_step(
-                check.id,
-                ["sh", "-c", check.bootstrap],
-                timeout=min(bootstrap_cap, remaining),
-                started=started,
-                prefix="bootstrap ",
-            )
-            if not boot_verdict.passed:
-                verdicts.append(boot_verdict)
-                if policy.stop_on_fail:
-                    break
-                continue
-            remaining = cell_deadline - monotonic()
-            if remaining <= 0:
-                verdicts.append(
-                    _CheckVerdict(
-                        id=check.id,
-                        cell=cell,
-                        passed=False,
-                        exit_code=124,
-                        duration_seconds=_time.perf_counter() - started,
-                        stderr=f"cell {cell!r} exhausted {policy.budget_seconds}s budget",
-                    )
-                )
-                break
-        timeout = min(float(check.timeout_seconds), remaining)
-        verdict = _exec_step(check.id, list(check.argv), timeout=timeout, started=started)
-        verdicts.append(verdict)
-        if not verdict.passed and policy.stop_on_fail:
-            break
-
-    return _HookRunResult(
-        cell=cell,
-        service=manifest.service,
-        passed=all(v.passed for v in verdicts),
-        verdicts=tuple(verdicts),
-    )
-
-
 _HttpGet = _Callable[[str, float], tuple[int, bytes]]
 
 
@@ -640,9 +393,7 @@ def _default_user_agent() -> str:
     return f"infra2-sdk/{pkg_version}"
 
 
-def _default_http_get(
-    url: str, timeout_seconds: float, *, follow_redirects: bool = False
-) -> tuple[int, bytes]:
+def _default_http_get(url: str, timeout_seconds: float) -> tuple[int, bytes]:
     req = _urllib_request.Request(
         url,
         headers={
@@ -651,11 +402,7 @@ def _default_http_get(
         },
         method="GET",
     )
-    opener = (
-        _urllib_request.build_opener()
-        if follow_redirects
-        else _urllib_request.build_opener(_NoRedirectHandler())
-    )
+    opener = _urllib_request.build_opener(_NoRedirectHandler())
     try:
         with opener.open(req, timeout=timeout_seconds) as resp:  # noqa: S310
             return (int(resp.status), resp.read())
@@ -690,7 +437,6 @@ def _poll_until_healthy(
     timeout_seconds: float = 60.0,
     request_timeout_seconds: float = 5.0,
     interval_seconds: float = 2.0,
-    follow_redirects: bool = False,
     http_get: _HttpGet | None = None,
     monotonic: _Callable[[], float] = _time.monotonic,
     sleep: _Callable[[float], None] = _time.sleep,
@@ -704,11 +450,7 @@ def _poll_until_healthy(
         if not _math.isfinite(val) or val <= 0:
             raise ValueError(f"{label} must be positive")
 
-    getter: _HttpGet = (
-        (lambda u, t: _default_http_get(u, t, follow_redirects=follow_redirects))
-        if http_get is None
-        else http_get
-    )
+    getter: _HttpGet = _default_http_get if http_get is None else http_get
     deadline = monotonic() + timeout_seconds
     attempts = 0
     last_status: int | None = None
@@ -737,7 +479,9 @@ def _poll_until_healthy(
             ]
             last_version = version_candidates[0] if version_candidates else ""
             if status_code == 200:
-                if not expected_version or _version_matches(expected_version, version_candidates):
+                if payload.get("ok") is False:
+                    last_detail = "ok=false"
+                elif not expected_version or _version_matches(expected_version, version_candidates):
                     return _HealthPollResult(
                         ok=True,
                         attempts=attempts,
@@ -745,9 +489,11 @@ def _poll_until_healthy(
                         observed_version=last_version,
                         detail="ok",
                     )
-                last_detail = (
-                    f"version mismatch: expected {expected_version!r}, got {version_candidates!r}"
-                )
+                else:
+                    last_detail = (
+                        f"version mismatch: expected {expected_version!r}, "
+                        f"got {version_candidates!r}"
+                    )
             else:
                 last_detail = f"HTTP {status_code}"
         except Exception as exc:  # noqa: BLE001
@@ -767,24 +513,18 @@ def _poll_until_healthy(
 
 
 def _main(argv: _Sequence[str] | None = None) -> int:
-    """CLI entrypoint for runtime hooks validation, cell execution, and health polling."""
+    """CLI entrypoint for runtime hooks manifest validation and health polling."""
     parser = _argparse.ArgumentParser(prog="python -m infra2_sdk.delivery")
     sub = parser.add_subparsers(dest="command", required=True)
 
     chk = sub.add_parser("check-hooks", help="Validate runtime-hooks.manifest.json.")
     chk.add_argument("manifest", help="Path to runtime-hooks.manifest.json")
 
-    run_p = sub.add_parser("run-cell", help="Run scheduled hook checks for one delivery cell.")
-    run_p.add_argument("manifest", help="Path to runtime-hooks.manifest.json")
-    run_p.add_argument("--cell", required=True, help="Delivery cell name, e.g. staging.operation")
-    run_p.add_argument("--cwd", help="Working directory for hook commands")
-
     poll_p = sub.add_parser("poll", help="Poll a live HTTP health endpoint until convergence.")
     poll_p.add_argument("--url", required=True)
     poll_p.add_argument("--expected-version")
     poll_p.add_argument("--timeout-seconds", type=float, default=60.0)
     poll_p.add_argument("--interval-seconds", type=float, default=2.0)
-    poll_p.add_argument("--follow-redirects", action="store_true")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "check-hooks":
@@ -792,18 +532,12 @@ def _main(argv: _Sequence[str] | None = None) -> int:
         resolved = {c.id: resolve_check_cells(c) for c in manifest.checks}
         print(_json.dumps({"service": manifest.service, "checks": resolved}, sort_keys=True))
         return 0
-    if args.command == "run-cell":
-        manifest = RuntimeHooksManifest.from_file(args.manifest)
-        result = _run_cell(manifest, args.cell, cwd=args.cwd)
-        print(_json.dumps(result.to_dict(), sort_keys=True))
-        return 0 if result.passed else 1
 
     res = _poll_until_healthy(
         args.url,
         expected_version=args.expected_version,
         timeout_seconds=args.timeout_seconds,
         interval_seconds=args.interval_seconds,
-        follow_redirects=args.follow_redirects,
     )
     print(_json.dumps(res.to_dict(), sort_keys=True))
     return 0 if res.ok else 1
@@ -815,8 +549,10 @@ def __dir__() -> list[str]:
 
 __all__ = (
     "CELL_POLICIES",
+    "CellOverrides",
     "CellPolicy",
     "CheckRow",
+    "OverrideReason",
     "RuntimeHooksManifest",
     "resolve_check_cells",
 )

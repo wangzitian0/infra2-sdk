@@ -556,7 +556,7 @@ def redact_llm_error(exc: BaseException) -> Exception:
     raw_status = getattr(exc, "status_code", None)
     status_code = raw_status if type(raw_status) is int else None
     provider_code = _extract_provider_code(exc)
-    cls_label = type(exc).__name__.removeprefix("_HTTP")
+    cls_label = type(exc).__name__
     summary = (
         f"{cls_label} (http={status_code if status_code is not None else 'none'}, "
         f"provider_code={provider_code or 'none'})"
@@ -744,7 +744,7 @@ def _guarded_model_class() -> type[_Any]:
                         error_type = type(exc).__name__
                         raise
                     scrubbed = redact_llm_error(exc)
-                    error_type = type(scrubbed).__name__.removeprefix("_HTTP")
+                    error_type = type(scrubbed).__name__
                     raise scrubbed from None
                 finally:
                     self._finish_metric(started, site, dec_ver, model_box[0], error_type)

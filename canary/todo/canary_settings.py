@@ -40,6 +40,9 @@ class CanarySettings(BaseModel):
 
     # S3 check.
     s3_endpoint: str = _field("", "S3 endpoint URL of the S3 check.", empty_ok=True, group="s3")
+    s3_public_endpoint: str = _field(
+        "", "Optional public S3 origin for presigned URLs.", empty_ok=True, group="s3"
+    )
     s3_bucket: str = _field("", "Bucket of the S3 check.", empty_ok=True, group="s3")
     s3_access_key: str = _field(
         "", "S3 access key.", source="human", sensitive=True, empty_ok=True, group="s3"

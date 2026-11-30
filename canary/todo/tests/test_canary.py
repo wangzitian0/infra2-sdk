@@ -81,6 +81,8 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
         "browser_otel_configured": True,
         "browser_deployment_environment": "staging",
         "browser_git_sha": "abc1234",
+        "llm_configured": False,
+        "s3_public_endpoint_set": False,
         "schema_enum": "canary_todo_capability",
     }
 
@@ -213,6 +215,8 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
         "staging.operation",
         "prod.operation",
     }
+    assert len(hooks.checks) == 2 and hooks.checks[1].id == "health"
+    assert "staging.post" in resolve_check_cells(hooks.checks[1])
     import subprocess
     import sys
 
@@ -229,7 +233,8 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
         check=False,
     )
     assert cli_proc.returncode == 0
-    assert "staging.operation" in json.loads(cli_proc.stdout)["checks"]["smoke"]
+    chk = json.loads(cli_proc.stdout)["checks"]
+    assert "staging.operation" in chk["smoke"] and "staging.post" in chk["health"]
 
 
 def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
@@ -303,3 +308,34 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
     assert sse.headers["content-type"].startswith("text/event-stream")
     assert "event: meta" in sse.text and "event: delta" in sse.text and "event: done" in sse.text
     assert "open " in sse.text and "summary" in sse.text
+
+
+def test_canary_postgres_schema_and_s3_presign_checks(monkeypatch) -> None:
+    todo_mod = load_todo_module("todo_app_real_probes")
+    wire_fake_todo_pg(monkeypatch)
+    monkeypatch.setattr(
+        todo_mod,
+        "probe_postgres",
+        lambda _u, **_kw: ProbeResult(
+            name="postgres", status=DependencyStatus.PRESENT, detail="ok", duration_ms=1.0
+        ),
+    )
+    pg_out = todo_mod._check_postgres(
+        "postgresql://todo_app:secret@platform-postgres:5432/postgres"
+    )
+    assert pg_out["status"] == "pass" and "schema verified" in pg_out["detail"]
+
+    monkeypatch.setattr(
+        todo_mod,
+        "probe_s3",
+        lambda _s, **_kw: ProbeResult(
+            name="s3", status=DependencyStatus.PRESENT, detail="ok", duration_ms=1.0
+        ),
+    )
+    monkeypatch.setenv("S3_ENDPOINT", "http://s3:9000")
+    monkeypatch.setenv("S3_PUBLIC_ENDPOINT", "https://s3.zitian.party")
+    monkeypatch.setenv("S3_BUCKET", "canary")
+    monkeypatch.setenv("S3_ACCESS_KEY", "ak")
+    monkeypatch.setenv("S3_SECRET_KEY", "sk")
+    s3_out = todo_mod._check_s3(CanarySettings.from_environ(__import__("os").environ))
+    assert s3_out["status"] == "pass" and "presign verified" in s3_out["detail"]

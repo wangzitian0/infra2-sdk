@@ -254,7 +254,10 @@ def test_init_worker_sampler_otlp_request_id_and_shutdown() -> None:
             meter_provider=_OkProvider(),
             tracer_provider=_OkProvider(),
         )
+        assert "_closed=" not in repr(partial_p)
+        assert partial_p._closed is False
         partial_p.shutdown()
+        assert partial_p._closed is True
         assert closed == ["ok", "ok"]
 
         with pytest.warns(RuntimeWarning):

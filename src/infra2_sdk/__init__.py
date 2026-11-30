@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import importlib as _importlib
 from types import ModuleType as _ModuleType
+from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any as _Any
+
+if _TYPE_CHECKING:
+    from infra2_sdk import config, delivery, llm, service, storage, telemetry
+
+    __version__: str
 
 _SUBMODULES = frozenset({"config", "telemetry", "service", "storage", "llm", "delivery"})
 
