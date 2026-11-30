@@ -1,6 +1,6 @@
-# App Integration Contract (`v4.15.0`)
+# App Integration Contract (`v4.14.3`)
 
-This contract defines how an application integrates with `infra2-sdk` `v4.15.0` ([README.md](README.md) specifies extras and exports; `src/infra2_sdk/data/shared_env.yaml` and `stages.yaml` are the runtime data contracts).
+This contract defines how an application integrates with `infra2-sdk` `v4.14.3` ([README.md](README.md) specifies extras and exports; `src/infra2_sdk/data/shared_env.yaml` and `stages.yaml` are the runtime data contracts).
 
 1. **Pin one SDK release**:
    - Lock the exact wheel URL and SHA-256 from GitHub Releases (`wangzitian0/infra2-sdk`) and install only the extras the service calls (`[fastapi]`, `[postgres]`, `[s3]`, `[llm]`, `[telemetry]`, `[http]`).
