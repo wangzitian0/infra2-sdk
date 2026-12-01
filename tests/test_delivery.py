@@ -455,6 +455,8 @@ def test_schema_gate_cli_scoping_alembic_and_redaction(
             "check-schema",
             "--database-url",
             "postgresql://u:pg-cli-secret-99@127.0.0.1:5432/db",
+            "--metadata",
+            "canary_schema:METADATA",
         ],
     )
     assert rc_err == 3
@@ -462,7 +464,7 @@ def test_schema_gate_cli_scoping_alembic_and_redaction(
     assert "pg-cli-secret-99" not in err_cap.err + err_cap.out
 
 
-_GATE_META_MODULE = '''
+_GATE_META_MODULE = """
 from dataclasses import dataclass
 
 
@@ -504,7 +506,7 @@ METADATA = _Meta(
         )
     }
 )
-'''
+"""
 
 
 def _gate_state() -> dict[str, Any]:
