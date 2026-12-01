@@ -360,7 +360,7 @@ async def test_callers_at_the_same_time_share_one_run_of_a_sync_check(
     )
 
     async def _late() -> tuple[int, dict[str, Any]]:
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.02)
         return await slow.state.health_report()
 
     results = await asyncio.gather(slow.state.health_report(), _late())
