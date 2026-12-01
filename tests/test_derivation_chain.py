@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import boto3
-import httpx
-import openai
 import psycopg
 import redis
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic_ai import models
 
 import infra2_sdk
-from infra2_sdk import delivery
 from infra2_sdk.config import (
     SHARED_ENV,
     EnvironmentField,
@@ -59,7 +60,7 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
         "OTEL_RESOURCE_ATTRIBUTES": (
             "deployment.environment.name=staging,"
             "infra.service.id=platform/chain,"
-            "service.version=4.15.0,"
+            "service.version=4.15.1,"
             "infra.iac.ref=0123456789abcdef0123456789abcdef01234567"
         ),
         "DATABASE_URL": "postgresql+asyncpg://app:pgpass99@db.internal:5432/app",
@@ -129,7 +130,7 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
         assert res_attrs["service.name"] == "chain-svc"
         assert res_attrs["deployment.environment.name"] == "staging"
         assert res_attrs["infra.service.id"] == "platform/chain"
-        assert res_attrs["service.version"] == "4.15.0"
+        assert res_attrs["service.version"] == "4.15.1"
         telemetry.shutdown()
 
         # 3. http + 4. service: httpx UA and FastAPI health derive cleanly.
@@ -174,47 +175,105 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
         assert "pgpass99" not in pg.probe().detail
         assert "redispass99" not in rds.probe().detail
 
-        # 6. llm: LlmSettings & Agent derive http client (propagate_trace=False) + DecodingSpec.
-        openai_kw: dict[str, Any] = {}
-        monkeypatch.setattr(
-            openai,
-            "AsyncOpenAI",
-            lambda **kw: (
-                openai_kw.update(kw),
-                type(
-                    "_C",
-                    (),
-                    {
-                        "base_url": kw.get("base_url", ""),
-                        "chat": type("_Chat", (), {"completions": object()})(),
-                    },
-                )(),
-            )[1],
-        )
-        llm_cfg = LlmSettings.from_env(environ)
-        create_llm_agent("chain.summary", settings=llm_cfg, decoding=DecodingSpec(timeout=9.0))
-        hc = openai_kw["http_client"]
-        assert isinstance(hc, httpx.AsyncClient)
-        assert hc.headers["user-agent"] == expected_ua
-        assert hc.timeout.read == 9.0
-        assert hc.follow_redirects is False
-        assert hc.event_hooks["request"] == []
+        # 6. llm: LlmSettings & Agent derive HTTP transport to Z.AI endpoint + DecodingSpec.
+        llm_requests: list[tuple[str, dict[str, Any]]] = []
 
-        # 7. delivery: manifest + resolve_cells + poll reject leaked secrets & resolve cells.
+        class _LlmStubHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode())
+                llm_requests.append((self.path, body))
+                payload = json.dumps(
+                    {
+                        "id": "chatcmpl-chain",
+                        "object": "chat.completion",
+                        "created": 1700000000,
+                        "model": body["model"],
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "chain-ok"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        llm_srv = ThreadingHTTPServer(("127.0.0.1", 0), _LlmStubHandler)
+        llm_thread = threading.Thread(target=llm_srv.serve_forever, daemon=True)
+        llm_thread.start()
+        try:
+            llm_cfg = LlmSettings.from_env(
+                {**environ, "LLM_BASE_URL": f"http://127.0.0.1:{llm_srv.server_port}/v4"}
+            )
+            agent = create_llm_agent(
+                "chain.summary",
+                settings=llm_cfg,
+                decoding=DecodingSpec(thinking=False, max_tokens=128, timeout=9.0),
+            )
+            with models.override_allow_model_requests(True):
+                res = agent.run_sync("summarize")
+            assert res.output == "chain-ok"
+            assert llm_requests[0][1]["max_tokens"] == 128
+            thinking_payload = llm_requests[0][1]["thinking"]
+            assert (
+                thinking_payload == {"type": "disabled"}
+                or thinking_payload.get("clear_thinking") is False
+            )
+        finally:
+            llm_srv.shutdown()
+            llm_srv.server_close()
+
+        # 7. delivery: manifest + resolve_cells + poll CLI reject leaked secrets & resolve cells.
         hooks_manifest = RuntimeHooksManifest(
             service="chain-svc",
             required_env=("APP_URL",),
-            checks=(CheckRow(id="smoke", argv=("echo", "ok"), needs=("running_service",)),),
+            checks=(
+                CheckRow(id="smoke", argv=("echo", "ok"), needs=("running_service",)),
+                CheckRow(
+                    id="scheduled_audit",
+                    argv=("echo", "audit"),
+                    needs=("running_service",),
+                    cells={
+                        "remove": {
+                            "preview.post": {"reason": "schedule only"},
+                            "staging.post": {"reason": "schedule only"},
+                            "prod.post": {"reason": "schedule only"},
+                        }
+                    },
+                ),
+            ),
         )
         assert "staging.operation" in hooks_manifest.checks[0].resolve_cells()
-        poll_res = delivery._poll_until_healthy(
-            "https://chain.example.test/api/health",
-            timeout_seconds=0.05,
-            interval_seconds=0.02,
-            http_get=lambda _u, _t: (_ for _ in ()).throw(RuntimeError(environ["LLM_API_KEY"])),
-            sleep=lambda _s: None,
+        assert hooks_manifest.checks[1].resolve_cells() == ("scheduled_audit",)
+        poll_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "infra2_sdk.delivery",
+                "poll",
+                "--url",
+                f"http://127.0.0.1:1/api/health?secret={environ['LLM_API_KEY']}",
+                "--timeout-seconds",
+                "0.05",
+                "--interval-seconds",
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        assert poll_res.ok is False and "llmpass99" not in poll_res.detail
+        assert poll_proc.returncode == 1
+        assert "llmpass99" not in poll_proc.stdout + poll_proc.stderr
     finally:
         srv.shutdown()
         srv.server_close()

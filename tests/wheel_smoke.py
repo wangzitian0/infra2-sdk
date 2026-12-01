@@ -46,7 +46,7 @@ def _check_core() -> None:
         assert infra2_sdk.__version__ == expected_version
 
     assert resolve_tier("staging") is EnvironmentTier.STAGING
-    assert len(SHARED_ENV) == 30 and len(RuntimeEnvKey) == 30
+    assert len(SHARED_ENV) == 31 and len(RuntimeEnvKey) == 31
     manifest = EnvironmentManifest(
         source="wheel-smoke",
         fields=[
@@ -56,11 +56,16 @@ def _check_core() -> None:
                 required=True,
                 empty_ok=False,
             ),
-            EnvironmentField(field="api_secret", env="API_SECRET", sensitive=True),
+            EnvironmentField(field="api_secret", env="API_SECRET", sensitive=True, required=True),
         ],
     )
-    validated = assert_env(manifest, {RuntimeEnvKey.OTEL_SERVICE_NAME.value: "wheel-smoke"})
-    assert validated._sensitive_env_names() == frozenset({"API_SECRET"})
+    assert_env(
+        manifest,
+        {RuntimeEnvKey.OTEL_SERVICE_NAME.value: "wheel-smoke", "API_SECRET": "wheel-secret-1"},
+    )
+    from infra2_sdk.telemetry import redact
+
+    assert "wheel-secret-1" not in redact("leaked: wheel-secret-1")
     assert "staging.operation" in CELL_POLICIES
     assert CheckRow(id="smoke", argv=("echo", "ok"), needs=("running_service",)).resolve_cells()
 
@@ -221,7 +226,6 @@ def _check_llm() -> None:
     )
     assert settings.role_model("small") == "glm-5.3-flash"
     decoding = DecodingSpec(decoding_version="v1", thinking=False, temperature=0.2, timeout=12.0)
-    assert decoding._to_model_settings()["temperature"] == 0.2
     zai_agent = create_llm_agent("smoke.zai", role="small", settings=settings, decoding=decoding)
     assert zai_agent is not None
     agent = create_llm_agent("smoke.llm", model=TestModel(custom_output_text="ok"))

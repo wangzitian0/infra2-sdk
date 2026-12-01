@@ -45,6 +45,9 @@ from infra2_sdk._core import (
     load_dotted_symbol as _load_dotted_symbol,
 )
 from infra2_sdk._core import (
+    redact_value as _redact_value,
+)
+from infra2_sdk._core import (
     refresh_redaction as _refresh_redaction,
 )
 from infra2_sdk._core import (
@@ -263,6 +266,9 @@ class EnvironmentManifest(_ContractModel):
         return cls(source=source, fields=tuple(fields.values()))
 
 
+EnvironmentManifest.model_rebuild(_types_namespace={"EnvironmentField": EnvironmentField})
+
+
 def assert_env(
     manifest: EnvironmentManifest | str | _Path,
     environ: _Mapping[str, str] | None = None,
@@ -277,6 +283,8 @@ def assert_env(
             raise FileNotFoundError(f"environment manifest {path} is missing")
         loaded = EnvironmentManifest.from_file(path)
         label = str(path)
+    if offline_errors := loaded.validate_offline():
+        raise ValueError(f"{label}: invalid manifest: {'; '.join(offline_errors)}")
     env = _os.environ if environ is None else environ
     _refresh_redaction(env, extra_sensitive_keys=loaded._sensitive_env_names())
     missing = [
@@ -341,7 +349,7 @@ def _main(argv: _Sequence[str] | None = None) -> int:
         AttributeError,
         OSError,
     ) as exc:
-        print(f"error: {exc}", file=_sys.stderr)
+        print(f"error: {_redact_value(exc)}", file=_sys.stderr)
         return 1
 
 

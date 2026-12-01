@@ -9,10 +9,22 @@ import re as _re
 import secrets as _secrets
 import threading as _threading
 import time as _time
+from collections.abc import Callable as _Callable
 from collections.abc import Mapping as _Mapping
 from typing import Any as _Any
 from typing import Self as _Self
-from urllib.parse import urlsplit as _urlsplit
+from urllib.parse import (
+    parse_qsl as _parse_qsl,
+)
+from urllib.parse import (
+    urlencode as _urlencode,
+)
+from urllib.parse import (
+    urlsplit as _urlsplit,
+)
+from urllib.parse import (
+    urlunsplit as _urlunsplit,
+)
 
 from opentelemetry import trace as _otel_trace
 from pydantic import Field as _Field
@@ -40,6 +52,9 @@ from infra2_sdk._core import (
 from infra2_sdk._core import (
     validate_http_url as _validate_http_url,
 )
+from infra2_sdk._core import (
+    validate_positive_float as _validate_positive_float,
+)
 
 _DEFAULT_CONNECT_TIMEOUT = 5.0
 _PROBE_TABLE_RE = _re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
@@ -52,15 +67,36 @@ def _storage_env_key(name: str) -> str:
     return name
 
 
-def _mark_span_error(span: _Any, detail: str) -> None:
-    span.set_attribute("error.detail", detail)
-    span.set_status(_otel_trace.StatusCode.ERROR, detail)
-
-
-def _validate_positive_timeout(value: float, *, label: str) -> float:
-    if isinstance(value, bool) or not _math.isfinite(value) or value <= 0:
-        raise ValueError(f"{label} must be finite and positive")
-    return float(value)
+def _run_probe(
+    name: str,
+    span_name: str,
+    span_attrs: _Mapping[str, _Any],
+    extra_secrets: tuple[str, ...],
+    fn: _Callable[[], str],
+) -> _ProbeResult:
+    started = _time.perf_counter()
+    tracer = _otel_trace.get_tracer("infra2_sdk.storage")
+    with tracer.start_as_current_span(span_name) as span:
+        for attr_key, attr_val in span_attrs.items():
+            span.set_attribute(attr_key, attr_val)
+        try:
+            detail = fn()
+            return _ProbeResult(
+                name=name,
+                ok=True,
+                detail=detail,
+                duration_ms=(_time.perf_counter() - started) * 1000,
+            )
+        except Exception as exc:  # noqa: BLE001
+            detail = _redact_value(exc, extra_secrets=extra_secrets)
+            span.set_attribute("error.detail", detail)
+            span.set_status(_otel_trace.StatusCode.ERROR, detail)
+            return _ProbeResult(
+                name=name,
+                ok=False,
+                detail=detail,
+                duration_ms=(_time.perf_counter() - started) * 1000,
+            )
 
 
 def _validate_redis_url(value: str) -> str:
@@ -99,14 +135,14 @@ class Postgres(_ContractModel):
     @_field_validator("connect_timeout")
     @classmethod
     def _validate_connect_timeout(cls, value: float) -> float:
-        return _validate_positive_timeout(value, label="connect_timeout")
+        return _validate_positive_float(value, label="connect_timeout")
 
     @_field_validator("statement_timeout")
     @classmethod
     def _validate_stmt_timeout(cls, value: float | None) -> float | None:
         if value is None:
             return None
-        return _validate_positive_timeout(value, label="statement_timeout")
+        return _validate_positive_float(value, label="statement_timeout")
 
     @property
     def dsn(self) -> str:
@@ -133,18 +169,29 @@ class Postgres(_ContractModel):
             statement_timeout=statement_timeout,
         )
 
+    def _connect_target(self, overrides: _Mapping[str, _Any]) -> tuple[str, dict[str, _Any]]:
+        connect_kw = dict(overrides)
+        timeout_arg = max(1, int(_math.ceil(self.connect_timeout)))
+        connect_kw.setdefault("connect_timeout", timeout_arg)
+        dsn = self.dsn
+        if self.statement_timeout is not None and "options" not in connect_kw:
+            stmt_ms = max(1, int(_math.ceil(self.statement_timeout * 1000)))
+            parts = _urlsplit(dsn)
+            pairs = _parse_qsl(parts.query, keep_blank_values=True)
+            url_opts = [v.strip() for k, v in pairs if k == "options" and v.strip()]
+            if url_opts:
+                kept = [(k, v) for k, v in pairs if k != "options"]
+                dsn = _urlunsplit(parts._replace(query=_urlencode(kept)))
+            connect_kw["options"] = " ".join([*url_opts, f"-c statement_timeout={stmt_ms}"])
+        return dsn, connect_kw
+
     def connect(self, **kwargs: _Any) -> _Any:
         """Open a ``psycopg`` connection with normalized DSN and timeout defaults."""
         psycopg = _require_optional("psycopg", extra="postgres")
-        connect_kw = dict(kwargs)
-        timeout_arg = max(1, int(_math.ceil(self.connect_timeout)))
-        connect_kw.setdefault("connect_timeout", timeout_arg)
-        if self.statement_timeout is not None and "options" not in connect_kw:
-            stmt_ms = max(1, int(_math.ceil(self.statement_timeout * 1000)))
-            connect_kw["options"] = f"-c statement_timeout={stmt_ms}"
+        dsn, connect_kw = self._connect_target(kwargs)
         tracer = _otel_trace.get_tracer("infra2_sdk.storage")
         with tracer.start_as_current_span("postgres.connect"):
-            return psycopg.connect(self.dsn, **connect_kw)
+            return psycopg.connect(dsn, **connect_kw)
 
     def probe(
         self,
@@ -157,72 +204,50 @@ class Postgres(_ContractModel):
         if not _PROBE_TABLE_RE.fullmatch(probe_table):
             raise ValueError("probe_table must be a valid SQL identifier")
         psycopg = _require_optional("psycopg", extra="postgres")
-        started = _time.perf_counter()
-        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
         timeout_arg = max(1, int(_math.ceil(self.connect_timeout)))
         eff_stmt = (
             self.statement_timeout if self.statement_timeout is not None else float(timeout_arg)
         )
         stmt_ms = max(1, int(_math.ceil(eff_stmt * 1000)))
-        with tracer.start_as_current_span("postgres.probe") as span:
-            span.set_attribute("db.system.name", "postgresql")
-            try:
-                with (
-                    psycopg.connect(
-                        self.dsn,
-                        connect_timeout=timeout_arg,
-                        options=f"-c statement_timeout={stmt_ms}",
-                    ) as conn,
-                    conn.cursor() as cur,
-                ):
-                    cur.execute("SELECT 1")
-                    row = cur.fetchone()
-                    if not row or row[0] != 1:
-                        _mark_span_error(span, "SELECT 1 returned unexpected result")
-                        return _ProbeResult(
-                            name=name,
-                            ok=False,
-                            detail="SELECT 1 returned unexpected result",
-                            duration_ms=(_time.perf_counter() - started) * 1000,
-                        )
-                    if write:
-                        quoted = f'"{probe_table}"'
-                        cur.execute("SET LOCAL transaction_read_only = off")
-                        cur.execute(
-                            f"CREATE TEMP TABLE IF NOT EXISTS {quoted} "
-                            "(id TEXT PRIMARY KEY, title TEXT NOT NULL)"
-                        )
-                        cur.execute(
-                            f"INSERT INTO {quoted} (id, title) VALUES ('probe-1', 'ok') "
-                            "ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title"
-                        )
-                        cur.execute(f"SELECT title FROM {quoted} WHERE id = 'probe-1'")
-                        w_row = cur.fetchone()
-                        cur.execute(f"DELETE FROM {quoted} WHERE id = 'probe-1'")
-                        if not w_row or w_row[0] != "ok":
-                            msg = f"temp-table round-trip returned {w_row!r}"
-                            _mark_span_error(span, msg)
-                            return _ProbeResult(
-                                name=name,
-                                ok=False,
-                                detail=msg,
-                                duration_ms=(_time.perf_counter() - started) * 1000,
-                            )
-                return _ProbeResult(
-                    name=name,
-                    ok=True,
-                    detail="ok (write verified)" if write else "ok",
-                    duration_ms=(_time.perf_counter() - started) * 1000,
-                )
-            except Exception as exc:  # noqa: BLE001
-                detail = _redact_value(exc, extra_secrets=(self.url, self.dsn))
-                _mark_span_error(span, detail)
-                return _ProbeResult(
-                    name=name,
-                    ok=False,
-                    detail=detail,
-                    duration_ms=(_time.perf_counter() - started) * 1000,
-                )
+
+        def _check() -> str:
+            with (
+                psycopg.connect(
+                    self.dsn,
+                    connect_timeout=timeout_arg,
+                    options=f"-c statement_timeout={stmt_ms}",
+                ) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute("SELECT 1")
+                row = cur.fetchone()
+                if not row or row[0] != 1:
+                    raise RuntimeError("SELECT 1 returned unexpected result")
+                if write:
+                    quoted = f'"{probe_table}"'
+                    cur.execute("SET LOCAL transaction_read_only = off")
+                    cur.execute(
+                        f"CREATE TEMP TABLE IF NOT EXISTS {quoted} "
+                        "(id TEXT PRIMARY KEY, title TEXT NOT NULL) ON COMMIT DROP"
+                    )
+                    cur.execute(
+                        f"INSERT INTO {quoted} (id, title) VALUES ('probe-1', 'ok') "
+                        "ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title"
+                    )
+                    cur.execute(f"SELECT title FROM {quoted} WHERE id = 'probe-1'")
+                    w_row = cur.fetchone()
+                    cur.execute(f"DELETE FROM {quoted} WHERE id = 'probe-1'")
+                    if not w_row or w_row[0] != "ok":
+                        raise RuntimeError(f"temp-table round-trip returned {w_row!r}")
+            return "ok (write verified)" if write else "ok"
+
+        return _run_probe(
+            name,
+            "postgres.probe",
+            {"db.system.name": "postgresql"},
+            (self.url, self.dsn),
+            _check,
+        )
 
 
 class Redis(_ContractModel):
@@ -241,7 +266,7 @@ class Redis(_ContractModel):
     @_field_validator("connect_timeout", "socket_timeout")
     @classmethod
     def _validate_timeouts(cls, value: float) -> float:
-        return _validate_positive_timeout(value, label="timeout")
+        return _validate_positive_float(value, label="timeout")
 
     @classmethod
     def from_env(
@@ -278,6 +303,11 @@ class Redis(_ContractModel):
         redis_mod = _require_optional("redis", extra="redis")
         return redis_mod.Redis.from_url(self.url, **self._client_kwargs(kwargs))
 
+    def async_client(self, **kwargs: _Any) -> _Any:
+        """Create an asynchronous ``redis.asyncio.Redis`` client from ``REDIS_URL``."""
+        redis_async = _require_optional("redis.asyncio", extra="redis")
+        return redis_async.Redis.from_url(self.url, **self._client_kwargs(kwargs))
+
     def probe(
         self,
         *,
@@ -287,16 +317,13 @@ class Redis(_ContractModel):
     ) -> _ProbeResult:
         """Verify Redis connectivity with PING and optional SETEX/GET/DEL round-trip."""
         redis_mod = _require_optional("redis", extra="redis")
-        started = _time.perf_counter()
-        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
-        client: _Any | None = None
-        with tracer.start_as_current_span("redis.probe") as span:
-            span.set_attribute("db.system.name", "redis")
+
+        def _check() -> str:
+            client = redis_mod.Redis.from_url(
+                self.url,
+                **self._client_kwargs({"decode_responses": True}),
+            )
             try:
-                client = redis_mod.Redis.from_url(
-                    self.url,
-                    **self._client_kwargs({"decode_responses": True}),
-                )
                 if not client.ping():
                     raise RuntimeError("Redis PING did not return PONG")
                 if write:
@@ -312,25 +339,13 @@ class Redis(_ContractModel):
                     finally:
                         with _contextlib.suppress(Exception):
                             client.delete(key)
-                return _ProbeResult(
-                    name=name,
-                    ok=True,
-                    detail="ok (write verified)" if write else "ok",
-                    duration_ms=(_time.perf_counter() - started) * 1000,
-                )
-            except Exception as exc:  # noqa: BLE001
-                detail = _redact_value(exc, extra_secrets=(self.url,))
-                _mark_span_error(span, detail)
-                return _ProbeResult(
-                    name=name,
-                    ok=False,
-                    detail=detail,
-                    duration_ms=(_time.perf_counter() - started) * 1000,
-                )
+                return "ok (write verified)" if write else "ok"
             finally:
-                if client is not None and hasattr(client, "close"):
+                if hasattr(client, "close"):
                     with _contextlib.suppress(Exception):
                         client.close()
+
+        return _run_probe(name, "redis.probe", {"db.system.name": "redis"}, (self.url,), _check)
 
 
 def _is_s3_not_found(exc: BaseException) -> bool:
@@ -390,7 +405,7 @@ class S3(_ContractModel):
     @_field_validator("connect_timeout", "read_timeout")
     @classmethod
     def _validate_timeouts(cls, value: float) -> float:
-        return _validate_positive_timeout(value, label="timeout")
+        return _validate_positive_float(value, label="timeout")
 
     @classmethod
     def from_env(
@@ -423,7 +438,7 @@ class S3(_ContractModel):
             read_timeout=read_timeout,
         )
 
-    def _build_client(self, endpoint: str) -> _Any:
+    def _build_client(self, endpoint: str, **kwargs: _Any) -> _Any:
         boto3 = _require_optional("boto3", extra="s3")
         botocore_config = _require_optional("botocore.config", extra="s3")
         cfg = botocore_config.Config(
@@ -433,30 +448,33 @@ class S3(_ContractModel):
             read_timeout=self.read_timeout,
             s3={"addressing_style": "path" if self.use_path_style else "virtual"},
         )
-        return boto3.client(
-            "s3",
-            endpoint_url=endpoint,
-            aws_access_key_id=self.access_key_id,
-            aws_secret_access_key=self.secret_access_key,
-            region_name=self.region,
-            config=cfg,
-        )
+        client_kw: dict[str, _Any] = {
+            "endpoint_url": endpoint,
+            "aws_access_key_id": self.access_key_id,
+            "aws_secret_access_key": self.secret_access_key,
+            "region_name": self.region,
+            "config": cfg,
+        }
+        client_kw.update(kwargs)
+        return boto3.client("s3", **client_kw)
 
-    def client(self, *, public: bool = False) -> _Any:
-        """Return lazily cached internal or public-endpoint ``boto3`` S3 client."""
-        if (
+    def client(self, *, public: bool = False, **kwargs: _Any) -> _Any:
+        """Return cached internal/public ``boto3`` S3 client, or build uncached on overrides."""
+        use_internal = (
             not public
             or not self.public_endpoint_url
             or self.public_endpoint_url == self.endpoint_url
-        ):
-            with self._lock:
-                if self._internal_client is None:
-                    self._internal_client = self._build_client(self.endpoint_url)
-                return self._internal_client
+        )
+        target_endpoint = self.endpoint_url if use_internal else str(self.public_endpoint_url)
+        if kwargs:
+            return self._build_client(target_endpoint, **kwargs)
+        attr = "_internal_client" if use_internal else "_public_client"
         with self._lock:
-            if self._public_client is None:
-                self._public_client = self._build_client(self.public_endpoint_url)
-            return self._public_client
+            cached = getattr(self, attr)
+            if cached is None:
+                cached = self._build_client(target_endpoint)
+                setattr(self, attr, cached)
+            return cached
 
     def close(self) -> None:
         with self._lock:
@@ -557,55 +575,43 @@ class S3(_ContractModel):
     ) -> _ProbeResult:
         """Verify S3 bucket reachability and optional put/get/delete round-trip."""
         _require_optional("boto3", extra="s3")
-        started = _time.perf_counter()
-        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
         client = self.client()
-        with tracer.start_as_current_span("s3.probe") as span:
-            span.set_attribute("rpc.system", "aws-api")
-            try:
-                client.head_bucket(Bucket=self.bucket)
-                if write:
-                    key = self._require_key(f"{key_prefix}{_secrets.token_hex(8)}.txt")
-                    payload = _secrets.token_hex(8).encode("utf-8")
-                    client.put_object(
-                        Bucket=self.bucket,
-                        Key=key,
-                        Body=payload,
-                        ContentType="text/plain",
-                    )
+
+        def _check() -> str:
+            client.head_bucket(Bucket=self.bucket)
+            if write:
+                key = self._require_key(f"{key_prefix}{_secrets.token_hex(8)}.txt")
+                payload = _secrets.token_hex(8).encode("utf-8")
+                client.put_object(
+                    Bucket=self.bucket,
+                    Key=key,
+                    Body=payload,
+                    ContentType="text/plain",
+                )
+                try:
+                    resp = client.get_object(Bucket=self.bucket, Key=key)
+                    body = resp["Body"]
                     try:
-                        resp = client.get_object(Bucket=self.bucket, Key=key)
-                        body = resp["Body"]
-                        try:
-                            got = bytes(body.read())
-                        finally:
-                            close_fn = getattr(body, "close", None)
-                            if callable(close_fn):
-                                with _contextlib.suppress(Exception):
-                                    close_fn()
+                        got = bytes(body.read())
                     finally:
-                        with _contextlib.suppress(Exception):
-                            client.delete_object(Bucket=self.bucket, Key=key)
-                    if got != payload:
-                        raise RuntimeError("S3 round-trip content mismatch")
-                return _ProbeResult(
-                    name=name,
-                    ok=True,
-                    detail="ok (write verified)" if write else "ok",
-                    duration_ms=(_time.perf_counter() - started) * 1000,
-                )
-            except Exception as exc:  # noqa: BLE001
-                detail = _redact_value(
-                    exc,
-                    extra_secrets=(self.access_key_id, self.secret_access_key),
-                )
-                _mark_span_error(span, detail)
-                return _ProbeResult(
-                    name=name,
-                    ok=False,
-                    detail=detail,
-                    duration_ms=(_time.perf_counter() - started) * 1000,
-                )
+                        close_fn = getattr(body, "close", None)
+                        if callable(close_fn):
+                            with _contextlib.suppress(Exception):
+                                close_fn()
+                finally:
+                    with _contextlib.suppress(Exception):
+                        client.delete_object(Bucket=self.bucket, Key=key)
+                if got != payload:
+                    raise RuntimeError("S3 round-trip content mismatch")
+            return "ok (write verified)" if write else "ok"
+
+        return _run_probe(
+            name,
+            "s3.probe",
+            {"rpc.system": "aws-api"},
+            (self.access_key_id, self.secret_access_key),
+            _check,
+        )
 
 
 def __dir__() -> list[str]:

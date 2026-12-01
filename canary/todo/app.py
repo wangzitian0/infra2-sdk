@@ -29,7 +29,7 @@ from opentelemetry import trace as otel_trace
 from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 from infra2_sdk import __version__ as _SDK_VERSION
-from infra2_sdk.config import EnvironmentManifest, assert_env
+from infra2_sdk.config import EnvironmentManifest, RuntimeEnvKey, assert_env
 from infra2_sdk.http import RateLimitWindow, create_async_http_client
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
@@ -311,16 +311,7 @@ def _check_s3(cfg: CanarySettings) -> dict[str, Any]:
     if missing:
         return _unconfigured(started, f"{', '.join(missing)} not configured")
     try:
-        with S3(
-            endpoint_url=cfg.s3_endpoint,
-            bucket=cfg.s3_bucket,
-            access_key_id=cfg.s3_access_key,
-            secret_access_key=cfg.s3_secret_key,
-            use_path_style=True,
-            public_endpoint_url=cfg.s3_public_endpoint or None,
-            connect_timeout=3.0,
-            read_timeout=3.0,
-        ) as s3:
+        with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
             res = s3.probe(write=True, key_prefix=cfg.s3_key_prefix)
             if not res.ok:
                 return _to_outcome(res)
@@ -464,7 +455,7 @@ def run_all_checks() -> dict[str, Any]:
             "browser_otel_configured": bool(cfg.next_public_otel_exporter_otlp_endpoint),
             "browser_deployment_environment": cfg.next_public_deployment_environment or None,
             "browser_git_sha": cfg.next_public_git_sha or None,
-            "llm_configured": bool(cfg.llm_api_key),
+            "llm_configured": bool(os.environ.get(RuntimeEnvKey.LLM_API_KEY, "").strip()),
             "s3_public_endpoint_set": bool(cfg.s3_public_endpoint),
             "schema_enum": CANARY_CAPABILITY_ENUM_NAME,
         },
@@ -504,8 +495,10 @@ def _todo_health_extra(verdict: Mapping[str, Any] | None = None) -> dict[str, An
         "ok": canary_ok,
         "request_id": current_request_id(),
         "domain": cfg.canary_domain,
-        "environment": cfg.environment or "unknown",
-        "configuration_sha256": cfg.configuration_sha256 or "unknown",
+        "environment": os.environ.get(RuntimeEnvKey.ENVIRONMENT, "").strip() or "unknown",
+        "configuration_sha256": (
+            os.environ.get(RuntimeEnvKey.CONFIGURATION_SHA256, "").strip() or "unknown"
+        ),
         "sdk_version": _SDK_VERSION,
         "canary": {"ok": canary_ok, "checked_at": doc.get("timestamp")},
         "uptime_seconds": round(time.time() - SERVER_START_TIME, 1),
@@ -965,9 +958,8 @@ def validate_startup_environment(environ: Mapping[str, str] | None = None) -> No
 
 def main() -> None:
     validate_startup_environment()
-    port = _settings().port
-    LOGGER.info("Canary Todo starting on port %d", port)
-    serve(fastapi_app, port=port)
+    LOGGER.info("Canary Todo starting")
+    serve(fastapi_app)
 
 
 if __name__ == "__main__":  # pragma: no cover

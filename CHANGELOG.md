@@ -2,6 +2,18 @@
 
 Versions follow the [README Compatibility](README.md#compatibility) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## 4.15.1 - 2026-12-01
+
+### Fixed & Converged
+
+- **`_core` & `shared_env.yaml`**: add `PORT` to `shared_env.yaml` (`runtime_identity`, 31 keys) and `RuntimeEnvKey`; set `hide_input_in_errors=True` on `ContractModel`; expand secret stem/quoted/delimited/URL-credential redaction (`_SECRET_KV_RE`, `_SECRET_ENV_RE`, `redact_url`); add shared `validate_positive_float()`; protect redaction snapshot updates with `_RLock`; isolate explicit OTLP exporter headers from ambient `OTEL_EXPORTER_OTLP_HEADERS`; force strict `ENVIRONMENT` when `OTEL_EXPORTER_OTLP_ENDPOINT` is active; preserve active OTLP `LoggingHandler` on root handler clear; guard `_RedactingLogRecordProcessor.on_emit` and `JsonLogFormatter`; reset OTel globals safely on shutdown; populate `release_info` (`CONFIGURATION_SHA256`, `IMAGE_DIGEST`, `RELEASE_ID`).
+- **`config` & `telemetry`**: run `validate_offline()` inside `assert_env()`, redact `_main` errors, rebuild `EnvironmentManifest` cleanly under `runpy`, and use process-constant `_PROCESS_INSTANCE_ID` in `Telemetry.init()`.
+- **`http` & `service`**: initialize `httpx` transports and proxy `_mounts` before wrapping retry transports; forward `**client_kwargs` and merge `event_hooks` in `create_http_client()` / `create_async_http_client()`; set `app._telemetry["auto_configure"] = False` in `init_service()`; read `PORT` via `serve(..., environ=...)`.
+- **`storage`**: add `Redis.async_client()`, forward `S3.client(public=..., **kwargs)` overrides (uncached when `kwargs` provided), merge `Postgres.connect()` URL `?options=` with `statement_timeout`, use `ON COMMIT DROP` in temp probes, and unify `_run_probe()`.
+- **`llm`**: wire `OpenAICompatibleProvider` for `provider="openai-compatible"`; manage SDK-owned `AsyncOpenAI` HTTP client close/reopen via `_ClientLease`; single-source `zai` `extra_body["max_tokens"]` normalization and per-run/context `model=` override wrapping via `_GuardedLlmModel` + `_InfraLlmCapability`; simplify `_ConfiguredAgent` to `iter()`.
+- **`delivery` & `_schema_gate`**: preserve `schedule`-stage execution for `accepts_scale=False` checks; reject non-`off` checks resolving to zero cells; fail closed on non-JSON or missing health indicators in `delivery poll`; redact `check-schema` CLI errors and strip raw exception chains on `GateNotEvaluated`.
+- **`tests` & `canary/todo`**: rewrite tests to black-box public-surface assertions enforced by `test_functional_tests_use_public_surface_only()`; remove shadow `sdk` fields from `CanarySettings`; add `scheduled_audit` hook and `zai_chat_body` VCR matcher; run `llm-stub` + `ENVIRONMENT=staging` in standalone compose (`scripts/check_canary_standalone.sh`).
+
 ## 4.15.0 - 2026-11-30
 
 ### Changed & Redesigned (60 -> 29 Exports Across 7 MECE Modules, Standard Open-Source Interfaces)
@@ -22,7 +34,7 @@ Versions follow the [README Compatibility](README.md#compatibility) rule. Releas
 |---|---|
 | `config.RuntimeEnvKey.SERVICE_NAME`, `x_platform`, `require_injected`, `sensitive_env_names` | `config.RuntimeEnvKey.OTEL_SERVICE_NAME`, `config.SHARED_ENV`, pure 8-field `EnvironmentField`, `config.assert_env(manifest)` |
 | `telemetry.init_worker`, `worker_run`, `TelemetryProviders`, `get_tracer`, `get_meter`, `ProbeResult`, `redact_text`, `require_issued_identity` | `telemetry.Telemetry.init()`, `opentelemetry.trace.get_tracer()`, `opentelemetry.metrics.get_meter()`, `service.ProbeResult`, `telemetry.redact()` |
-| `service.create_*_http_client`, `request_with_retry`, `async_request_with_retry`, `RateLimitWindow`, `HttpClientSettings`, `sse_stream_response`, `llm.llm_sse_response` | `http.create_http_client(..., max_attempts=...)`, `http.create_async_http_client(..., max_attempts=...)`, `http.RateLimitWindow`, `service.sse_response()` |
+| `service.create_*_http_client`, `request_with_retry`, `async_request_with_retry`, `service.RateLimitWindow`, `HttpClientSettings`, `sse_stream_response`, `llm.llm_sse_response` | `http.create_http_client(..., max_attempts=...)`, `http.create_async_http_client(..., max_attempts=...)`, `http.RateLimitWindow`, `service.sse_response()` |
 | `service.DependencyCheck`, `DependencySpec`, `DependencyReport`, `CallableCheck`, `probe_http` | `service.init_service(..., checks=...)`, `service.ProbeResult` |
 | `storage.PostgresSettings`, `RedisSettings`, `S3Settings`, `S3EndpointSettings`, `probe_*`, `*s3*` CRUD helpers, `check_schema_cli` | `storage.Postgres`, `storage.Redis`, `storage.S3` (`.from_env()`, `.probe()`, `.connect()`, `.client()`, `.ensure_bucket()`, `.presign_get()`), `python -m infra2_sdk.delivery check-schema` |
 | `llm.llm_call_context`, `llm.redact_llm_error`, `llm.is_retryable_llm_error`, `llm.schema_sha256`, `DecodingSpec.to_model_settings` | `llm.create_llm_agent(call_site, ...)` + `telemetry.bind_log_context()` |

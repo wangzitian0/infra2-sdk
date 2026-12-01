@@ -474,7 +474,7 @@ def check_schema(
     try:
         conn = psycopg.connect(dsn, connect_timeout=timeout_arg, options=opts)
     except Exception as exc:  # noqa: BLE001
-        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from exc
+        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from None
 
     try:
         with conn, conn.cursor() as cur:
@@ -487,7 +487,7 @@ def check_schema(
                 default_schema=default_schema,
             )
     except Exception as exc:  # noqa: BLE001
-        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from exc
+        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from None
 
     additive_cols: list[TableColumn] = []
     dropped_cols: list[TableColumn] = []
@@ -611,7 +611,7 @@ def run_check_schema_cli(argv: Sequence[str] | None = None) -> int:
             connect_timeout=args.timeout,
         )
     except (GateNotEvaluated, RuntimeError, ValueError, ImportError, AttributeError) as exc:
-        print(str(exc), file=sys.stderr)
+        print(redact_value(exc, extra_secrets=(args.database_url,)), file=sys.stderr)
         return EXIT_NOT_EVALUATED
     payload = report.to_dict()
     if args.label:

@@ -83,6 +83,7 @@ def vcr_config() -> dict[str, Any]:
         "filter_headers": [("authorization", "REDACTED"), ("x-api-key", "REDACTED")],
         "filter_query_parameters": [("api_key", "REDACTED"), ("key", "REDACTED")],
         "decode_compressed_response": True,
+        "match_on": ["method", "scheme", "host", "port", "path", "query", "zai_chat_body"],
     }
 
 
@@ -176,7 +177,7 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
             "OTEL_RESOURCE_ATTRIBUTES": (
                 "deployment.environment.name=staging,"
                 "infra.service.id=platform/todo,"
-                "service.version=4.15.0,"
+                "service.version=4.15.1,"
                 "infra.iac.ref=0123456789abcdef0123456789abcdef01234567"
             ),
             "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",

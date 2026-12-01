@@ -13,12 +13,14 @@ import sys as _sys
 import threading as _threading
 import time as _time
 from collections.abc import AsyncIterator as _AsyncIterator
+from collections.abc import Callable as _Callable
 from collections.abc import Collection as _Collection
 from collections.abc import Mapping as _Mapping
 from collections.abc import Sequence as _Sequence
 from contextlib import asynccontextmanager as _asynccontextmanager
 from typing import Any as _Any
 from typing import Literal as _Literal
+from typing import Self as _Self
 from weakref import WeakKeyDictionary as _WeakKeyDictionary
 
 from opentelemetry import metrics as _otel_metrics
@@ -53,6 +55,9 @@ from infra2_sdk._core import (
 )
 from infra2_sdk._core import (
     validate_http_url as _validate_http_url,
+)
+from infra2_sdk._core import (
+    validate_positive_float as _validate_positive_float,
 )
 from infra2_sdk.http import create_async_http_client as _create_async_http_client
 from infra2_sdk.telemetry import bind_log_context as _bind_log_context
@@ -339,12 +344,22 @@ class DecodingSpec(_ContractModel):
                 raise ValueError(f"{label} must be finite")
         return self
 
-    def _to_model_settings(self, *, provider: str = "") -> dict[str, _Any]:
+    def _to_model_settings(self) -> dict[str, _Any]:
         keys = ("thinking", "temperature", "top_p", "seed", "max_tokens", "timeout")
-        out: dict[str, _Any] = {k: v for k in keys if (v := getattr(self, k)) is not None}
-        if provider.strip().lower() == "zai" and "max_tokens" in out:
-            out["extra_body"] = {"max_tokens": out["max_tokens"]}
-        return out
+        return {k: v for k in keys if (v := getattr(self, k)) is not None}
+
+
+def _llm_context_attrs(call_site: str, decoding_version: str) -> dict[str, _Any]:
+    ctx_extras = {
+        k: v
+        for k, v in _merged_log_context().items()
+        if k.startswith(("infra.llm.", "code.")) and isinstance(v, (str, int, float, bool))
+    }
+    return {
+        **ctx_extras,
+        "infra.llm.call_site": call_site,
+        "infra.llm.decoding_version": decoding_version,
+    }
 
 
 def _stamp_current_span(attrs: _Mapping[str, _Any], *, agent_call_site: str | None = None) -> None:
@@ -370,6 +385,46 @@ def _record_llm_duration(duration_seconds: float, attrs: _Mapping[str, str]) -> 
     hist.record(duration_seconds, attributes=dict(attrs))
 
 
+class _ClientLease:
+    """Reference-counted lifecycle manager for SDK-owned ``AsyncOpenAI`` HTTP clients."""
+
+    def __init__(self, oai_client: _Any, factory: _Callable[[], _Any]) -> None:
+        self._oai_client = oai_client
+        self._factory = factory
+        self._holders = 0
+        self._closing: set[int] = set()
+        self._lock = _threading.Lock()
+
+    async def __aenter__(self) -> _Self:
+        with self._lock:
+            cur = getattr(self._oai_client, "_client", None)
+            if cur is None or getattr(cur, "is_closed", False) or id(cur) in self._closing:
+                self._oai_client._client = self._factory()
+            self._holders += 1
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        to_close: _Any = None
+        with self._lock:
+            if self._holders > 0:
+                self._holders -= 1
+            if self._holders == 0:
+                cur = getattr(self._oai_client, "_client", None)
+                if (
+                    cur is not None
+                    and not getattr(cur, "is_closed", True)
+                    and id(cur) not in self._closing
+                ):
+                    self._closing.add(id(cur))
+                    to_close = cur
+        if to_close is not None:
+            try:
+                await to_close.aclose()
+            finally:
+                with self._lock:
+                    self._closing.discard(id(to_close))
+
+
 def _build_provider_model(
     cfg: LlmSettings,
     model_name: str,
@@ -378,40 +433,52 @@ def _build_provider_model(
     timeout: float | None,
 ) -> _Any:
     openai_mod = _require_optional("openai", extra="llm")
-    http_client = _create_async_http_client(
-        timeout=(timeout if timeout is not None else 60.0),
-        max_attempts=1,
-        propagate_trace=False,
-    )
+    eff_timeout = timeout if timeout is not None else 60.0
+
+    def _make_http() -> _Any:
+        return _create_async_http_client(
+            timeout=eff_timeout,
+            max_attempts=1,
+            propagate_trace=False,
+        )
+
     client_kw: dict[str, _Any] = {
         "api_key": cfg.api_key,
         "max_retries": 0,
-        "http_client": http_client,
+        "http_client": _make_http(),
     }
     if cfg.base_url is not None:
         client_kw["base_url"] = cfg.base_url
+    oai_client = openai_mod.AsyncOpenAI(**client_kw)
 
     prov = cfg.provider
     if prov == "zai":
         zai_mod = _require_optional("pydantic_ai.models.zai", extra="llm")
         zai_prov = _require_optional("pydantic_ai.providers.zai", extra="llm")
-        provider: _Any = zai_prov.ZaiProvider(openai_client=openai_mod.AsyncOpenAI(**client_kw))
+        provider: _Any = zai_prov.ZaiProvider(openai_client=oai_client)
         model_cls: _Any = zai_mod.ZaiModel
-    elif prov in {"openai", "openai-compatible"}:
+    elif prov == "openai":
         oai_mod = _require_optional("pydantic_ai.models.openai", extra="llm")
         oai_prov = _require_optional("pydantic_ai.providers.openai", extra="llm")
-        provider = oai_prov.OpenAIProvider(openai_client=openai_mod.AsyncOpenAI(**client_kw))
+        provider = oai_prov.OpenAIProvider(openai_client=oai_client)
+        model_cls = oai_mod.OpenAIChatModel
+    elif prov == "openai-compatible":
+        oai_mod = _require_optional("pydantic_ai.models.openai", extra="llm")
+        oc_prov = _require_optional("pydantic_ai.providers.openai_compatible", extra="llm")
+        provider = oc_prov.OpenAICompatibleProvider("openai-compatible", openai_client=oai_client)
         model_cls = oai_mod.OpenAIChatModel
     elif prov == "openrouter":
         or_mod = _require_optional("pydantic_ai.models.openrouter", extra="llm")
         or_prov = _require_optional("pydantic_ai.providers.openrouter", extra="llm")
-        provider = or_prov.OpenRouterProvider(openai_client=openai_mod.AsyncOpenAI(**client_kw))
+        provider = or_prov.OpenRouterProvider(openai_client=oai_client)
         model_cls = or_mod.OpenRouterModel
     else:
         raise ValueError(f"unsupported LLM provider: {prov!r}")
 
     ms = dict(model_settings) if model_settings else None
-    return model_cls(model_name, provider=provider, settings=ms)
+    model_obj = model_cls(model_name, provider=provider, settings=ms)
+    model_obj._infra2_http_lease = _ClientLease(oai_client, _make_http)
+    return model_obj
 
 
 def _guarded_model_class() -> type[_Any]:
@@ -432,6 +499,42 @@ def _guarded_model_class() -> type[_Any]:
             super().__init__(wrapped)
             self._call_site = call_site
             self._decoding_version = decoding_version
+
+        def _http_lease(self) -> _Any:
+            return getattr(self.wrapped, "_infra2_http_lease", None)
+
+        def _lease_ctx(self) -> _Any:
+            lease = self._http_lease()
+            return lease if lease is not None else _contextlib.nullcontext()
+
+        def _normalize_model_settings(self, model_settings: _Any | None) -> _Any | None:
+            if str(getattr(self.wrapped, "system", "")) != "zai":
+                return model_settings
+            wrapped_settings = getattr(self.wrapped, "settings", None)
+            combined = dict(wrapped_settings) if isinstance(wrapped_settings, _Mapping) else {}
+            if isinstance(model_settings, _Mapping):
+                combined.update(model_settings)
+            if "max_tokens" not in combined:
+                return model_settings
+            out = dict(model_settings) if isinstance(model_settings, _Mapping) else {}
+            raw_eb = combined.get("extra_body")
+            eb = dict(raw_eb) if isinstance(raw_eb, _Mapping) else {}
+            eb.setdefault("max_tokens", combined["max_tokens"])
+            out["extra_body"] = eb
+            return out
+
+        async def __aenter__(self) -> _Self:
+            await super().__aenter__()
+            if (lease := self._http_lease()) is not None:
+                await lease.__aenter__()
+            return self
+
+        async def __aexit__(self, *args: _Any) -> _Any:
+            try:
+                return await super().__aexit__(*args)
+            finally:
+                if (lease := self._http_lease()) is not None:
+                    await lease.__aexit__(*args)
 
         def _finish_metric(
             self,
@@ -460,16 +563,7 @@ def _guarded_model_class() -> type[_Any]:
             model_box: list[str],
             caller_active: list[bool] | None = None,
         ) -> _AsyncIterator[None]:
-            ctx_extras = {
-                k: v
-                for k, v in _merged_log_context().items()
-                if k.startswith(("infra.llm.", "code.")) and isinstance(v, (str, int, float, bool))
-            }
-            attrs = {
-                **ctx_extras,
-                "infra.llm.call_site": self._call_site,
-                "infra.llm.decoding_version": self._decoding_version,
-            }
+            attrs = _llm_context_attrs(self._call_site, self._decoding_version)
             _stamp_current_span(attrs)
             started = _time.perf_counter()
             error_type: str | None = None
@@ -500,8 +594,9 @@ def _guarded_model_class() -> type[_Any]:
             model_request_parameters: _Any,
         ) -> _Any:
             model_box = [str(self.wrapped.model_name)]
-            async with self._guarded_span(model_box):
-                response = await super().request(messages, model_settings, model_request_parameters)
+            norm_settings = self._normalize_model_settings(model_settings)
+            async with self._guarded_span(model_box), self._lease_ctx():
+                response = await super().request(messages, norm_settings, model_request_parameters)
                 model_box[0] = str(getattr(response, "model_name", None) or model_box[0])
                 return response
 
@@ -515,10 +610,12 @@ def _guarded_model_class() -> type[_Any]:
         ) -> _AsyncIterator[_Any]:
             model_box = [str(self.wrapped.model_name)]
             caller_active = [False]
+            norm_settings = self._normalize_model_settings(model_settings)
             async with (
                 self._guarded_span(model_box, caller_active),
+                self._lease_ctx(),
                 super().request_stream(
-                    messages, model_settings, model_request_parameters, run_context
+                    messages, norm_settings, model_request_parameters, run_context
                 ) as stream,
             ):
                 caller_active[0] = True
@@ -549,34 +646,9 @@ def _configured_agent_class() -> type[_Any]:
             super().__init__(*args, **kwargs)
             self._default_usage_limits = limits
 
-        def _with_limits(self, usage_limits: _Any | None) -> _Any:
-            return self._default_usage_limits if usage_limits is None else usage_limits
-
-        def run_sync(self, *args: _Any, usage_limits: _Any | None = None, **kwargs: _Any) -> _Any:
-            return super().run_sync(*args, usage_limits=self._with_limits(usage_limits), **kwargs)
-
-        async def run(self, *args: _Any, usage_limits: _Any | None = None, **kwargs: _Any) -> _Any:
-            return await super().run(*args, usage_limits=self._with_limits(usage_limits), **kwargs)
-
         def iter(self, *args: _Any, usage_limits: _Any | None = None, **kwargs: _Any) -> _Any:
-            return super().iter(*args, usage_limits=self._with_limits(usage_limits), **kwargs)
-
-        def run_stream(self, *args: _Any, usage_limits: _Any | None = None, **kwargs: _Any) -> _Any:
-            return super().run_stream(*args, usage_limits=self._with_limits(usage_limits), **kwargs)
-
-        def run_stream_sync(
-            self, *args: _Any, usage_limits: _Any | None = None, **kwargs: _Any
-        ) -> _Any:
-            return super().run_stream_sync(
-                *args, usage_limits=self._with_limits(usage_limits), **kwargs
-            )
-
-        def run_stream_events(
-            self, *args: _Any, usage_limits: _Any | None = None, **kwargs: _Any
-        ) -> _Any:
-            return super().run_stream_events(
-                *args, usage_limits=self._with_limits(usage_limits), **kwargs
-            )
+            eff_limits = self._default_usage_limits if usage_limits is None else usage_limits
+            return super().iter(*args, usage_limits=eff_limits, **kwargs)
 
     _ConfiguredAgent.__name__ = "_ConfiguredAgent"
     _ConfiguredAgent.__qualname__ = "_ConfiguredAgent"
@@ -605,33 +677,19 @@ def create_llm_agent(
     needs_cfg = settings is not None or isinstance(model, (str, type(None)))
     cfg = settings or (LlmSettings.from_env() if needs_cfg else None)
     eff_dec = decoding.decoding_version if decoding is not None else "default"
-    prov_name = cfg.provider if cfg is not None else ""
     merged = {
         **(decoding._to_model_settings() if decoding is not None else {}),
         **(dict(model_settings) if model_settings is not None else {}),
     } or None
-    if prov_name == "zai" and merged and "max_tokens" in merged:
-        eb = dict(merged.get("extra_body") or {})
-        explicit_eb = (model_settings or {}).get("extra_body")
-        if isinstance(explicit_eb, _Mapping) and "max_tokens" in explicit_eb:
-            eb["max_tokens"] = explicit_eb["max_tokens"]
-        else:
-            eb["max_tokens"] = merged["max_tokens"]
-        merged["extra_body"] = eb
 
     guarded_cls = _guarded_model_class()
     timeout_val: float | None = None
     if merged and (raw_timeout := merged.get("timeout")) is not None:
-        if (
-            isinstance(raw_timeout, bool)
-            or not isinstance(raw_timeout, (int, float))
-            or not _math.isfinite(float(raw_timeout))
-            or float(raw_timeout) <= 0
-        ):
-            raise ValueError("timeout must be a finite positive number")
-        timeout_val = float(raw_timeout)
+        timeout_val = _validate_positive_float(raw_timeout, label="timeout")
 
     def _wrap(spec: _Any) -> _Any:
+        if isinstance(spec, guarded_cls):
+            return spec
         if spec is None:
             assert cfg is not None
             base = _build_provider_model(
@@ -663,25 +721,19 @@ def create_llm_agent(
     )
     cap_mod = _require_optional("pydantic_ai.capabilities", extra="llm")
 
-    class _CallSiteCapability(cap_mod.AbstractCapability):  # type: ignore[misc]
+    class _InfraLlmCapability(cap_mod.AbstractCapability):  # type: ignore[misc]
+        def get_wrapper_model(self, candidate: _Any) -> _Any | None:
+            return candidate if isinstance(candidate, guarded_cls) else _wrap(candidate)
+
         async def wrap_run(self, _ctx: _Any, *, handler: _Any) -> _Any:
-            ctx_extras = {
-                k: v
-                for k, v in _merged_log_context().items()
-                if k.startswith(("infra.llm.", "code.")) and isinstance(v, (str, int, float, bool))
-            }
-            attrs = {
-                **ctx_extras,
-                "infra.llm.call_site": validated_site,
-                "infra.llm.decoding_version": eff_dec,
-            }
+            attrs = _llm_context_attrs(validated_site, eff_dec)
             _stamp_current_span(attrs, agent_call_site=validated_site)
             with _bind_log_context(**attrs):
                 return await handler()
 
     caps: list[_Any] = [
         cap_mod.Instrumentation(isettings),
-        _CallSiteCapability(),
+        _InfraLlmCapability(),
         cap_mod.RetryOnModelErrors(
             max_attempts=max_attempts,
             initial_delay=0.5,

@@ -323,6 +323,9 @@ class RuntimeHooksManifest(_ContractModel):
         ids = [c.id for c in self.checks]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate check id in runtime-hooks manifest")
+        for check in self.checks:
+            if check.off is None and not check.resolve_cells():
+                raise ValueError(f"check {check.id!r} resolves to no delivery cells")
         return self
 
     @classmethod
@@ -330,6 +333,11 @@ class RuntimeHooksManifest(_ContractModel):
         """Load and validate a runtime-hooks.manifest.json file."""
         raw = _json.loads(_Path(path).read_text(encoding="utf-8"))
         return cls.model_validate(raw)
+
+
+_DELIVERY_NS = dict(globals())
+for _model_cls in (CellPolicy, _OverrideReason, _CellOverrides, CheckRow, RuntimeHooksManifest):
+    _model_cls.model_rebuild(_types_namespace=_DELIVERY_NS)
 
 
 def _resolve_check_cells(
@@ -360,7 +368,7 @@ def _resolve_check_cells(
             continue
         if check.writes and policy.scale == "read_only":
             continue
-        if not check.accepts_scale and policy.scale == "full":
+        if not check.accepts_scale and policy.scale == "full" and policy.stage != "schedule":
             continue
         resolved.add(cell_name)
 
@@ -479,11 +487,13 @@ def _poll_until_healthy(
             status_code, body = getter(url, effective_timeout)
             last_status = status_code
             payload: _Mapping[str, _Any] = {}
+            json_valid = False
             if body:
                 try:
                     parsed = _json.loads(body.decode("utf-8", errors="replace"))
                     if isinstance(parsed, _Mapping):
                         payload = parsed
+                        json_valid = True
                 except _json.JSONDecodeError:
                     payload = {}
             version_candidates = [
@@ -493,8 +503,18 @@ def _poll_until_healthy(
             ]
             last_version = version_candidates[0] if version_candidates else ""
             if status_code == 200:
-                if payload.get("ok") is False:
+                status_val = str(payload.get("status") or "").strip().lower()
+                if not json_valid:
+                    last_detail = "invalid health JSON"
+                elif payload.get("ok") is False:
                     last_detail = "ok=false"
+                elif status_val in {"unhealthy", "not_ready", "fail", "failed", "error", "down"}:
+                    last_detail = f"status={status_val}"
+                elif not (
+                    payload.get("ok") is True
+                    or status_val in {"healthy", "ready", "alive", "ok", "pass"}
+                ):
+                    last_detail = "missing positive health indicator"
                 elif not expected_version or _version_matches(expected_version, version_candidates):
                     return _HealthPollResult(
                         ok=True,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,6 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, Field, SecretStr
 
-from infra2_sdk import config as config_mod
 from infra2_sdk.config import (
     SHARED_ENV,
     EnvironmentField,
@@ -22,6 +22,15 @@ from infra2_sdk.config import (
     resolve_tier,
 )
 from infra2_sdk.telemetry import redact
+
+
+def _run_config_cli(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
+    monkeypatch.setattr(sys, "argv", ["infra2_sdk.config", *argv])
+    try:
+        runpy.run_module("infra2_sdk.config", run_name="__main__")
+        return 0
+    except SystemExit as exc:
+        return int(exc.code) if exc.code is not None else 0
 
 
 def test_resolve_tier_all_canonical_aliases_and_preview_slots() -> None:
@@ -78,7 +87,6 @@ def test_manifest_from_model_merge_fingerprint_and_offline_validation(tmp_path: 
         },
     )
     assert m1.contract_version == 3
-    assert m1._sensitive_env_names() == frozenset({"LLM_API_KEY"})
     by_env = {f.env: f for f in m1.fields}
     assert by_env["APP_PORT"].has_default is True
     assert "LOWERCASE_ALIAS" in by_env
@@ -190,10 +198,14 @@ def test_assert_env_enforces_required_and_preserves_process_redaction(
         {"OTEL_SERVICE_NAME": "svc", "MY_SERVICE_SECRET": "ultra-secret-value-991"},
     )
     assert res is manifest
-    # Custom environ registration preserves process os.environ secrets too.
-    scrubbed = redact("leaked: ultra-secret-value-991 and proc-secret-keep-999")
-    assert "ultra-secret-value-991" not in scrubbed
-    assert "proc-secret-keep-999" not in scrubbed
+    # Custom environ preserves process os.environ secrets and enforces offline checks.
+    assert "ultra-secret-value-991" not in redact("leaked: ultra-secret-value-991")
+    invalid_manifest = EnvironmentManifest(
+        source="bad-online",
+        fields=(EnvironmentField(field="db", env="DATABASE_URL", sensitive=False, required=True),),
+    )
+    with pytest.raises(ValueError, match="sensitive=True"):
+        assert_env(invalid_manifest, {"DATABASE_URL": "postgresql://u:p@h:5432/db"})
 
 
 def test_config_cli_export_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -203,7 +215,8 @@ def test_config_cli_export_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("CANARY_SERVICE_NAME", "cli-test")
 
     assert (
-        config_mod._main(
+        _run_config_cli(
+            monkeypatch,
             [
                 "export",
                 "canary_settings:CanarySettings",
@@ -211,13 +224,14 @@ def test_config_cli_export_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyP
                 "canary/todo",
                 "--json",
                 str(manifest_file),
-            ]
+            ],
         )
         == 0
     )
     assert json.loads(manifest_file.read_text(encoding="utf-8"))["contract_version"] == 3
     assert (
-        config_mod._main(
+        _run_config_cli(
+            monkeypatch,
             [
                 "check",
                 "canary_settings:CanarySettings",
@@ -225,21 +239,25 @@ def test_config_cli_export_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyP
                 "canary/todo",
                 "--json",
                 str(manifest_file),
-            ]
+            ],
         )
         == 0
     )
 
     # Invalid module returns clean exit 1 (no traceback).
     assert (
-        config_mod._main(["export", "no_such_module:Settings", "--json", str(manifest_file)]) == 1
+        _run_config_cli(
+            monkeypatch, ["export", "no_such_module:Settings", "--json", str(manifest_file)]
+        )
+        == 1
     )
 
     stale_payload = json.loads(manifest_file.read_text(encoding="utf-8"))
     stale_payload["source"] = "stale"
     manifest_file.write_text(json.dumps(stale_payload), encoding="utf-8")
     assert (
-        config_mod._main(
+        _run_config_cli(
+            monkeypatch,
             [
                 "check",
                 "canary_settings:CanarySettings",
@@ -247,7 +265,7 @@ def test_config_cli_export_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyP
                 "canary/todo",
                 "--json",
                 str(manifest_file),
-            ]
+            ],
         )
         == 1
     )

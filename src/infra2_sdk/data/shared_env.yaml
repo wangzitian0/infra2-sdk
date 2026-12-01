@@ -2,6 +2,8 @@
 schema_version: 3
 groups:
   runtime_identity:
+    - name: PORT
+      sensitive: false
     - name: ENVIRONMENT
       sensitive: false
     - name: SERVICE_VERSION

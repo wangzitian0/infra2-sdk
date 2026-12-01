@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import psycopg
 import pytest
@@ -170,6 +172,24 @@ class FakeTodoPgStore:
 
     def connect(self, *args, **kwargs) -> FakeTodoPgConnection:
         return FakeTodoPgConnection(self)
+
+
+def _match_zai_chat_body(r1: Any, r2: Any) -> None:
+    """Assert Z.AI chat requests match recorded model, stream, and max_tokens wire fields."""
+    b1 = json.loads((r1.body or b"{}").decode("utf-8"))
+    b2 = json.loads((r2.body or b"{}").decode("utf-8"))
+    assert b1.get("model") == b2.get("model"), (b1.get("model"), b2.get("model"))
+    assert bool(b1.get("stream", False)) == bool(b2.get("stream", False)), (
+        b1.get("stream"),
+        b2.get("stream"),
+    )
+    expected_max = b2.get("max_tokens") or b2.get("max_completion_tokens")
+    assert b1.get("max_tokens") == expected_max, (b1.get("max_tokens"), expected_max)
+
+
+def pytest_recording_configure(config: pytest.Config, vcr: Any) -> None:
+    del config
+    vcr.register_matcher("zai_chat_body", _match_zai_chat_body)
 
 
 def wire_fake_todo_pg(monkeypatch, store: FakeTodoPgStore | None = None) -> FakeTodoPgStore:

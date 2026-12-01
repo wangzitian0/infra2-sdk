@@ -1,12 +1,12 @@
-# App Integration Contract (`v4.15.0`)
+# App Integration Contract (`v4.15.1`)
 
-This contract defines how an application integrates with `infra2-sdk` `v4.15.0` ([README.md](../README.md) specifies extras and exports; `src/infra2_sdk/data/shared_env.yaml` and `stages.yaml` are the runtime data contracts).
+This contract defines how an application integrates with `infra2-sdk` `v4.15.1` ([README.md](../README.md) specifies extras and exports; `src/infra2_sdk/data/shared_env.yaml` and `stages.yaml` are the runtime data contracts).
 
 1. **Pin one SDK release**:
    - Lock the exact wheel URL and SHA-256 from GitHub Releases (`wangzitian0/infra2-sdk`) and install only the extras the service calls (`[fastapi]`, `[postgres]`, `[redis]`, `[s3]`, `[llm]`, `[telemetry]`, `[http]`).
 
 2. **Declare and validate configuration (`infra2_sdk.config`)**:
-   - Declare canonical variable names from `RuntimeEnvKey` and `SHARED_ENV` (`src/infra2_sdk/data/shared_env.yaml`, `schema_version: 3`, 30 Python SDK keys).
+   - Declare canonical variable names from `RuntimeEnvKey` and `SHARED_ENV` (`src/infra2_sdk/data/shared_env.yaml`, `schema_version: 3`, 31 Python SDK keys including `PORT`).
    - Validate manifests offline with `config.EnvironmentManifest.from_model(Settings).validate_offline()`.
    - Enforce startup config and populate secret redaction via `config.assert_env(manifest)`.
 
@@ -17,7 +17,7 @@ This contract defines how an application integrates with `infra2-sdk` `v4.15.0` 
    - HTTP apps: call `service.init_service(app, name, checks=..., manifest=...)` once to register `/livez`, `/readyz`, `/health`, outermost `X-Request-ID`, FastAPI native `_telemetry` wiring and probe exclusion; report custom checks with `service.ProbeResult`; emit SSE streams with `service.sse_response(...)`; start with `service.serve(app)`.
 
 4. **Own storage adapters (`infra2_sdk.storage`)**:
-   - Instantiate `Postgres.from_env()`, `Redis.from_env()`, and `S3.from_env()`, then call native drivers via `Postgres.connect()`, `Redis.client()`, and `S3.client(public=...)` (plus `S3.ensure_bucket()` and `S3.presign_get()`).
+   - Instantiate `Postgres.from_env()`, `Redis.from_env()`, and `S3.from_env()`, then call native drivers via `Postgres.connect()`, `Redis.client()` / `Redis.async_client()`, and `S3.client(public=..., **kwargs)` (plus `S3.ensure_bucket()` and `S3.presign_get()`).
    - Use `.probe(write=True)` for `/readyz` readiness checks (`service.ProbeResult`); all storage `.probe()` errors scrub registered secrets automatically (pass direct adapter exceptions to `telemetry.redact()` before logging).
 
 5. **Call LLMs through one guarded entrypoint (`infra2_sdk.llm`)**:

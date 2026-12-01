@@ -21,7 +21,7 @@ fi
 body="$(mktemp)"
 trap 'rm -f "$body"; "${compose[@]}" down --volumes >/dev/null 2>&1 || true' EXIT
 
-if [[ "${COMPOSE_BUILD:-0}" != "1" ]] && "$runtime" image inspect infra2-canary-todo:local >/dev/null 2>&1; then
+if [[ "${SKIP_COMPOSE_BUILD:-0}" == "1" ]] && "$runtime" image inspect infra2-canary-todo:local >/dev/null 2>&1; then
   "${compose[@]}" up --no-build -d
 else
   "${compose[@]}" up --build -d
@@ -95,7 +95,7 @@ def call(method, path, payload=None, headers=None):
         req.add_header("Content-Type", "application/json")
     for k, v in (headers or {}).items():
         req.add_header(k, v)
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:
         return resp.status, json.loads(resp.read().decode())
 
 st, created = call("POST", "/api/todos", {"title": "standalone-crud", "capability": "redis"})
@@ -107,8 +107,21 @@ st, patched = call("PATCH", f"/api/todos/{tid}", {"completed": True})
 assert st == 200 and patched["completed"] is True, (st, patched)
 st, deleted = call("DELETE", f"/api/todos/{tid}")
 assert st == 200 and deleted["deleted_id"] == tid, (st, deleted)
-st, summary = call("POST", "/api/todos/summary", {"limit": 5})
-assert st == 200 and summary["status"] == "unconfigured" and summary["decoding_version"] == "todo.summary.v1", (st, summary)
+st, summary = call("POST", "/api/todos/summary", {"limit": 5, "stream": False})
+assert st == 200 and summary["status"] == "pass" and summary["decoding_version"] == "todo.summary.v1", (st, summary)
+assert (summary.get("summary") or {}).get("headline") == "Stub summary ok", summary
+sse_req = urllib.request.Request(
+    "http://127.0.0.1:8000/api/todos/summary",
+    data=json.dumps({"limit": 5, "stream": True}).encode(),
+    method="POST",
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(sse_req, timeout=30) as sse_resp:
+    sse_text = sse_resp.read().decode("utf-8")
+    assert sse_resp.status == 200 and "event: meta" in sse_text and "event: delta" in sse_text and "event: done" in sse_text, sse_text
+with urllib.request.urlopen("http://127.0.0.1:8081/stats", timeout=5) as stats_resp:
+    llm_stats = json.loads(stats_resp.read().decode())
+    assert llm_stats.get("chat", 0) >= 1 and llm_stats.get("stream", 0) >= 1, llm_stats
 st, me = call("GET", "/api/auth/me", headers={"X-authentik-username": "canary", "X-authentik-groups": "ops"})
 assert st == 200 and me["authenticated"] is True and me["username"] == "canary", (st, me)
 print(f"CRUD & auth ok (deleted id={tid})")

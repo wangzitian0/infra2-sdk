@@ -6,8 +6,6 @@ import asyncio as _asyncio
 import inspect as _inspect
 import json as _json
 import logging as _logging
-import math as _math
-import os as _os
 import time as _time
 from collections.abc import AsyncIterator as _AsyncIterator
 from collections.abc import Awaitable as _Awaitable
@@ -38,6 +36,9 @@ from infra2_sdk._core import (
     ProbeResult,
 )
 from infra2_sdk._core import (
+    RuntimeEnvKey as _RuntimeEnvKey,
+)
+from infra2_sdk._core import (
     bind_request_id as _bind_request_id,
 )
 from infra2_sdk._core import (
@@ -47,7 +48,13 @@ from infra2_sdk._core import (
     configure_telemetry as _configure_telemetry,
 )
 from infra2_sdk._core import (
+    read_runtime_env as _read_runtime_env,
+)
+from infra2_sdk._core import (
     require_optional as _require_optional,
+)
+from infra2_sdk._core import (
+    validate_positive_float as _validate_positive_float,
 )
 from infra2_sdk.config import EnvironmentManifest as _EnvironmentManifest
 from infra2_sdk.telemetry import redact as _redact
@@ -158,12 +165,7 @@ async def _evaluate_health(
     *,
     timeout_seconds: float = 10.0,
 ) -> tuple[int, dict[str, _Any]]:
-    if (
-        isinstance(timeout_seconds, bool)
-        or not _math.isfinite(timeout_seconds)
-        or timeout_seconds <= 0
-    ):
-        raise ValueError("timeout_seconds must be positive")
+    timeout_seconds = _validate_positive_float(timeout_seconds, label="timeout_seconds")
     if len(entries) != len({name for name, _ in entries}):
         raise ValueError("duplicate check name")
     if not entries:
@@ -273,6 +275,7 @@ def _attach_telemetry(app: _Any, settings: _OtelSettings, *, strict: bool) -> No
             tel["tracer_provider"] = providers.tracer_provider
             tel["meter_provider"] = providers.meter_provider
             tel["logger_provider"] = providers.logger_provider
+            tel["auto_configure"] = False
         original = app.router.lifespan_context
 
         @_asynccontextmanager
@@ -313,12 +316,9 @@ def init_service(
         raise RuntimeError("init_service was already called for this app")
     if not isinstance(name, str) or not name.strip():
         raise ValueError("name must not be blank")
-    if (
-        isinstance(check_timeout_seconds, bool)
-        or not _math.isfinite(check_timeout_seconds)
-        or check_timeout_seconds <= 0
-    ):
-        raise ValueError("check_timeout_seconds must be positive")
+    check_timeout_seconds = _validate_positive_float(
+        check_timeout_seconds, label="check_timeout_seconds"
+    )
 
     all_entries = _coerce_checks(checks)
     extra_keys = manifest._sensitive_env_names() if manifest is not None else ()
@@ -489,13 +489,14 @@ def serve(
     *,
     host: str = "0.0.0.0",
     port: int | None = None,
+    environ: _Mapping[str, str] | None = None,
     log_level: str | None = None,
     **kwargs: _Any,
 ) -> None:
     """Serve a FastAPI/ASGI app via uvicorn keeping SDK JSON logging and PORT default."""
     uvicorn = _require_optional("uvicorn", extra="fastapi")
     if port is None:
-        raw_port = _os.environ.get("PORT", "").strip()
+        raw_port = _read_runtime_env(_RuntimeEnvKey.PORT, environ)
         try:
             resolved_port = int(raw_port) if raw_port else 8000
         except ValueError:
