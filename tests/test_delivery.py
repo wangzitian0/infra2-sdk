@@ -340,16 +340,17 @@ def test_schema_gate_cli_scoping_alembic_and_redaction(
         def execute(self, sql: str) -> None:
             if "pg_enum" in sql:
                 self._rows = [
-                    ("public", CANARY_CAPABILITY_ENUM_NAME, lbl) for lbl in state["enum_labels"]
+                    ("public", CANARY_CAPABILITY_ENUM_NAME, lbl, False)
+                    for lbl in state["enum_labels"]
                 ]
             elif "pg_class" in sql and "format_type" in sql:
                 self._rows = [
-                    ("public", "todos", "id", "integer"),
-                    ("public", "todos", "title", "text"),
-                    ("public", "todos", "completed", "boolean"),
-                    ("public", "todos", "capability", CANARY_CAPABILITY_ENUM_NAME),
-                    ("public", "todos", "created_at", "timestamp with time zone"),
-                    ("other_app", "unrelated", "id", "integer"),
+                    ("public", "todos", "id", "integer", True, False),
+                    ("public", "todos", "title", "text", True, False),
+                    ("public", "todos", "completed", "boolean", False, False),
+                    ("public", "todos", "capability", CANARY_CAPABILITY_ENUM_NAME, False, False),
+                    ("public", "todos", "created_at", "timestamp with time zone", False, False),
+                    ("other_app", "unrelated", "id", "integer", True, False),
                 ]
             elif "to_regclass" in sql:
                 self._rows = [("public.alembic_version",)]
@@ -455,8 +456,393 @@ def test_schema_gate_cli_scoping_alembic_and_redaction(
             "check-schema",
             "--database-url",
             "postgresql://u:pg-cli-secret-99@127.0.0.1:5432/db",
+            "--metadata",
+            "canary_schema:METADATA",
         ],
     )
     assert rc_err == 3
     err_cap = capsys.readouterr()
     assert "pg-cli-secret-99" not in err_cap.err + err_cap.out
+
+
+_GATE_META_MODULE = """
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class _Type:
+    name: str
+    enums: tuple = ()
+    native_enum: bool = False
+
+
+@dataclass(frozen=True)
+class _Col:
+    name: str
+    type: _Type
+
+
+@dataclass(frozen=True)
+class _Table:
+    name: str
+    columns: tuple
+    schema: str | None = None
+
+
+@dataclass(frozen=True)
+class _Meta:
+    tables: dict
+
+
+METADATA = _Meta(
+    tables={
+        "todos": _Table(
+            "todos",
+            (
+                _Col("id", _Type("integer")),
+                _Col("title", _Type("text")),
+                _Col("done", _Type("boolean")),
+                _Col("kind", _Type("todo_kind", ("a", "b"), True)),
+            ),
+        )
+    }
+)
+_AUDIT = _Table("audit", (_Col("id", _Type("integer")),), schema="app")
+TWO_SCHEMAS = _Meta(tables={**METADATA.tables, "app.audit": _AUDIT})
+APP_ONLY = _Meta(tables={"app.audit": _AUDIT})
+"""
+
+_GATE_URL = "postgresql://u:p@127.0.0.1:5432/db"
+_GATE_META = ["--metadata", "gate_meta:METADATA"]
+#: A database row of one column: schema, table, column, type, needs a value, extension table.
+_TODOS = [
+    ("public", "todos", "id", "integer", False, False),
+    ("public", "todos", "title", "text", True, False),
+    ("public", "todos", "done", "boolean", False, False),
+    ("public", "todos", "kind", "todo_kind", False, False),
+]
+
+
+def _install_gate_fakes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: dict[str, Any]
+) -> str:
+    """Install a fake database and a fake Alembic; return the Alembic configuration path."""
+    from types import ModuleType
+
+    (tmp_path / "gate_meta.py").write_text(_GATE_META_MODULE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    class _Cur(AbstractContextManager["_Cur"]):
+        def __init__(self) -> None:
+            self._rows: list[tuple[Any, ...]] = []
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execute(self, sql: str) -> None:
+            if "pg_enum" in sql:
+                self._rows = [
+                    (schema, name, label, (schema, name) in state["extension_enums"])
+                    for (schema, name), labels in state["enums"].items()
+                    for label in labels
+                ]
+            elif "format_type" in sql:
+                self._rows = list(state["columns"])
+            elif "to_regclass" in sql:
+                self._rows = [("public.alembic_version",)]
+            elif "alembic_version" in sql:
+                self._rows = [(state["rev"],)]
+            else:
+                self._rows = [(1,)]
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._rows)
+
+        def fetchone(self) -> tuple[Any, ...]:
+            return self._rows[0]
+
+    class _Conn(AbstractContextManager["_Conn"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def cursor(self) -> _Cur:
+            return _Cur()
+
+    def _connect(*_args: object, **_kwargs: object) -> _Conn:
+        state["connects"] += 1
+        return _Conn()
+
+    monkeypatch.setattr(psycopg, "connect", _connect)
+
+    alembic_cfg = ModuleType("alembic.config")
+    alembic_cfg.Config = lambda _path: object()  # type: ignore[attr-defined]
+    alembic_script = ModuleType("alembic.script")
+    script_dir = type(
+        "_ScriptDirectory",
+        (),
+        {
+            "from_config": staticmethod(
+                lambda _cfg: type("_Script", (), {"get_heads": lambda self: state["heads"]})()
+            )
+        },
+    )
+    alembic_script.ScriptDirectory = script_dir  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "alembic", ModuleType("alembic"))
+    monkeypatch.setitem(sys.modules, "alembic.config", alembic_cfg)
+    monkeypatch.setitem(sys.modules, "alembic.script", alembic_script)
+    alembic_ini = tmp_path / "alembic.ini"
+    alembic_ini.write_text("[alembic]\n", encoding="utf-8")
+    return str(alembic_ini)
+
+
+#: One difference between the database and the code, as a change of the fake database.
+_EXTRA_TABLE = {"columns": [*_TODOS, ("public", "legacy", "id", "integer", False, False)]}
+_EXTENSION_TABLE = {
+    "columns": [*_TODOS, ("public", "spatial_ref_sys", "srid", "integer", True, True)]
+}
+_EXTRA_OPTIONAL_COLUMN = {"columns": [*_TODOS, ("public", "todos", "note", "text", False, False)]}
+_EXTRA_REQUIRED_COLUMN = {"columns": [*_TODOS, ("public", "todos", "owner", "text", True, False)]}
+_MISSING_COLUMN = {"columns": [row for row in _TODOS if row[2] != "title"]}
+_EXTENSION_TABLE_MISSING_COLUMN = {
+    "columns": [(*row[:5], True) for row in _TODOS if row[2] != "title"]
+}
+_MISSING_TABLE: dict[str, Any] = {"columns": []}
+_MISSING_LABEL = {"enums": {("public", "todo_kind"): ["a"]}}
+_MISSING_ENUM_TYPE: dict[str, Any] = {"enums": {}}
+_EXTRA_LABEL = {"enums": {("public", "todo_kind"): ["a", "b", "c"]}}
+_EXTRA_ENUM_TYPE = {"enums": {("public", "todo_kind"): ["a", "b"], ("public", "old_kind"): ["x"]}}
+_EXTENSION_ENUM_TYPE = {**_EXTRA_ENUM_TYPE, "extension_enums": {("public", "old_kind")}}
+
+#: (difference, no Alembic configuration, pending migration, no pending migration).
+#: Each cell is (exit code, rollback class, a text of the blocking reason).
+_PASS = (0, "A", "")
+_GATE_CASES: list[tuple[str, dict[str, Any], tuple, tuple, tuple]] = [
+    ("in sync", {}, _PASS, _PASS, _PASS),
+    (
+        "extra table",
+        _EXTRA_TABLE,
+        (1, "C", "public.legacy"),
+        (1, "C", "public.legacy"),
+        _PASS,
+    ),
+    ("table of an extension", _EXTENSION_TABLE, _PASS, _PASS, _PASS),
+    (
+        "extra column, optional",
+        _EXTRA_OPTIONAL_COLUMN,
+        (1, "C", "public.todos.note"),
+        (1, "C", "public.todos.note"),
+        _PASS,
+    ),
+    (
+        "extra column that needs a value",
+        _EXTRA_REQUIRED_COLUMN,
+        (1, "C", "public.todos.owner"),
+        (1, "C", "public.todos.owner"),
+        (1, "A", "public.todos.owner"),
+    ),
+    ("missing column", _MISSING_COLUMN, _PASS, _PASS, (1, "A", "public.todos.title")),
+    (
+        "missing column of a declared table that an extension owns",
+        _EXTENSION_TABLE_MISSING_COLUMN,
+        _PASS,
+        _PASS,
+        (1, "A", "public.todos.title"),
+    ),
+    ("missing table", _MISSING_TABLE, _PASS, _PASS, _PASS),
+    (
+        "missing enum label",
+        _MISSING_LABEL,
+        (1, "A", "enum public.todo_kind"),
+        _PASS,
+        (1, "A", "enum public.todo_kind"),
+    ),
+    (
+        "missing enum type",
+        _MISSING_ENUM_TYPE,
+        (1, "A", "enum public.todo_kind"),
+        _PASS,
+        (1, "A", "enum public.todo_kind"),
+    ),
+    (
+        "extra enum label",
+        _EXTRA_LABEL,
+        (1, "C", "enum public.todo_kind"),
+        (1, "C", "enum public.todo_kind"),
+        (1, "A", "enum public.todo_kind"),
+    ),
+    (
+        "extra enum type",
+        _EXTRA_ENUM_TYPE,
+        (1, "C", "enum public.old_kind"),
+        (1, "C", "enum public.old_kind"),
+        (1, "A", "enum public.old_kind"),
+    ),
+    ("enum type of an extension", _EXTENSION_ENUM_TYPE, _PASS, _PASS, _PASS),
+]
+
+
+@pytest.mark.parametrize(
+    ("label", "difference", "unmanaged", "pending", "settled"),
+    _GATE_CASES,
+    ids=[case[0] for case in _GATE_CASES],
+)
+def test_schema_gate_decision_rules(
+    label: str,
+    difference: dict[str, Any],
+    unmanaged: tuple[int, str, str],
+    pending: tuple[int, str, str],
+    settled: tuple[int, str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """One difference, three states of knowledge: exit code, rollback class and reason."""
+    state: dict[str, Any] = {
+        "columns": list(_TODOS),
+        "enums": {("public", "todo_kind"): ["a", "b"]},
+        "extension_enums": set(),
+        "rev": "rev-1",
+        "heads": ["rev-1"],
+        "connects": 0,
+        **difference,
+    }
+    alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
+
+    def run(*extra: str) -> tuple[int, str, dict[str, Any]]:
+        capsys.readouterr()
+        code = _run_delivery_cli(
+            monkeypatch,
+            ["check-schema", "--database-url", _GATE_URL, "--json", *_GATE_META, *extra],
+        )
+        report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        return code, report["rollback_class"], report
+
+    def check(expected: tuple[int, str, str], *extra: str) -> dict[str, Any]:
+        code, rollback_class, report = run(*extra)
+        assert (code, rollback_class) == expected[:2], report
+        reason = report["blocking_reason"]
+        assert (reason == "") == (expected[2] == ""), reason
+        assert expected[2] in reason, reason
+        return report
+
+    seen = [check(unmanaged)]
+    state["heads"] = ["rev-2"]
+    seen.append(check(pending, "--alembic-config", alembic_ini))
+    state["heads"] = ["rev-1"]
+    seen.append(check(settled, "--alembic-config", alembic_ini))
+
+    assert [report["migrations_managed"] for report in seen] == [False, True, True]
+    assert [report["migrations_pending"] for report in seen] == [False, True, False]
+    assert seen[0]["checked"] == ["tables", "columns", "enum_labels"]
+    assert seen[1]["checked"] == ["tables", "columns", "enum_labels", "alembic_heads"]
+
+
+def test_schema_gate_needs_an_input_and_honors_ignore_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state: dict[str, Any] = {
+        "enums": {("public", "todo_kind"): ["a", "b"]},
+        "extension_enums": set(),
+        "rev": "rev-1",
+        "heads": ["rev-1"],
+        "connects": 0,
+        **_EXTRA_TABLE,
+    }
+    alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
+    base = ["check-schema", "--database-url", _GATE_URL]
+
+    # No metadata and no Alembic configuration: nothing to compare. Exit 3, no connection.
+    assert _run_delivery_cli(monkeypatch, base) == 3
+    assert state["connects"] == 0
+    assert "nothing to compare" in capsys.readouterr().err
+
+    # The extra table blocks. `--ignore-table` takes it out of the comparison.
+    assert _run_delivery_cli(monkeypatch, [*base, *_GATE_META, "--json"]) == 1
+    capsys.readouterr()
+    code = _run_delivery_cli(
+        monkeypatch, [*base, *_GATE_META, "--json", "--ignore-table", "public.legacy"]
+    )
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert (code, report["rollback_class"], report["dropped_tables"]) == (0, "A", [])
+
+    # A table that the code declares: `--ignore-table` removes it from the two sides.
+    # The report names it in no list.
+    managed = [*base, *_GATE_META, "--alembic-config", alembic_ini, "--json"]
+    state["columns"] = _MISSING_COLUMN["columns"]
+    assert _run_delivery_cli(monkeypatch, managed) == 1
+    capsys.readouterr()
+    code = _run_delivery_cli(monkeypatch, [*managed, "--ignore-table", "public.todos"])
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert (code, report["new_tables"], report["additive_columns"]) == (0, [], [])
+
+    # A name that is not SCHEMA.TABLE is an input error: exit 3.
+    assert _run_delivery_cli(monkeypatch, [*base, *_GATE_META, "--ignore-table", "bad name"]) == 3
+    assert "invalid table name" in capsys.readouterr().err
+
+
+_AUDIT_ROW = ("app", "audit", "id", "integer", False, False)
+_OLD_ROW = ("app", "old", "id", "integer", False, False)
+#: (metadata, database, table to ignore, exit code, a text of the blocking reason).
+#: The ignored table is equal in the code and in the database.
+_IGNORE_SCOPE_CASES: list[tuple[str, dict[str, Any], str, int, str]] = [
+    # The only declared table is ignored: an unknown table of its schema still blocks.
+    ("METADATA", _EXTRA_TABLE, "public.todos", 1, "public.legacy"),
+    # The only declared table of schema `app` is ignored: `app` stays in the comparison.
+    (
+        "TWO_SCHEMAS",
+        {
+            "columns": [*_TODOS, _AUDIT_ROW, _OLD_ROW],
+            "enums": {("public", "todo_kind"): ["a", "b"], ("app", "e"): ["x"]},
+        },
+        "app.audit",
+        1,
+        "app.old",
+    ),
+    # No declared table stays: a schema that the code does not use does not enter.
+    ("APP_ONLY", {"columns": [_AUDIT_ROW], "enums": {("other", "e"): ["x"]}}, "app.audit", 0, ""),
+]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "database", "ignored", "exit_code", "reason"),
+    _IGNORE_SCOPE_CASES,
+    ids=[case[0] for case in _IGNORE_SCOPE_CASES],
+)
+def test_schema_gate_ignore_table_keeps_the_scope(
+    metadata: str,
+    database: dict[str, Any],
+    ignored: str,
+    exit_code: int,
+    reason: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--ignore-table` on a table that is in sync changes no line of the report."""
+    state: dict[str, Any] = {
+        "enums": {("public", "todo_kind"): ["a", "b"]},
+        "extension_enums": set(),
+        "rev": "rev-1",
+        "heads": ["rev-1"],
+        "connects": 0,
+        **database,
+    }
+    alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
+    base = ["check-schema", "--database-url", _GATE_URL, "--json", "--metadata"]
+
+    def run(*extra: str) -> tuple[int, dict[str, Any]]:
+        capsys.readouterr()
+        code = _run_delivery_cli(monkeypatch, [*base, f"gate_meta:{metadata}", *extra])
+        return code, json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+    for state["heads"], managed in (
+        (["rev-1"], ()),
+        (["rev-2"], ("--alembic-config", alembic_ini)),
+        (["rev-1"], ("--alembic-config", alembic_ini)),
+    ):
+        plain = run(*managed)
+        assert run(*managed, "--ignore-table", ignored) == plain
+        if not managed:
+            assert plain[0] == exit_code, plain[1]
+            assert (plain[1]["blocking_reason"] == "") == (reason == "")
+            assert reason in plain[1]["blocking_reason"]
