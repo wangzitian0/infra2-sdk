@@ -419,6 +419,10 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
             categorized, ModelHTTPError
         )
         assert str(categorized) == "ModelRateLimitError (http=429, provider_code=none)"
+        # pydantic_ai renames this class: a pickle finds it by its module attribute.
+        for duplicate in (copy.copy(categorized), pickle.loads(pickle.dumps(categorized))):
+            assert type(duplicate) is type(categorized)
+            assert (str(duplicate), duplicate.retry_after) == (str(categorized), 60.0)
 
         # The retry capability of pydantic_ai reads the wait of the provider from the safe
         # error: a short wait gets the next attempt, a wait that is too long gets none.

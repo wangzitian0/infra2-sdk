@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio as _asyncio
 import contextlib as _contextlib
+import importlib as _importlib
 import json as _json
 import math as _math
 import os as _os
 import re as _re
+import sys as _sys
 import threading as _threading
 import time as _time
 from collections.abc import AsyncIterator as _AsyncIterator
@@ -150,15 +152,33 @@ class LlmError(Exception):
         state = vars(self)
         names = state.get("_safe_names", _LLM_ERROR_FIELDS)
         safe = {name: state[name] for name in names if name in state}
-        provider_class = getattr(type(self), "_provider_class", None)
-        return _rebuild_llm_error, (provider_class, str(self), safe)
+        reference = _class_reference(getattr(type(self), "_provider_class", None))
+        return _rebuild_llm_error, (reference, str(self), safe)
+
+
+def _class_reference(provider_class: type[BaseException] | None) -> tuple[str, str] | None:
+    """The module and the module attribute that hold ``provider_class``.
+
+    pydantic_ai renames some of its error classes, so the class name is not the
+    attribute name. None gives the plain ``LlmError``.
+    """
+    if provider_class is None:
+        return None
+    module = _sys.modules.get(provider_class.__module__)
+    for name, value in vars(module).items() if module is not None else ():
+        if value is provider_class:
+            return provider_class.__module__, name
+    return None
 
 
 def _rebuild_llm_error(
-    provider_class: type[BaseException] | None, message: str, state: dict[str, _Any]
+    reference: tuple[str, str] | None, message: str, state: dict[str, _Any]
 ) -> LlmError:
     """Build the copy or the pickle of a safe error: the same class and attributes."""
-    cls = LlmError if provider_class is None else _provider_error_class(provider_class)
+    cls: type[_Any] = LlmError
+    if reference is not None:
+        module_name, name = reference
+        cls = _provider_error_class(getattr(_importlib.import_module(module_name), name))
     error: LlmError = cls.__new__(cls)
     Exception.__init__(error, message)
     vars(error).update(state)
