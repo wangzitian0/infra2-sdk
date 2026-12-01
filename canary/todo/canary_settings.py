@@ -18,9 +18,7 @@ def _field(default: Any, description: str, **extra: Any) -> Any:
 
 
 class CanarySettings(BaseModel):
-    """Each field name in upper case is the environment variable name."""
-
-    port: int = _field(8000, "HTTP port of the service.")
+    """App-owned settings; SDK runtime/telemetry/LLM/PORT vars come from `shared_env.yaml`."""
 
     # Postgres: one login for the todo store and for the Postgres check.
     database_url: str = Field(
@@ -102,43 +100,10 @@ class CanarySettings(BaseModel):
         "canary:probe:", "Redis key prefix isolated per canary slot.", group="redis"
     )
     s3_key_prefix: str = _field("canary/", "S3 object prefix isolated per canary slot.", group="s3")
-
-    # Read by the SDK, not by app.py: runtime identity, telemetry and the LLM client.
     status_cache_ttl_seconds: float = _field(
         30.0,
         "Canary status probe cache TTL in seconds.",
-        group="sdk",
-    )
-    environment: str = _field("", "Environment tier. The SDK reads it.", empty_ok=True, group="sdk")
-    service_version: str = _field(
-        "", "Deployed service version. The SDK reads it.", empty_ok=True, group="sdk"
-    )
-    configuration_sha256: str = _field(
-        "", "Configuration hash of the deployment. The SDK reads it.", empty_ok=True, group="sdk"
-    )
-    git_commit_sha: str = _field(
-        "", "Commit of the deployment. The SDK reads it.", empty_ok=True, group="sdk"
-    )
-    otel_exporter_otlp_endpoint: str = _field(
-        "", "OTLP endpoint. Telemetry export is off without it.", empty_ok=True, group="sdk"
-    )
-    otel_service_name: str = _field(
-        "", "Telemetry service name. The SDK reads it.", empty_ok=True, group="sdk"
-    )
-    otel_resource_attributes: str = _field(
-        "", "Telemetry resource attributes. The SDK reads them.", empty_ok=True, group="sdk"
-    )
-    llm_provider: str = _field("", "LLM provider. The SDK reads it.", empty_ok=True, group="sdk")
-    llm_base_url: str = _field("", "LLM base URL. The SDK reads it.", empty_ok=True, group="sdk")
-    llm_small_model: str = _field(
-        "", "LLM model of the todo summary. The SDK reads it.", empty_ok=True, group="sdk"
-    )
-    llm_api_key: str = _field(
-        "",
-        "LLM API key. The todo summary is unconfigured without it.",
-        sensitive=True,
-        empty_ok=True,
-        group="sdk",
+        group="canary",
     )
 
     @classmethod

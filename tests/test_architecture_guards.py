@@ -1,4 +1,4 @@
-"""Architecture and public-API contract guards for `infra2_sdk` v4.15.0 (7 MECE modules)."""
+"""Architecture and public-API contract guards for `infra2_sdk` v4.15.1 (7 MECE modules)."""
 
 from __future__ import annotations
 import __future__
@@ -19,7 +19,7 @@ from infra2_sdk import _core
 ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "infra2_sdk"
 
-EXPECTED_VERSION = "4.15.0"
+EXPECTED_VERSION = "4.15.1"
 EXPECTED_MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
 EXPECTED_PRIVATE_MODULES = {"_core", "_schema_gate"}
 
@@ -142,7 +142,7 @@ def test_runtime_env_key_matches_shared_env_yaml() -> None:
 
     groups = _core.shared_env_contract()["groups"]
     yaml_keys = [str(entry["name"]) for entries in groups.values() for entry in entries]
-    assert len(yaml_keys) == 30
+    assert len(yaml_keys) == 31
     assert [(k.name, k.value) for k in config.RuntimeEnvKey] == [(k, k) for k in yaml_keys]
     assert set(config.SHARED_ENV) == set(yaml_keys)
 
@@ -279,3 +279,78 @@ def test_fastapi_service_openapi_schema_and_routes(monkeypatch) -> None:
     assert set(check_props) == {"ok", "duration_ms", "detail"}
     assert check_props["ok"]["type"] == "boolean"
     assert check_props["duration_ms"]["type"] == "number"
+
+
+def test_functional_tests_use_public_surface_only() -> None:
+    """Tests and Canary Todo code must not import SDK internals or call private helpers."""
+
+    def _sdk_internal_violation(path: Path) -> list[str]:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        findings: list[str] = []
+        sdk_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in {"infra2_sdk._core", "infra2_sdk._schema_gate"}:
+                        findings.append(f"{path.name}:{node.lineno}: imports {alias.name}")
+                    if alias.name == "infra2_sdk":
+                        sdk_aliases.add(alias.asname or "infra2_sdk")
+                    elif alias.name.startswith("infra2_sdk."):
+                        sdk_aliases.add(alias.asname or alias.name.split(".")[-1])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module in {"infra2_sdk._core", "infra2_sdk._schema_gate"}:
+                    findings.append(f"{path.name}:{node.lineno}: imports from {node.module}")
+                elif node.module == "infra2_sdk":
+                    for alias in node.names:
+                        if alias.name in {"_core", "_schema_gate"}:
+                            findings.append(
+                                f"{path.name}:{node.lineno}: imports infra2_sdk.{alias.name}"
+                            )
+                        sdk_aliases.add(alias.asname or alias.name)
+                elif node.module.startswith("infra2_sdk."):
+                    for alias in node.names:
+                        if alias.name.startswith("_"):
+                            findings.append(
+                                f"{path.name}:{node.lineno}: "
+                                f"imports private {node.module}.{alias.name}"
+                            )
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr.startswith("_")
+                and not node.attr.startswith("__")
+            ):
+                if isinstance(node.value, ast.Name) and node.value.id in sdk_aliases:
+                    findings.append(
+                        f"{path.name}:{node.lineno}: accesses {node.value.id}.{node.attr}"
+                    )
+                elif node.attr in {
+                    "_poll_until_healthy",
+                    "_main",
+                    "_to_model_settings",
+                    "_sensitive_env_names",
+                    "_RedactingLogRecordProcessor",
+                    "_internal_client",
+                    "_public_client",
+                    "_closed",
+                }:
+                    findings.append(
+                        f"{path.name}:{node.lineno}: accesses private attribute .{node.attr}"
+                    )
+        return findings
+
+    targets = [
+        p
+        for p in sorted((ROOT / "tests").glob("*.py"))
+        if p.name not in {"conftest.py", "test_architecture_guards.py"}
+    ]
+    targets.extend(sorted((ROOT / "canary" / "todo").rglob("*.py")))
+    violations = [v for p in targets for v in _sdk_internal_violation(p)]
+    assert not violations, "Private SDK access in black-box tests:\n" + "\n".join(violations)
+
+
+def test_runtime_env_key_matches_shared_env_yaml_and_port() -> None:
+    from infra2_sdk import config
+
+    assert "PORT" in config.SHARED_ENV
+    assert config.RuntimeEnvKey.PORT.value == "PORT"

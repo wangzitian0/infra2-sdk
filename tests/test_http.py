@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
@@ -13,7 +16,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from infra2_sdk import http as http_mod
 from infra2_sdk.http import RateLimitWindow, create_async_http_client, create_http_client
 from infra2_sdk.service import init_service
 
@@ -106,7 +108,7 @@ async def test_http_client_factories_correlation_and_retry_transports(
         return httpx.Response(200, json={"ok": True}, request=req)
 
     sleeps: list[float] = []
-    monkeypatch.setattr(http_mod._time, "sleep", sleeps.append)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
     with create_http_client(
         max_attempts=4,
         backoff_base=0.1,
@@ -133,7 +135,7 @@ async def test_http_client_factories_correlation_and_retry_transports(
     async def _fake_async_sleep(delay: float) -> None:
         async_sleeps.append(delay)
 
-    monkeypatch.setattr(http_mod._asyncio, "sleep", _fake_async_sleep)
+    monkeypatch.setattr(asyncio, "sleep", _fake_async_sleep)
     async with create_async_http_client(
         max_attempts=4,
         backoff_base=0.1,
@@ -188,3 +190,65 @@ def test_rate_limit_window() -> None:
     assert win.acquire()[0] is True
     with pytest.raises(ValueError, match="cost"):
         win.acquire(cost=5)
+
+
+async def test_http_client_proxy_with_retries_and_kwargs_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy_hits: list[str] = []
+
+    class _RetryProxyHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            proxy_hits.append(self.path)
+            code = 503 if len(proxy_hits) in {1, 3} else 200
+            body = b'{"ok":true}'
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RetryProxyHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{srv.server_port}")
+    monkeypatch.setenv("NO_PROXY", "")
+
+    custom_hook_seen: list[str] = []
+    try:
+        with create_http_client(
+            timeout=2.0,
+            max_attempts=3,
+            backoff_base=0.01,
+            params={"q": "1"},
+            cookies={"c": "v"},
+            event_hooks={"request": [lambda req: custom_hook_seen.append(str(req.url))]},
+        ) as sync_client:
+            assert len(sync_client._mounts) >= 1
+            resp = sync_client.get("http://proxied.example.test/check")
+            assert resp.status_code == 200
+            assert "q=1" in str(resp.request.url)
+
+        async def _async_custom_hook(req: httpx.Request) -> None:
+            custom_hook_seen.append(str(req.url))
+
+        async with create_async_http_client(
+            timeout=2.0,
+            max_attempts=3,
+            backoff_base=0.01,
+            params={"q": "2"},
+            event_hooks={"request": [_async_custom_hook]},
+        ) as async_client:
+            assert len(async_client._mounts) >= 1
+            aresp = await async_client.get("http://proxied.example.test/async-check")
+            assert aresp.status_code == 200
+            assert "q=2" in str(aresp.request.url)
+
+        assert len(proxy_hits) == 4
+        assert len(custom_hook_seen) >= 2
+    finally:
+        srv.shutdown()
+        srv.server_close()

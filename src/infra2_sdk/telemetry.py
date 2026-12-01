@@ -7,7 +7,6 @@ import contextlib as _contextlib
 import logging as _logging
 import signal as _signal
 import threading as _threading
-import uuid as _uuid
 from collections.abc import Callable as _Callable
 from collections.abc import Collection as _Collection
 from collections.abc import Iterator as _Iterator
@@ -16,6 +15,7 @@ from contextlib import contextmanager as _contextmanager
 from typing import Any as _Any
 from typing import Self as _Self
 
+from infra2_sdk._core import _PROCESS_INSTANCE_ID
 from infra2_sdk._core import TelemetryProviders as _TelemetryProviders
 from infra2_sdk._core import bind_log_context as _bind_log_context
 from infra2_sdk._core import bootstrap_telemetry as _bootstrap_telemetry
@@ -123,7 +123,7 @@ class Telemetry:
             log_level=log_level,
             clear_root_handlers=True,
             extra_sensitive_keys=extra_keys,
-            default_instance_id=str(_uuid.uuid4()),
+            default_instance_id=_PROCESS_INSTANCE_ID,
         )
         if active_settings is None:
             return cls(None, on_sigterm=on_sigterm)

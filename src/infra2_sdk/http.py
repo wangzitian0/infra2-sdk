@@ -29,6 +29,9 @@ from infra2_sdk._core import (
 from infra2_sdk._core import (
     require_optional as _require_optional,
 )
+from infra2_sdk._core import (
+    validate_positive_float as _validate_positive_float,
+)
 from infra2_sdk.telemetry import current_request_id as _current_request_id
 
 _IDEMPOTENT_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
@@ -96,6 +99,18 @@ def _build_retry_transport(
 ) -> _Any:
     statuses = frozenset(int(code) for code in retry_statuses)
 
+    def _exc_delay(exc: Exception, attempt: int, attempts: int) -> float | None:
+        if not _is_transient_transport_error(exc) or attempt + 1 >= attempts:
+            return None
+        return _retry_delay(None, attempt, backoff_base=backoff_base, max_backoff=max_backoff)
+
+    def _resp_delay(resp: _Any, attempt: int, attempts: int) -> float | None:
+        if int(resp.status_code) not in statuses or attempt + 1 >= attempts:
+            return None
+        return _retry_delay(
+            resp.headers, attempt, backoff_base=backoff_base, max_backoff=max_backoff
+        )
+
     if async_client:
 
         class _AsyncRetryTransport(httpx.AsyncBaseTransport):
@@ -105,22 +120,12 @@ def _build_retry_transport(
                     try:
                         resp = await inner.handle_async_request(request)
                     except Exception as exc:
-                        if not _is_transient_transport_error(exc) or attempt + 1 >= attempts:
+                        if (wait := _exc_delay(exc, attempt, attempts)) is None:
                             raise
-                        await _asyncio.sleep(
-                            _retry_delay(
-                                None, attempt, backoff_base=backoff_base, max_backoff=max_backoff
-                            )
-                        )
+                        await _asyncio.sleep(wait)
                         continue
-                    if int(resp.status_code) not in statuses or attempt + 1 >= attempts:
+                    if (wait := _resp_delay(resp, attempt, attempts)) is None:
                         return resp
-                    wait = _retry_delay(
-                        resp.headers,
-                        attempt,
-                        backoff_base=backoff_base,
-                        max_backoff=max_backoff,
-                    )
                     await resp.aclose()
                     await _asyncio.sleep(wait)
                 raise AssertionError("unreachable")  # pragma: no cover
@@ -137,22 +142,12 @@ def _build_retry_transport(
                 try:
                     resp = inner.handle_request(request)
                 except Exception as exc:
-                    if not _is_transient_transport_error(exc) or attempt + 1 >= attempts:
+                    if (wait := _exc_delay(exc, attempt, attempts)) is None:
                         raise
-                    _time.sleep(
-                        _retry_delay(
-                            None, attempt, backoff_base=backoff_base, max_backoff=max_backoff
-                        )
-                    )
+                    _time.sleep(wait)
                     continue
-                if int(resp.status_code) not in statuses or attempt + 1 >= attempts:
+                if (wait := _resp_delay(resp, attempt, attempts)) is None:
                     return resp
-                wait = _retry_delay(
-                    resp.headers,
-                    attempt,
-                    backoff_base=backoff_base,
-                    max_backoff=max_backoff,
-                )
                 resp.close()
                 _time.sleep(wait)
             raise AssertionError("unreachable")  # pragma: no cover
@@ -182,12 +177,14 @@ def _build_httpx_client(
     max_backoff: float,
     retry_non_idempotent: bool,
     transport: _Any | None,
+    **client_kwargs: _Any,
 ) -> _Any:
-    if isinstance(timeout, bool) or not _math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout must be finite and positive")
-    eff_connect = min(5.0, float(timeout)) if connect_timeout is None else float(connect_timeout)
-    if isinstance(connect_timeout, bool) or not _math.isfinite(eff_connect) or eff_connect <= 0:
-        raise ValueError("connect_timeout must be finite and positive")
+    timeout = _validate_positive_float(timeout, label="timeout")
+    eff_connect = (
+        min(5.0, float(timeout))
+        if connect_timeout is None
+        else _validate_positive_float(connect_timeout, label="connect_timeout")
+    )
     if isinstance(max_connections, bool) or max_connections < 1:
         raise ValueError("max_connections must be at least 1")
     if (
@@ -208,10 +205,15 @@ def _build_httpx_client(
         max_connections=max_connections,
         max_keepalive_connections=max_keepalive_connections,
     )
-    timeout_cfg = httpx.Timeout(float(timeout), connect=eff_connect)
+    timeout_cfg = httpx.Timeout(timeout, connect=eff_connect)
     client_cls = httpx.AsyncClient if async_client else httpx.Client
 
-    event_hooks: dict[str, list[_Any]] | None = None
+    extra = dict(client_kwargs)
+    caller_hooks = extra.pop("event_hooks", None)
+    merged_hooks: dict[str, list[_Any]] = {}
+    if isinstance(caller_hooks, _Mapping):
+        for event_name, handlers in caller_hooks.items():
+            merged_hooks[event_name] = list(handlers)
     if propagate_trace:
         if async_client:
 
@@ -222,7 +224,7 @@ def _build_httpx_client(
             def _hook(request: _Any) -> None:
                 _inject_correlation_headers(request.headers)
 
-        event_hooks = {"request": [_hook]}
+        merged_hooks["request"] = [_hook, *merged_hooks.get("request", [])]
 
     merged_headers = httpx.Headers(headers or {})
     if "user-agent" not in merged_headers:
@@ -236,31 +238,35 @@ def _build_httpx_client(
     }
     if base_url:
         client_kw["base_url"] = base_url
-    if event_hooks is not None:
-        client_kw["event_hooks"] = event_hooks
-    if max_attempts > 1:
-        base_transport = (
-            transport
-            if transport is not None
-            else (
-                httpx.AsyncHTTPTransport(verify=verify, limits=limits)
-                if async_client
-                else httpx.HTTPTransport(verify=verify, limits=limits)
-            )
-        )
-        client_kw["transport"] = _build_retry_transport(
-            httpx,
-            base_transport,
-            async_client=async_client,
-            max_attempts=max_attempts,
-            retry_statuses=retry_statuses,
-            backoff_base=backoff_base,
-            max_backoff=max_backoff,
-            retry_non_idempotent=retry_non_idempotent,
-        )
-    elif transport is not None:
+    if merged_hooks:
+        client_kw["event_hooks"] = merged_hooks
+    if transport is not None:
         client_kw["transport"] = transport
-    return client_cls(**client_kw)
+    client_kw.update(extra)
+
+    client = client_cls(**client_kw)
+    if max_attempts > 1:
+
+        def _wrap(tr: _Any) -> _Any:
+            return _build_retry_transport(
+                httpx,
+                tr,
+                async_client=async_client,
+                max_attempts=max_attempts,
+                retry_statuses=retry_statuses,
+                backoff_base=backoff_base,
+                max_backoff=max_backoff,
+                retry_non_idempotent=retry_non_idempotent,
+            )
+
+        if getattr(client, "_transport", None) is not None:
+            client._transport = _wrap(client._transport)
+        mounts = getattr(client, "_mounts", None)
+        if isinstance(mounts, dict):
+            for pattern, tr in list(mounts.items()):
+                if tr is not None:
+                    mounts[pattern] = _wrap(tr)
+    return client
 
 
 def create_http_client(
@@ -281,6 +287,7 @@ def create_http_client(
     max_backoff: float = 30.0,
     retry_non_idempotent: bool = False,
     transport: _Any | None = None,
+    **client_kwargs: _Any,
 ) -> _Any:
     """Create a configured ``httpx.Client`` with correlation and optional retry transport."""
     return _build_httpx_client(
@@ -301,6 +308,7 @@ def create_http_client(
         max_backoff=max_backoff,
         retry_non_idempotent=retry_non_idempotent,
         transport=transport,
+        **client_kwargs,
     )
 
 
@@ -322,6 +330,7 @@ def create_async_http_client(
     max_backoff: float = 30.0,
     retry_non_idempotent: bool = False,
     transport: _Any | None = None,
+    **client_kwargs: _Any,
 ) -> _Any:
     """Create a configured ``httpx.AsyncClient`` with correlation and optional retry transport."""
     return _build_httpx_client(
@@ -342,6 +351,7 @@ def create_async_http_client(
         max_backoff=max_backoff,
         retry_non_idempotent=retry_non_idempotent,
         transport=transport,
+        **client_kwargs,
     )
 
 
@@ -355,17 +365,10 @@ class RateLimitWindow:
         *,
         clock: _Callable[[], float] = _time.monotonic,
     ) -> None:
-        if (
-            isinstance(max_requests, bool)
-            or not isinstance(max_requests, int)
-            or isinstance(window_seconds, bool)
-            or max_requests <= 0
-            or not _math.isfinite(window_seconds)
-            or window_seconds <= 0
-        ):
-            raise ValueError("max_requests and window_seconds must be finite and positive")
+        if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests <= 0:
+            raise ValueError("max_requests must be finite and positive")
         self.limit = max_requests
-        self.window_seconds = float(window_seconds)
+        self.window_seconds = _validate_positive_float(window_seconds, label="window_seconds")
         self._clock = clock
         self._events: _deque[tuple[float, int]] = _deque()
         self._used = 0

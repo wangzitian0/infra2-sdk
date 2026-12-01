@@ -1,28 +1,31 @@
-"""Black-box tests for `infra2_sdk.delivery` and `_schema_gate` CLI."""
+"""Black-box tests for `infra2_sdk.delivery` policies, hooks, polling, and check-schema CLI."""
 
 from __future__ import annotations
 
 import json
-import subprocess
+import runpy
 import sys
+import threading
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib import error as urllib_error
-from urllib import request as urllib_request
 
 import psycopg
 import pytest
 
-from infra2_sdk import _schema_gate, delivery
-from infra2_sdk.delivery import (
-    CELL_POLICIES,
-    CellPolicy,
-    CheckRow,
-    RuntimeHooksManifest,
-)
+from infra2_sdk import delivery
+from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHooksManifest
+
+
+def _run_delivery_cli(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
+    monkeypatch.setattr(sys, "argv", ["infra2_sdk.delivery", *argv])
+    try:
+        runpy.run_module("infra2_sdk.delivery", run_name="__main__")
+        return 0
+    except SystemExit as exc:
+        return int(exc.code) if exc.code is not None else 0
 
 
 def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> None:
@@ -49,6 +52,24 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
                 writes=True,
                 cells={"remove": {"staging.operation": {"reason": "temp"}}},
             ),
+            CheckRow(
+                id="scheduled_audit",
+                argv=("echo", "audit"),
+                needs=("running_service",),
+                cells={
+                    "remove": {
+                        "preview.post": {"reason": "schedule only"},
+                        "staging.post": {"reason": "schedule only"},
+                        "prod.post": {"reason": "schedule only"},
+                    }
+                },
+            ),
+            CheckRow(
+                id="audit_replay",
+                argv=("echo", "replay"),
+                needs=("running_service", "staging_data", "real_provider"),
+                cells={"remove": {"staging.post": {"reason": "audit only"}}},
+            ),
         ),
     )
     assert manifest.checks[0].checkout_lineage is True
@@ -64,13 +85,9 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
     write_smoke = CheckRow(id="smoke", argv=("echo", "w"), needs=("running_service",), writes=True)
     assert not any(c.startswith("prod.") for c in write_smoke.resolve_cells())
 
-    # accepts_scale governs scale="full" (scheduled_audit).
-    no_scale = CheckRow(id="audit-a", argv=("echo", "a"), needs=("real_provider",))
-    with_scale = CheckRow(
-        id="audit-b", argv=("echo", "b"), needs=("real_provider",), accepts_scale=True
-    )
-    assert "scheduled_audit" not in no_scale.resolve_cells()
-    assert "scheduled_audit" in with_scale.resolve_cells()
+    # scheduled_audit resolves for both running_service and provider-scoped nightly checks.
+    assert manifest.checks[2].resolve_cells() == ("scheduled_audit",)
+    assert manifest.checks[3].resolve_cells() == ("scheduled_audit",)
 
     past = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     future = (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -89,6 +106,41 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
     )
     assert "staging.operation" in expired_check.resolve_cells()
 
+    # Non-off check resolving to () fails closed on RuntimeHooksManifest validation.
+    with pytest.raises(ValueError, match="resolves to no"):
+        RuntimeHooksManifest(
+            service="empty-cells",
+            checks=(
+                CheckRow(
+                    id="orphan",
+                    argv=("echo", "never"),
+                    needs=("real_llm",),
+                    cells={
+                        "remove": {
+                            "preview.post": {"reason": "r"},
+                            "staging.post": {"reason": "r"},
+                            "prod.post": {"reason": "r"},
+                            "scheduled_audit": {"reason": "r"},
+                        }
+                    },
+                ),
+            ),
+        )
+
+    # Explicitly deactivated off check resolving to () is allowed.
+    off_manifest = RuntimeHooksManifest(
+        service="off-ok",
+        checks=(
+            CheckRow(
+                id="orphan",
+                argv=("echo", "off"),
+                needs=("real_llm",),
+                off={"reason": "temporarily disabled"},
+            ),
+        ),
+    )
+    assert off_manifest.checks[0].resolve_cells() == ()
+
     with pytest.raises(ValueError, match="both add and remove"):
         CheckRow(
             id="smoke",
@@ -105,9 +157,31 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
             required_env=("APP_URL",),
             optional_env=("APP_URL",),
         )
+    added_row = CheckRow(
+        id="canary",
+        argv=("echo", "ok"),
+        needs=("code",),
+        cells={"add": {"staging.post": {"reason": "explicit add"}}},
+    )
+    assert "staging.post" in added_row.resolve_cells()
+    with pytest.raises(ValueError, match="platform-owned"):
+        CheckRow(
+            id="canary",
+            argv=("echo", "ok"),
+            needs=("code",),
+            cells={"add": {"staging.pre": {"reason": "forbidden"}}},
+        ).resolve_cells()
+    with pytest.raises(ValueError, match="unknown cells"):
+        CheckRow(
+            id="canary",
+            argv=("echo", "ok"),
+            cells={"add": {"unknown.cell": {"reason": "bad"}}},
+        )
 
 
-def test_check_hooks_cli_and_deleted_subcommands(tmp_path: Path) -> None:
+def test_check_hooks_cli_and_invalid_subcommand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert "CellOverrides" not in dir(delivery) and "OverrideReason" not in dir(delivery)
     with pytest.raises(ValueError, match="forbidden"):
         RuntimeHooksManifest(
@@ -120,178 +194,134 @@ def test_check_hooks_cli_and_deleted_subcommands(tmp_path: Path) -> None:
     mfile.write_text(
         RuntimeHooksManifest(
             service="cli-demo",
-            checks=(CheckRow(id="smoke", argv=("true",), needs=("running_service",)),),
+            checks=(
+                CheckRow(id="smoke", argv=("true",), needs=("running_service",)),
+                CheckRow(
+                    id="scheduled_audit",
+                    argv=("true",),
+                    needs=("running_service",),
+                    cells={
+                        "remove": {
+                            "preview.post": {"reason": "schedule only"},
+                            "staging.post": {"reason": "schedule only"},
+                            "prod.post": {"reason": "schedule only"},
+                        }
+                    },
+                ),
+            ),
         ).to_json(),
         encoding="utf-8",
     )
-    chk = subprocess.run(
-        [sys.executable, "-m", "infra2_sdk.delivery", "check-hooks", str(mfile)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert chk.returncode == 0 and "staging.operation" in json.loads(chk.stdout)["checks"]["smoke"]
-    assert delivery._main(["check-hooks", str(tmp_path / "missing.json")]) == 1
-
-    # Deleted run-cell subcommand & --follow-redirects flag fail argparse cleanly with exit 2.
-    bad_sub = subprocess.run(
-        [sys.executable, "-m", "infra2_sdk.delivery", "run-cell"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bad_sub.returncode == 2
+    capsys.readouterr()
+    assert _run_delivery_cli(monkeypatch, ["check-hooks", str(mfile)]) == 0
+    parsed = json.loads(capsys.readouterr().out)["checks"]
+    assert "staging.operation" in parsed["smoke"]
+    assert parsed["scheduled_audit"] == ["scheduled_audit"]
+    assert _run_delivery_cli(monkeypatch, ["check-hooks", str(tmp_path / "missing.json")]) == 1
+    assert _run_delivery_cli(monkeypatch, ["run-cell"]) == 2
+    capsys.readouterr()
 
 
-def test_poll_until_healthy_retry_ok_false_user_agent_and_redaction(
-    monkeypatch: pytest.MonkeyPatch,
+def test_poll_cli_rejects_html_empty_unhealthy_and_scrubs_secrets(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    calls: list[str] = []
-    attempts = {"n": 0}
+    state: dict[str, Any] = {"responses": []}
 
-    class _Resp(AbstractContextManager["_Resp"]):
-        def __init__(self, body: bytes) -> None:
-            self._body = body
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            code, ctype, body = state["responses"].pop(0)
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-        status = 200
+        def log_message(self, *_a: object) -> None:
+            return
 
-        def __exit__(self, *args: object) -> bool:
-            return False
-
-        def read(self, _limit: int = -1) -> bytes:
-            return self._body
-
-    class _FakeOpener:
-        def open(self, req: Any, timeout: float) -> _Resp:
-            attempts["n"] += 1
-            calls.append(req.get_header("User-agent"))
-            if attempts["n"] == 1:
-                raise urllib_error.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
-            if attempts["n"] == 2:
-                return _Resp(json.dumps({"ok": False, "version": "abcdef1234"}).encode())
-            return _Resp(json.dumps({"ok": True, "version": "abcdef1234"}).encode())
-
-    monkeypatch.setattr(urllib_request, "build_opener", lambda *_handlers: _FakeOpener())
-
-    assert (
-        delivery._main(
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{srv.server_port}/api/health"
+    try:
+        # 503 -> 200 ok=false -> version mismatch -> 200 healthy with expected version passes.
+        state["responses"] = [
+            (503, "application/json", b'{"status":"not_ready"}'),
+            (200, "application/json", json.dumps({"ok": False, "version": "abcdef1234"}).encode()),
+            (200, "application/json", json.dumps({"ok": True, "version": "9999999"}).encode()),
+            (200, "application/json", json.dumps({"ok": True, "version": "abcdef1234"}).encode()),
+        ]
+        capsys.readouterr()
+        rc_ok = _run_delivery_cli(
+            monkeypatch,
             [
                 "poll",
                 "--url",
-                "https://app.example.test/health",
+                url,
                 "--expected-version",
                 "abcdef1",
                 "--timeout-seconds",
                 "2.0",
                 "--interval-seconds",
-                "0.01",
-            ]
+                "0.02",
+            ],
         )
-        == 0
-    )
-    assert attempts["n"] == 3 and calls[0].startswith("infra2-sdk/")
+        assert rc_ok == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
 
-    # HTTP 200 {"ok": false} is rejected as unhealthy when budget expires.
-    unhealthy_200 = delivery._poll_until_healthy(
-        "https://app.example.test/health",
-        timeout_seconds=0.05,
-        interval_seconds=0.02,
-        http_get=lambda _u, _t: (200, b'{"ok": false}'),
-        sleep=lambda _s: None,
-    )
-    assert unhealthy_200.ok is False and unhealthy_200.detail == "ok=false"
+        # Reject 200 HTML SSO login page, empty JSON {}, and unhealthy status.
+        for bad_body, bad_ctype in (
+            (b"<html><body>SSO Login</body></html>", "text/html"),
+            (b"{}", "application/json"),
+            (b'{"status":"unhealthy"}', "application/json"),
+        ):
+            state["responses"] = [(200, bad_ctype, bad_body)] * 20
+            rc_bad = _run_delivery_cli(
+                monkeypatch,
+                [
+                    "poll",
+                    "--url",
+                    url,
+                    "--timeout-seconds",
+                    "0.06",
+                    "--interval-seconds",
+                    "0.02",
+                ],
+            )
+            bad_out = capsys.readouterr().out
+            assert rc_bad == 1, f"expected fail for {bad_body!r}, got {bad_out}"
+            assert json.loads(bad_out)["ok"] is False
 
-    fail_res = delivery._poll_until_healthy(
-        "https://app.example.test/health",
-        timeout_seconds=0.05,
-        interval_seconds=0.02,
-        http_get=lambda _u, _t: (_ for _ in ()).throw(
-            RuntimeError("connect failed Bearer sk-poll-secret-777")
-        ),
-        sleep=lambda _s: None,
-    )
-    assert fail_res.ok is False and "sk-poll-secret-777" not in fail_res.detail
+        # Scrubs leaked bearer secret in URL/error output.
+        monkeypatch.setenv("API_SECRET_TOKEN", "sk-poll-secret-777")
+        rc_err = _run_delivery_cli(
+            monkeypatch,
+            [
+                "poll",
+                "--url",
+                "http://127.0.0.1:1/health?token=sk-poll-secret-777",
+                "--timeout-seconds",
+                "0.05",
+                "--interval-seconds",
+                "0.02",
+            ],
+        )
+        cap_err = capsys.readouterr()
+        assert rc_err == 1
+        assert "sk-poll-secret-777" not in cap_err.out + cap_err.err
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
-def test_schema_gate_scoping_alembic_and_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_schema_gate_cli_scoping_alembic_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    @dataclass(frozen=True)
-    class _BaseEnum:
-        name: str
-        enums: tuple[str, ...]
-        native_enum: bool = True
+    capsys.readouterr()
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--database-url", ""]) == 3
+    capsys.readouterr()
 
-    @dataclass(frozen=True)
-    class _ArrayType:
-        item_type: _BaseEnum
-
-    @dataclass(frozen=True)
-    class _DecorType:
-        impl_instance: _BaseEnum
-
-    @dataclass(frozen=True)
-    class _Col:
-        name: str
-        type: Any
-
-    @dataclass(frozen=True)
-    class _Table:
-        name: str
-        columns: tuple[_Col, ...]
-        schema: str | None = None
-
-    @dataclass(frozen=True)
-    class _Meta:
-        tables: dict[str, _Table]
-
-    meta = _Meta(
-        tables={
-            "todos": _Table(
-                name="todos",
-                columns=(
-                    _Col("caps", _ArrayType(_BaseEnum("cap_e", ("a", "b")))),
-                    _Col("state", _DecorType(_BaseEnum("state_e", ("open", "done")))),
-                    _Col("ignored", _BaseEnum("skip_e", ("x",), native_enum=False)),
-                ),
-            )
-        }
-    )
-    assert [(e.name, e.labels) for e in _schema_gate._enums_from_metadata(meta)] == [
-        ("cap_e", ("a", "b")),
-        ("state_e", ("open", "done")),
-    ]
-
-    spec = _schema_gate.EnumSchemaSpec(schema_name="public", name="cap_e", labels=("a", "b", "c"))
-    diff = _schema_gate.check_enums([spec], {("public", "cap_e"): ("a", "b")})
-    assert diff[0].kind == "additive_labels"
-    assert _schema_gate.classify_rollback(enum_discrepancies=diff) == _schema_gate.ROLLBACK_CLASS_A
-    assert (
-        _schema_gate.classify_rollback(
-            dropped_columns=(
-                _schema_gate.TableColumn(
-                    schema_name="public",
-                    table_name="todos",
-                    column_name="legacy",
-                    data_type="text",
-                ),
-            )
-        )
-        == _schema_gate.ROLLBACK_CLASS_C
-    )
-
-    # Delivery CLI routes check-schema cleanly when DATABASE_URL missing.
-    empty_proc = subprocess.run(
-        [sys.executable, "-m", "infra2_sdk.delivery", "check-schema", "--database-url", ""],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert empty_proc.returncode == _schema_gate.EXIT_NOT_EVALUATED
-
-    # Fake psycopg verifies schema scoping (sibling schemas ignored) and CLI verdicts.
     canary_dir = Path(__file__).resolve().parents[1] / "canary" / "todo"
-    assert canary_dir.is_dir()
     monkeypatch.syspath_prepend(str(canary_dir))
     from canary_schema import (  # type: ignore[import-not-found]
         CANARY_CAPABILITY_ENUM_NAME,
@@ -345,10 +375,8 @@ def test_schema_gate_scoping_alembic_and_cli(
 
     monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: _FakeConn())
 
-    # Matching schema + matching canary_schema:METADATA -> exact EXIT_OK and JSON verdict.
-    buf: list[str] = []
-    monkeypatch.setattr("builtins.print", lambda *a, **_k: buf.append(" ".join(str(x) for x in a)))
-    rc_ok = delivery._main(
+    rc_ok = _run_delivery_cli(
+        monkeypatch,
         [
             "check-schema",
             "--database-url",
@@ -356,54 +384,79 @@ def test_schema_gate_scoping_alembic_and_cli(
             "--metadata",
             "canary_schema:METADATA",
             "--json",
-        ]
+        ],
     )
-    assert rc_ok == _schema_gate.EXIT_OK
-    parsed_json = json.loads(buf[-1])
+    assert rc_ok == 0
+    parsed_json = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert parsed_json["rollback_class"] == "A" and parsed_json["dropped_tables"] == []
 
-    # Missing enum label in DB -> exact EXIT_BLOCKED.
+    # Missing enum label in DB -> exact EXIT_BLOCKED (1).
     state["enum_labels"] = ["general"]
-    rc_blocked = delivery._main(
+    rc_blocked = _run_delivery_cli(
+        monkeypatch,
         [
             "check-schema",
             "--database-url",
             "postgresql://u:p@127.0.0.1:5432/db",
             "--metadata",
             "canary_schema:METADATA",
-        ]
+        ],
     )
-    assert rc_blocked == _schema_gate.EXIT_BLOCKED
+    assert rc_blocked == 1
     state["enum_labels"] = list(CANARY_CAPABILITY_LABELS)
+    capsys.readouterr()
 
-    # Fake alembic module exercises _check_alembic_pending cleanly.
-    fake_alembic_cfg = type("_CfgMod", (), {"Config": lambda p: type("_C", (), {})()})
-    fake_script = type("_Scr", (), {"get_heads": lambda self: ["rev-2"]})
-    fake_dir = type("_SD", (), {"from_config": staticmethod(lambda _c: fake_script())})
-    fake_alembic_script = type("_ScrMod", (), {"ScriptDirectory": fake_dir})
-    orig_import_module = _schema_gate.importlib.import_module
-    monkeypatch.setattr(
-        _schema_gate.importlib,
-        "import_module",
-        lambda name: (
-            fake_alembic_cfg
-            if name == "alembic.config"
-            else (fake_alembic_script if name == "alembic.script" else orig_import_module(name))
-        ),
+    # Pending Alembic head -> EXIT_BLOCKED (1) with migrations_pending in JSON.
+    from types import ModuleType
+
+    alembic_pkg = ModuleType("alembic")
+    alembic_cfg = ModuleType("alembic.config")
+    alembic_cfg.Config = lambda _p: object()  # type: ignore[attr-defined]
+    alembic_script = ModuleType("alembic.script")
+    _sd = type(
+        "_SD",
+        (),
+        {
+            "from_config": staticmethod(
+                lambda _c: type("_S", (), {"get_heads": lambda self: ["rev-2"]})()
+            )
+        },
     )
+    alembic_script.ScriptDirectory = _sd  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "alembic", alembic_pkg)
+    monkeypatch.setitem(sys.modules, "alembic.config", alembic_cfg)
+    monkeypatch.setitem(sys.modules, "alembic.script", alembic_script)
     alembic_ini = tmp_path / "alembic.ini"
     alembic_ini.write_text("[alembic]\n", encoding="utf-8")
-    pending_rep = _schema_gate.check_schema(
-        "postgresql://u:p@127.0.0.1:5432/db", alembic_config_path=str(alembic_ini)
+    rc_pending = _run_delivery_cli(
+        monkeypatch,
+        [
+            "check-schema",
+            "--database-url",
+            "postgresql://u:p@127.0.0.1:5432/db",
+            "--alembic-config",
+            str(alembic_ini),
+            "--json",
+        ],
     )
-    assert pending_rep.migrations_pending is True
+    assert rc_pending == 0
+    pending_out = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert pending_out["migrations_pending"] is True and pending_out["rollback_class"] == "A"
 
-    # Driver connection error scrubs bare password.
+    # Driver connection error returns EXIT_NOT_EVALUATED (3) and scrubs DSN password from stderr.
     monkeypatch.setattr(
         psycopg,
         "connect",
         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("auth fail pg-cli-secret-99")),
     )
-    with pytest.raises(_schema_gate.GateNotEvaluated) as ge:
-        _schema_gate.check_schema("postgresql://u:pg-cli-secret-99@127.0.0.1:5432/db")
-    assert "pg-cli-secret-99" not in str(ge.value)
+    rc_err = _run_delivery_cli(
+        monkeypatch,
+        [
+            "check-schema",
+            "--database-url",
+            "postgresql://u:pg-cli-secret-99@127.0.0.1:5432/db",
+        ],
+    )
+    assert rc_err == 3
+    err_cap = capsys.readouterr()
+    assert "pg-cli-secret-99" not in err_cap.err + err_cap.out

@@ -35,8 +35,13 @@ _UNDERSCORE_PREVIEW_RE = re.compile(
     r"\A(?P<prefix>branch|pr|commit|tag)_(?P<rest>[a-z0-9][a-z0-9._-]*)\Z"
 )
 
+_SENSITIVE_WORD_STEMS = (
+    r"secret|token|password|passwd|apikey|api[_-]?key|access[_-]?key|"
+    r"secret[_-]?key|private[_-]?key|credential|authorization|auth|cookie|"
+    r"set[_-]?cookie|dsn|webhook|signature|sig"
+)
 _SECRET_ENV_RE = re.compile(
-    r"(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|KEY|AUTH|CREDENTIAL|WEBHOOK|DSN)(?:_URL)?$",
+    r"(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|KEY|AUTH|CREDENTIAL|COOKIE|WEBHOOK|DSN)(?:_URL)?$",
     re.I,
 )
 _EMAIL_RE = re.compile(r"\b[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
@@ -48,7 +53,7 @@ _SECRET_VAL_RE = re.compile(
     re.I,
 )
 _SECRET_KV_RE = re.compile(
-    r"""(["']?(?:[A-Za-z0-9_.-]+[_-])?(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|token|secret|password|passwd|credential)["']?\s*[=:]\s*)(["']?)([^\s,;'"&)}\]]+)\2""",
+    r"""(["']?(?:[A-Za-z0-9_.-]+[_-])?(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|private[_-]?key|authorization|cookie|dsn|token|secret|password|passwd|credential)["']?\s*[=:]\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^\s,;'"&)}\]]+))""",
     re.I,
 )
 _INLINE_CRED_URL_RE = re.compile(
@@ -63,8 +68,7 @@ _SENSITIVE_HEADER_NAMES = frozenset({"openai-organization", "openai-project"})
 _SENSITIVE_HEADER_RE = re.compile(r"(?:secret|token|key|password|auth|cookie|credential)", re.I)
 
 SECRET_LOG_KEY_RE = re.compile(
-    r"^(?:.*[_-])?(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|secret[_-]?key|"
-    r"private[_-]?key|credential|dsn|database_url|redis_url|authorization|cookie|set_cookie|set-cookie)$|"
+    rf"^(?:.*[_-])?(?:{_SENSITIVE_WORD_STEMS}|database_url|redis_url|set-cookie)$|"
     r"^(?:raw_prompt|raw_response|response_body|error_body)$",
     re.I,
 )
@@ -106,8 +110,9 @@ _STD_LOG_ATTRS = frozenset(logging.makeLogRecord({}).__dict__) | {
     "otelServiceName",
 }
 
-_GLOBAL_LOCK = threading.Lock()
+_GLOBAL_LOCK = threading.RLock()
 _ACTIVE_GLOBAL: tuple[Any, OtelSettings] | None = None
+_PROCESS_INSTANCE_ID = str(uuid.uuid4())
 
 _REDACTION_LOCK = threading.Lock()
 _REGISTERED_SENSITIVE_KEYS: set[str] = set()
@@ -124,6 +129,7 @@ class EnvironmentTier(StrEnum):
 
 
 class RuntimeEnvKey(StrEnum):
+    PORT = "PORT"
     ENVIRONMENT = "ENVIRONMENT"
     SERVICE_VERSION = "SERVICE_VERSION"
     GIT_COMMIT_SHA = "GIT_COMMIT_SHA"
@@ -255,7 +261,12 @@ def shared_env_group_names(group: str) -> frozenset[str]:
 class ContractModel(BaseModel):
     """Strict, frozen base class for versioned SDK contracts and settings."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        populate_by_name=True,
+        hide_input_in_errors=True,
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
@@ -338,6 +349,18 @@ def require_contract_version(value: Any, expected: int, *, label: str) -> int:
     if value != expected:
         raise ValueError(f"unsupported {label} {value}")
     return value
+
+
+def validate_positive_float(value: float, *, label: str, allow_zero: bool = False) -> float:
+    """Validate finite numeric thresholds while rejecting bools and NaN/inf."""
+    if isinstance(value, bool) or not math.isfinite(value):
+        raise ValueError(f"{label} must be finite")
+    if allow_zero:
+        if value < 0:
+            raise ValueError(f"{label} must be non-negative")
+    elif value <= 0:
+        raise ValueError(f"{label} must be finite and positive")
+    return float(value)
 
 
 def parse_iso_utc(value: object) -> datetime:
@@ -503,15 +526,11 @@ def refresh_redaction(
     *,
     extra_sensitive_keys: Collection[str] = (),
 ) -> tuple[str, ...]:
-    """Rebuild and cache the process secret snapshot from explicit keys + process environment."""
+    """Rebuild and cache the process secret snapshot from explicit keys + target environment."""
     with _REDACTION_LOCK:
         _REGISTERED_SENSITIVE_KEYS.update(str(k) for k in extra_sensitive_keys if str(k).strip())
-        base = _collect_secret_values(os.environ, explicit_keys=_REGISTERED_SENSITIVE_KEYS)
-        if environ is not None and environ is not os.environ:
-            extra = _collect_secret_values(environ, explicit_keys=_REGISTERED_SENSITIVE_KEYS)
-            snapshot = tuple(sorted(set(base) | set(extra), key=len, reverse=True))
-        else:
-            snapshot = base
+        target = os.environ if environ is None else environ
+        snapshot = _collect_secret_values(target, explicit_keys=_REGISTERED_SENSITIVE_KEYS)
         global _REDACTION_SNAPSHOT
         _REDACTION_SNAPSHOT = snapshot
         return snapshot
@@ -530,12 +549,24 @@ def _get_secret_snapshot() -> tuple[str, ...]:
 
 def redact_url(url: str) -> str:
     """Strip URL userinfo and redact sensitive query parameter values without raising."""
+    stripped = url.rstrip(".,;:)]}")
+    suffix = url[len(stripped) :]
     try:
-        parts = urlsplit(url)
+        parts = urlsplit(stripped)
         host = parts.hostname
         port = parts.port
     except ValueError:
-        return _SECRET_VAL_RE.sub("[REDACTED]", url)
+        scrubbed_fb = re.sub(r"://[^/@\s]+@", "://[REDACTED]@", stripped)
+        scrubbed_fb = re.sub(
+            r"([?&](?:[^=&\s]+)=)([^&#\s]+)",
+            lambda m: (
+                f"{m.group(1)}REDACTED"
+                if _SENSITIVE_QUERY_RE.search(unquote(m.group(1)[1:-1]))
+                else m.group(0)
+            ),
+            scrubbed_fb,
+        )
+        return _SECRET_VAL_RE.sub("[REDACTED]", scrubbed_fb) + suffix
     netloc = parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
     if host:
         fmt_host = f"[{host}]" if ":" in host else host
@@ -545,7 +576,16 @@ def redact_url(url: str) -> str:
         pairs = parse_qsl(query, keep_blank_values=True)
         scrubbed = [(k, "REDACTED" if _SENSITIVE_QUERY_RE.search(k) else v) for k, v in pairs]
         query = urlencode(scrubbed, doseq=True)
-    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment)) + suffix
+
+
+def _sub_secret_kv(match: re.Match[str]) -> str:
+    prefix = match.group(1)
+    if match.group(2) is not None:
+        return f'{prefix}"[REDACTED]"'
+    if match.group(3) is not None:
+        return f"{prefix}'[REDACTED]'"
+    return f"{prefix}[REDACTED]"
 
 
 def redact_value(
@@ -558,7 +598,7 @@ def redact_value(
     text = f"{type(value).__name__}: {value}" if isinstance(value, BaseException) else str(value)
     scrubbed = _INLINE_CRED_URL_RE.sub(lambda m: redact_url(m.group(0)), text)
     scrubbed = _SECRET_VAL_RE.sub("[REDACTED]", scrubbed)
-    scrubbed = _SECRET_KV_RE.sub(r"\1\2[REDACTED]\2", scrubbed)
+    scrubbed = _SECRET_KV_RE.sub(_sub_secret_kv, scrubbed)
     if environ is not None:
         with _REDACTION_LOCK:
             reg = tuple(_REGISTERED_SENSITIVE_KEYS)
@@ -656,19 +696,22 @@ def merged_log_context() -> dict[str, Any]:
     return ctx
 
 
+def _safe_request_id(raw: Any) -> str | None:
+    cleaned = str(raw).strip() if raw is not None else ""
+    if cleaned and _REQUEST_ID_SAFE_RE.fullmatch(cleaned):
+        return cleaned
+    return None
+
+
 def current_request_id() -> str | None:
     if (rid := REQUEST_ID_VAR.get()) is not None:
-        return rid
-    raw = merged_log_context().get("request_id")
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()
-    return str(raw).strip() or None if raw is not None else None
+        return _safe_request_id(rid)
+    return _safe_request_id(merged_log_context().get("request_id"))
 
 
 @contextmanager
 def bind_request_id(request_id: str | None = None) -> Iterator[str]:
-    cleaned = (request_id or "").strip()
-    rid = cleaned if cleaned and _REQUEST_ID_SAFE_RE.fullmatch(cleaned) else str(uuid.uuid4())
+    rid = _safe_request_id(request_id) or str(uuid.uuid4())
     tok = REQUEST_ID_VAR.set(rid)
     try:
         yield rid
@@ -686,12 +729,13 @@ def bind_log_context(**fields: Any) -> Iterator[dict[str, Any]]:
         yield dict(LOG_CONTEXT_VAR.get() or {})
         return
     prev = dict(LOG_CONTEXT_VAR.get() or {})
+    rid_tok: Any | None = None
+    if "request_id" in clean:
+        safe_rid = _safe_request_id(clean["request_id"]) or str(uuid.uuid4())
+        clean["request_id"] = safe_rid
+        rid_tok = REQUEST_ID_VAR.set(safe_rid)
     merged = {**prev, **clean}
     tok = LOG_CONTEXT_VAR.set(merged)
-    rid_tok: Any | None = None
-    raw_rid = clean.get("request_id")
-    if raw_rid is not None and (rid_text := str(raw_rid).strip()):
-        rid_tok = REQUEST_ID_VAR.set(rid_text)
     try:
         yield merged
     finally:
@@ -720,7 +764,7 @@ def _json_safe(val: Any) -> Any:
     if isinstance(val, float) and not math.isfinite(val):
         return str(val)
     if isinstance(val, Mapping):
-        return {k: _json_safe(v) for k, v in val.items()}
+        return {str(k): _json_safe(v) for k, v in val.items()}
     if isinstance(val, list):
         return [_json_safe(x) for x in val]
     return val
@@ -736,12 +780,26 @@ def scrub_log_value(val: Any, key: str | None = None) -> Any:
     if isinstance(val, str):
         return redact_value(val)
     if isinstance(val, Mapping):
-        return {k: scrub_log_value(v, str(k)) for k, v in val.items()}
+        return {str(k): scrub_log_value(v, str(k)) for k, v in val.items()}
     if isinstance(val, list):
         return [scrub_log_value(x) for x in val]
     if isinstance(val, tuple):
         return tuple(scrub_log_value(x) for x in val)
-    return redact_value(str(val))
+    try:
+        return redact_value(str(val))
+    except Exception as exc:  # noqa: BLE001
+        return f"<unformattable {type(val).__name__}: {type(exc).__name__}>"
+
+
+def _scrub_context_extras(extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    ctx = merged_log_context()
+    merged = ctx | dict(extra or {})
+    out = {str(k): scrub_log_value(v, str(k)) for k, v in merged.items()}
+    if rid := current_request_id():
+        out["request_id"] = rid
+    elif "request_id" in out:
+        out["request_id"] = _safe_request_id(out["request_id"])
+    return out
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -752,8 +810,6 @@ class JsonLogFormatter(logging.Formatter):
         self._identity = dict(identity or {})
 
     def format(self, record: logging.LogRecord) -> str:
-        ctx = merged_log_context()
-
         tid, sid = record.__dict__.get("otelTraceID"), record.__dict__.get("otelSpanID")
         if tid and set(str(tid)) != {"0"}:
             tid_s: str | None = str(tid)
@@ -765,20 +821,27 @@ class JsonLogFormatter(logging.Formatter):
         else:
             tid_s = sid_s = None
 
-        raw_rid = current_request_id() or ctx.get("request_id") or None
+        try:
+            raw_msg = record.getMessage()
+        except Exception as exc:  # noqa: BLE001
+            raw_msg = f"{record.msg!r} (format error: {type(exc).__name__})"
+
+        ctx = _scrub_context_extras(
+            {k: v for k, v in record.__dict__.items() if k not in _STD_LOG_ATTRS}
+        )
         out: dict[str, Any] = {
             "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": scrub_log_value(record.getMessage()),
+            "message": scrub_log_value(raw_msg),
             "trace_id": tid_s,
             "span_id": sid_s,
-            "request_id": scrub_log_value(str(raw_rid)) if raw_rid else None,
+            "request_id": ctx.get("request_id"),
             **self._identity,
         }
-        for k, v in (ctx | record.__dict__).items():
-            if k not in _STD_LOG_ATTRS and k not in out:
-                out[k] = scrub_log_value(v, str(k))
+        for k, v in ctx.items():
+            if k not in out:
+                out[k] = v
         if record.exc_info:
             out["exception"] = scrub_log_value(self.formatException(record.exc_info))
         if record.stack_info:
@@ -798,9 +861,13 @@ def configure_logging(
 ) -> None:
     if level is not None:
         root = logging.getLogger()
+        active_otlp_handler = (
+            _ACTIVE_GLOBAL[0].logging_handler if _ACTIVE_GLOBAL is not None else None
+        )
         if clear_root_handlers:
             for h in list(root.handlers):
-                root.removeHandler(h)
+                if h is not active_otlp_handler:
+                    root.removeHandler(h)
         ident = {
             "service.name": service_name or "unknown_service",
             "deployment.environment.name": environment,
@@ -1076,6 +1143,19 @@ class OtelSettings(ContractModel):
         )
         eff_ep = None if disabled else endpoint
 
+        if eff_ep and not env_raw and not dep_env:
+            _strict_or_warn(
+                lambda: (_ for _ in ()).throw(
+                    ValueError(
+                        "ENVIRONMENT or deployment.environment.name is required when "
+                        "OTEL_EXPORTER_OTLP_ENDPOINT is set"
+                    )
+                ),
+                fallback=None,
+                strict=strict,
+                prefix="",
+            )
+
         enforce_identity = rt.tier in platform_owned_tiers()
         if enforce_identity and eff_ep:
             missing: list[str] = []
@@ -1196,6 +1276,34 @@ class TelemetryProviders:
             if provider is not None:
                 with suppress(Exception):
                     provider.shutdown()
+        for mod_name, set_attr, val_attr, own in (
+            (
+                "opentelemetry.trace",
+                "_TRACER_PROVIDER_SET_ONCE",
+                "_TRACER_PROVIDER",
+                self.tracer_provider,
+            ),
+            (
+                "opentelemetry.metrics._internal",
+                "_METER_PROVIDER_SET_ONCE",
+                "_METER_PROVIDER",
+                self.meter_provider,
+            ),
+            (
+                "opentelemetry._logs._internal",
+                "_LOGGER_PROVIDER_SET_ONCE",
+                "_LOGGER_PROVIDER",
+                self.logger_provider,
+            ),
+        ):
+            if (
+                own is not None
+                and (mod := sys.modules.get(mod_name)) is not None
+                and getattr(mod, val_attr, None) is own
+                and (once := getattr(mod, set_attr, None)) is not None
+            ):
+                once._done = False
+                setattr(mod, val_attr, None)
 
 
 def clear_active_global(providers: Any) -> None:
@@ -1207,16 +1315,15 @@ def clear_active_global(providers: Any) -> None:
 
 class _RedactingLogRecordProcessor:
     def on_emit(self, record: Any) -> None:
-        rec = getattr(record, "log_record", record)
-        if rec.body is not None:
-            rec.body = scrub_log_value(rec.body)
-        log_ctx = merged_log_context()
-        rid = current_request_id()
-        if rid:
-            log_ctx["request_id"] = rid
-        if rec.attributes or log_ctx:
-            merged = log_ctx | dict(rec.attributes or {})
-            rec.attributes = {k: scrub_log_value(v, str(k)) for k, v in merged.items()}
+        try:
+            rec = getattr(record, "log_record", record)
+            if rec.body is not None:
+                rec.body = scrub_log_value(rec.body)
+            scrubbed_attrs = _scrub_context_extras(rec.attributes or {})
+            if scrubbed_attrs:
+                rec.attributes = scrubbed_attrs
+        except Exception:  # noqa: BLE001
+            return
 
     def enabled(self, *_: Any, **__: Any) -> bool:
         return True
@@ -1290,6 +1397,16 @@ def _build_sampler(sampling: Any, settings: OtelSettings) -> Any:
     return _DropProbeSampler()
 
 
+def _isolated_exporter(exporter: Any, explicit_headers: Mapping[str, str]) -> Any:
+    """Prevent OTel exporter env fallback when Telemetry runs with isolated settings."""
+    client = getattr(exporter, "_client", None)
+    hdrs = getattr(client, "_headers", None)
+    if isinstance(hdrs, dict):
+        allowed = {"content-type", "content-encoding"} | {k.lower() for k in explicit_headers}
+        client._headers = {k: v for k, v in hdrs.items() if k.lower() in allowed}
+    return exporter
+
+
 def _build_providers(
     settings: OtelSettings, *, set_global: bool, capture_logs: bool
 ) -> tuple[TelemetryProviders, list[str]]:
@@ -1300,16 +1417,19 @@ def _build_providers(
         if (set_global and capture_logs)
         else None
     )
-    res = _ot("sdk.resources").Resource.create(settings.resolved_resource_attributes())
-    exporter_headers = settings.headers or None
+    res = _ot("sdk.resources").Resource(settings.resolved_resource_attributes())
+    exporter_headers = dict(settings.headers) if settings.headers else None
     tp = _ot("sdk.trace").TracerProvider(
         resource=res, sampler=_build_sampler(_ot("sdk.trace.sampling"), settings)
     )
     tp.add_span_processor(
         _ot("sdk.trace.export").BatchSpanProcessor(
-            _ot("exporter.otlp.proto.http.trace_exporter").OTLPSpanExporter(
-                endpoint=signal_endpoint(settings.endpoint, "traces"),
-                headers=exporter_headers,
+            _isolated_exporter(
+                _ot("exporter.otlp.proto.http.trace_exporter").OTLPSpanExporter(
+                    endpoint=signal_endpoint(settings.endpoint, "traces"),
+                    headers=exporter_headers,
+                ),
+                settings.headers,
             )
         )
     )
@@ -1317,9 +1437,12 @@ def _build_providers(
         resource=res,
         metric_readers=[
             _ot("sdk.metrics.export").PeriodicExportingMetricReader(
-                _ot("exporter.otlp.proto.http.metric_exporter").OTLPMetricExporter(
-                    endpoint=signal_endpoint(settings.endpoint, "metrics"),
-                    headers=exporter_headers,
+                _isolated_exporter(
+                    _ot("exporter.otlp.proto.http.metric_exporter").OTLPMetricExporter(
+                        endpoint=signal_endpoint(settings.endpoint, "metrics"),
+                        headers=exporter_headers,
+                    ),
+                    settings.headers,
                 ),
                 export_interval_millis=settings.export_interval_millis,
             )
@@ -1335,9 +1458,12 @@ def _build_providers(
     lp.add_log_record_processor(_RedactingLogRecordProcessor())
     lp.add_log_record_processor(
         _ot("sdk._logs.export").BatchLogRecordProcessor(
-            _ot("exporter.otlp.proto.http._log_exporter").OTLPLogExporter(
-                endpoint=signal_endpoint(settings.endpoint, "logs"),
-                headers=exporter_headers,
+            _isolated_exporter(
+                _ot("exporter.otlp.proto.http._log_exporter").OTLPLogExporter(
+                    endpoint=signal_endpoint(settings.endpoint, "logs"),
+                    headers=exporter_headers,
+                ),
+                settings.headers,
             )
         )
     )
@@ -1364,7 +1490,15 @@ def _build_providers(
         )
         providers.logging_instrumentor = inst
         if handler_cls is not None:
-            handler = handler_cls(level=logging.NOTSET, logger_provider=lp)
+
+            class _SafeOtlpLoggingHandler(handler_cls):  # type: ignore[misc]
+                def emit(self, record: logging.LogRecord) -> None:
+                    try:
+                        super().emit(record)
+                    except Exception:  # noqa: BLE001
+                        self.handleError(record)
+
+            handler = _SafeOtlpLoggingHandler(level=logging.NOTSET, logger_provider=lp)
             logging.getLogger().addHandler(handler)
             providers.logging_handler = handler
     except Exception:
@@ -1471,6 +1605,14 @@ def bootstrap_telemetry(
         else (read_runtime_env(RuntimeEnvKey.SERVICE_VERSION, values) or "unknown")
     )
     release_ver = otel_ver if otel_ver and otel_ver != "unknown" else sha
+    release_info: dict[str, str] = {"version": release_ver, "git_sha": sha}
+    for key, rkey in (
+        ("configuration_sha256", RuntimeEnvKey.CONFIGURATION_SHA256),
+        ("image_digest", RuntimeEnvKey.IMAGE_DIGEST),
+        ("release_id", RuntimeEnvKey.RELEASE_ID),
+    ):
+        if val := read_runtime_env(rkey, values):
+            release_info[key] = val
     configure_logging(
         level=log_level,
         service_name=parsed_settings.service_name if parsed_settings else name,
@@ -1479,4 +1621,4 @@ def bootstrap_telemetry(
         suppress_probes=suppress_probes,
         clear_root_handlers=clear_root_handlers,
     )
-    return parsed_settings, active_settings, tier, {"version": release_ver, "git_sha": sha}
+    return parsed_settings, active_settings, tier, release_info

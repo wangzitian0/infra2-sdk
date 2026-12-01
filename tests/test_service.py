@@ -223,6 +223,9 @@ def test_serve_port_derivation(monkeypatch: pytest.MonkeyPatch) -> None:
     serve(app)
     assert captured["port"] == 8000
 
+    serve(app, environ={"PORT": "9099"})
+    assert captured["port"] == 9099
+
     with pytest.raises(ValueError, match="between 1 and 65535"):
         serve(app, port=0)
 
@@ -254,7 +257,7 @@ def test_init_service_attaches_fastapi_telemetry_excludes_probes_and_filters_acc
                 "OTEL_RESOURCE_ATTRIBUTES": (
                     "deployment.environment.name=staging,"
                     "infra.service.id=platform/test-svc,"
-                    "service.version=4.15.0,"
+                    "service.version=4.15.1,"
                     "infra.iac.ref=0123456789abcdef0123456789abcdef01234567"
                 ),
             },
@@ -265,6 +268,7 @@ def test_init_service_attaches_fastapi_telemetry_excludes_probes_and_filters_acc
         assert app._telemetry["tracer_provider"] is providers.tracer_provider
         assert app._telemetry["meter_provider"] is providers.meter_provider
         assert app._telemetry["logger_provider"] is providers.logger_provider
+        assert app._telemetry["auto_configure"] is False
 
         span_exporter = InMemorySpanExporter()
         providers.tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
@@ -287,8 +291,7 @@ def test_init_service_attaches_fastapi_telemetry_excludes_probes_and_filters_acc
             assert any(
                 dict(s.attributes or {}).get("request_id") == "svc-trace-rid" for s in finished
             )
-
-        assert providers._closed is True
+            assert providers.force_flush() is True
 
         access_logger = logging.getLogger("uvicorn.access")
         probe_rec = logging.LogRecord(

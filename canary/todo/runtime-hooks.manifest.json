@@ -36,6 +36,33 @@
       "writes": false,
       "accepts_scale": false,
       "timeout_seconds": 35
+    },
+    {
+      "id": "scheduled_audit",
+      "argv": [
+        "sh",
+        "-c",
+        "exec python3 -m infra2_sdk.delivery poll --url \"${TARGET_URL:-$APP_URL}/api/canary/status\" --timeout-seconds 30 --interval-seconds 2"
+      ],
+      "needs": [
+        "running_service"
+      ],
+      "writes": false,
+      "accepts_scale": false,
+      "timeout_seconds": 35,
+      "cells": {
+        "remove": {
+          "preview.post": {
+            "reason": "Run canary status poll only in scheduled_audit."
+          },
+          "staging.post": {
+            "reason": "Run canary status poll only in scheduled_audit."
+          },
+          "prod.post": {
+            "reason": "Run canary status poll only in scheduled_audit."
+          }
+        }
+      }
     }
   ]
 }

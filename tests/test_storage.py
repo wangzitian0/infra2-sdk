@@ -74,7 +74,20 @@ def test_postgres_from_env_dsn_connect_and_probe(monkeypatch: pytest.MonkeyPatch
 
     res = pg.probe(write=True)
     assert res.ok is True and res.detail == "ok (write verified)"
-    assert any('CREATE TEMP TABLE IF NOT EXISTS "infra2_sdk_probe"' in q for q in executed_sql)
+    assert any(
+        'CREATE TEMP TABLE IF NOT EXISTS "infra2_sdk_probe"' in q and "ON COMMIT DROP" in q
+        for q in executed_sql
+    )
+
+    pg_with_opts = Postgres(
+        url="postgresql://app:pgnonenvpw99@db.internal:5432/appdb?options=-c%20search_path%3Dtenant",
+        connect_timeout=3.0,
+        statement_timeout=2.5,
+    )
+    with pg_with_opts.connect():
+        pass
+    assert "-c search_path=tenant" in connect_calls[-1][1]["options"]
+    assert "-c statement_timeout=2500" in connect_calls[-1][1]["options"]
 
     with pytest.raises(ValueError, match="SQL identifier"):
         pg.probe(probe_table="bad-table; DROP")
@@ -141,6 +154,19 @@ def test_redis_from_env_clients_and_probe(monkeypatch: pytest.MonkeyPatch) -> No
     assert sync_calls[0][1]["ssl_cert_reqs"] == "none"
     assert sync_calls[0][1]["socket_timeout"] == 4.0
     assert sync_calls[0][1]["socket_connect_timeout"] == 2.0
+
+    import redis.asyncio as aioredis
+
+    async_calls: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        aioredis.Redis,
+        "from_url",
+        staticmethod(lambda url, **kw: (async_calls.append((url, kw)), _FakeRedis())[1]),
+    )
+    rds.async_client(decode_responses=True)
+    assert async_calls[0][0] == rds.url
+    assert async_calls[0][1]["socket_timeout"] == 4.0
+    assert async_calls[0][1]["socket_connect_timeout"] == 2.0
 
     probe_ok = rds.probe(write=True, key_prefix="canary:probe:")
     assert probe_ok.ok is True and probe_ok.detail == "ok (write verified)"
@@ -273,14 +299,19 @@ def test_s3_from_env_close_reopen_operations_and_redaction(
         assert probe_res.ok is True and probe_res.detail == "ok (write verified)"
         internal_cli.delete_object(Bucket="canary-bucket", Key="reports/a.txt")
 
-    # Re-opening S3 after close() creates fresh clients cleanly instead of crashing with None.
-    assert s3._internal_client is None and s3._public_client is None
+    # Re-opening S3 after close() creates fresh clients cleanly instead of reusing closed ones.
+    assert internal_cli.closed is True
     assert (
         s3.client().put_object(Bucket="canary-bucket", Key="reports/reopen.txt", Body=b"again")[
             "ETag"
         ]
         == '"etag-1"'
     )
+    assert len(created) == 3
+    custom_cli = s3.client(verify=False)
+    assert custom_cli is not s3.client()
+    assert created[-1]["verify"] is False
+    custom_cli.close()
     s3.close()
 
     # Failed S3 probe scrubs secret access key and sets ERROR span status.

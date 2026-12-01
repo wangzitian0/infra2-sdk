@@ -1,4 +1,4 @@
-# infra2-sdk (`v4.15.0`)
+# infra2-sdk (`v4.15.1`)
 
 Standalone runtime contracts and open-protocol adapters for `infra2`, consumer applications, and `canary/todo`.
 
@@ -20,24 +20,24 @@ Standalone runtime contracts and open-protocol adapters for `infra2`, consumer a
 
 | Install Spec | Packages Added | Capabilities Unlocked |
 |---|---|---|
-| `infra2-sdk==4.15.0` | `pydantic`, `pyyaml`, `opentelemetry-api` | All 7 modules: `config` & `delivery` contracts/CLIs, `service.ProbeResult`, native OTel proxy/no-op API, stdout JSON logs when OTLP is unset |
-| `infra2-sdk[telemetry]==4.15.0` | `opentelemetry-sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs + `OTEL_EXPORTER_OTLP_HEADERS`) for `Telemetry.init`, `bind_log_context`, `current_request_id`, `redact` |
-| `infra2-sdk[http]==4.15.0` | `httpx` | `create_http_client`, `create_async_http_client` (with transport retries and trace/request-ID propagation), `RateLimitWindow` |
-| `infra2-sdk[fastapi]==4.15.0` | `fastapi`, `uvicorn[standard]`, `telemetry`, `http` | `service.init_service` (`/livez`, `/readyz`, `/health`, OTel `_telemetry` lifespan, probe exclusion, `X-Request-ID`), `service.sse_response`, `service.serve` |
-| `infra2-sdk[postgres]==4.15.0` | `psycopg[binary]` | `storage.Postgres` (`.dsn`, `.connect()`, `.probe()`), `python -m infra2_sdk.delivery check-schema` |
-| `infra2-sdk[redis]==4.15.0` | `redis` | `storage.Redis` (`.client()`, `.probe()`) |
-| `infra2-sdk[s3]==4.15.0` | `boto3` | `storage.S3` (`.client()`, `.ensure_bucket()`, `.presign_get()`, `.probe()`) |
-| `infra2-sdk[llm]==4.15.0` | `pydantic-ai-slim[openai,openrouter,zai]`, `http`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()` |
-| `infra2-sdk[all]==4.15.0` | All optional extras | Full SDK runtime surface |
+| `infra2-sdk==4.15.1` | `pydantic`, `pyyaml`, `opentelemetry-api` | All 7 modules: `config` & `delivery` contracts/CLIs, `service.ProbeResult`, native OTel proxy/no-op API, stdout JSON logs when OTLP is unset |
+| `infra2-sdk[telemetry]==4.15.1` | `opentelemetry-sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs + `OTEL_EXPORTER_OTLP_HEADERS`) for `Telemetry.init`, `bind_log_context`, `current_request_id`, `redact` |
+| `infra2-sdk[http]==4.15.1` | `httpx` | `create_http_client`, `create_async_http_client` (with transport retries, proxy mount wrapping, `**client_kwargs`, and trace/request-ID propagation), `RateLimitWindow` |
+| `infra2-sdk[fastapi]==4.15.1` | `fastapi`, `uvicorn[standard]`, `telemetry`, `http` | `service.init_service` (`/livez`, `/readyz`, `/health`, OTel `_telemetry` lifespan, probe exclusion, `X-Request-ID`), `service.sse_response`, `service.serve` |
+| `infra2-sdk[postgres]==4.15.1` | `psycopg[binary]` | `storage.Postgres` (`.dsn`, `.connect()`, `.probe()`), `python -m infra2_sdk.delivery check-schema` |
+| `infra2-sdk[redis]==4.15.1` | `redis` | `storage.Redis` (`.client()`, `.async_client()`, `.probe()`) |
+| `infra2-sdk[s3]==4.15.1` | `boto3` | `storage.S3` (`.client(**kwargs)`, `.ensure_bucket()`, `.presign_get()`, `.probe()`) |
+| `infra2-sdk[llm]==4.15.1` | `pydantic-ai-slim[openai,openrouter,zai]`, `http`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()` |
+| `infra2-sdk[all]==4.15.1` | All optional extras | Full SDK runtime surface |
 
 ## 3. Public Module Surface (MECE 7-Module Contract — 29 Exports)
 
 | Module | Ownership | Exports & CLI Entrypoints |
 |---|---|---|
-| `infra2_sdk.config` | Canonical environment tiers, 30-key `RuntimeEnvKey` & `SHARED_ENV`, v3 `EnvironmentManifest`, and startup checks | `EnvironmentField`, `EnvironmentManifest`, `EnvironmentTier`, `RuntimeEnvKey`, `SHARED_ENV`, `assert_env`, `resolve_tier`; CLI `python -m infra2_sdk.config {export\|check}` |
+| `infra2_sdk.config` | Canonical environment tiers, 31-key `RuntimeEnvKey` & `SHARED_ENV`, v3 `EnvironmentManifest`, and startup checks | `EnvironmentField`, `EnvironmentManifest`, `EnvironmentTier`, `RuntimeEnvKey`, `SHARED_ENV`, `assert_env`, `resolve_tier`; CLI `python -m infra2_sdk.config {export\|check}` |
 | `infra2_sdk.telemetry` | OTLP bootstrap/lifecycle (`Telemetry.init`), context propagation, and secret scrubbing | `Telemetry`, `bind_log_context`, `current_request_id`, `redact` |
-| `infra2_sdk.http` | Outbound `httpx` client factories with transport retries, correlation headers, and sliding-window rate limiter | `RateLimitWindow`, `create_async_http_client`, `create_http_client` |
-| `infra2_sdk.service` | FastAPI `/livez`/`/readyz`/`/health` bootstrap (`ProbeResult`), fail-before-headers SSE responses, and uvicorn runner | `ProbeResult`, `init_service`, `serve`, `sse_response` |
+| `infra2_sdk.http` | Outbound `httpx` client factories with transport/mount retries, `**client_kwargs`, correlation headers, and sliding-window rate limiter | `RateLimitWindow`, `create_async_http_client`, `create_http_client` |
+| `infra2_sdk.service` | FastAPI `/livez`/`/readyz`/`/health` bootstrap (`ProbeResult`), fail-before-headers SSE responses, and uvicorn runner (`serve(..., environ=...)`) | `ProbeResult`, `init_service`, `serve`, `sse_response` |
 | `infra2_sdk.storage` | Symmetrical PostgreSQL, Redis, and S3 standard-package client adapters and readiness probes | `Postgres`, `Redis`, `S3` |
 | `infra2_sdk.llm` | `LlmSettings`, `DecodingSpec`, explicit call-site `create_llm_agent()` (`propagate_trace=False` HTTP), and delta streaming | `DecodingSpec`, `LlmSettings`, `create_llm_agent`, `stream_text` |
 | `infra2_sdk.delivery` | Lazy `stages.yaml` policy (`CELL_POLICIES`), schema v3 `RuntimeHooksManifest`, `CheckRow.resolve_cells()`, poll & schema gate CLI | `CELL_POLICIES`, `CellPolicy`, `CheckRow`, `RuntimeHooksManifest`; CLI `python -m infra2_sdk.delivery {check-hooks\|poll\|check-schema}` |
@@ -111,15 +111,13 @@ return await sse_response(
 | `python -m infra2_sdk.config export <mod:Settings> --json <path> [--source <label>]` | Export Settings model as an `EnvironmentManifest` JSON file | `0` ok, `1` error |
 | `python -m infra2_sdk.config check <mod:Settings> --json <path> [--source <label>]` | Fail if checked-in manifest differs from `<mod:Settings>` | `0` match, `1` drift |
 | `python -m infra2_sdk.delivery check-hooks <manifest.json>` | Validate Schema v3 `RuntimeHooksManifest` and cell schedule | `0` valid, `1` invalid |
-| `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--timeout-seconds 60] [--interval-seconds 2]` | Poll health JSON endpoint until HTTP 200 (`ok != false`) and version match | `0` healthy, `1` timeout |
+| `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--timeout-seconds 60] [--interval-seconds 2]` | Poll endpoint until HTTP 200 JSON (`ok=true` or healthy status) and version match | `0` healthy, `1` timeout |
 | `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--label <name>] [--metadata <mod:ATTR>] [--import <mod>] [--alembic-config <ini>] [--timeout 15.0] [--json]` | Verify Postgres tables, set-membership enum labels, and Alembic heads | `0` ok, `1` blocked, `3` not evaluated |
 
 ## 5. Data Contracts & Environment Knobs
 
-- **Canonical variable registry**: [`src/infra2_sdk/data/shared_env.yaml`](src/infra2_sdk/data/shared_env.yaml) (Schema v3) defines the 30 shared Python SDK variables across `runtime_identity`, `telemetry`, `storage`, and `llm` (matched 1:1 by `config.RuntimeEnvKey` and lazy `config.SHARED_ENV`).
+- **Canonical variable registry**: [`src/infra2_sdk/data/shared_env.yaml`](src/infra2_sdk/data/shared_env.yaml) (Schema v3) defines all 31 shared Python SDK variables across `runtime_identity` (including `PORT`), `telemetry`, `storage`, and `llm` (matched 1:1 by `config.RuntimeEnvKey` and lazy `config.SHARED_ENV`).
 - **Delivery stage budgets**: [`src/infra2_sdk/data/stages.yaml`](src/infra2_sdk/data/stages.yaml) is the single source of stage cells, budgets, and capabilities (`delivery.CELL_POLICIES`).
-- **Additional runtime knob**:
-  - HTTP server (`service.serve()`): `PORT` (defaults to `8000` when unset).
 
 ## 6. Further Documentation & Canary Proof
 
