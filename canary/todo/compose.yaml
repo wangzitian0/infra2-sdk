@@ -189,8 +189,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      s3-init:
-        condition: service_completed_successfully
     restart: "no"
     environment:
       DATABASE_URL: postgresql://todo:local-test-postgres@postgres:5432/todo

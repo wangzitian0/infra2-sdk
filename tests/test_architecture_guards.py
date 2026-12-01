@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "infra2_sdk"
 
 EXPECTED_MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
-EXPECTED_PRIVATE_MODULES = {"_core", "_schema_gate"}
+EXPECTED_PRIVATE_MODULES = {"_core", "_schema_gate", "_telemetry_runtime"}
 
 EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
     "config": (
@@ -61,16 +61,18 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
         "CellPolicy",
         "CheckRow",
         "RuntimeHooksManifest",
+        "STAGE_METADATA",
     ),
 }
 
 ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "_core": set(),
     "_schema_gate": {"_core"},
+    "_telemetry_runtime": {"_core"},
     "config": {"_core"},
-    "telemetry": {"_core", "config"},
+    "telemetry": {"_core", "_telemetry_runtime", "config"},
     "http": {"_core", "telemetry"},
-    "service": {"_core", "config", "telemetry"},
+    "service": {"_core", "_telemetry_runtime", "config", "telemetry"},
     "storage": {"_core"},
     "llm": {"_core", "telemetry", "http"},
     "delivery": {"_core", "_schema_gate"},
@@ -331,24 +333,29 @@ def test_functional_tests_use_public_surface_only() -> None:
     """Tests and Canary Todo code must not import SDK internals or call private helpers."""
 
     def _sdk_internal_violation(path: Path) -> list[str]:
+        private_modules = {
+            "infra2_sdk._core",
+            "infra2_sdk._schema_gate",
+            "infra2_sdk._telemetry_runtime",
+        }
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         findings: list[str] = []
         sdk_aliases: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name in {"infra2_sdk._core", "infra2_sdk._schema_gate"}:
+                    if alias.name in private_modules:
                         findings.append(f"{path.name}:{node.lineno}: imports {alias.name}")
                     if alias.name == "infra2_sdk":
                         sdk_aliases.add(alias.asname or "infra2_sdk")
                     elif alias.name.startswith("infra2_sdk."):
                         sdk_aliases.add(alias.asname or alias.name.split(".")[-1])
             elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module in {"infra2_sdk._core", "infra2_sdk._schema_gate"}:
+                if node.module in private_modules:
                     findings.append(f"{path.name}:{node.lineno}: imports from {node.module}")
                 elif node.module == "infra2_sdk":
                     for alias in node.names:
-                        if alias.name in {"_core", "_schema_gate"}:
+                        if alias.name in EXPECTED_PRIVATE_MODULES:
                             findings.append(
                                 f"{path.name}:{node.lineno}: imports infra2_sdk.{alias.name}"
                             )

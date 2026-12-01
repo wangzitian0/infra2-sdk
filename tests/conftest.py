@@ -8,7 +8,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from infra2_sdk import _core
+from infra2_sdk import _core, _telemetry_runtime
 
 _MONITORED_LOGGERS = ("httpx", "httpcore", "botocore.credentials", "uvicorn.access")
 
@@ -53,11 +53,11 @@ def _isolate_process_singletons() -> Iterator[None]:
             logging.getLogger(name).setLevel(lvl)
         access_logger.filters[:] = saved_access_filters
 
-        with _core._GLOBAL_LOCK:
-            if _core._ACTIVE_GLOBAL is not None:
-                active, _ = _core._ACTIVE_GLOBAL
+        with _telemetry_runtime._GLOBAL_LOCK:
+            if _telemetry_runtime._ACTIVE_GLOBAL is not None:
+                active, _ = _telemetry_runtime._ACTIVE_GLOBAL
                 active.shutdown()
-            _core._ACTIVE_GLOBAL = None
+            _telemetry_runtime._ACTIVE_GLOBAL = None
         _reset_otel_globals()
 
         with _core._REDACTION_LOCK:

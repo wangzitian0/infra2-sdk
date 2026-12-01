@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import runpy
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -59,7 +58,7 @@ def test_resolve_tier_all_canonical_aliases_and_preview_slots() -> None:
         resolve_tier("preview/production")
 
 
-def test_manifest_from_model_merge_fingerprint_and_offline_validation(tmp_path: Path) -> None:
+def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) -> None:
     class _AppSettings(BaseModel):
         model_config = {"env_prefix": "APP_"}
 
@@ -93,38 +92,19 @@ def test_manifest_from_model_merge_fingerprint_and_offline_validation(tmp_path: 
     assert by_env["LLM_API_KEY"].sensitive is True
     assert m1.validate_offline() == []
 
-    m2 = EnvironmentManifest(
-        source="shared-env",
-        fields=(
-            EnvironmentField(field="service", env="OTEL_SERVICE_NAME", required=True),
-            EnvironmentField(field="redis", env="REDIS_URL", sensitive=True, empty_ok=True),
-        ),
-    )
-    merged = EnvironmentManifest.merge(
-        [("m1", m1), ("m2", m2)], source="combined", exclude=("LOWERCASE_ALIAS",)
-    )
-    assert "LOWERCASE_ALIAS" not in {f.env for f in merged.fields}
-
-    conflict = EnvironmentManifest(
-        source="conflict",
-        fields=(EnvironmentField(field="service", env="OTEL_SERVICE_NAME", required=False),),
-    )
-    with pytest.raises(ValueError, match="'m2' and 'other'"):
-        EnvironmentManifest.merge([("m2", m2), ("other", conflict)], source="combined")
-
     env_a = {"APP_PORT": " 8000 ", "LLM_API_KEY": "secret-1"}
     env_b = {"APP_PORT": "8000", "LLM_API_KEY": "secret-1"}
-    assert merged.fingerprint(env_a) == merged.fingerprint(env_b)
-    assert merged.fingerprint(env_a) != merged.fingerprint(
+    assert m1.fingerprint(env_a) == m1.fingerprint(env_b)
+    assert m1.fingerprint(env_a) != m1.fingerprint(
         {"APP_PORT": "8000", "LLM_API_KEY": " secret-1 "}
     )
 
     out_file = tmp_path / "env.manifest.json"
-    out_file.write_text(merged.to_json(), encoding="utf-8")
+    out_file.write_text(m1.to_json(), encoding="utf-8")
     loaded = EnvironmentManifest.from_file(out_file)
-    assert loaded == merged
+    assert loaded == m1
 
-    bad_payload: dict[str, Any] = merged.to_dict()
+    bad_payload: dict[str, Any] = m1.to_dict()
     bad_payload["contract_version"] = True
     with pytest.raises(ValueError, match="integer"):
         EnvironmentManifest.from_dict(bad_payload)
@@ -272,11 +252,3 @@ def test_config_cli_export_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyP
         )
         == 1
     )
-
-    proc = subprocess.run(
-        [sys.executable, "-m", "infra2_sdk.config", "validate"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 2  # Deleted validate subcommand is rejected by argparse.

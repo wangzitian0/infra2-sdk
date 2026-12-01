@@ -2,63 +2,37 @@
 
 from __future__ import annotations
 
-import asyncio as _asyncio
-import contextlib as _contextlib
-import importlib as _importlib
-import json as _json
-import math as _math
-import os as _os
-import re as _re
-import sys as _sys
-import threading as _threading
-import time as _time
-from collections.abc import AsyncIterator as _AsyncIterator
-from collections.abc import Callable as _Callable
-from collections.abc import Collection as _Collection
-from collections.abc import Mapping as _Mapping
-from collections.abc import Sequence as _Sequence
-from contextlib import asynccontextmanager as _asynccontextmanager
-from typing import Any as _Any
-from typing import Literal as _Literal
-from typing import NamedTuple as _NamedTuple
-from typing import Self as _Self
-from weakref import WeakKeyDictionary as _WeakKeyDictionary
+import asyncio
+import contextlib
+import importlib
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+from contextlib import asynccontextmanager
+from typing import Any, Literal, NamedTuple, Self
+from weakref import WeakKeyDictionary
 
-from opentelemetry import metrics as _otel_metrics
-from opentelemetry import trace as _otel_trace
-from pydantic import Field as _Field
-from pydantic import field_validator as _field_validator
-from pydantic import model_validator as _model_validator
+from opentelemetry import metrics, trace
+from pydantic import Field, field_validator, model_validator
 
 from infra2_sdk._core import (
-    TRANSIENT_HTTP_STATUSES as _TRANSIENT_HTTP_STATUSES,
+    TRANSIENT_HTTP_STATUSES,
+    ContractModel,
+    is_transient_http_transport_error,
+    merged_log_context,
+    require_optional,
+    sanitize_headers,
+    shared_env_contract,
+    validate_http_url,
+    validate_positive_float,
 )
-from infra2_sdk._core import (
-    ContractModel as _ContractModel,
-)
-from infra2_sdk._core import (
-    is_transient_http_transport_error as _is_transient_http_transport_error,
-)
-from infra2_sdk._core import (
-    merged_log_context as _merged_log_context,
-)
-from infra2_sdk._core import (
-    require_optional as _require_optional,
-)
-from infra2_sdk._core import (
-    sanitize_headers as _sanitize_headers,
-)
-from infra2_sdk._core import (
-    shared_env_contract as _shared_env_contract,
-)
-from infra2_sdk._core import (
-    validate_http_url as _validate_http_url,
-)
-from infra2_sdk._core import (
-    validate_positive_float as _validate_positive_float,
-)
-from infra2_sdk.http import create_async_http_client as _create_async_http_client
-from infra2_sdk.telemetry import bind_log_context as _bind_log_context
+from infra2_sdk.http import create_async_http_client
+from infra2_sdk.telemetry import bind_log_context
 
 _PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
     "zai": "https://api.z.ai/api/coding/paas/v4",
@@ -69,17 +43,17 @@ _TERMINAL_PROVIDER_CODES: frozenset[str] = frozenset(
 )
 _ROLES = ("large", "small", "multimodal")
 
-_CALL_SITE_RE = _re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
-_SAFE_TOKEN_RE = _re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_CALL_SITE_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 #: The attributes of a provider error that hold a short code and no free text.
 _CODE_ATTRIBUTES = frozenset({"provider_error_code", "provider_error_type", "phase", "setting"})
 _LLM_ERROR_FIELDS = ("model_name", "status_code", "provider_code", "retryable", "retry_after")
 
-_GUARDED_MODEL_CLS: type[_Any] | None = None
-_PROVIDER_CLASSES: _Any = None
-_PROVIDER_ERROR_CLASSES: dict[type[BaseException], type[_Any]] = {}
-_HIST_LOCK = _threading.Lock()
-_DURATION_HISTOGRAMS: _WeakKeyDictionary[_Any, _Any] = _WeakKeyDictionary()
+_GUARDED_MODEL_CLS: type[Any] | None = None
+_PROVIDER_CLASSES: Any = None
+_PROVIDER_ERROR_CLASSES: dict[type[BaseException], type[Any]] = {}
+_HIST_LOCK = threading.Lock()
+_DURATION_HISTOGRAMS: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
 
 
 def _validate_call_site(call_site: str) -> str:
@@ -88,7 +62,7 @@ def _validate_call_site(call_site: str) -> str:
     return call_site
 
 
-def _safe_token(raw: _Any) -> str | None:
+def _safe_token(raw: Any) -> str | None:
     if raw is None:
         return None
     text = str(raw).strip()
@@ -103,13 +77,13 @@ def _extract_provider_code(exc: BaseException) -> str | None:
         return _safe_token(direct)
     body = getattr(exc, "body", None)
     if isinstance(body, str):
-        with _contextlib.suppress(ValueError):
-            body = _json.loads(body)
-    if isinstance(body, _Mapping):
+        with contextlib.suppress(ValueError):
+            body = json.loads(body)
+    if isinstance(body, Mapping):
         if (code := body.get("code")) is not None:
             return _safe_token(code)
         err = body.get("error")
-        if isinstance(err, _Mapping) and (code := err.get("code")) is not None:
+        if isinstance(err, Mapping) and (code := err.get("code")) is not None:
             return _safe_token(code)
     return None
 
@@ -147,7 +121,7 @@ class LlmError(Exception):
     def __str__(self) -> str:
         return str(self.args[0])
 
-    def __reduce__(self) -> tuple[_Any, ...]:
+    def __reduce__(self) -> tuple[Any, ...]:
         # The safe attributes only: pydantic_ai can add the state of a run to its errors.
         state = vars(self)
         names = state.get("_safe_names", _LLM_ERROR_FIELDS)
@@ -164,7 +138,7 @@ def _class_reference(provider_class: type[BaseException] | None) -> tuple[str, s
     """
     if provider_class is None:
         return None
-    module = _sys.modules.get(provider_class.__module__)
+    module = sys.modules.get(provider_class.__module__)
     for name, value in vars(module).items() if module is not None else ():
         if value is provider_class:
             return provider_class.__module__, name
@@ -172,20 +146,20 @@ def _class_reference(provider_class: type[BaseException] | None) -> tuple[str, s
 
 
 def _rebuild_llm_error(
-    reference: tuple[str, str] | None, message: str, state: dict[str, _Any]
+    reference: tuple[str, str] | None, message: str, state: dict[str, Any]
 ) -> LlmError:
     """Build the copy or the pickle of a safe error: the same class and attributes."""
-    cls: type[_Any] = LlmError
+    cls: type[Any] = LlmError
     if reference is not None:
         module_name, name = reference
-        cls = _provider_error_class(getattr(_importlib.import_module(module_name), name))
+        cls = _provider_error_class(getattr(importlib.import_module(module_name), name))
     error: LlmError = cls.__new__(cls)
     Exception.__init__(error, message)
     vars(error).update(state)
     return error
 
 
-def _provider_error_class(provider_class: type[BaseException]) -> type[_Any]:
+def _provider_error_class(provider_class: type[BaseException]) -> type[Any]:
     """A class that is the pydantic_ai class ``provider_class`` and ``LlmError``.
 
     The pydantic_ai class is first: pydantic_ai names a subclass after its first base.
@@ -216,11 +190,11 @@ def _copy_safe_attributes(error: LlmError, original: BaseException) -> None:
         if name in own:
             continue
         if value is None or isinstance(value, bool | int | float):
-            safe: _Any = value
+            safe: Any = value
         elif name in _CODE_ATTRIBUTES:
             safe = _safe_token(value)
-        elif name == "headers" and isinstance(value, _Mapping):
-            safe = _sanitize_headers(value)
+        elif name == "headers" and isinstance(value, Mapping):
+            safe = sanitize_headers(value)
         elif isinstance(value, str):
             safe = str(error)
         else:
@@ -228,7 +202,7 @@ def _copy_safe_attributes(error: LlmError, original: BaseException) -> None:
         setattr(error, name, safe)
 
 
-class _ProviderClasses(_NamedTuple):
+class _ProviderClasses(NamedTuple):
     """The exception classes of pydantic_ai that this module names."""
 
     api_error: type[BaseException]
@@ -273,7 +247,7 @@ def _is_retryable_llm_error(
     exc: BaseException,
     *,
     retryable_classes: tuple[type[BaseException], ...] = (),
-    terminal_codes: _Collection[str] = _TERMINAL_PROVIDER_CODES,
+    terminal_codes: Collection[str] = _TERMINAL_PROVIDER_CODES,
 ) -> bool:
     code = _extract_provider_code(exc)
     if code is not None and code in terminal_codes:
@@ -284,19 +258,19 @@ def _is_retryable_llm_error(
         return True
     raw_status = getattr(exc, "status_code", None)
     if type(raw_status) is int and (
-        raw_status in _TRANSIENT_HTTP_STATUSES or raw_status in {500, 529}
+        raw_status in TRANSIENT_HTTP_STATUSES or raw_status in {500, 529}
     ):
         return True
     if isinstance(exc, retryable_classes):
         return True
-    return _is_transient_http_transport_error(exc)
+    return is_transient_http_transport_error(exc)
 
 
 def _retry_after_seconds(exc: BaseException) -> float | None:
     raw = getattr(exc, "retry_after", None)
     if isinstance(raw, bool) or not isinstance(raw, int | float):
         return None
-    return float(raw) if _math.isfinite(raw) and raw >= 0 else None
+    return float(raw) if math.isfinite(raw) and raw >= 0 else None
 
 
 def _to_llm_error(
@@ -317,7 +291,7 @@ def _to_llm_error(
     retryable = _is_retryable_llm_error(
         exc, retryable_classes=classes.retryable if classes is not None else ()
     )
-    fields: dict[str, _Any] = {
+    fields: dict[str, Any] = {
         "model_name": model_name,
         "status_code": status_code,
         "provider_code": provider_code,
@@ -376,17 +350,17 @@ def _is_provider_failure(exc: Exception, api_error: type[BaseException]) -> bool
     return type(exc).__module__.split(".", 1)[0] in {"httpx", "httpcore", "openai"}
 
 
-class LlmSettings(_ContractModel):
+class LlmSettings(ContractModel):
     """Typed LLM provider, credentials, and model names derived from ``shared_env.yaml``."""
 
     provider: str
-    api_key: str = _Field(repr=False)
+    api_key: str = Field(repr=False)
     base_url: str | None = None
     large_model: str = ""
     small_model: str = ""
     multimodal_model: str = ""
 
-    @_model_validator(mode="after")
+    @model_validator(mode="after")
     def _validate_settings(self) -> LlmSettings:
         prov = self.provider.strip().lower()
         if not prov:
@@ -404,14 +378,14 @@ class LlmSettings(_ContractModel):
         if prov == "openai-compatible" and resolved_base is None:
             raise ValueError("LLM_BASE_URL is required for provider 'openai-compatible'")
         if resolved_base is not None:
-            _validate_http_url(resolved_base, label="base_url")
+            validate_http_url(resolved_base, label="base_url")
         object.__setattr__(self, "base_url", resolved_base)
         for role in _ROLES:
             rf = f"{role}_model"
             object.__setattr__(self, rf, str(getattr(self, rf) or "").strip())
         return self
 
-    def role_model(self, role: _Literal["large", "small", "multimodal"]) -> str:
+    def role_model(self, role: Literal["large", "small", "multimodal"]) -> str:
         """Return configured model identifier for ``role``, failing fast if blank."""
         if role not in _ROLES:
             raise ValueError(f"unknown model role: {role!r}")
@@ -421,10 +395,10 @@ class LlmSettings(_ContractModel):
         return chosen
 
     @classmethod
-    def from_env(cls, environ: _Mapping[str, str] | None = None, **overrides: _Any) -> LlmSettings:
+    def from_env(cls, environ: Mapping[str, str] | None = None, **overrides: Any) -> LlmSettings:
         """Build ``LlmSettings`` strictly from canonical ``shared_env.yaml`` LLM variables."""
-        env = _os.environ if environ is None else environ
-        llm_keys = {str(e["name"]) for e in _shared_env_contract()["groups"]["llm"]}
+        env = os.environ if environ is None else environ
+        llm_keys = {str(e["name"]) for e in shared_env_contract()["groups"]["llm"]}
         attr_to_key = {k.removeprefix("LLM_").lower(): k for k in llm_keys}
         if "provider" in attr_to_key and not (
             overrides.get("provider") or (env.get(attr_to_key["provider"]) or "").strip()
@@ -434,7 +408,7 @@ class LlmSettings(_ContractModel):
             overrides.get("api_key") or (env.get(attr_to_key["api_key"]) or "").strip()
         ):
             raise ValueError(f"{attr_to_key['api_key']} is required")
-        values: dict[str, _Any] = {}
+        values: dict[str, Any] = {}
         for attr, key in attr_to_key.items():
             if attr in overrides and overrides[attr] is not None:
                 continue
@@ -445,25 +419,25 @@ class LlmSettings(_ContractModel):
         return cls(**values)
 
 
-class DecodingSpec(_ContractModel):
+class DecodingSpec(ContractModel):
     """Versioned decoding parameters mapped onto PydanticAI ModelSettings."""
 
     decoding_version: str = "v1"
-    thinking: bool | _Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
-    temperature: float | None = _Field(default=None, ge=0.0)
-    top_p: float | None = _Field(default=None, ge=0.0, le=1.0)
+    thinking: bool | Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
+    temperature: float | None = Field(default=None, ge=0.0)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     seed: int | None = None
-    max_tokens: int | None = _Field(default=None, ge=1)
-    timeout: float | None = _Field(default=None, gt=0.0)
+    max_tokens: int | None = Field(default=None, ge=1)
+    timeout: float | None = Field(default=None, gt=0.0)
 
-    @_field_validator("seed", "max_tokens", "temperature", "top_p", "timeout", mode="before")
+    @field_validator("seed", "max_tokens", "temperature", "top_p", "timeout", mode="before")
     @classmethod
-    def _reject_bool_numbers(cls, value: _Any) -> _Any:
+    def _reject_bool_numbers(cls, value: Any) -> Any:
         if isinstance(value, bool):
             raise ValueError("boolean values are not valid numeric decoding settings")
         return value
 
-    @_model_validator(mode="after")
+    @model_validator(mode="after")
     def _validate_decoding(self) -> DecodingSpec:
         if not self.decoding_version.strip():
             raise ValueError("decoding_version must be non-empty")
@@ -473,19 +447,19 @@ class DecodingSpec(_ContractModel):
             raise ValueError("seed and max_tokens must be integers")
         for label in ("temperature", "top_p", "timeout"):
             val = getattr(self, label)
-            if val is not None and not _math.isfinite(float(val)):
+            if val is not None and not math.isfinite(float(val)):
                 raise ValueError(f"{label} must be finite")
         return self
 
-    def _to_model_settings(self) -> dict[str, _Any]:
+    def _to_model_settings(self) -> dict[str, Any]:
         keys = ("thinking", "temperature", "top_p", "seed", "max_tokens", "timeout")
         return {k: v for k in keys if (v := getattr(self, k)) is not None}
 
 
-def _llm_context_attrs(call_site: str, decoding_version: str) -> dict[str, _Any]:
+def _llm_context_attrs(call_site: str, decoding_version: str) -> dict[str, Any]:
     ctx_extras = {
         k: v
-        for k, v in _merged_log_context().items()
+        for k, v in merged_log_context().items()
         if k.startswith(("infra.llm.", "code.")) and isinstance(v, (str, int, float, bool))
     }
     return {
@@ -495,25 +469,25 @@ def _llm_context_attrs(call_site: str, decoding_version: str) -> dict[str, _Any]
     }
 
 
-def _stamp_current_span(attrs: _Mapping[str, _Any], *, agent_call_site: str | None = None) -> None:
-    span = _otel_trace.get_current_span()
+def _stamp_current_span(attrs: Mapping[str, Any], *, agent_call_site: str | None = None) -> None:
+    span = trace.get_current_span()
     if span is not None and span.is_recording():
         span.set_attributes(dict(attrs))
         if agent_call_site and getattr(span, "name", "").startswith("invoke_agent"):
             span.update_name(f"invoke_agent {agent_call_site}")
 
 
-def _record_llm_duration(duration_seconds: float, attrs: _Mapping[str, str]) -> None:
-    provider = _otel_metrics.get_meter_provider()
+def _record_llm_duration(duration_seconds: float, attrs: Mapping[str, str]) -> None:
+    provider = metrics.get_meter_provider()
     with _HIST_LOCK:
         hist = _DURATION_HISTOGRAMS.get(provider)
         if hist is None:
-            hist = _otel_metrics.get_meter("infra2_sdk.llm").create_histogram(
+            hist = metrics.get_meter("infra2_sdk.llm").create_histogram(
                 "gen_ai.client.operation.duration",
                 unit="s",
                 description="Duration of LLM client operations",
             )
-            with _contextlib.suppress(TypeError):
+            with contextlib.suppress(TypeError):
                 _DURATION_HISTOGRAMS[provider] = hist
     hist.record(duration_seconds, attributes=dict(attrs))
 
@@ -521,14 +495,14 @@ def _record_llm_duration(duration_seconds: float, attrs: _Mapping[str, str]) -> 
 class _ClientLease:
     """Reference-counted lifecycle manager for SDK-owned ``AsyncOpenAI`` HTTP clients."""
 
-    def __init__(self, oai_client: _Any, factory: _Callable[[], _Any]) -> None:
+    def __init__(self, oai_client: Any, factory: Callable[[], Any]) -> None:
         self._oai_client = oai_client
         self._factory = factory
         self._holders = 0
         self._closing: set[int] = set()
-        self._lock = _threading.Lock()
+        self._lock = threading.Lock()
 
-    async def __aenter__(self) -> _Self:
+    async def __aenter__(self) -> Self:
         with self._lock:
             cur = getattr(self._oai_client, "_client", None)
             if cur is None or getattr(cur, "is_closed", False) or id(cur) in self._closing:
@@ -537,7 +511,7 @@ class _ClientLease:
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
-        to_close: _Any = None
+        to_close: Any = None
         with self._lock:
             if self._holders > 0:
                 self._holders -= 1
@@ -562,20 +536,20 @@ def _build_provider_model(
     cfg: LlmSettings,
     model_name: str,
     *,
-    model_settings: _Mapping[str, _Any] | None,
+    model_settings: Mapping[str, Any] | None,
     timeout: float | None,
-) -> _Any:
-    openai_mod = _require_optional("openai", extra="llm")
+) -> Any:
+    openai_mod = require_optional("openai", extra="llm")
     eff_timeout = timeout if timeout is not None else 60.0
 
-    def _make_http() -> _Any:
-        return _create_async_http_client(
+    def _make_http() -> Any:
+        return create_async_http_client(
             timeout=eff_timeout,
             max_attempts=1,
             propagate_trace=False,
         )
 
-    client_kw: dict[str, _Any] = {
+    client_kw: dict[str, Any] = {
         "api_key": cfg.api_key,
         "max_retries": 0,
         "http_client": _make_http(),
@@ -586,23 +560,23 @@ def _build_provider_model(
 
     prov = cfg.provider
     if prov == "zai":
-        zai_mod = _require_optional("pydantic_ai.models.zai", extra="llm")
-        zai_prov = _require_optional("pydantic_ai.providers.zai", extra="llm")
-        provider: _Any = zai_prov.ZaiProvider(openai_client=oai_client)
-        model_cls: _Any = zai_mod.ZaiModel
+        zai_mod = require_optional("pydantic_ai.models.zai", extra="llm")
+        zai_prov = require_optional("pydantic_ai.providers.zai", extra="llm")
+        provider: Any = zai_prov.ZaiProvider(openai_client=oai_client)
+        model_cls: Any = zai_mod.ZaiModel
     elif prov == "openai":
-        oai_mod = _require_optional("pydantic_ai.models.openai", extra="llm")
-        oai_prov = _require_optional("pydantic_ai.providers.openai", extra="llm")
+        oai_mod = require_optional("pydantic_ai.models.openai", extra="llm")
+        oai_prov = require_optional("pydantic_ai.providers.openai", extra="llm")
         provider = oai_prov.OpenAIProvider(openai_client=oai_client)
         model_cls = oai_mod.OpenAIChatModel
     elif prov == "openai-compatible":
-        oai_mod = _require_optional("pydantic_ai.models.openai", extra="llm")
-        oc_prov = _require_optional("pydantic_ai.providers.openai_compatible", extra="llm")
+        oai_mod = require_optional("pydantic_ai.models.openai", extra="llm")
+        oc_prov = require_optional("pydantic_ai.providers.openai_compatible", extra="llm")
         provider = oc_prov.OpenAICompatibleProvider("openai-compatible", openai_client=oai_client)
         model_cls = oai_mod.OpenAIChatModel
     elif prov == "openrouter":
-        or_mod = _require_optional("pydantic_ai.models.openrouter", extra="llm")
-        or_prov = _require_optional("pydantic_ai.providers.openrouter", extra="llm")
+        or_mod = require_optional("pydantic_ai.models.openrouter", extra="llm")
+        or_prov = require_optional("pydantic_ai.providers.openrouter", extra="llm")
         provider = or_prov.OpenRouterProvider(openai_client=oai_client)
         model_cls = or_mod.OpenRouterModel
     else:
@@ -614,19 +588,19 @@ def _build_provider_model(
     return model_obj
 
 
-def _guarded_model_class() -> type[_Any]:
+def _guarded_model_class() -> type[Any]:
     global _GUARDED_MODEL_CLS
     if _GUARDED_MODEL_CLS is not None:
         return _GUARDED_MODEL_CLS
-    pydantic_ai = _require_optional("pydantic_ai", extra="llm")
+    pydantic_ai = require_optional("pydantic_ai", extra="llm")
     pydantic_ai.BANNER_ENABLED = False
-    wrapper_mod = _require_optional("pydantic_ai.models.wrapper", extra="llm")
+    wrapper_mod = require_optional("pydantic_ai.models.wrapper", extra="llm")
     classes = _provider_classes()
 
     class _Impl(wrapper_mod.WrapperModel):  # type: ignore[misc]
         def __init__(
             self,
-            wrapped: _Any,
+            wrapped: Any,
             *,
             call_site: str,
             decoding_version: str,
@@ -635,50 +609,50 @@ def _guarded_model_class() -> type[_Any]:
             self._call_site = call_site
             self._decoding_version = decoding_version
 
-        def _http_lease(self) -> _Any:
+        def _http_lease(self) -> Any:
             return getattr(self.wrapped, "_infra2_http_lease", None)
 
-        def _lease_ctx(self) -> _Any:
+        def _lease_ctx(self) -> Any:
             lease = self._http_lease()
-            return lease if lease is not None else _contextlib.nullcontext()
+            return lease if lease is not None else contextlib.nullcontext()
 
-        def _normalize_model_settings(self, model_settings: _Any | None) -> _Any | None:
+        def _normalize_model_settings(self, model_settings: Any | None) -> Any | None:
             if str(getattr(self.wrapped, "system", "")) != "zai":
                 return model_settings
             wrapped_settings = getattr(self.wrapped, "settings", None)
-            combined = dict(wrapped_settings) if isinstance(wrapped_settings, _Mapping) else {}
-            if isinstance(model_settings, _Mapping):
+            combined = dict(wrapped_settings) if isinstance(wrapped_settings, Mapping) else {}
+            if isinstance(model_settings, Mapping):
                 combined.update(model_settings)
             if "max_tokens" not in combined:
                 return model_settings
-            out = dict(model_settings) if isinstance(model_settings, _Mapping) else {}
+            out = dict(model_settings) if isinstance(model_settings, Mapping) else {}
             wrapped_eb = (
                 wrapped_settings.get("extra_body")
-                if isinstance(wrapped_settings, _Mapping)
+                if isinstance(wrapped_settings, Mapping)
                 else None
             )
             call_eb = (
-                model_settings.get("extra_body") if isinstance(model_settings, _Mapping) else None
+                model_settings.get("extra_body") if isinstance(model_settings, Mapping) else None
             )
-            eb: dict[str, _Any] = {}
-            if isinstance(wrapped_eb, _Mapping):
+            eb: dict[str, Any] = {}
+            if isinstance(wrapped_eb, Mapping):
                 eb.update(wrapped_eb)
-            if isinstance(call_eb, _Mapping):
+            if isinstance(call_eb, Mapping):
                 eb.update(call_eb)
-            has_call_max = isinstance(model_settings, _Mapping) and "max_tokens" in model_settings
-            has_call_eb_max = isinstance(call_eb, _Mapping) and "max_tokens" in call_eb
+            has_call_max = isinstance(model_settings, Mapping) and "max_tokens" in model_settings
+            has_call_eb_max = isinstance(call_eb, Mapping) and "max_tokens" in call_eb
             if (has_call_max and not has_call_eb_max) or "max_tokens" not in eb:
                 eb["max_tokens"] = combined["max_tokens"]
             out["extra_body"] = eb
             return out
 
-        async def __aenter__(self) -> _Self:
+        async def __aenter__(self) -> Self:
             await super().__aenter__()
             if (lease := self._http_lease()) is not None:
                 await lease.__aenter__()
             return self
 
-        async def __aexit__(self, *args: _Any) -> _Any:
+        async def __aexit__(self, *args: Any) -> Any:
             try:
                 return await super().__aexit__(*args)
             finally:
@@ -702,16 +676,16 @@ def _guarded_model_class() -> type[_Any]:
             if error_type is not None:
                 metric_attrs["error.type"] = error_type
             _record_llm_duration(
-                max(_time.perf_counter() - started, 0.0),
+                max(time.perf_counter() - started, 0.0),
                 metric_attrs,
             )
 
-        @_asynccontextmanager
+        @asynccontextmanager
         async def _guarded_span(
             self,
             model_box: list[str],
             caller_active: list[bool] | None = None,
-        ) -> _AsyncIterator[None]:
+        ) -> AsyncIterator[None]:
             """Record one attempt. Replace a failure of the request with ``LlmError``.
 
             ``caller_active`` is true while the consumer of a stream runs: an exception
@@ -719,10 +693,10 @@ def _guarded_model_class() -> type[_Any]:
             """
             attrs = _llm_context_attrs(self._call_site, self._decoding_version)
             _stamp_current_span(attrs)
-            started = _time.perf_counter()
+            started = time.perf_counter()
             error_type: str | None = None
             failure: LlmError | None = None
-            with _bind_log_context(**attrs):
+            with bind_log_context(**attrs):
                 try:
                     yield
                 except BaseException as exc:
@@ -747,10 +721,10 @@ def _guarded_model_class() -> type[_Any]:
 
         async def request(
             self,
-            messages: list[_Any],
-            model_settings: _Any | None,
-            model_request_parameters: _Any,
-        ) -> _Any:
+            messages: list[Any],
+            model_settings: Any | None,
+            model_request_parameters: Any,
+        ) -> Any:
             model_box = [str(self.wrapped.model_name)]
             norm_settings = self._normalize_model_settings(model_settings)
             send = super().request
@@ -764,14 +738,14 @@ def _guarded_model_class() -> type[_Any]:
                 error.__context__ = None
                 raise
 
-        @_asynccontextmanager
+        @asynccontextmanager
         async def request_stream(
             self,
-            messages: list[_Any],
-            model_settings: _Any | None,
-            model_request_parameters: _Any,
-            run_context: _Any | None = None,
-        ) -> _AsyncIterator[_Any]:
+            messages: list[Any],
+            model_settings: Any | None,
+            model_request_parameters: Any,
+            run_context: Any | None = None,
+        ) -> AsyncIterator[Any]:
             model_box = [str(self.wrapped.model_name)]
             caller_active = [False]
             norm_settings = self._normalize_model_settings(model_settings)
@@ -803,22 +777,22 @@ def _guarded_model_class() -> type[_Any]:
 def create_llm_agent(
     call_site: str,
     *,
-    role: _Literal["large", "small", "multimodal"] = "small",
+    role: Literal["large", "small", "multimodal"] = "small",
     settings: LlmSettings | None = None,
-    model: _Any | None = None,
+    model: Any | None = None,
     decoding: DecodingSpec | None = None,
     max_attempts: int = 3,
-    model_settings: _Mapping[str, _Any] | None = None,
-    capabilities: _Sequence[_Any] = (),
-    **agent_kwargs: _Any,
-) -> _Any:
+    model_settings: Mapping[str, Any] | None = None,
+    capabilities: Sequence[Any] = (),
+    **agent_kwargs: Any,
+) -> Any:
     """Build a ``pydantic_ai.Agent`` whose model requests have telemetry, retries and ``LlmError``.
 
     A failed model request raises ``LlmError``. When a later attempt can fix the failure,
     the request is tried again, ``max_attempts`` times in total. Pass ``usage_limits`` to
     ``agent.run``.
     """
-    pydantic_ai = _require_optional("pydantic_ai", extra="llm")
+    pydantic_ai = require_optional("pydantic_ai", extra="llm")
     validated_site = _validate_call_site(call_site)
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
         raise ValueError("max_attempts must be an integer of 1 or more")
@@ -834,9 +808,9 @@ def create_llm_agent(
     guarded_cls = _guarded_model_class()
     timeout_val: float | None = None
     if merged and (raw_timeout := merged.get("timeout")) is not None:
-        timeout_val = _validate_positive_float(raw_timeout, label="timeout")
+        timeout_val = validate_positive_float(raw_timeout, label="timeout")
 
-    def _wrap(spec: _Any) -> _Any:
+    def _wrap(spec: Any) -> Any:
         if isinstance(spec, guarded_cls):
             return spec
         if spec is None:
@@ -861,26 +835,26 @@ def create_llm_agent(
 
     guarded_primary = _wrap(model)
 
-    inst_mod = _require_optional("pydantic_ai.models.instrumented", extra="llm")
+    inst_mod = require_optional("pydantic_ai.models.instrumented", extra="llm")
     isettings = inst_mod.InstrumentationSettings(
         include_content=False,
         include_binary_content=False,
         include_model_request_parameters=False,
         use_aggregated_usage_attribute_names=True,
     )
-    cap_mod = _require_optional("pydantic_ai.capabilities", extra="llm")
+    cap_mod = require_optional("pydantic_ai.capabilities", extra="llm")
 
     class _InfraLlmCapability(cap_mod.AbstractCapability):  # type: ignore[misc]
-        def get_wrapper_model(self, candidate: _Any) -> _Any | None:
+        def get_wrapper_model(self, candidate: Any) -> Any | None:
             return candidate if isinstance(candidate, guarded_cls) else _wrap(candidate)
 
-        async def wrap_run(self, _ctx: _Any, *, handler: _Any) -> _Any:
+        async def wrap_run(self, _ctx: Any, *, handler: Any) -> Any:
             attrs = _llm_context_attrs(validated_site, eff_dec)
             _stamp_current_span(attrs, agent_call_site=validated_site)
-            with _bind_log_context(**attrs):
+            with bind_log_context(**attrs):
                 return await handler()
 
-    caps: list[_Any] = [
+    caps: list[Any] = [
         cap_mod.Instrumentation(isettings),
         _InfraLlmCapability(),
         cap_mod.RetryOnModelErrors(
@@ -900,20 +874,20 @@ def create_llm_agent(
 
 
 async def stream_text(
-    agent: _Any,
-    user_prompt: _Any,
+    agent: Any,
+    user_prompt: Any,
     *,
-    usage_limits: _Any | None = None,
+    usage_limits: Any | None = None,
     usage_out: dict[str, int] | None = None,
-    **run_kwargs: _Any,
-) -> _AsyncIterator[str]:
+    **run_kwargs: Any,
+) -> AsyncIterator[str]:
     """Stream text deltas from an agent via a bounded single-producer queue with safe cancel.
 
     A failure is ``LlmError`` or an exception of pydantic_ai that is not a provider error
     (for example a usage limit). The text of another exception does not leave.
     """
-    queue: _asyncio.Queue[tuple[str, _Any]] = _asyncio.Queue(maxsize=1)
-    _require_optional("pydantic_ai", extra="llm")
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=1)
+    require_optional("pydantic_ai", extra="llm")
     classes = _provider_classes()
 
     async def _produce() -> None:
@@ -930,7 +904,7 @@ async def stream_text(
                     usage_out["input_tokens"] = int(getattr(raw_usage, "input_tokens", 0) or 0)
                     usage_out["output_tokens"] = int(getattr(raw_usage, "output_tokens", 0) or 0)
             await queue.put(("done", None))
-        except _asyncio.CancelledError:
+        except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             if not _passes_unchanged(exc, classes.api_error):
@@ -940,7 +914,7 @@ async def stream_text(
         except BaseException as exc:
             await queue.put(("error", exc))
 
-    producer = _asyncio.create_task(_produce())
+    producer = asyncio.create_task(_produce())
     try:
         while True:
             kind, payload = await queue.get()
@@ -953,7 +927,7 @@ async def stream_text(
     finally:
         if not producer.done():
             producer.cancel()
-        with _contextlib.suppress(_asyncio.CancelledError):
+        with contextlib.suppress(asyncio.CancelledError):
             await producer
 
 

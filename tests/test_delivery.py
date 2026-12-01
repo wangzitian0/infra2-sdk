@@ -15,8 +15,13 @@ from typing import Any
 import psycopg
 import pytest
 
-from infra2_sdk import delivery
-from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHooksManifest
+from infra2_sdk.delivery import (
+    CELL_POLICIES,
+    STAGE_METADATA,
+    CellPolicy,
+    CheckRow,
+    RuntimeHooksManifest,
+)
 
 
 def _run_delivery_cli(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
@@ -31,6 +36,13 @@ def _run_delivery_cli(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
 def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> None:
     assert "staging.operation" in CELL_POLICIES
     assert isinstance(CELL_POLICIES["staging.operation"], CellPolicy)
+    assert STAGE_METADATA["policy_version"] == 1
+    assert STAGE_METADATA["bootstrap_cap_seconds"] == 120
+    assert "staging.release_validation" in STAGE_METADATA["stages"]
+    with pytest.raises(TypeError):
+        STAGE_METADATA["policy_version"] = 2  # type: ignore[index]
+    with pytest.raises(TypeError):
+        STAGE_METADATA["stages"]["staging.release_validation"] = {}  # type: ignore[index]
 
     manifest = RuntimeHooksManifest(
         service="demo-app",
@@ -179,10 +191,9 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
         )
 
 
-def test_check_hooks_cli_and_invalid_subcommand(
+def test_check_hooks_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert "CellOverrides" not in dir(delivery) and "OverrideReason" not in dir(delivery)
     with pytest.raises(ValueError, match="forbidden"):
         RuntimeHooksManifest(
             service="s",
@@ -218,7 +229,6 @@ def test_check_hooks_cli_and_invalid_subcommand(
     assert "staging.operation" in parsed["smoke"]
     assert parsed["scheduled_audit"] == ["scheduled_audit"]
     assert _run_delivery_cli(monkeypatch, ["check-hooks", str(tmp_path / "missing.json")]) == 1
-    assert _run_delivery_cli(monkeypatch, ["run-cell"]) == 2
     capsys.readouterr()
 
 

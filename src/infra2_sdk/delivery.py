@@ -2,59 +2,38 @@
 
 from __future__ import annotations
 
-import argparse as _argparse
-import functools as _functools
-import json as _json
-import re as _re
-import sys as _sys
-import time as _time
-from collections.abc import Callable as _Callable
-from collections.abc import Mapping as _Mapping
-from collections.abc import Sequence as _Sequence
-from datetime import UTC as _UTC
-from datetime import datetime as _datetime
-from importlib import resources as _importlib_resources
-from pathlib import Path as _Path
-from types import MappingProxyType as _MappingProxyType
-from typing import TYPE_CHECKING as _TYPE_CHECKING
-from typing import Any as _Any
-from typing import Literal as _Literal
-from urllib import error as _urllib_error
-from urllib import request as _urllib_request
+import argparse
+import functools
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from importlib import resources
+from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import Field as _Field
-from pydantic import field_validator as _field_validator
-from pydantic import model_validator as _model_validator
+from pydantic import Field, field_validator, model_validator
 
 from infra2_sdk import _schema_gate
 from infra2_sdk._core import (
-    ContractModel as _ContractModel,
-)
-from infra2_sdk._core import (
-    default_user_agent as _default_user_agent,
-)
-from infra2_sdk._core import (
-    parse_iso_utc as _parse_iso_utc,
-)
-from infra2_sdk._core import (
-    redact_value as _redact_value,
-)
-from infra2_sdk._core import (
-    require_contract_version as _require_contract_version,
-)
-from infra2_sdk._core import (
-    sensitive_shared_env_names as _sensitive_shared_env_names,
-)
-from infra2_sdk._core import (
-    validate_http_url as _validate_http_url,
-)
-from infra2_sdk._core import (
-    validate_positive_float as _validate_positive_float,
+    ContractModel,
+    default_user_agent,
+    parse_iso_utc,
+    redact_value,
+    require_contract_version,
+    sensitive_shared_env_names,
+    validate_http_url,
+    validate_positive_float,
 )
 
 _POLICY_VERSION = 1
 _HOOKS_SCHEMA_VERSION = 3
-_HEX_SHA_RE = _re.compile(r"^[0-9a-fA-F]{7,64}$")
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 _INFRA_FORBIDDEN_HOOK_ENV_NAMES: frozenset[str] = frozenset(
     {
@@ -74,7 +53,7 @@ _FORBIDDEN_HOOK_ENV_PREFIXES: tuple[str, ...] = (
     "VAULT_",
 )
 
-_NeedKind = _Literal[
+_NeedKind = Literal[
     "code",
     "recorded_llm",
     "running_service",
@@ -83,11 +62,11 @@ _NeedKind = _Literal[
     "real_provider",
 ]
 _CODE_ONLY_NEEDS: frozenset[str] = frozenset({"code", "recorded_llm"})
-_ENV_NAME_RE = _re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
+_ENV_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 
 
 def _forbidden_hook_env_names() -> frozenset[str]:
-    return _INFRA_FORBIDDEN_HOOK_ENV_NAMES | _sensitive_shared_env_names()
+    return _INFRA_FORBIDDEN_HOOK_ENV_NAMES | sensitive_shared_env_names()
 
 
 def _validate_hook_env_names(names: tuple[str, ...], *, label: str = "manifest") -> tuple[str, ...]:
@@ -104,45 +83,43 @@ def _validate_hook_env_names(names: tuple[str, ...], *, label: str = "manifest")
     return names
 
 
-class CellPolicy(_ContractModel):
+class CellPolicy(ContractModel):
     """Typed delivery policy definition for one pipeline cell from ``stages.yaml``."""
 
     stage: str
     phase: str
     stage_id: str
-    owner: _Literal["app", "platform"]
+    owner: Literal["app", "platform"]
     check_list: str | tuple[str, ...] | None = None
     trigger: str
     budget_seconds: int
     scale: str
-    enforcement: _Literal["blocks", "reports"]
+    enforcement: Literal["blocks", "reports"]
     stop_on_fail: bool
     capabilities: tuple[_NeedKind, ...] = ()
 
-    @_field_validator("check_list", mode="before")
+    @field_validator("check_list", mode="before")
     @classmethod
-    def _coerce_check_list(cls, value: _Any) -> str | tuple[str, ...] | None:
+    def _coerce_check_list(cls, value: Any) -> str | tuple[str, ...] | None:
         if isinstance(value, list):
             return tuple(str(x) for x in value)
         return value
 
 
-@_functools.cache
-def _load_stages_cached() -> tuple[_Mapping[str, _Any], _Mapping[str, CellPolicy]]:
+@functools.cache
+def _load_stages_cached() -> tuple[Mapping[str, Any], Mapping[str, CellPolicy]]:
     import yaml
 
     raw_text = (
-        _importlib_resources.files("infra2_sdk.data")
-        .joinpath("stages.yaml")
-        .read_text(encoding="utf-8")
+        resources.files("infra2_sdk.data").joinpath("stages.yaml").read_text(encoding="utf-8")
     )
     doc = yaml.safe_load(raw_text)
     if not isinstance(doc, dict):
         raise ValueError("stages.yaml root must be a mapping")
-    _require_contract_version(
-        doc.get("policy_version"), _POLICY_VERSION, label="stages.yaml policy"
-    )
-    raw_stages = dict(doc.get("stages") or {})
+    require_contract_version(doc.get("policy_version"), _POLICY_VERSION, label="stages.yaml policy")
+    raw_stages = doc.get("stages") or {}
+    if not isinstance(raw_stages, Mapping):
+        raise ValueError("stages.yaml: 'stages' must be a mapping")
     raw_cells = doc.get("cells")
     if not isinstance(raw_cells, dict) or not raw_cells:
         raise ValueError("stages.yaml must define cells")
@@ -152,37 +129,48 @@ def _load_stages_cached() -> tuple[_Mapping[str, _Any], _Mapping[str, CellPolicy
         if raw_stages and policy.stage_id not in raw_stages:
             raise ValueError(f"stages.yaml cell {name!r} references unknown stage_id")
         cells[str(name)] = policy
-    frozen_cells = _MappingProxyType(cells)
-    payload = _MappingProxyType(
+    frozen_cells = MappingProxyType(cells)
+    stages = MappingProxyType(
         {
+            str(k): MappingProxyType(dict(v)) if isinstance(v, Mapping) else v
+            for k, v in raw_stages.items()
+        }
+    )
+    payload = MappingProxyType(
+        {
+            "policy_version": int(doc["policy_version"]),
             "bootstrap_cap_seconds": int(doc.get("bootstrap_cap_seconds", 120)),
+            "stages": stages,
         }
     )
     return payload, frozen_cells
 
 
-if _TYPE_CHECKING:
-    CELL_POLICIES: _Mapping[str, CellPolicy]
+if TYPE_CHECKING:
+    CELL_POLICIES: Mapping[str, CellPolicy]
+    STAGE_METADATA: Mapping[str, Any]
 
 
-def _cell_policies() -> _Mapping[str, CellPolicy]:
+def _cell_policies() -> Mapping[str, CellPolicy]:
     return _load_stages_cached()[1]
 
 
-def __getattr__(name: str) -> _Any:
+def __getattr__(name: str) -> Any:
     if name == "CELL_POLICIES":
         return _cell_policies()
+    if name == "STAGE_METADATA":
+        return _load_stages_cached()[0]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-class _OverrideReason(_ContractModel):
+class _OverrideReason(ContractModel):
     """Structured exception metadata explaining an explicit cell override or deactivation."""
 
     reason: str
     issue: str = ""
-    expires_at: _datetime | None = None
+    expires_at: datetime | None = None
 
-    @_field_validator("reason")
+    @field_validator("reason")
     @classmethod
     def _require_reason(cls, value: str) -> str:
         text = value.strip()
@@ -190,30 +178,28 @@ class _OverrideReason(_ContractModel):
             raise ValueError("override reason must not be blank")
         return text
 
-    @_field_validator("expires_at", mode="before")
+    @field_validator("expires_at", mode="before")
     @classmethod
-    def _coerce_expires(cls, value: _Any) -> _datetime | None:
+    def _coerce_expires(cls, value: Any) -> datetime | None:
         if value is None:
             return None
-        return _parse_iso_utc(value)
+        return parse_iso_utc(value)
 
-    def is_active(self, now: _datetime | None = None) -> bool:
+    def is_active(self, now: datetime | None = None) -> bool:
         if self.expires_at is None:
             return True
-        current = now or _datetime.now(_UTC)
-        current = (
-            current.replace(tzinfo=_UTC) if current.tzinfo is None else current.astimezone(_UTC)
-        )
+        current = now or datetime.now(UTC)
+        current = current.replace(tzinfo=UTC) if current.tzinfo is None else current.astimezone(UTC)
         return self.expires_at > current
 
 
-class _CellOverrides(_ContractModel):
+class _CellOverrides(ContractModel):
     """Explicit cell additions and removals for one CheckRow."""
 
-    add: dict[str, _OverrideReason] = _Field(default_factory=dict)
-    remove: dict[str, _OverrideReason] = _Field(default_factory=dict)
+    add: dict[str, _OverrideReason] = Field(default_factory=dict)
+    remove: dict[str, _OverrideReason] = Field(default_factory=dict)
 
-    @_field_validator("add", "remove")
+    @field_validator("add", "remove")
     @classmethod
     def _validate_cells(cls, value: dict[str, _OverrideReason]) -> dict[str, _OverrideReason]:
         known = _cell_policies()
@@ -222,7 +208,7 @@ class _CellOverrides(_ContractModel):
             raise ValueError(f"cells override references unknown cells: {', '.join(unknown)}")
         return value
 
-    @_model_validator(mode="after")
+    @model_validator(mode="after")
     def _disjoint_add_remove(self) -> _CellOverrides:
         overlap = sorted(set(self.add) & set(self.remove))
         if overlap:
@@ -230,7 +216,7 @@ class _CellOverrides(_ContractModel):
         return self
 
 
-class CheckRow(_ContractModel):
+class CheckRow(ContractModel):
     """One executable verification step declared in Schema v3 runtime-hooks.manifest.json."""
 
     id: str
@@ -243,14 +229,14 @@ class CheckRow(_ContractModel):
     required_env: tuple[str, ...] = ()
     optional_env: tuple[str, ...] = ()
     checkout_lineage: bool = False
-    cells: _CellOverrides = _Field(default_factory=_CellOverrides)
+    cells: _CellOverrides = Field(default_factory=_CellOverrides)
     off: _OverrideReason | None = None
 
-    def resolve_cells(self, *, now: _datetime | None = None) -> tuple[str, ...]:
+    def resolve_cells(self, *, now: datetime | None = None) -> tuple[str, ...]:
         """Derive the ordered delivery cells in which this CheckRow should execute."""
         return _resolve_check_cells(self, now=now)
 
-    @_field_validator("id")
+    @field_validator("id")
     @classmethod
     def _validate_id(cls, value: str) -> str:
         text = value.strip()
@@ -258,26 +244,26 @@ class CheckRow(_ContractModel):
             raise ValueError(f"invalid check id {value!r}")
         return text
 
-    @_field_validator("argv")
+    @field_validator("argv")
     @classmethod
     def _validate_argv(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         if not value or any(not str(part).strip() for part in value):
             raise ValueError("check argv must be a non-empty list of strings")
         return value
 
-    @_field_validator("timeout_seconds")
+    @field_validator("timeout_seconds")
     @classmethod
     def _validate_timeout(cls, value: int) -> int:
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError("timeout_seconds must be a positive integer")
         return value
 
-    @_field_validator("required_env", "optional_env")
+    @field_validator("required_env", "optional_env")
     @classmethod
     def _validate_env_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return _validate_hook_env_names(value, label="check")
 
-    @_model_validator(mode="after")
+    @model_validator(mode="after")
     def _validate_env_overlap(self) -> CheckRow:
         if overlap := sorted(set(self.required_env) & set(self.optional_env)):
             raise ValueError(
@@ -286,7 +272,7 @@ class CheckRow(_ContractModel):
         return self
 
 
-class RuntimeHooksManifest(_ContractModel):
+class RuntimeHooksManifest(ContractModel):
     """Schema v3 runtime-hooks.manifest.json contract."""
 
     schema_version: int = _HOOKS_SCHEMA_VERSION
@@ -296,14 +282,14 @@ class RuntimeHooksManifest(_ContractModel):
     optional_env: tuple[str, ...] = ()
     checks: tuple[CheckRow, ...]
 
-    @_field_validator("schema_version", mode="before")
+    @field_validator("schema_version", mode="before")
     @classmethod
-    def _validate_schema_version(cls, value: _Any) -> int:
-        return _require_contract_version(
+    def _validate_schema_version(cls, value: Any) -> int:
+        return require_contract_version(
             value, _HOOKS_SCHEMA_VERSION, label="runtime-hooks manifest"
         )
 
-    @_field_validator("service", "artifacts_dir")
+    @field_validator("service", "artifacts_dir")
     @classmethod
     def _validate_non_empty(cls, value: str) -> str:
         text = value.strip()
@@ -311,12 +297,12 @@ class RuntimeHooksManifest(_ContractModel):
             raise ValueError("service and artifacts_dir must not be empty")
         return text
 
-    @_field_validator("required_env", "optional_env")
+    @field_validator("required_env", "optional_env")
     @classmethod
     def _validate_env_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return _validate_hook_env_names(value, label="manifest")
 
-    @_model_validator(mode="after")
+    @model_validator(mode="after")
     def _validate_manifest(self) -> RuntimeHooksManifest:
         if overlap := sorted(set(self.required_env) & set(self.optional_env)):
             raise ValueError(f"env var(s) declared in both required and optional: {overlap}")
@@ -331,9 +317,9 @@ class RuntimeHooksManifest(_ContractModel):
         return self
 
     @classmethod
-    def from_file(cls, path: str | _Path) -> RuntimeHooksManifest:
+    def from_file(cls, path: str | Path) -> RuntimeHooksManifest:
         """Load and validate a runtime-hooks.manifest.json file."""
-        raw = _json.loads(_Path(path).read_text(encoding="utf-8"))
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls.model_validate(raw)
 
 
@@ -345,11 +331,11 @@ for _model_cls in (CellPolicy, _OverrideReason, _CellOverrides, CheckRow, Runtim
 def _resolve_check_cells(
     check: CheckRow,
     *,
-    now: _datetime | None = None,
+    now: datetime | None = None,
 ) -> tuple[str, ...]:
     """Derive the ordered delivery cells in which a CheckRow should execute."""
     active_policies = _cell_policies()
-    current_time = now or _datetime.now(_UTC)
+    current_time = now or datetime.now(UTC)
     if check.off is not None and check.off.is_active(current_time):
         return ()
     needed = set(check.needs)
@@ -397,10 +383,10 @@ def _resolve_check_cells(
     return tuple(sorted(resolved, key=order.index))
 
 
-_HttpGet = _Callable[[str, float], tuple[int, bytes]]
+_HttpGet = Callable[[str, float], tuple[int, bytes]]
 
 
-class _HealthPollResult(_ContractModel):
+class _HealthPollResult(ContractModel):
     ok: bool
     attempts: int
     status_code: int | None = None
@@ -408,8 +394,8 @@ class _HealthPollResult(_ContractModel):
     detail: str = ""
 
 
-class _NoRedirectHandler(_urllib_request.HTTPRedirectHandler):
-    def redirect_request(self, req: _Any, fp: _Any, code: int, msg: str, hdrs: _Any, newurl: str):
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, hdrs: Any, newurl: str):
         return None
 
 
@@ -417,25 +403,25 @@ _MAX_HEALTH_BODY_BYTES = 1_048_576
 
 
 def _default_http_get(url: str, timeout_seconds: float) -> tuple[int, bytes]:
-    req = _urllib_request.Request(
+    req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": _default_user_agent(),
+            "User-Agent": default_user_agent(),
             "Accept": "application/json",
         },
         method="GET",
     )
-    opener = _urllib_request.build_opener(_NoRedirectHandler())
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
         with opener.open(req, timeout=timeout_seconds) as resp:  # noqa: S310
             return (int(resp.status), resp.read(_MAX_HEALTH_BODY_BYTES))
-    except _urllib_error.HTTPError as exc:
+    except urllib.error.HTTPError as exc:
         with exc:
             body = exc.read(_MAX_HEALTH_BODY_BYTES) if hasattr(exc, "read") else b""
             return (int(exc.code), body)
 
 
-def _version_matches(expected: str, candidates: _Sequence[str]) -> bool:
+def _version_matches(expected: str, candidates: Sequence[str]) -> bool:
     exp = expected.strip()
     if not exp:
         return True
@@ -462,16 +448,16 @@ def _poll_until_healthy(
     request_timeout_seconds: float = 5.0,
     interval_seconds: float = 2.0,
     http_get: _HttpGet | None = None,
-    monotonic: _Callable[[], float] = _time.monotonic,
-    sleep: _Callable[[float], None] = _time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> _HealthPollResult:
-    _validate_http_url(url, label="poll url")
+    validate_http_url(url, label="poll url")
     for label, val in (
         ("timeout_seconds", timeout_seconds),
         ("request_timeout_seconds", request_timeout_seconds),
         ("interval_seconds", interval_seconds),
     ):
-        _validate_positive_float(val, label=label)
+        validate_positive_float(val, label=label)
 
     getter: _HttpGet = _default_http_get if http_get is None else http_get
     deadline = monotonic() + timeout_seconds
@@ -487,15 +473,15 @@ def _poll_until_healthy(
         try:
             status_code, body = getter(url, effective_timeout)
             last_status = status_code
-            payload: _Mapping[str, _Any] = {}
+            payload: Mapping[str, Any] = {}
             json_valid = False
             if body:
                 try:
-                    parsed = _json.loads(body.decode("utf-8", errors="replace"))
-                    if isinstance(parsed, _Mapping):
+                    parsed = json.loads(body.decode("utf-8", errors="replace"))
+                    if isinstance(parsed, Mapping):
                         payload = parsed
                         json_valid = True
-                except _json.JSONDecodeError:
+                except json.JSONDecodeError:
                     payload = {}
             version_candidates = [
                 str(payload.get(k) or "").strip()
@@ -533,7 +519,7 @@ def _poll_until_healthy(
                 last_detail = f"HTTP {status_code}"
         except Exception as exc:  # noqa: BLE001
             last_status = None
-            last_detail = _redact_value(exc)
+            last_detail = redact_value(exc)
 
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -547,13 +533,13 @@ def _poll_until_healthy(
         sleep(min(interval_seconds, remaining))
 
 
-def _main(argv: _Sequence[str] | None = None) -> int:
+def _main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``python -m infra2_sdk.delivery`` subcommands."""
-    arg_list = list(_sys.argv[1:] if argv is None else argv)
+    arg_list = list(sys.argv[1:] if argv is None else argv)
     if arg_list and arg_list[0] == "check-schema":
         return _schema_gate.run_check_schema_cli(arg_list[1:])
 
-    parser = _argparse.ArgumentParser(prog="python -m infra2_sdk.delivery")
+    parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery")
     sub = parser.add_subparsers(dest="command", required=True)
 
     chk = sub.add_parser("check-hooks", help="Validate runtime-hooks.manifest.json.")
@@ -572,7 +558,7 @@ def _main(argv: _Sequence[str] | None = None) -> int:
         if args.command == "check-hooks":
             manifest = RuntimeHooksManifest.from_file(args.manifest)
             resolved = {c.id: c.resolve_cells() for c in manifest.checks}
-            print(_json.dumps({"service": manifest.service, "checks": resolved}, sort_keys=True))
+            print(json.dumps({"service": manifest.service, "checks": resolved}, sort_keys=True))
             return 0
 
         res = _poll_until_healthy(
@@ -581,10 +567,10 @@ def _main(argv: _Sequence[str] | None = None) -> int:
             timeout_seconds=args.timeout_seconds,
             interval_seconds=args.interval_seconds,
         )
-        print(_json.dumps(res.to_dict(), sort_keys=True))
+        print(json.dumps(res.to_dict(), sort_keys=True))
         return 0 if res.ok else 1
     except (ValueError, OSError) as exc:
-        print(f"error: {_redact_value(exc)}", file=_sys.stderr)
+        print(f"error: {redact_value(exc)}", file=sys.stderr)
         return 1
 
 
@@ -597,6 +583,7 @@ __all__ = (
     "CellPolicy",
     "CheckRow",
     "RuntimeHooksManifest",
+    "STAGE_METADATA",
 )
 
 if __name__ == "__main__":  # pragma: no cover
