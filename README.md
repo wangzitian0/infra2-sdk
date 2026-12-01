@@ -111,7 +111,7 @@ return await sse_response(
 | `python -m infra2_sdk.config export <mod:Settings> --json <path> [--source <label>]` | Export Settings model as an `EnvironmentManifest` JSON file | `0` ok, `1` error |
 | `python -m infra2_sdk.config check <mod:Settings> --json <path> [--source <label>]` | Fail if checked-in manifest differs from `<mod:Settings>` | `0` match, `1` drift |
 | `python -m infra2_sdk.delivery check-hooks <manifest.json>` | Validate Schema v3 `RuntimeHooksManifest` and cell schedule | `0` valid, `1` invalid |
-| `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--timeout-seconds 60] [--interval-seconds 2]` | Poll health JSON endpoint until HTTP 200 (`ok != false`) and version match | `0` healthy, `1` timeout |
+| `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--timeout-seconds 60] [--interval-seconds 2]` | Poll endpoint until HTTP 200 JSON (`ok=true` or healthy status) and version match | `0` healthy, `1` timeout |
 | `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--label <name>] [--metadata <mod:ATTR>] [--import <mod>] [--alembic-config <ini>] [--timeout 15.0] [--json]` | Verify Postgres tables, set-membership enum labels, and Alembic heads | `0` ok, `1` blocked, `3` not evaluated |
 
 ## 5. Data Contracts & Environment Knobs

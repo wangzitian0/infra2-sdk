@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse as _argparse
 import functools as _functools
 import json as _json
-import math as _math
 import re as _re
 import sys as _sys
 import time as _time
@@ -48,6 +47,9 @@ from infra2_sdk._core import (
 )
 from infra2_sdk._core import (
     validate_http_url as _validate_http_url,
+)
+from infra2_sdk._core import (
+    validate_positive_float as _validate_positive_float,
 )
 
 _POLICY_VERSION = 1
@@ -469,8 +471,7 @@ def _poll_until_healthy(
         ("request_timeout_seconds", request_timeout_seconds),
         ("interval_seconds", interval_seconds),
     ):
-        if isinstance(val, bool) or not _math.isfinite(val) or val <= 0:
-            raise ValueError(f"{label} must be positive")
+        _validate_positive_float(val, label=label)
 
     getter: _HttpGet = _default_http_get if http_get is None else http_get
     deadline = monotonic() + timeout_seconds

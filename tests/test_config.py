@@ -168,7 +168,7 @@ def test_offline_validation_shared_env_and_field_invariants() -> None:
         EnvironmentManifest(source="   ", fields=())
 
 
-def test_assert_env_enforces_required_and_preserves_process_redaction(
+def test_assert_env_enforces_required_and_registers_redaction(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("PROCESS_SECRET_TOKEN", "proc-secret-keep-999")
@@ -198,8 +198,11 @@ def test_assert_env_enforces_required_and_preserves_process_redaction(
         {"OTEL_SERVICE_NAME": "svc", "MY_SERVICE_SECRET": "ultra-secret-value-991"},
     )
     assert res is manifest
-    # Custom environ preserves process os.environ secrets and enforces offline checks.
+    # Custom environ registers declared secrets cleanly; environ=None reads os.environ.
     assert "ultra-secret-value-991" not in redact("leaked: ultra-secret-value-991")
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "svc")
+    assert_env(manifest)
+    assert "proc-secret-keep-999" not in redact("leaked: proc-secret-keep-999")
     invalid_manifest = EnvironmentManifest(
         source="bad-online",
         fields=(EnvironmentField(field="db", env="DATABASE_URL", sensitive=False, required=True),),

@@ -21,6 +21,7 @@ from infra2_sdk._core import (
     redact_value,
     require_optional,
     shared_env_group_names,
+    validate_positive_float,
 )
 
 EXIT_OK = 0
@@ -449,12 +450,7 @@ def check_schema(
     default_schema: str = "public",
     connect_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> SchemaDiffReport:
-    if (
-        isinstance(connect_timeout, bool)
-        or not math.isfinite(connect_timeout)
-        or connect_timeout <= 0
-    ):
-        raise ValueError("connect_timeout must be finite and positive")
+    connect_timeout = validate_positive_float(connect_timeout, label="connect_timeout")
     psycopg = require_optional("psycopg", extra="postgres")
     dsn = normalize_postgres_dsn(database_url)
     target_tables = _normalize_expected_tables(

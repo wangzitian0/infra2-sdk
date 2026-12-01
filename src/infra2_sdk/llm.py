@@ -517,9 +517,23 @@ def _guarded_model_class() -> type[_Any]:
             if "max_tokens" not in combined:
                 return model_settings
             out = dict(model_settings) if isinstance(model_settings, _Mapping) else {}
-            raw_eb = combined.get("extra_body")
-            eb = dict(raw_eb) if isinstance(raw_eb, _Mapping) else {}
-            eb.setdefault("max_tokens", combined["max_tokens"])
+            wrapped_eb = (
+                wrapped_settings.get("extra_body")
+                if isinstance(wrapped_settings, _Mapping)
+                else None
+            )
+            call_eb = (
+                model_settings.get("extra_body") if isinstance(model_settings, _Mapping) else None
+            )
+            eb: dict[str, _Any] = {}
+            if isinstance(wrapped_eb, _Mapping):
+                eb.update(wrapped_eb)
+            if isinstance(call_eb, _Mapping):
+                eb.update(call_eb)
+            has_call_max = isinstance(model_settings, _Mapping) and "max_tokens" in model_settings
+            has_call_eb_max = isinstance(call_eb, _Mapping) and "max_tokens" in call_eb
+            if (has_call_max and not has_call_eb_max) or "max_tokens" not in eb:
+                eb["max_tokens"] = combined["max_tokens"]
             out["extra_body"] = eb
             return out
 
@@ -691,17 +705,17 @@ def create_llm_agent(
         if isinstance(spec, guarded_cls):
             return spec
         if spec is None:
-            assert cfg is not None
+            eff_cfg = cfg or LlmSettings.from_env()
             base = _build_provider_model(
-                cfg,
-                cfg.role_model(role),
+                eff_cfg,
+                eff_cfg.role_model(role),
                 model_settings=merged,
                 timeout=timeout_val,
             )
         elif isinstance(spec, str):
-            assert cfg is not None
+            eff_cfg = cfg or LlmSettings.from_env()
             base = _build_provider_model(
-                cfg,
+                eff_cfg,
                 spec,
                 model_settings=merged,
                 timeout=timeout_val,

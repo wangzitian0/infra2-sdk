@@ -49,7 +49,20 @@
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 35
+      "timeout_seconds": 35,
+      "cells": {
+        "remove": {
+          "preview.post": {
+            "reason": "Run canary status poll only in scheduled_audit."
+          },
+          "staging.post": {
+            "reason": "Run canary status poll only in scheduled_audit."
+          },
+          "prod.post": {
+            "reason": "Run canary status poll only in scheduled_audit."
+          }
+        }
+      }
     }
   ]
 }
