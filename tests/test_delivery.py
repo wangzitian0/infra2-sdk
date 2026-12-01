@@ -600,6 +600,9 @@ _EXTENSION_TABLE = {
 _EXTRA_OPTIONAL_COLUMN = {"columns": [*_TODOS, ("public", "todos", "note", "text", False, False)]}
 _EXTRA_REQUIRED_COLUMN = {"columns": [*_TODOS, ("public", "todos", "owner", "text", True, False)]}
 _MISSING_COLUMN = {"columns": [row for row in _TODOS if row[2] != "title"]}
+_EXTENSION_TABLE_MISSING_COLUMN = {
+    "columns": [(*row[:5], True) for row in _TODOS if row[2] != "title"]
+}
 _MISSING_TABLE: dict[str, Any] = {"columns": []}
 _MISSING_LABEL = {"enums": {("public", "todo_kind"): ["a"]}}
 _MISSING_ENUM_TYPE: dict[str, Any] = {"enums": {}}
@@ -635,6 +638,13 @@ _GATE_CASES: list[tuple[str, dict[str, Any], tuple, tuple, tuple]] = [
         (1, "A", "public.todos.owner"),
     ),
     ("missing column", _MISSING_COLUMN, _PASS, _PASS, (1, "A", "public.todos.title")),
+    (
+        "missing column of a declared table that an extension owns",
+        _EXTENSION_TABLE_MISSING_COLUMN,
+        _PASS,
+        _PASS,
+        (1, "A", "public.todos.title"),
+    ),
     ("missing table", _MISSING_TABLE, _PASS, _PASS, _PASS),
     (
         "missing enum label",
@@ -695,25 +705,28 @@ def test_schema_gate_decision_rules(
     }
     alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
 
-    def run(*extra: str) -> tuple[int, str, str]:
+    def run(*extra: str) -> tuple[int, str, dict[str, Any]]:
         capsys.readouterr()
         code = _run_delivery_cli(
             monkeypatch,
             ["check-schema", "--database-url", _GATE_URL, "--json", *_GATE_META, *extra],
         )
         report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-        reason = report["blocking_reason"]
-        expected_text = (unmanaged, pending, settled)[len(seen)][2]
-        seen.append(report)
-        assert (expected_text in reason) if expected_text else reason == "", reason
-        return code, report["rollback_class"], expected_text
+        return code, report["rollback_class"], report
 
-    seen: list[dict[str, Any]] = []
-    assert run() == unmanaged
+    def check(expected: tuple[int, str, str], *extra: str) -> dict[str, Any]:
+        code, rollback_class, report = run(*extra)
+        assert (code, rollback_class) == expected[:2], report
+        reason = report["blocking_reason"]
+        assert (reason == "") == (expected[2] == ""), reason
+        assert expected[2] in reason, reason
+        return report
+
+    seen = [check(unmanaged)]
     state["heads"] = ["rev-2"]
-    assert run("--alembic-config", alembic_ini) == pending
+    seen.append(check(pending, "--alembic-config", alembic_ini))
     state["heads"] = ["rev-1"]
-    assert run("--alembic-config", alembic_ini) == settled
+    seen.append(check(settled, "--alembic-config", alembic_ini))
 
     assert [report["migrations_managed"] for report in seen] == [False, True, True]
     assert [report["migrations_pending"] for report in seen] == [False, True, False]

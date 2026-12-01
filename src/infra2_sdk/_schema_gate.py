@@ -104,6 +104,7 @@ def _fetch_db_columns(
     """The columns of each table, the columns that need a value, and the extension tables.
 
     A column needs a value when it is NOT NULL and has no default, identity or generation.
+    The query does not see a NOT NULL domain, a CHECK constraint or a DEFAULT NULL.
     """
     cur.execute(_DB_TABLES_SQL)
     tables: dict[tuple[str, str], dict[str, str]] = {}
