@@ -13,8 +13,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import httpx
-import openai
 import pytest
 from conftest import (
     FakeTodoPgStore,
@@ -32,7 +30,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic_ai import models
-from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -85,6 +83,13 @@ def vcr_config() -> dict[str, Any]:
         "decode_compressed_response": True,
         "match_on": ["method", "scheme", "host", "port", "path", "query", "zai_chat_body"],
     }
+
+
+def _configure_llm(monkeypatch: pytest.MonkeyPatch, api_key: str) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "zai")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.z.ai/api/coding/paas/v4")
+    monkeypatch.setenv("LLM_SMALL_MODEL", "glm-5.3-flash")
+    monkeypatch.setenv("LLM_API_KEY", api_key)
 
 
 def _load_todo_app() -> Any:
@@ -256,12 +261,43 @@ def test_summary_unconfigured_without_api_key_and_status_excludes_llm(
     assert body["decoding_version"] == "todo.summary.v1"
 
 
+@pytest.mark.parametrize("missing", ["LLM_PROVIDER", "LLM_SMALL_MODEL"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_summary_names_a_missing_llm_variable(
+    monkeypatch: pytest.MonkeyPatch, missing: str, stream: bool
+) -> None:
+    """A key with no provider or model is a red configuration, not an unhandled error."""
+    _configure_llm(monkeypatch, "test-zai-key")
+    monkeypatch.delenv(missing)
+    client = TestClient(_load_todo_app().fastapi_app, raise_server_exceptions=False)
+    resp = client.post("/api/todos/summary", json={"limit": 5, "stream": stream})
+    assert resp.status_code == 503
+    assert resp.json()["error"] == "LLM is not configured"
+    assert f"{missing} is required" in resp.json()["detail"]
+
+
+def test_summary_uses_one_agent_for_one_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_llm(monkeypatch, "test-zai-key")
+    todo_mod = _load_todo_app()
+
+    def agent(**options: Any) -> Any:
+        prepared = todo_mod._prepare_todo_summary(
+            limit=5, todos_loader=lambda _n: SAMPLE_TODOS, **options
+        )
+        return prepared[4]
+
+    assert agent() is agent()
+    assert agent(structured=False) is not agent()
+    monkeypatch.setenv("LLM_SMALL_MODEL", "glm-4.7")
+    assert agent().model.model_name == "glm-4.7"
+
+
 @pytest.mark.parametrize("stream_flag", [False, True])
 async def test_summary_otel_spans_metrics_logs_and_redaction(
     monkeypatch: pytest.MonkeyPatch,
     stream_flag: bool,
 ) -> None:
-    monkeypatch.setenv("LLM_API_KEY", "test-zai-key")
+    _configure_llm(monkeypatch, "test-zai-key")
     todo_mod, sdk_formatter = _load_todo_app_with_sdk_formatter()
 
     fake_model = TestModel(custom_output_args=json.loads(_sample_summary_json()))
@@ -352,7 +388,7 @@ async def test_summary_otel_spans_metrics_logs_and_redaction(
 def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("LLM_API_KEY", "sk-env-secret-should-not-leak")
+    _configure_llm(monkeypatch, "sk-env-secret-should-not-leak")
     todo_mod = _load_todo_app()
     store = wire_fake_todo_pg(monkeypatch)
     _seed_store(store)
@@ -375,17 +411,15 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
     leaked_token = "sk-live-secret-99999"
     leaked_param = "zai-secret-88888"
 
+    failure = {"status_code": 401, "retry_after": None}
+
     def _fail_upstream(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        req = httpx.Request("POST", f"https://api.z.ai/v4/chat/completions?api_key={leaked_param}")
-        resp = httpx.Response(
-            401,
-            request=req,
-            json={"error": f"bad auth Bearer {leaked_token}"},
-        )
-        raise openai.AuthenticationError(
-            f"Bearer {leaked_token} api_key={leaked_param}",
-            response=resp,
-            body=None,
+        body = {"error": f"bad auth Bearer {leaked_token} api_key={leaked_param}"}
+        raise ModelHTTPError.for_category(
+            ModelRateLimitError if failure["status_code"] == 429 else None,
+            model_name="glm",
+            body=body,
+            **failure,
         )
 
     from opentelemetry import trace as otel_trace
@@ -413,9 +447,15 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
         resp_502 = client.post("/api/todos/summary", json={"limit": 5})
         assert resp_502.status_code == 502
         body_text = resp_502.text
-        assert "AuthenticationError" in body_text
+        assert resp_502.json()["detail"].startswith("ModelHTTPError: ModelHTTPError (http=401")
         assert leaked_token not in body_text
         assert leaked_param not in body_text
+
+        # A transient error of the provider: 503, with the wait that the provider asks for.
+        failure |= {"status_code": 429, "retry_after": 2.5}
+        resp_503 = client.post("/api/todos/summary", json={"limit": 5})
+        assert (resp_503.status_code, resp_503.headers["Retry-After"]) == (503, "3")
+        assert leaked_token not in resp_503.text
 
         scrubbed = redact(ValueError(f"Bearer {leaked_token} api_key={leaked_param}"))
         assert leaked_token not in str(scrubbed)
@@ -441,10 +481,7 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
 
 @pytest.mark.vcr
 async def test_todo_summary_vcr_zai_non_stream(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LLM_PROVIDER", "zai")
-    monkeypatch.setenv("LLM_BASE_URL", "https://api.z.ai/api/coding/paas/v4")
-    monkeypatch.setenv("LLM_SMALL_MODEL", "glm-5.3-flash")
-    monkeypatch.setenv("LLM_API_KEY", _AMBIENT_RECORD_API_KEY or "vcr-replay-placeholder")
+    _configure_llm(monkeypatch, _AMBIENT_RECORD_API_KEY or "vcr-replay-placeholder")
 
     todo_mod = _load_todo_app()
     with models.override_allow_model_requests(True):
@@ -469,10 +506,7 @@ async def test_todo_summary_vcr_zai_non_stream(monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.vcr
 async def test_todo_summary_vcr_zai_stream(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LLM_PROVIDER", "zai")
-    monkeypatch.setenv("LLM_BASE_URL", "https://api.z.ai/api/coding/paas/v4")
-    monkeypatch.setenv("LLM_SMALL_MODEL", "glm-5.3-flash")
-    monkeypatch.setenv("LLM_API_KEY", _AMBIENT_RECORD_API_KEY or "vcr-replay-placeholder")
+    _configure_llm(monkeypatch, _AMBIENT_RECORD_API_KEY or "vcr-replay-placeholder")
 
     todo_mod = _load_todo_app()
     with models.override_allow_model_requests(True):

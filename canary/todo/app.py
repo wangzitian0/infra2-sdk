@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import html
 import json
@@ -31,7 +32,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictStr
 from infra2_sdk import __version__ as _SDK_VERSION
 from infra2_sdk.config import EnvironmentManifest, RuntimeEnvKey, assert_env
 from infra2_sdk.http import RateLimitWindow, create_async_http_client
-from infra2_sdk.llm import DecodingSpec, LlmError, LlmSettings, create_llm_agent, stream_text
+from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
 from infra2_sdk.storage import S3, Postgres, Redis
 from infra2_sdk.telemetry import bind_log_context, current_request_id, redact
@@ -72,6 +73,10 @@ _STATUS_CACHE: tuple[float, dict[str, Any]] | None = None
 _METER_LOCK = threading.Lock()
 _METER_INSTRUMENTS: tuple[Any, Any, Any] | None = None
 SERVER_START_TIME = time.time()
+
+
+class _LlmNotConfigured(RuntimeError):
+    """Raised when ``LLM_API_KEY`` is set and another LLM variable is missing or wrong."""
 
 
 class _TodoStoreUnavailable(RuntimeError):
@@ -708,27 +713,38 @@ def fastapi_delete_todo(todo_id: int) -> Response:
     return _run_todo_db(_do)
 
 
+@functools.cache
+def _summary_agent(settings: LlmSettings, *, structured: bool, max_attempts: int) -> Any:
+    """One agent for each configuration: its requests share connections."""
+    output: dict[str, Any] = {"output_type": TodoSummaryOutput} if structured else {}
+    return create_llm_agent(
+        TODO_SUMMARY_CALL_SITE,
+        role="small",
+        settings=settings,
+        decoding=TODO_SUMMARY_DECODING,
+        instructions="Summarize recent infrastructure todo items concisely. Report open_count, completed_count, a brief headline, and the next focus.",
+        max_attempts=max_attempts,
+        **output,
+    )
+
+
 def _prepare_todo_summary(
     *,
     limit: int,
-    model_override: Any | None = None,
     todos_loader: Callable[[int], list[dict[str, Any]]] | None = None,
     max_attempts: int = 3,
     usage_limits: Any | None = None,
     structured: bool = True,
-) -> tuple[LlmSettings, list[dict[str, Any]], str, str, str, Any, Any] | None:
-    """Build the agent of the summary. The last item is the usage limit of one run."""
+) -> tuple[list[dict[str, Any]], str, str, str, Any, Any] | None:
+    """The input of one summary run. The last two items are the agent and its usage limit."""
     environ = os.environ
     if not (environ.get("LLM_API_KEY") or "").strip():
         return None
-    if model_override is not None:
-        settings = LlmSettings.from_env(
-            environ,
-            provider=(environ.get("LLM_PROVIDER") or "").strip() or "zai",
-            small_model=(environ.get("LLM_SMALL_MODEL") or "").strip() or "glm-5.3-flash",
-        )
-    else:
+    try:
         settings = LlmSettings.from_env(environ)
+        model_label = settings.role_model("small")
+    except ValueError as exc:
+        raise _LlmNotConfigured(redact(exc)) from None
 
     bounded = max(1, min(int(limit), 50))
     items = (todos_loader or _list_todos_db)(bounded)[:bounded]
@@ -738,7 +754,6 @@ def _prepare_todo_summary(
     ]
     prompt_text = "Recent todos:\n" + ("\n".join(lines) if lines else "(none)")
     p_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
-    model_label = settings.role_model("small")
     from pydantic_ai import UsageLimits
 
     eff_limits = usage_limits or UsageLimits(
@@ -747,18 +762,8 @@ def _prepare_todo_summary(
         total_tokens_limit=4096,
         cost_limit=Decimal("0.05"),
     )
-    agent_kw: dict[str, Any] = {
-        "role": "small",
-        "settings": settings,
-        "model": model_override,
-        "decoding": TODO_SUMMARY_DECODING,
-        "instructions": "Summarize recent infrastructure todo items concisely. Report open_count, completed_count, a brief headline, and the next focus.",
-        "max_attempts": max_attempts,
-    }
-    if structured:
-        agent_kw["output_type"] = TodoSummaryOutput
-    agent = create_llm_agent(TODO_SUMMARY_CALL_SITE, **agent_kw)
-    return settings, items, prompt_text, p_sha, model_label, agent, eff_limits
+    agent = _summary_agent(settings, structured=structured, max_attempts=max_attempts)
+    return items, prompt_text, p_sha, model_label, agent, eff_limits
 
 
 async def summarize_recent_todos(
@@ -773,7 +778,6 @@ async def summarize_recent_todos(
     """Summarize recent persisted todos through `infra2_sdk.llm.create_llm_agent`."""
     prepared = _prepare_todo_summary(
         limit=limit,
-        model_override=model_override,
         todos_loader=todos_loader,
         max_attempts=max_attempts,
         usage_limits=usage_limits,
@@ -785,7 +789,8 @@ async def summarize_recent_todos(
             decoding_version=TODO_SUMMARY_DECODING.decoding_version,
             detail="Missing LLM_API_KEY",
         )
-    _settings_obj, items, prompt_text, p_sha, model_label, agent, limits = prepared
+    items, prompt_text, p_sha, model_label, agent, limits = prepared
+    run_kw: dict[str, Any] = {"usage_limits": limits, "model": model_override}
     s_sha = hashlib.sha256(
         json.dumps(
             TodoSummaryOutput.model_json_schema(), sort_keys=True, separators=(",", ":")
@@ -812,10 +817,10 @@ async def summarize_recent_todos(
         }
     ):
         if stream:
-            async with agent.run_stream(prompt_text, usage_limits=limits) as stream_res:
+            async with agent.run_stream(prompt_text, **run_kw) as stream_res:
                 summary_out, usage = await stream_res.get_output(), stream_res.usage
         else:
-            run_res = await agent.run(prompt_text, usage_limits=limits)
+            run_res = await agent.run(prompt_text, **run_kw)
             summary_out, usage = run_res.output, run_res.usage
         LOGGER.info("todo summary ok: todos=%d stream=%s model=%s", len(items), stream, model_label)
 
@@ -860,74 +865,57 @@ async def fastapi_summarize_todos(
     req = payload or TodoSummaryRequest()
     if req.stream:
         return await _stream_todos_summary_sse(limit=req.limit)
-    from pydantic_ai.exceptions import UsageLimitExceeded
-
     try:
         res = await summarize_recent_todos(limit=req.limit, stream=req.stream)
-    except UsageLimitExceeded as exc:
-        return JSONResponse(
-            status_code=429,
-            content={"error": "LLM usage limit exceeded", "detail": type(exc).__name__},
-        )
-    except LlmError as exc:
-        LOGGER.warning("todo summary failed: %s", exc)
-        headers = (
-            {"Retry-After": str(math.ceil(exc.retry_after))}
-            if exc.retry_after is not None
-            else None
-        )
-        return JSONResponse(
-            status_code=_llm_error_status(exc),
-            content={"error": "LLM summary failed", "detail": str(exc)},
-            headers=headers,
-        )
     except Exception as exc:  # noqa: BLE001
-        if (db_resp := _db_unavailable_response(exc)) is not None:
-            return db_resp
-        detail = redact(exc)
-        LOGGER.warning("todo summary failed: %s", detail)
-        return JSONResponse(
-            status_code=502, content={"error": "LLM summary failed", "detail": detail}
-        )
+        return _summary_error_response(exc)
     return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
 
 
-def _llm_error_status(error: LlmError) -> int:
-    """503 when a later request can pass, 502 when it cannot."""
-    return 503 if error.retryable else 502
+def _summary_error(exc: BaseException) -> tuple[int, str, str]:
+    """Map a failed summary to an HTTP status, an error title and a safe detail.
 
-
-def _stream_error(exc: BaseException) -> tuple[int, str, str]:
-    """Map a stream failure to an HTTP status. A usage limit is 429."""
+    429: a usage limit. 503: a later request can pass, or the LLM is not configured.
+    502: the provider refused the request, or the application failed.
+    """
+    from pydantic_ai.capabilities import TRANSIENT_MODEL_ERRORS
     from pydantic_ai.exceptions import UsageLimitExceeded
 
     if isinstance(exc, UsageLimitExceeded):
-        return 429, "Usage limit exceeded", type(exc).__name__
-    if isinstance(exc, LlmError):
-        return _llm_error_status(exc), "LLM stream failed", str(exc)
-    return 503, "Stream unavailable", redact(exc)
+        return 429, "LLM usage limit exceeded", type(exc).__name__
+    if isinstance(exc, _LlmNotConfigured):
+        return 503, "LLM is not configured", str(exc)
+    status = 503 if isinstance(exc, TRANSIENT_MODEL_ERRORS) else 502
+    return status, "LLM summary failed", redact(exc)
+
+
+def _summary_error_response(exc: Exception) -> Response:
+    if (db_resp := _db_unavailable_response(exc)) is not None:
+        return db_resp
+    status, error, detail = _summary_error(exc)
+    LOGGER.warning("todo summary failed: %s", detail)
+    retry_after = getattr(exc, "retry_after", None)
+    headers = None if retry_after is None else {"Retry-After": str(math.ceil(retry_after))}
+    return JSONResponse(
+        status_code=status, content={"error": error, "detail": detail}, headers=headers
+    )
 
 
 async def _stream_todos_summary_sse(
     *,
     limit: int = 20,
-    model_override: Any | None = None,
     todos_loader: Callable[[int], list[dict[str, Any]]] | None = None,
 ) -> Response:
     try:
-        prepared = _prepare_todo_summary(
-            limit=limit, model_override=model_override, todos_loader=todos_loader, structured=False
-        )
+        prepared = _prepare_todo_summary(limit=limit, todos_loader=todos_loader, structured=False)
     except Exception as exc:  # noqa: BLE001
-        if (db_resp := _db_unavailable_response(exc)) is not None:
-            return db_resp
-        raise
+        return _summary_error_response(exc)
     if prepared is None:
         return JSONResponse(
             status_code=503,
             content={"error": "LLM stream unavailable", "detail": "Missing LLM_API_KEY"},
         )
-    _settings_obj, items, prompt_text, p_sha, model_label, agent, limits = prepared
+    items, prompt_text, p_sha, model_label, agent, limits = prepared
     usage_out: dict[str, int] = {}
     return await sse_response(
         stream_text(agent, prompt_text, usage_limits=limits, usage_out=usage_out),
@@ -938,7 +926,7 @@ async def _stream_todos_summary_sse(
             "prompt_sha256": p_sha,
         },
         done=usage_out,
-        on_error=_stream_error,
+        on_error=_summary_error,
     )
 
 
