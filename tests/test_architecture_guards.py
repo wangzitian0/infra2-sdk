@@ -162,8 +162,26 @@ def test_strict_dag_internal_imports_ast() -> None:
 
 
 def _module_level_bindings(body: list[ast.stmt]) -> set[str]:
-    """Names that module-level statements bind. Compound statements count; imports do not."""
+    """Names that module-level statements bind. Imports do not count.
+
+    Compound statements, tuple targets, `:=` expressions, `match` captures and `type`
+    aliases count. A write through `globals()` is out of reach of a syntax check.
+    """
     names: set[str] = set()
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    type_alias = getattr(ast, "TypeAlias", None)
+
+    def bind_expressions(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, scopes):
+                continue
+            if isinstance(child, ast.NamedExpr):
+                names.add(child.target.id)
+            elif isinstance(child, (ast.MatchAs, ast.MatchStar)) and child.name:
+                names.add(child.name)
+            elif isinstance(child, ast.MatchMapping) and child.rest:
+                names.add(child.rest)
+            bind_expressions(child)
 
     def bind(target: ast.expr) -> None:
         if isinstance(target, ast.Name):
@@ -178,6 +196,8 @@ def _module_level_bindings(body: list[ast.stmt]) -> set[str]:
         for node in statements:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 names.add(node.name)
+            elif type_alias is not None and isinstance(node, type_alias):
+                bind(node.name)
             elif isinstance(node, ast.Assign):
                 for target in node.targets:
                     bind(target)
@@ -206,6 +226,9 @@ def _module_level_bindings(body: list[ast.stmt]) -> set[str]:
                     visit(case.body)
 
     visit(body)
+    for statement in body:
+        if not isinstance(statement, scopes):
+            bind_expressions(statement)
     return names
 
 
