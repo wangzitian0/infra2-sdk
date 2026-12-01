@@ -33,28 +33,33 @@ ROLLBACK_CLASS_C = "C"
 
 _DEFAULT_TIMEOUT_SECONDS = 5.0
 
-_DB_ENUMS_SQL = """
+_OWNED_BY_EXTENSION_SQL = (
+    "EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = '{catalog}'::regclass "
+    "AND d.objid = {oid} AND d.deptype = 'e')"
+)
+
+_DB_ENUMS_SQL = f"""
 SELECT n.nspname AS schema_name,
        t.typname AS enum_name,
-       e.enumlabel AS enum_label
+       e.enumlabel AS enum_label,
+       {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_type", oid="t.oid")} AS owned_by_extension
 FROM pg_type t
 JOIN pg_namespace n ON n.oid = t.typnamespace
 JOIN pg_enum e ON e.enumtypid = t.oid
 WHERE t.typtype = 'e'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_%'
-  AND NOT EXISTS (
-      SELECT 1 FROM pg_depend d
-      WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e'
-  )
 ORDER BY n.nspname, t.typname, e.enumsortorder;
 """
 
-_DB_TABLES_SQL = """
+_DB_TABLES_SQL = f"""
 SELECT n.nspname AS table_schema,
        c.relname AS table_name,
        a.attname AS column_name,
-       format_type(a.atttypid, a.atttypmod) AS udt_name
+       format_type(a.atttypid, a.atttypmod) AS udt_name,
+       (a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = '')
+           AS needs_value,
+       {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")} AS owned_by_extension
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_attribute a ON a.attrelid = c.oid
@@ -64,10 +69,6 @@ WHERE c.relkind IN ('r', 'p')
   AND c.relname <> 'alembic_version'
   AND a.attnum > 0
   AND NOT a.attisdropped
-  AND NOT EXISTS (
-      SELECT 1 FROM pg_depend d
-      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
-  )
 ORDER BY n.nspname, c.relname, a.attnum;
 """
 
@@ -78,20 +79,44 @@ class GateNotEvaluated(RuntimeError):
     """Raised when the schema gate cannot evaluate database or migration state."""
 
 
-def _fetch_db_enums(cur: Any) -> dict[tuple[str, str], tuple[str, ...]]:
+def _fetch_db_enums(
+    cur: Any,
+) -> tuple[dict[tuple[str, str], tuple[str, ...]], frozenset[tuple[str, str]]]:
+    """The labels of each enum type, and the enum types that an extension owns."""
     cur.execute(_DB_ENUMS_SQL)
     grouped: dict[tuple[str, str], list[str]] = {}
-    for schema_name, enum_name, enum_label in cur.fetchall():
-        grouped.setdefault((str(schema_name), str(enum_name)), []).append(str(enum_label))
-    return {k: tuple(v) for k, v in grouped.items()}
+    owned: set[tuple[str, str]] = set()
+    for schema_name, enum_name, enum_label, owned_by_extension in cur.fetchall():
+        key = (str(schema_name), str(enum_name))
+        grouped.setdefault(key, []).append(str(enum_label))
+        if owned_by_extension:
+            owned.add(key)
+    return {k: tuple(v) for k, v in grouped.items()}, frozenset(owned)
 
 
-def _fetch_db_columns(cur: Any) -> dict[tuple[str, str], dict[str, str]]:
+def _fetch_db_columns(
+    cur: Any,
+) -> tuple[
+    dict[tuple[str, str], dict[str, str]],
+    frozenset[tuple[str, str, str]],
+    frozenset[tuple[str, str]],
+]:
+    """The columns of each table, the columns that need a value, and the extension tables.
+
+    A column needs a value when it is NOT NULL and has no default, identity or generation.
+    """
     cur.execute(_DB_TABLES_SQL)
     tables: dict[tuple[str, str], dict[str, str]] = {}
-    for schema_name, table_name, column_name, udt_name in cur.fetchall():
-        tables.setdefault((str(schema_name), str(table_name)), {})[str(column_name)] = str(udt_name)
-    return tables
+    needs_value: set[tuple[str, str, str]] = set()
+    owned: set[tuple[str, str]] = set()
+    for schema_name, table_name, column_name, udt_name, required, by_extension in cur.fetchall():
+        key = (str(schema_name), str(table_name))
+        tables.setdefault(key, {})[str(column_name)] = str(udt_name)
+        if required:
+            needs_value.add((*key, str(column_name)))
+        if by_extension:
+            owned.add(key)
+    return tables, frozenset(needs_value), frozenset(owned)
 
 
 def _check_alembic_pending(
@@ -337,46 +362,45 @@ def _name_list(items: Sequence[str]) -> str:
 
 def classify_rollback(
     *,
-    missing: Sequence[str] = (),
-    missing_enums: Sequence[str] = (),
     extra: Sequence[str] = (),
+    extra_breaks_code: Sequence[str] = (),
+    missing_columns: Sequence[str] = (),
+    missing_enums: Sequence[str] = (),
     migrations_pending: bool = False,
     migrations_managed: bool = False,
 ) -> tuple[Literal["A", "C"], str]:
     """Return the rollback class and the reason that blocks the deploy ("" for none).
 
-    ``missing`` and ``missing_enums`` name what the code needs and the database lacks.
-    ``extra`` names what the database has and the code does not know.
+    ``extra`` names each table, column, enum type and enum label that the database has
+    and the code does not know. ``extra_breaks_code`` is the part of ``extra`` that fails
+    the code with no migration: a column that needs a value, an enum type, an enum label.
+    ``missing_columns`` and ``missing_enums`` name what the code needs and the database
+    lacks.
 
-    - A pending migration and ``extra``: the migration can remove it. Class C, blocked.
-    - No pending migration and ``missing_enums``: the code will fail. Blocked.
-    - No pending migration, a migration tool, and ``missing``: the code will fail. Blocked.
-    - Other: class A. ``extra`` with no pending migration is a report only.
+    - No Alembic configuration: the gate does not know if the release migrates.
+      ``extra`` blocks with class C. ``missing_enums`` blocks.
+    - A pending migration: ``extra`` blocks with class C. The migration adds the rest.
+    - No pending migration: nothing is removed, so a table or an optional column in
+      ``extra`` is a report only. ``extra_breaks_code``, ``missing_columns`` and
+      ``missing_enums`` block.
     """
+    if not migrations_managed:
+        if extra:
+            return ROLLBACK_CLASS_C, f"the release can remove {_name_list(extra)}"
+        if missing_enums:
+            return ROLLBACK_CLASS_A, f"the database lacks {_name_list(missing_enums)}"
+        return ROLLBACK_CLASS_A, ""
     if migrations_pending:
         if extra:
             return ROLLBACK_CLASS_C, f"a pending migration can remove {_name_list(extra)}"
         return ROLLBACK_CLASS_A, ""
-    if missing_enums:
+    drift = [*missing_enums, *missing_columns, *extra_breaks_code]
+    if drift:
         return (
             ROLLBACK_CLASS_A,
-            f"no migration is pending and the database lacks {_name_list(missing_enums)}",
-        )
-    if migrations_managed and missing:
-        return (
-            ROLLBACK_CLASS_A,
-            f"no migration is pending and the database lacks {_name_list(missing)}",
+            f"no migration is pending and the database differs: {_name_list(drift)}",
         )
     return ROLLBACK_CLASS_A, ""
-
-
-def _enum_in_use(enum_name: str, tables: Mapping[tuple[str, str], Mapping[str, str]]) -> bool:
-    """True when a live column has the enum type ``enum_name``, plain or as an array."""
-    for columns in tables.values():
-        for type_name in columns.values():
-            if type_name.removesuffix("[]").rsplit(".", 1)[-1].strip('"') == enum_name:
-                return True
-    return False
 
 
 def check_schema(
@@ -415,8 +439,8 @@ def check_schema(
 
     try:
         with conn, conn.cursor() as cur:
-            live_enums = _fetch_db_enums(cur)
-            live_tables = _fetch_db_columns(cur)
+            live_enums, extension_enums = _fetch_db_enums(cur)
+            live_tables, needs_value, extension_tables = _fetch_db_columns(cur)
             pending = _check_alembic_pending(
                 cur,
                 alembic_config_path=alembic_config_path,
@@ -450,7 +474,8 @@ def check_schema(
 
     if target_tables:
         new_tables = sorted(set(target_tables) - set(scoped_live_tables))
-        dropped_tables = sorted(set(scoped_live_tables) - set(target_tables))
+        # A table that an extension owns is not a table that the release can remove.
+        dropped_tables = sorted(set(scoped_live_tables) - set(target_tables) - extension_tables)
         for table_key in sorted(set(target_tables) & set(scoped_live_tables)):
             exp_cols = target_tables[table_key]
             act_cols = scoped_live_tables[table_key]
@@ -476,28 +501,37 @@ def check_schema(
     compares_schema = bool(target_tables or merged_enums or metadata is not None)
     enum_diffs: tuple[EnumDiscrepancy, ...] = ()
     if merged_enums or metadata is not None:
-        enum_diffs = check_enums(merged_enums, scoped_live_enums)
+        enum_diffs = tuple(
+            diff
+            for diff in check_enums(merged_enums, scoped_live_enums)
+            if not (diff.kind == "extra_type" and (diff.schema_name, diff.name) in extension_enums)
+        )
 
-    missing = [f"{schema}.{table}" for schema, table in new_tables]
-    missing += [f"{c.schema_name}.{c.table_name}.{c.column_name}" for c in additive_cols]
+    def column_name(col: TableColumn) -> str:
+        return f"{col.schema_name}.{col.table_name}.{col.column_name}"
+
     extra = [f"{schema}.{table}" for schema, table in dropped_tables]
-    extra += [f"{c.schema_name}.{c.table_name}.{c.column_name}" for c in dropped_cols]
+    extra += [column_name(col) for col in dropped_cols]
+    extra_breaks_code = [
+        column_name(col)
+        for col in dropped_cols
+        if (col.schema_name, col.table_name, col.column_name) in needs_value
+    ]
     missing_enums: list[str] = []
     for diff in enum_diffs:
         label = f"enum {diff.schema_name}.{diff.name}"
         if diff.missing_in_db:
             missing_enums.append(label)
-        if diff.kind == "extra_type":
-            if _enum_in_use(diff.name, scoped_live_tables):
-                extra.append(label)
-        elif diff.missing_in_code:
+        if diff.missing_in_code:
             extra.append(label)
+            extra_breaks_code.append(label)
 
     managed = alembic_config_path is not None
     rollback_class, blocking_reason = classify_rollback(
-        missing=missing,
-        missing_enums=missing_enums,
         extra=extra,
+        extra_breaks_code=extra_breaks_code,
+        missing_columns=[column_name(col) for col in additive_cols],
+        missing_enums=missing_enums,
         migrations_pending=pending,
         migrations_managed=managed,
     )
