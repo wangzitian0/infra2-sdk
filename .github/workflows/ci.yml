@@ -30,7 +30,10 @@ jobs:
         run: uv run --no-sync ruff check .
       - if: matrix.python-version == '3.12'
         run: uv run --no-sync ruff format --check .
-      - run: uv run --no-sync pytest --cov --cov-report=term-missing
+      - if: matrix.python-version == '3.12'
+        run: uv run --no-sync pytest --cov --cov-report=term-missing
+      - if: matrix.python-version != '3.12'
+        run: uv run --no-sync pytest
 
   package:
     runs-on: ubuntu-latest
@@ -65,19 +68,38 @@ jobs:
       - name: Smoke-test wheel across core and all extras
         run: |
           wheel="$(find dist -name '*.whl' -print -quit)"
-          for extra in core telemetry http fastapi postgres redis s3 llm all; do
-            venv=".wheel-smoke-${extra}"
-            uv venv "$venv"
-            if [ "$extra" = core ]; then
-              spec="$wheel"
-            else
+          run_extra() {
+            local extra="$1"
+            local venv=".wheel-smoke-${extra}"
+            local spec="$wheel"
+            if [ "$extra" != core ]; then
               spec="${wheel}[${extra}]"
             fi
+            uv venv "$venv"
             uv pip install --python "${venv}/bin/python" "$spec"
             "${venv}/bin/python" tests/wheel_smoke.py "$extra"
             uv pip check --python "${venv}/bin/python"
             rm -rf "$venv"
+          }
+          wait_batch() {
+            local rc=0 pid
+            for pid in "$@"; do
+              wait "$pid" || rc=$?
+            done
+            return "$rc"
+          }
+          pids=()
+          for extra in core telemetry http fastapi postgres redis s3 llm all; do
+            run_extra "$extra" &
+            pids+=("$!")
+            if [ "${#pids[@]}" -ge 3 ]; then
+              wait_batch "${pids[@]}"
+              pids=()
+            fi
           done
+          if [ "${#pids[@]}" -gt 0 ]; then
+            wait_batch "${pids[@]}"
+          fi
 
   canary-todo:
     runs-on: ubuntu-latest

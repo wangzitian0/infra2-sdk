@@ -1,14 +1,14 @@
-# infra2-sdk (`v4.15.1`)
+# infra2-sdk (`v4.15.2`)
 
 Standalone runtime contracts and open-protocol adapters for `infra2`, consumer applications, and `canary/todo`.
 
 ## 1. Architecture & Guarantees
 
 - **Strict bottom-up DAG across seven public modules (`infra2_sdk.*`)**:
-  - `_core` (`0` internal imports) -> `_schema_gate` (`_core`)
-  - `config` (`_core`) -> `telemetry` (`_core`, `config`)
+  - `_core` (`0` internal imports) -> `_schema_gate` (`_core`), `_telemetry_runtime` (`_core`)
+  - `config` (`_core`) -> `telemetry` (`_core`, `_telemetry_runtime`, `config`)
   - `http` (`_core`, `telemetry`)
-  - `service` (`_core`, `config`, `telemetry`)
+  - `service` (`_core`, `_telemetry_runtime`, `config`, `telemetry`)
   - `storage` (`_core`)
   - `llm` (`_core`, `telemetry`, `http`)
   - `delivery` (`_core`, `_schema_gate`)
@@ -20,17 +20,17 @@ Standalone runtime contracts and open-protocol adapters for `infra2`, consumer a
 
 | Install Spec | Packages Added | Capabilities Unlocked |
 |---|---|---|
-| `infra2-sdk==4.15.1` | `pydantic`, `pyyaml`, `opentelemetry-api` | All 7 modules: `config` & `delivery` contracts/CLIs, `service.ProbeResult`, native OTel proxy/no-op API, stdout JSON logs when OTLP is unset |
-| `infra2-sdk[telemetry]==4.15.1` | `opentelemetry-sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs + `OTEL_EXPORTER_OTLP_HEADERS`) for `Telemetry.init`, `bind_log_context`, `current_request_id`, `redact` |
-| `infra2-sdk[http]==4.15.1` | `httpx` | `create_http_client`, `create_async_http_client` (with transport retries, proxy mount wrapping, `**client_kwargs`, and trace/request-ID propagation), `RateLimitWindow` |
-| `infra2-sdk[fastapi]==4.15.1` | `fastapi`, `uvicorn[standard]`, `telemetry`, `http` | `service.init_service` (`/livez`, `/health` with a result cache, `app.state.health_report`, OTel `_telemetry` lifespan, probe exclusion, `X-Request-ID`), `service.sse_response`, `service.serve` |
-| `infra2-sdk[postgres]==4.15.1` | `psycopg[binary]` | `storage.Postgres` (`.dsn`, `.connect()`, `.probe()`), `python -m infra2_sdk.delivery check-schema` |
-| `infra2-sdk[redis]==4.15.1` | `redis` | `storage.Redis` (`.client()`, `.async_client()`, `.probe()`) |
-| `infra2-sdk[s3]==4.15.1` | `boto3` | `storage.S3` (`.client(**kwargs)`, `.ensure_bucket()`, `.presign_get()`, `.probe()`) |
-| `infra2-sdk[llm]==4.15.1` | `pydantic-ai-slim[openai,openrouter,zai]`, `http`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()`, `LlmError` |
-| `infra2-sdk[all]==4.15.1` | All optional extras | Full SDK runtime surface |
+| `infra2-sdk==4.15.2` | `pydantic`, `pyyaml`, `opentelemetry-api` | All 7 modules: `config` & `delivery` contracts/CLIs, `service.ProbeResult`, native OTel proxy/no-op API, stdout JSON logs when OTLP is unset |
+| `infra2-sdk[telemetry]==4.15.2` | `opentelemetry-sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs + `OTEL_EXPORTER_OTLP_HEADERS`) for `Telemetry.init`, `bind_log_context`, `current_request_id`, `redact` |
+| `infra2-sdk[http]==4.15.2` | `httpx` | `create_http_client`, `create_async_http_client` (with transport retries, proxy mount wrapping, `**client_kwargs`, and trace/request-ID propagation), `RateLimitWindow` |
+| `infra2-sdk[fastapi]==4.15.2` | `fastapi`, `uvicorn[standard]`, `telemetry`, `http` | `service.init_service` (`/livez`, `/health` with a result cache, `app.state.health_report`, OTel `_telemetry` lifespan, probe exclusion, `X-Request-ID`), `service.sse_response`, `service.serve` |
+| `infra2-sdk[postgres]==4.15.2` | `psycopg[binary]` | `storage.Postgres` (`.dsn`, `.connect()`, `.probe()`), `python -m infra2_sdk.delivery check-schema` |
+| `infra2-sdk[redis]==4.15.2` | `redis` | `storage.Redis` (`.client()`, `.async_client()`, `.probe()`) |
+| `infra2-sdk[s3]==4.15.2` | `boto3` | `storage.S3` (`.client(**kwargs)`, `.ensure_bucket()`, `.presign_get()`, `.probe()`) |
+| `infra2-sdk[llm]==4.15.2` | `pydantic-ai-slim[openai,openrouter,zai]`, `http`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()`, `LlmError` |
+| `infra2-sdk[all]==4.15.2` | All optional extras | Full SDK runtime surface |
 
-## 3. Public Module Surface (MECE 7-Module Contract — 30 Exports)
+## 3. Public Module Surface (MECE 7-Module Contract — 31 Exports)
 
 | Module | Ownership | Exports & CLI Entrypoints |
 |---|---|---|
@@ -40,7 +40,7 @@ Standalone runtime contracts and open-protocol adapters for `infra2`, consumer a
 | `infra2_sdk.service` | FastAPI `/livez`/`/health` bootstrap (`ProbeResult`): `/livez` runs no check; `/health` runs each check, keeps the result for `cache_seconds` (default 5), and gives a sync probe that has not returned no second thread, fail-before-headers SSE responses, and uvicorn runner (`serve(..., environ=...)`) | `ProbeResult`, `init_service`, `serve`, `sse_response` |
 | `infra2_sdk.storage` | Symmetrical PostgreSQL, Redis, and S3 standard-package client adapters and readiness probes | `Postgres`, `Redis`, `S3` |
 | `infra2_sdk.llm` | `LlmSettings`, `DecodingSpec`, explicit call-site `create_llm_agent()` (`propagate_trace=False` HTTP), and delta streaming. A failed model request raises `LlmError` with `status_code`, `provider_code`, `retryable`, `retry_after` and `model_name`. Its message is the class name of the original exception, the HTTP status and the provider code; the body of the provider response and each credential do not leave. A failure that a later attempt can fix is tried again, `max_attempts` times in total (the wait of the provider, or a backoff from 0.5 s to 8 s). For a provider error of `pydantic_ai`, and for a transport failure that a later attempt can fix, the raised object is also an instance of the `pydantic_ai` provider error class, so `ModelFallback` and `RetryOnModelErrors` select it as before. An exception of `pydantic_ai` that is not a provider error (for example `UsageLimitExceeded`) passes unchanged. Pass `usage_limits` to `agent.run()` | `DecodingSpec`, `LlmError`, `LlmSettings`, `create_llm_agent`, `stream_text` |
-| `infra2_sdk.delivery` | Lazy `stages.yaml` policy (`CELL_POLICIES`), schema v3 `RuntimeHooksManifest`, `CheckRow.resolve_cells()`, poll & schema gate CLI | `CELL_POLICIES`, `CellPolicy`, `CheckRow`, `RuntimeHooksManifest`; CLI `python -m infra2_sdk.delivery {check-hooks\|poll\|check-schema}` |
+| `infra2_sdk.delivery` | Lazy `stages.yaml` policy (`CELL_POLICIES`) & metadata (`STAGE_METADATA`), schema v3 `RuntimeHooksManifest`, `CheckRow.resolve_cells()`, poll & schema gate CLI | `CELL_POLICIES`, `CellPolicy`, `CheckRow`, `RuntimeHooksManifest`, `STAGE_METADATA`; CLI `python -m infra2_sdk.delivery {check-hooks\|poll\|check-schema}` |
 
 ## 4. Quickstart
 
@@ -117,7 +117,7 @@ return await sse_response(
 ## 5. Data Contracts & Environment Knobs
 
 - **Canonical variable registry**: [`src/infra2_sdk/data/shared_env.yaml`](src/infra2_sdk/data/shared_env.yaml) (Schema v3) defines all 31 shared Python SDK variables across `runtime_identity` (including `PORT`), `telemetry`, `storage`, and `llm` (matched 1:1 by `config.RuntimeEnvKey` and lazy `config.SHARED_ENV`).
-- **Delivery stage budgets**: [`src/infra2_sdk/data/stages.yaml`](src/infra2_sdk/data/stages.yaml) is the single source of stage cells, budgets, and capabilities (`delivery.CELL_POLICIES`).
+- **Delivery stage budgets**: [`src/infra2_sdk/data/stages.yaml`](src/infra2_sdk/data/stages.yaml) is the single source of stage cells, budgets, and capabilities (`delivery.CELL_POLICIES`, `delivery.STAGE_METADATA`).
 
 ## 6. Further Documentation & Canary Proof
 

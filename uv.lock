@@ -520,7 +520,7 @@ wheels = [
 
 [[package]]
 name = "infra2-sdk"
-version = "4.15.1"
+version = "4.15.2"
 source = { editable = "." }
 dependencies = [
     { name = "opentelemetry-api" },

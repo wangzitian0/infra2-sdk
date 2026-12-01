@@ -2,66 +2,37 @@
 
 from __future__ import annotations
 
-import contextlib as _contextlib
-import math as _math
-import os as _os
-import re as _re
-import secrets as _secrets
-import threading as _threading
-import time as _time
-from collections.abc import Callable as _Callable
-from collections.abc import Mapping as _Mapping
-from typing import Any as _Any
-from typing import Self as _Self
-from urllib.parse import (
-    parse_qsl as _parse_qsl,
-)
-from urllib.parse import (
-    urlencode as _urlencode,
-)
-from urllib.parse import (
-    urlsplit as _urlsplit,
-)
-from urllib.parse import (
-    urlunsplit as _urlunsplit,
-)
+import contextlib
+import math
+import os
+import re
+import secrets
+import threading
+import time
+from collections.abc import Callable, Mapping
+from typing import Any, Self
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from opentelemetry import trace as _otel_trace
-from pydantic import Field as _Field
-from pydantic import PrivateAttr as _PrivateAttr
-from pydantic import field_validator as _field_validator
+from opentelemetry import trace
+from pydantic import Field, PrivateAttr, field_validator
 
 from infra2_sdk._core import (
-    ContractModel as _ContractModel,
-)
-from infra2_sdk._core import (
-    ProbeResult as _ProbeResult,
-)
-from infra2_sdk._core import (
-    normalize_postgres_dsn as _normalize_postgres_dsn,
-)
-from infra2_sdk._core import (
-    redact_value as _redact_value,
-)
-from infra2_sdk._core import (
-    require_optional as _require_optional,
-)
-from infra2_sdk._core import (
-    shared_env_group_names as _shared_env_group_names,
-)
-from infra2_sdk._core import (
-    validate_http_url as _validate_http_url,
-)
-from infra2_sdk._core import (
-    validate_positive_float as _validate_positive_float,
+    ContractModel,
+    ProbeResult,
+    normalize_postgres_dsn,
+    redact_value,
+    require_optional,
+    shared_env_group_names,
+    validate_http_url,
+    validate_positive_float,
 )
 
 _DEFAULT_CONNECT_TIMEOUT = 5.0
-_PROBE_TABLE_RE = _re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+_PROBE_TABLE_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 
 
 def _storage_env_key(name: str) -> str:
-    allowed = _shared_env_group_names("storage")
+    allowed = shared_env_group_names("storage")
     if name not in allowed:  # pragma: no cover
         raise ValueError(f"{name!r} is not declared in shared_env.yaml storage group")
     return name
@@ -70,32 +41,32 @@ def _storage_env_key(name: str) -> str:
 def _run_probe(
     name: str,
     span_name: str,
-    span_attrs: _Mapping[str, _Any],
+    span_attrs: Mapping[str, Any],
     extra_secrets: tuple[str, ...],
-    fn: _Callable[[], str],
-) -> _ProbeResult:
-    started = _time.perf_counter()
-    tracer = _otel_trace.get_tracer("infra2_sdk.storage")
+    fn: Callable[[], str],
+) -> ProbeResult:
+    started = time.perf_counter()
+    tracer = trace.get_tracer("infra2_sdk.storage")
     with tracer.start_as_current_span(span_name) as span:
         for attr_key, attr_val in span_attrs.items():
             span.set_attribute(attr_key, attr_val)
         try:
             detail = fn()
-            return _ProbeResult(
+            return ProbeResult(
                 name=name,
                 ok=True,
                 detail=detail,
-                duration_ms=(_time.perf_counter() - started) * 1000,
+                duration_ms=(time.perf_counter() - started) * 1000,
             )
         except Exception as exc:  # noqa: BLE001
-            detail = _redact_value(exc, extra_secrets=extra_secrets)
+            detail = redact_value(exc, extra_secrets=extra_secrets)
             span.set_attribute("error.detail", detail)
-            span.set_status(_otel_trace.StatusCode.ERROR, detail)
-            return _ProbeResult(
+            span.set_status(trace.StatusCode.ERROR, detail)
+            return ProbeResult(
                 name=name,
                 ok=False,
                 detail=detail,
-                duration_ms=(_time.perf_counter() - started) * 1000,
+                duration_ms=(time.perf_counter() - started) * 1000,
             )
 
 
@@ -103,7 +74,7 @@ def _validate_redis_url(value: str) -> str:
     text = value.strip()
     if not text:
         raise ValueError("Redis URL must not be empty")
-    parsed = _urlsplit(text)
+    parsed = urlsplit(text)
     scheme = parsed.scheme.lower()
     if scheme not in {"redis", "rediss"}:
         raise ValueError(f"unsupported Redis URL scheme {parsed.scheme!r}")
@@ -119,46 +90,46 @@ def _validate_redis_url(value: str) -> str:
     return text
 
 
-class Postgres(_ContractModel):
+class Postgres(ContractModel):
     """Standard ``psycopg`` adapter initialized from ``DATABASE_URL``."""
 
-    url: str = _Field(repr=False)
+    url: str = Field(repr=False)
     connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT
     statement_timeout: float | None = None
 
-    @_field_validator("url")
+    @field_validator("url")
     @classmethod
     def _validate_pg_url(cls, value: str) -> str:
-        _normalize_postgres_dsn(value)
+        normalize_postgres_dsn(value)
         return value.strip()
 
-    @_field_validator("connect_timeout")
+    @field_validator("connect_timeout")
     @classmethod
     def _validate_connect_timeout(cls, value: float) -> float:
-        return _validate_positive_float(value, label="connect_timeout")
+        return validate_positive_float(value, label="connect_timeout")
 
-    @_field_validator("statement_timeout")
+    @field_validator("statement_timeout")
     @classmethod
     def _validate_stmt_timeout(cls, value: float | None) -> float | None:
         if value is None:
             return None
-        return _validate_positive_float(value, label="statement_timeout")
+        return validate_positive_float(value, label="statement_timeout")
 
     @property
     def dsn(self) -> str:
         """Return normalized libpq ``postgresql://`` DSN for direct ``psycopg`` calls."""
-        return _normalize_postgres_dsn(self.url)
+        return normalize_postgres_dsn(self.url)
 
     @classmethod
     def from_env(
         cls,
-        environ: _Mapping[str, str] | None = None,
+        environ: Mapping[str, str] | None = None,
         *,
         env_var: str = "",
         connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
         statement_timeout: float | None = None,
-    ) -> _Self:
-        env = _os.environ if environ is None else environ
+    ) -> Self:
+        env = os.environ if environ is None else environ
         key = env_var or _storage_env_key("DATABASE_URL")
         raw = env.get(key, "").strip()
         if not raw:
@@ -169,27 +140,27 @@ class Postgres(_ContractModel):
             statement_timeout=statement_timeout,
         )
 
-    def _connect_target(self, overrides: _Mapping[str, _Any]) -> tuple[str, dict[str, _Any]]:
+    def _connect_target(self, overrides: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         connect_kw = dict(overrides)
-        timeout_arg = max(1, int(_math.ceil(self.connect_timeout)))
+        timeout_arg = max(1, int(math.ceil(self.connect_timeout)))
         connect_kw.setdefault("connect_timeout", timeout_arg)
         dsn = self.dsn
         if self.statement_timeout is not None and "options" not in connect_kw:
-            stmt_ms = max(1, int(_math.ceil(self.statement_timeout * 1000)))
-            parts = _urlsplit(dsn)
-            pairs = _parse_qsl(parts.query, keep_blank_values=True)
+            stmt_ms = max(1, int(math.ceil(self.statement_timeout * 1000)))
+            parts = urlsplit(dsn)
+            pairs = parse_qsl(parts.query, keep_blank_values=True)
             url_opts = [v.strip() for k, v in pairs if k == "options" and v.strip()]
             if url_opts:
                 kept = [(k, v) for k, v in pairs if k != "options"]
-                dsn = _urlunsplit(parts._replace(query=_urlencode(kept)))
+                dsn = urlunsplit(parts._replace(query=urlencode(kept)))
             connect_kw["options"] = " ".join([*url_opts, f"-c statement_timeout={stmt_ms}"])
         return dsn, connect_kw
 
-    def connect(self, **kwargs: _Any) -> _Any:
+    def connect(self, **kwargs: Any) -> Any:
         """Open a ``psycopg`` connection with normalized DSN and timeout defaults."""
-        psycopg = _require_optional("psycopg", extra="postgres")
+        psycopg = require_optional("psycopg", extra="postgres")
         dsn, connect_kw = self._connect_target(kwargs)
-        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
+        tracer = trace.get_tracer("infra2_sdk.storage")
         with tracer.start_as_current_span("postgres.connect"):
             return psycopg.connect(dsn, **connect_kw)
 
@@ -199,16 +170,16 @@ class Postgres(_ContractModel):
         write: bool = False,
         name: str = "postgres",
         probe_table: str = "infra2_sdk_probe",
-    ) -> _ProbeResult:
+    ) -> ProbeResult:
         """Verify PostgreSQL connectivity (`SELECT 1`) and optional temp-table round-trip."""
         if not _PROBE_TABLE_RE.fullmatch(probe_table):
             raise ValueError("probe_table must be a valid SQL identifier")
-        psycopg = _require_optional("psycopg", extra="postgres")
-        timeout_arg = max(1, int(_math.ceil(self.connect_timeout)))
+        psycopg = require_optional("psycopg", extra="postgres")
+        timeout_arg = max(1, int(math.ceil(self.connect_timeout)))
         eff_stmt = (
             self.statement_timeout if self.statement_timeout is not None else float(timeout_arg)
         )
-        stmt_ms = max(1, int(_math.ceil(eff_stmt * 1000)))
+        stmt_ms = max(1, int(math.ceil(eff_stmt * 1000)))
 
         def _check() -> str:
             with (
@@ -250,35 +221,35 @@ class Postgres(_ContractModel):
         )
 
 
-class Redis(_ContractModel):
+class Redis(ContractModel):
     """Standard ``redis`` (``redis-py``) adapter initialized from ``REDIS_URL``."""
 
-    url: str = _Field(repr=False)
+    url: str = Field(repr=False)
     connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT
     socket_timeout: float = _DEFAULT_CONNECT_TIMEOUT
     tls_verify: bool = True
 
-    @_field_validator("url")
+    @field_validator("url")
     @classmethod
     def _validate_url(cls, value: str) -> str:
         return _validate_redis_url(value)
 
-    @_field_validator("connect_timeout", "socket_timeout")
+    @field_validator("connect_timeout", "socket_timeout")
     @classmethod
     def _validate_timeouts(cls, value: float) -> float:
-        return _validate_positive_float(value, label="timeout")
+        return validate_positive_float(value, label="timeout")
 
     @classmethod
     def from_env(
         cls,
-        environ: _Mapping[str, str] | None = None,
+        environ: Mapping[str, str] | None = None,
         *,
         env_var: str = "",
         connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
         socket_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
         tls_verify: bool = True,
-    ) -> _Self:
-        env = _os.environ if environ is None else environ
+    ) -> Self:
+        env = os.environ if environ is None else environ
         key = env_var or _storage_env_key("REDIS_URL")
         raw = env.get(key, "").strip()
         if not raw:
@@ -290,7 +261,7 @@ class Redis(_ContractModel):
             tls_verify=tls_verify,
         )
 
-    def _client_kwargs(self, overrides: _Mapping[str, _Any]) -> dict[str, _Any]:
+    def _client_kwargs(self, overrides: Mapping[str, Any]) -> dict[str, Any]:
         kw = dict(overrides)
         kw.setdefault("socket_connect_timeout", self.connect_timeout)
         kw.setdefault("socket_timeout", self.socket_timeout)
@@ -298,14 +269,14 @@ class Redis(_ContractModel):
             kw.setdefault("ssl_cert_reqs", "none")
         return kw
 
-    def client(self, **kwargs: _Any) -> _Any:
+    def client(self, **kwargs: Any) -> Any:
         """Create a synchronous ``redis.Redis`` client from ``REDIS_URL``."""
-        redis_mod = _require_optional("redis", extra="redis")
+        redis_mod = require_optional("redis", extra="redis")
         return redis_mod.Redis.from_url(self.url, **self._client_kwargs(kwargs))
 
-    def async_client(self, **kwargs: _Any) -> _Any:
+    def async_client(self, **kwargs: Any) -> Any:
         """Create an asynchronous ``redis.asyncio.Redis`` client from ``REDIS_URL``."""
-        redis_async = _require_optional("redis.asyncio", extra="redis")
+        redis_async = require_optional("redis.asyncio", extra="redis")
         return redis_async.Redis.from_url(self.url, **self._client_kwargs(kwargs))
 
     def probe(
@@ -314,9 +285,9 @@ class Redis(_ContractModel):
         write: bool = False,
         key_prefix: str = "sdk:probe:",
         name: str = "redis",
-    ) -> _ProbeResult:
+    ) -> ProbeResult:
         """Verify Redis connectivity with PING and optional SETEX/GET/DEL round-trip."""
-        redis_mod = _require_optional("redis", extra="redis")
+        redis_mod = require_optional("redis", extra="redis")
 
         def _check() -> str:
             client = redis_mod.Redis.from_url(
@@ -327,8 +298,8 @@ class Redis(_ContractModel):
                 if not client.ping():
                     raise RuntimeError("Redis PING did not return PONG")
                 if write:
-                    key = f"{key_prefix}{_secrets.token_hex(8)}"
-                    token = _secrets.token_hex(12)
+                    key = f"{key_prefix}{secrets.token_hex(8)}"
+                    token = secrets.token_hex(12)
                     client.setex(key, 30, token)
                     try:
                         fetched = client.get(key)
@@ -337,12 +308,12 @@ class Redis(_ContractModel):
                                 f"Redis GET returned {fetched!r}, expected {token!r}"
                             )
                     finally:
-                        with _contextlib.suppress(Exception):
+                        with contextlib.suppress(Exception):
                             client.delete(key)
                 return "ok (write verified)" if write else "ok"
             finally:
                 if hasattr(client, "close"):
-                    with _contextlib.suppress(Exception):
+                    with contextlib.suppress(Exception):
                         client.close()
 
         return _run_probe(name, "redis.probe", {"db.system.name": "redis"}, (self.url,), _check)
@@ -350,40 +321,40 @@ class Redis(_ContractModel):
 
 def _is_s3_not_found(exc: BaseException) -> bool:
     resp = getattr(exc, "response", None)
-    if not isinstance(resp, _Mapping):
+    if not isinstance(resp, Mapping):
         return False
     code = str(resp.get("Error", {}).get("Code", ""))
     status = resp.get("ResponseMetadata", {}).get("HTTPStatusCode")
     return status == 404 or code in {"404", "NoSuchKey", "NoSuchBucket", "NotFound"}
 
 
-class S3(_ContractModel):
+class S3(ContractModel):
     """Standard ``boto3`` S3 adapter with lazy client caching and public presigning."""
 
     endpoint_url: str
     bucket: str
-    access_key_id: str = _Field(repr=False)
-    secret_access_key: str = _Field(repr=False)
+    access_key_id: str = Field(repr=False)
+    secret_access_key: str = Field(repr=False)
     region: str = "us-east-1"
     use_path_style: bool = True
     public_endpoint_url: str | None = None
     connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT
     read_timeout: float = 10.0
 
-    _lock: _threading.Lock = _PrivateAttr(default_factory=_threading.Lock)
-    _internal_client: _Any | None = _PrivateAttr(default=None)
-    _public_client: _Any | None = _PrivateAttr(default=None)
+    _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+    _internal_client: Any | None = PrivateAttr(default=None)
+    _public_client: Any | None = PrivateAttr(default=None)
 
-    @_field_validator("endpoint_url")
+    @field_validator("endpoint_url")
     @classmethod
     def _validate_endpoint(cls, value: str) -> str:
         text = value.strip()
-        _validate_http_url(text, label="S3 endpoint_url")
+        validate_http_url(text, label="S3 endpoint_url")
         return text
 
-    @_field_validator("public_endpoint_url", mode="before")
+    @field_validator("public_endpoint_url", mode="before")
     @classmethod
-    def _validate_public_endpoint(cls, value: _Any) -> str | None:
+    def _validate_public_endpoint(cls, value: Any) -> str | None:
         if value is None:
             return None
         if not isinstance(value, str):
@@ -391,10 +362,10 @@ class S3(_ContractModel):
         text = value.strip()
         if not text:
             return None
-        _validate_http_url(text, label="S3 public_endpoint_url")
+        validate_http_url(text, label="S3 public_endpoint_url")
         return text
 
-    @_field_validator("bucket", "access_key_id", "secret_access_key", "region")
+    @field_validator("bucket", "access_key_id", "secret_access_key", "region")
     @classmethod
     def _require_non_empty(cls, value: str) -> str:
         text = value.strip()
@@ -402,22 +373,22 @@ class S3(_ContractModel):
             raise ValueError("S3 setting value must not be empty")
         return text
 
-    @_field_validator("connect_timeout", "read_timeout")
+    @field_validator("connect_timeout", "read_timeout")
     @classmethod
     def _validate_timeouts(cls, value: float) -> float:
-        return _validate_positive_float(value, label="timeout")
+        return validate_positive_float(value, label="timeout")
 
     @classmethod
     def from_env(
         cls,
-        environ: _Mapping[str, str] | None = None,
+        environ: Mapping[str, str] | None = None,
         *,
         bucket_env: str = "",
         connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
         read_timeout: float = 10.0,
-    ) -> _Self:
+    ) -> Self:
         """Build ``S3`` from canonical ``shared_env.yaml`` S3 variables."""
-        env = _os.environ if environ is None else environ
+        env = os.environ if environ is None else environ
         style_key = _storage_env_key("S3_USE_PATH_STYLE")
         style_raw = env.get(style_key, "true").strip().lower()
         if style_raw in {"1", "true", "yes"}:
@@ -438,9 +409,9 @@ class S3(_ContractModel):
             read_timeout=read_timeout,
         )
 
-    def _build_client(self, endpoint: str, **kwargs: _Any) -> _Any:
-        boto3 = _require_optional("boto3", extra="s3")
-        botocore_config = _require_optional("botocore.config", extra="s3")
+    def _build_client(self, endpoint: str, **kwargs: Any) -> Any:
+        boto3 = require_optional("boto3", extra="s3")
+        botocore_config = require_optional("botocore.config", extra="s3")
         cfg = botocore_config.Config(
             region_name=self.region,
             signature_version="s3v4",
@@ -448,7 +419,7 @@ class S3(_ContractModel):
             read_timeout=self.read_timeout,
             s3={"addressing_style": "path" if self.use_path_style else "virtual"},
         )
-        client_kw: dict[str, _Any] = {
+        client_kw: dict[str, Any] = {
             "endpoint_url": endpoint,
             "aws_access_key_id": self.access_key_id,
             "aws_secret_access_key": self.secret_access_key,
@@ -458,7 +429,7 @@ class S3(_ContractModel):
         client_kw.update(kwargs)
         return boto3.client("s3", **client_kw)
 
-    def client(self, *, public: bool = False, **kwargs: _Any) -> _Any:
+    def client(self, *, public: bool = False, **kwargs: Any) -> Any:
         """Return cached internal/public ``boto3`` S3 client, or build uncached on overrides."""
         use_internal = (
             not public
@@ -481,11 +452,11 @@ class S3(_ContractModel):
             for attr in ("_internal_client", "_public_client"):
                 client = getattr(self, attr)
                 if client is not None and hasattr(client, "close") and callable(client.close):
-                    with _contextlib.suppress(Exception):
+                    with contextlib.suppress(Exception):
                         client.close()
                 setattr(self, attr, None)
 
-    def __enter__(self) -> _Self:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_exc: object) -> bool:
@@ -509,7 +480,7 @@ class S3(_ContractModel):
         """Create the configured (or given) bucket idempotently."""
         target = self._resolve_bucket(bucket)
         client = self.client()
-        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
+        tracer = trace.get_tracer("infra2_sdk.storage")
         with tracer.start_as_current_span("s3.ensure_bucket"):
             try:
                 client.head_bucket(Bucket=target)
@@ -517,7 +488,7 @@ class S3(_ContractModel):
             except Exception as exc:
                 if not _is_s3_not_found(exc):
                     raise
-            kwargs: dict[str, _Any] = {"Bucket": target}
+            kwargs: dict[str, Any] = {"Bucket": target}
             if self.region and self.region != "us-east-1":
                 kwargs["CreateBucketConfiguration"] = {"LocationConstraint": self.region}
             try:
@@ -525,7 +496,7 @@ class S3(_ContractModel):
             except Exception as exc:
                 resp = getattr(exc, "response", None)
                 code = (
-                    str(resp.get("Error", {}).get("Code", "")) if isinstance(resp, _Mapping) else ""
+                    str(resp.get("Error", {}).get("Code", "")) if isinstance(resp, Mapping) else ""
                 )
                 if code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
                     raise
@@ -550,13 +521,13 @@ class S3(_ContractModel):
             raise ValueError("expires_in must be an integer between 1 and 604800")
         target_bucket = self._resolve_bucket(bucket)
 
-        params: dict[str, _Any] = {"Bucket": target_bucket, "Key": cleaned_key}
+        params: dict[str, Any] = {"Bucket": target_bucket, "Key": cleaned_key}
         if response_content_disposition is not None:
             params["ResponseContentDisposition"] = response_content_disposition
         if response_content_type is not None:
             params["ResponseContentType"] = response_content_type
 
-        tracer = _otel_trace.get_tracer("infra2_sdk.storage")
+        tracer = trace.get_tracer("infra2_sdk.storage")
         with tracer.start_as_current_span("s3.presign_get"):
             return str(
                 self.client(public=public).generate_presigned_url(
@@ -572,16 +543,16 @@ class S3(_ContractModel):
         write: bool = False,
         key_prefix: str = "sdk/probe/",
         name: str = "s3",
-    ) -> _ProbeResult:
+    ) -> ProbeResult:
         """Verify S3 bucket reachability and optional put/get/delete round-trip."""
-        _require_optional("boto3", extra="s3")
+        require_optional("boto3", extra="s3")
         client = self.client()
 
         def _check() -> str:
             client.head_bucket(Bucket=self.bucket)
             if write:
-                key = self._require_key(f"{key_prefix}{_secrets.token_hex(8)}.txt")
-                payload = _secrets.token_hex(8).encode("utf-8")
+                key = self._require_key(f"{key_prefix}{secrets.token_hex(8)}.txt")
+                payload = secrets.token_hex(8).encode("utf-8")
                 client.put_object(
                     Bucket=self.bucket,
                     Key=key,
@@ -596,10 +567,10 @@ class S3(_ContractModel):
                     finally:
                         close_fn = getattr(body, "close", None)
                         if callable(close_fn):
-                            with _contextlib.suppress(Exception):
+                            with contextlib.suppress(Exception):
                                 close_fn()
                 finally:
-                    with _contextlib.suppress(Exception):
+                    with contextlib.suppress(Exception):
                         client.delete_object(Bucket=self.bucket, Key=key)
                 if got != payload:
                     raise RuntimeError("S3 round-trip content mismatch")

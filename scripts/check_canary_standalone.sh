@@ -29,7 +29,7 @@ fi
 
 status=""
 code="000"
-for _ in $(seq 1 40); do
+for _ in $(seq 1 120); do
   : > "$body"
   code="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' \
     http://127.0.0.1:8000/api/canary/status 2>/dev/null || true)"
@@ -37,7 +37,7 @@ for _ in $(seq 1 40); do
     status="$(cat "$body")"
     break
   fi
-  sleep 3
+  sleep 0.5
 done
 
 if [[ -z "$status" ]]; then
@@ -155,7 +155,7 @@ echo "$schema_out" | grep -q "ROLLBACK_CLASS: A"
 echo "standalone Canary check-schema: verified"
 
 otlp_ok="false"
-for _ in $(seq 1 15); do
+for _ in $(seq 1 60); do
   if curl -fsS http://127.0.0.1:4318/stats | python3 -c '
 import json, sys
 s = json.load(sys.stdin)
@@ -164,7 +164,7 @@ sys.exit(0 if (s.get("traces", 0) > 0 and s.get("metrics", 0) > 0 and s.get("log
     otlp_ok="true"
     break
   fi
-  sleep 2
+  sleep 0.5
 done
 if [[ "$otlp_ok" != "true" ]]; then
   echo "OTLP stub did not receive all three signals: $(curl -sS http://127.0.0.1:4318/stats || true)" >&2
@@ -175,13 +175,13 @@ echo "standalone Canary OTLP export: $(curl -sS http://127.0.0.1:4318/stats)"
 # Fault injection: stop redis and wait past STATUS_CACHE_TTL_SECONDS (2s in compose.yaml) until fail-closed 503.
 "${compose[@]}" stop redis >/dev/null
 fault_code="000"
-for _ in $(seq 1 15); do
+for _ in $(seq 1 30); do
   fault_code="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' \
     http://127.0.0.1:8000/api/canary/status 2>/dev/null || true)"
   if [[ "$fault_code" == "503" ]]; then
     break
   fi
-  sleep 3
+  sleep 1
 done
 if [[ "$fault_code" != "503" ]]; then
   echo "expected 503 on /api/canary/status with redis stopped, got ${fault_code}" >&2
@@ -194,13 +194,13 @@ if [[ "$ready_fault_code" != "503" ]]; then
 fi
 "${compose[@]}" start redis >/dev/null
 recovered_code="000"
-for _ in $(seq 1 15); do
+for _ in $(seq 1 30); do
   recovered_code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
     http://127.0.0.1:8000/health 2>/dev/null || true)"
   if [[ "$recovered_code" == "200" ]]; then
     break
   fi
-  sleep 3
+  sleep 1
 done
 if [[ "$recovered_code" != "200" ]]; then
   echo "expected /health recovery to 200 after redis restart, got ${recovered_code}" >&2

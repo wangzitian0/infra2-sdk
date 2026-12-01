@@ -2,6 +2,21 @@
 
 Versions follow the [README Compatibility](README.md#compatibility) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## 4.15.2 - 2026-12-01
+
+### Breaking & Removed
+
+- **`service` (#327)**: remove the `/readyz` route (`/livez` runs no check; `/health` runs checks with `cache_seconds` default `5.0`, sharing one concurrent evaluation and `app.state.health_report`); change `sse_response()` default unmapped error status to HTTP `503` (removing `UsageLimitExceeded` special-casing; use `on_error` to map custom statuses); drop the 16-thread probe semaphore in favor of refusing a second thread while a sync probe is still running.
+- **`llm` (#328)**: remove the `usage_limits` parameter from `create_llm_agent()` (pass `usage_limits` to `agent.run()` or `stream_text()`).
+- **`config` (#329)**: remove zero-caller `EnvironmentManifest.merge()` and `_MERGE_KEYS` (and their tests), redundant `as _...` private import aliases across all 7 public modules, pre-4.15 CLI/export tombstone assertions, and the hardcoded `== 31` check in `tests/wheel_smoke.py`.
+
+### Added & Changed
+
+- **`delivery` (#326, #329)**: export lazy immutable `STAGE_METADATA` (`policy_version`, `bootstrap_cap_seconds`, `stages`) from `infra2_sdk.delivery` (`30` -> `31` exports); update `check-schema` to three-state migration-aware decisions (no Alembic config / pending migrations / no pending migrations), add symmetric `--ignore-table` filtering preserving schema/enum scope, skip extension-owned objects, and include `migrations_managed`, `checked`, and `blocking_reason` in reports.
+- **`llm` (#328)**: export `llm.LlmError` (`model_name`, `status_code`, `provider_code`, `retryable`, `retry_after`; preserving `pydantic_ai` provider/transport error bases when applicable, stripping original message/cause/context, and supporting pickling) and route retries through `RetryOnModelErrors` on `LlmError.retryable`.
+- **`_telemetry_runtime` & `_core` (#329)**: extract OTLP provider/exporter/logging runtime (`OtelSettings`, `TelemetryProviders`, `JsonLogFormatter`, `_RedactingLogRecordProcessor`, `signal_endpoint`, `configure_logging`, `configure_telemetry`, `bootstrap_telemetry`) into `src/infra2_sdk/_telemetry_runtime.py`; update `telemetry` and `service` imports and DAG guards.
+- **`canary` & `ci` (#329)**: split `pyproject.toml uv.lock` `uv sync --no-install-project` layer from `README.md`/`src` in `canary/todo/Dockerfile`, decouple `db-init` from `s3-init` in `canary/todo/compose.yaml`, tighten polling intervals in `scripts/check_canary_standalone.sh`, run `--cov` only on Python `3.12`, and parallelize `extras-smoke` in `.github/workflows/ci.yml`.
+
 ## 4.15.1 - 2026-12-01
 
 ### Fixed & Converged

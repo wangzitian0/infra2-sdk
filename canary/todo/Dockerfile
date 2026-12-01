@@ -13,11 +13,12 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
     UV_PYTHON=/usr/local/bin/python3 \
     PATH="/app/.venv/bin:$PATH"
 
-COPY pyproject.toml uv.lock README.md LICENSE /tmp/sdk/
+COPY pyproject.toml uv.lock /tmp/sdk/
 RUN uv sync --locked --no-dev \
       --extra fastapi --extra postgres --extra redis --extra s3 --extra llm \
       --no-install-project --project /tmp/sdk
 
+COPY README.md LICENSE /tmp/sdk/
 COPY src /tmp/sdk/src
 RUN uv pip install --no-cache --python /app/.venv/bin/python --no-deps /tmp/sdk \
     && rm -rf /tmp/sdk
