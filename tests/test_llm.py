@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import pickle
 import sys
@@ -27,7 +28,10 @@ from pydantic_ai import UsageLimits, models
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import (
     ModelAPIError,
+    ModelConnectionError,
     ModelHTTPError,
+    ModelRateLimitError,
+    ModelTimeoutError,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
 )
@@ -342,10 +346,10 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
         assert "_terminal_fail" in [f.name for f in traceback.extract_tb(terminal.__traceback__)]
         rendered = "".join(traceback.format_exception(terminal))
         assert terminal_secret not in rendered and terminal_param not in rendered
-        # A pickle is the plain class with the same fields.
-        copy = pickle.loads(pickle.dumps(terminal))
-        assert type(copy) is LlmError and str(copy) == str(terminal)
-        assert vars(copy) == vars(terminal)
+        # A pickle and a copy have the same class and the same fields.
+        for duplicate in (pickle.loads(pickle.dumps(terminal)), copy.copy(terminal)):
+            assert type(duplicate) is LlmError and str(duplicate) == str(terminal)
+            assert vars(duplicate) == vars(terminal)
 
         # A provider error of pydantic_ai: the object is LlmError and that class also. The
         # body and each credential of the headers do not leave.
@@ -369,13 +373,52 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
             await http_err_agent.run("hi")
         http_error = http_exc.value
         assert isinstance(http_error, ModelHTTPError) and type(http_error) is not ModelHTTPError
+        assert type(http_error).__name__ == "ModelHTTPError"
         assert str(http_error) == "ModelHTTPError (http=500, provider_code=none)"
         assert (http_error.status_code, http_error.retryable) == (500, True)
         assert http_error.body == str(http_error) and http_error.message == str(http_error)
         assert http_error.headers == {"authorization": "[REDACTED]", "x-request-id": "req-1"}
         leaked = "".join(traceback.format_exception(http_error)) + repr(vars(http_error))
         assert body_secret not in leaked and header_secret not in leaked
-        assert type(pickle.loads(pickle.dumps(http_error))) is LlmError
+        # A copy and a pickle keep the class and the safe attributes, and no state of the run.
+        for duplicate in (copy.copy(http_error), pickle.loads(pickle.dumps(http_error))):
+            assert type(duplicate) is type(http_error) and str(duplicate) == str(http_error)
+            assert vars(duplicate) == {
+                "model_name": "function:_http_err:",
+                "status_code": 500,
+                "provider_code": None,
+                "retryable": True,
+                "retry_after": None,
+                "headers": {"authorization": "[REDACTED]", "x-request-id": "req-1"},
+                "suggested_model_id": None,
+                "hint": None,
+                "body": str(http_error),
+                "provider_error_code": None,
+                "provider_error_type": None,
+                "in_stream": False,
+                "message": str(http_error),
+                "_safe_names": duplicate._safe_names,
+            }
+
+        # pydantic_ai names an HTTP error class after its category. The safe error keeps
+        # that name and that category class.
+        from pydantic_ai import exceptions as pa_exceptions
+
+        def _categorized(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            raise pa_exceptions._HTTPModelRateLimitError(  # noqa: SLF001
+                status_code=429, model_name="glm", body=None, retry_after=60.0
+            )
+
+        with pytest.raises(LlmError) as categorized_exc:
+            await create_llm_agent(
+                "unit.categorized", model=FunctionModel(_categorized), max_attempts=3
+            ).run("hi")
+        categorized = categorized_exc.value
+        assert type(categorized).__name__ == "ModelRateLimitError"
+        assert isinstance(categorized, ModelRateLimitError) and isinstance(
+            categorized, ModelHTTPError
+        )
+        assert str(categorized) == "ModelRateLimitError (http=429, provider_code=none)"
 
         # The retry capability of pydantic_ai reads the wait of the provider from the safe
         # error: a short wait gets the next attempt, a wait that is too long gets none.
@@ -450,6 +493,34 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
         )
         assert (await fallback_agent.run("hi")).output == "from-backup"
         assert backup_calls["n"] == 1
+
+        # A transport failure is the timeout or the connection class of pydantic_ai also.
+        def _connect_timeout(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            raise httpx.ConnectTimeout("connect timeout")
+
+        def _connect_error(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            raise httpx.ConnectError("connection refused")
+
+        for failing, provider_class in (
+            (_connect_timeout, ModelTimeoutError),
+            (_connect_error, ModelConnectionError),
+        ):
+            backup_calls["n"] = 0
+            transport_agent = create_llm_agent(
+                "unit.transport",
+                model=FunctionModel(failing),
+                max_attempts=1,
+                capabilities=[ModelFallback(FunctionModel(_backup))],
+            )
+            assert (await transport_agent.run("hi")).output == "from-backup"
+            assert backup_calls["n"] == 1
+            with pytest.raises(LlmError) as transport_exc:
+                await create_llm_agent(
+                    "unit.transport", model=FunctionModel(failing), max_attempts=1
+                ).run("hi")
+            assert isinstance(transport_exc.value, provider_class)
+            assert transport_exc.value.retryable is True
+            assert str(transport_exc.value).endswith("(http=none, provider_code=none)")
 
         # An exception of pydantic_ai that is not a provider error passes unchanged.
         def _bad_output(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
