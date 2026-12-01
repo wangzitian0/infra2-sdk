@@ -7,7 +7,6 @@ import contextlib as _contextlib
 import json as _json
 import math as _math
 import os as _os
-import random as _random
 import re as _re
 import threading as _threading
 import time as _time
@@ -44,6 +43,9 @@ from infra2_sdk._core import (
     require_optional as _require_optional,
 )
 from infra2_sdk._core import (
+    sanitize_headers as _sanitize_headers,
+)
+from infra2_sdk._core import (
     shared_env_contract as _shared_env_contract,
 )
 from infra2_sdk._core import (
@@ -66,12 +68,11 @@ _ROLES = ("large", "small", "multimodal")
 
 _CALL_SITE_RE = _re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
 _SAFE_TOKEN_RE = _re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-#: The wait before a retry when the provider gives none: it doubles for each attempt.
-_INITIAL_RETRY_DELAY = 0.5
-#: The longest wait before a retry. A provider that asks for more gets no retry.
-_MAX_RETRY_DELAY = 8.0
+#: The attributes of a provider error that hold a short code and no free text.
+_CODE_ATTRIBUTES = frozenset({"provider_error_code", "provider_error_type", "phase", "setting"})
 
 _GUARDED_MODEL_CLS: type[_Any] | None = None
+_PROVIDER_ERROR_CLASSES: dict[type[BaseException], type[_Any]] = {}
 _HIST_LOCK = _threading.Lock()
 _DURATION_HISTOGRAMS: _WeakKeyDictionary[_Any, _Any] = _WeakKeyDictionary()
 
@@ -113,7 +114,9 @@ class LlmError(Exception):
 
     The SDK raises it in place of the exception of the provider library, of the HTTP
     transport, or of other code in the model request. The message holds the class name
-    of that exception, the HTTP status and the provider code only.
+    of that exception, the HTTP status and the provider code only. For a provider error
+    of pydantic_ai, the raised object is also an instance of that pydantic_ai class, so
+    the retry and fallback capabilities of pydantic_ai select it as before.
     """
 
     def __init__(
@@ -126,12 +129,74 @@ class LlmError(Exception):
         retryable: bool = False,
         retry_after: float | None = None,
     ) -> None:
-        super().__init__(message)
+        # Not ``super().__init__``: a class of ``_provider_error_class`` has a pydantic_ai
+        # class next in its order, and this type calls no constructor of pydantic_ai.
+        Exception.__init__(self, message)
         self.model_name = model_name
         self.status_code = status_code
         self.provider_code = provider_code
         self.retryable = retryable
         self.retry_after = retry_after
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+    def __reduce__(self) -> tuple[_Any, ...]:
+        fields = (self.model_name, self.status_code, self.provider_code)
+        return _plain_llm_error, (str(self), *fields, self.retryable, self.retry_after)
+
+
+def _plain_llm_error(
+    message: str,
+    model_name: str,
+    status_code: int | None,
+    provider_code: str | None,
+    retryable: bool,
+    retry_after: float | None,
+) -> LlmError:
+    """Build ``LlmError`` from its fields: a copy or a pickle is the plain class."""
+    return LlmError(
+        message,
+        model_name=model_name,
+        status_code=status_code,
+        provider_code=provider_code,
+        retryable=retryable,
+        retry_after=retry_after,
+    )
+
+
+def _provider_error_class(original: type[BaseException]) -> type[_Any]:
+    """A class that is ``LlmError`` and the pydantic_ai provider error class ``original``."""
+    cls = _PROVIDER_ERROR_CLASSES.get(original)
+    if cls is None:
+        cls = type(original.__name__, (LlmError, original), {"__module__": __name__})
+        _PROVIDER_ERROR_CLASSES[original] = cls
+    return cls
+
+
+def _copy_safe_attributes(error: LlmError, original: BaseException) -> None:
+    """Give ``error`` each instance attribute of ``original``, with a safe value.
+
+    pydantic_ai reads attributes of its provider errors (``retry_after``, ``headers``).
+    A number, a boolean and None stay. A code attribute keeps a short token. Headers keep
+    the names and lose each credential. Other text becomes the message of ``error``, and
+    each other value becomes None.
+    """
+    own = vars(error)
+    for name, value in vars(original).items():
+        if name in own:
+            continue
+        if value is None or isinstance(value, bool | int | float):
+            safe: _Any = value
+        elif name in _CODE_ATTRIBUTES:
+            safe = _safe_token(value)
+        elif name == "headers" and isinstance(value, _Mapping):
+            safe = _sanitize_headers(value)
+        elif isinstance(value, str):
+            safe = str(error)
+        else:
+            safe = None
+        setattr(error, name, safe)
 
 
 def _retryable_provider_classes() -> tuple[type[BaseException], ...]:
@@ -191,6 +256,7 @@ def _to_llm_error(
     exc: BaseException,
     *,
     model_name: str,
+    model_api_error: type[BaseException] | None = None,
     retryable_classes: tuple[type[BaseException], ...] = (),
 ) -> LlmError:
     """Build the safe error for ``exc``. It reads attributes of ``exc`` only."""
@@ -201,14 +267,25 @@ def _to_llm_error(
         f"{type(exc).__name__} (http={status_code if status_code is not None else 'none'}, "
         f"provider_code={provider_code or 'none'})"
     )
-    return LlmError(
-        message,
-        model_name=model_name,
-        status_code=status_code,
-        provider_code=provider_code,
-        retryable=_is_retryable_llm_error(exc, retryable_classes=retryable_classes),
-        retry_after=_retry_after_seconds(exc),
-    )
+    fields: dict[str, _Any] = {
+        "model_name": model_name,
+        "status_code": status_code,
+        "provider_code": provider_code,
+        "retryable": _is_retryable_llm_error(exc, retryable_classes=retryable_classes),
+        "retry_after": _retry_after_seconds(exc),
+    }
+    if model_api_error is None or not isinstance(exc, model_api_error):
+        return LlmError(message, **fields)
+    cls = _provider_error_class(type(exc))
+    error: LlmError = cls.__new__(cls)
+    LlmError.__init__(error, message, **fields)
+    _copy_safe_attributes(error, exc)
+    return error
+
+
+def _retry_on(exc: Exception) -> bool:
+    """The retry test of ``RetryOnModelErrors``: a safe error that a later attempt can fix."""
+    return isinstance(exc, LlmError) and exc.retryable
 
 
 def _passes_unchanged(exc: Exception, model_api_error: type[BaseException]) -> bool:
@@ -228,16 +305,6 @@ def _is_provider_failure(exc: Exception, model_api_error: type[BaseException]) -
     if isinstance(exc, model_api_error):
         return True
     return type(exc).__module__.split(".", 1)[0] in {"httpx", "httpcore", "openai"}
-
-
-def _retry_delay(error: LlmError, attempt: int, max_attempts: int) -> float | None:
-    """The wait before the next attempt, or None when ``error`` gets no other attempt."""
-    if not error.retryable or attempt >= max_attempts:
-        return None
-    if error.retry_after is not None:
-        return error.retry_after if error.retry_after <= _MAX_RETRY_DELAY else None
-    backoff = min(_INITIAL_RETRY_DELAY * 2 ** (attempt - 1), _MAX_RETRY_DELAY)
-    return backoff * (1 - _random.random() / 2)
 
 
 class LlmSettings(_ContractModel):
@@ -495,12 +562,10 @@ def _guarded_model_class() -> type[_Any]:
             *,
             call_site: str,
             decoding_version: str,
-            max_attempts: int,
         ) -> None:
             super().__init__(wrapped)
             self._call_site = call_site
             self._decoding_version = decoding_version
-            self._max_attempts = max_attempts
 
         def _http_lease(self) -> _Any:
             return getattr(self.wrapped, "_infra2_http_lease", None)
@@ -588,6 +653,7 @@ def _guarded_model_class() -> type[_Any]:
             _stamp_current_span(attrs)
             started = _time.perf_counter()
             error_type: str | None = None
+            failure: LlmError | None = None
             with _bind_log_context(**attrs):
                 try:
                     yield
@@ -601,14 +667,18 @@ def _guarded_model_class() -> type[_Any]:
                         and not _is_provider_failure(exc, model_api_error)
                     ):
                         raise
-                    error = _to_llm_error(
-                        exc, model_name=model_box[0], retryable_classes=retryable_classes
-                    )
                     # The traceback shows where the failure started. The message of the
                     # original exception can hold a secret or content: it is not kept.
-                    raise error.with_traceback(exc.__traceback__) from None
+                    failure = _to_llm_error(
+                        exc,
+                        model_name=model_box[0],
+                        model_api_error=model_api_error,
+                        retryable_classes=retryable_classes,
+                    ).with_traceback(exc.__traceback__)
                 finally:
                     self._finish_metric(started, model_box[0], error_type)
+                if failure is not None:
+                    raise failure
 
         async def request(
             self,
@@ -616,21 +686,18 @@ def _guarded_model_class() -> type[_Any]:
             model_settings: _Any | None,
             model_request_parameters: _Any,
         ) -> _Any:
+            model_box = [str(self.wrapped.model_name)]
             norm_settings = self._normalize_model_settings(model_settings)
             send = super().request
-            attempt = 1
-            while True:
-                model_box = [str(self.wrapped.model_name)]
-                try:
-                    async with self._guarded_span(model_box), self._lease_ctx():
-                        response = await send(messages, norm_settings, model_request_parameters)
-                        model_box[0] = str(getattr(response, "model_name", None) or model_box[0])
-                        return response
-                except LlmError as error:
-                    if (delay := _retry_delay(error, attempt, self._max_attempts)) is None:
-                        raise
-                await _asyncio.sleep(delay)
-                attempt += 1
+            try:
+                async with self._guarded_span(model_box), self._lease_ctx():
+                    response = await send(messages, norm_settings, model_request_parameters)
+                    model_box[0] = str(getattr(response, "model_name", None) or model_box[0])
+                    return response
+            except LlmError as error:
+                # Python sets the original exception as the context. It holds provider text.
+                error.__context__ = None
+                raise
 
         @_asynccontextmanager
         async def request_stream(
@@ -640,36 +707,27 @@ def _guarded_model_class() -> type[_Any]:
             model_request_parameters: _Any,
             run_context: _Any | None = None,
         ) -> _AsyncIterator[_Any]:
-            """Open the stream. A failure before the stream opens gets the next attempt."""
+            model_box = [str(self.wrapped.model_name)]
+            caller_active = [False]
             norm_settings = self._normalize_model_settings(model_settings)
             open_stream = super().request_stream
-            attempt = 1
-            while True:
-                model_box = [str(self.wrapped.model_name)]
-                caller_active = [False]
-                opened = False
-                try:
-                    async with (
-                        self._guarded_span(model_box, caller_active),
-                        self._lease_ctx(),
-                        open_stream(
-                            messages, norm_settings, model_request_parameters, run_context
-                        ) as stream,
-                    ):
-                        caller_active[0] = opened = True
-                        try:
-                            yield stream
-                            caller_active[0] = False
-                        finally:
-                            model_box[0] = str(getattr(stream, "model_name", None) or model_box[0])
-                    return
-                except LlmError as error:
-                    if opened:
-                        raise
-                    if (delay := _retry_delay(error, attempt, self._max_attempts)) is None:
-                        raise
-                await _asyncio.sleep(delay)
-                attempt += 1
+            try:
+                async with (
+                    self._guarded_span(model_box, caller_active),
+                    self._lease_ctx(),
+                    open_stream(
+                        messages, norm_settings, model_request_parameters, run_context
+                    ) as stream,
+                ):
+                    caller_active[0] = True
+                    try:
+                        yield stream
+                        caller_active[0] = False
+                    finally:
+                        model_box[0] = str(getattr(stream, "model_name", None) or model_box[0])
+            except LlmError as error:
+                error.__context__ = None
+                raise
 
     _Impl.__name__ = "_GuardedLlmModel"
     _Impl.__qualname__ = "_GuardedLlmModel"
@@ -691,8 +749,9 @@ def create_llm_agent(
 ) -> _Any:
     """Build a ``pydantic_ai.Agent`` whose model requests have telemetry, retries and ``LlmError``.
 
-    A failed model request is tried ``max_attempts`` times when a later attempt can fix
-    it. It then raises ``LlmError``. Pass ``usage_limits`` to ``agent.run``.
+    A failed model request raises ``LlmError``. When a later attempt can fix the failure,
+    the request is tried again, ``max_attempts`` times in total. Pass ``usage_limits`` to
+    ``agent.run``.
     """
     pydantic_ai = _require_optional("pydantic_ai", extra="llm")
     validated_site = _validate_call_site(call_site)
@@ -733,9 +792,7 @@ def create_llm_agent(
             )
         else:
             base = spec
-        return guarded_cls(
-            base, call_site=validated_site, decoding_version=eff_dec, max_attempts=max_attempts
-        )
+        return guarded_cls(base, call_site=validated_site, decoding_version=eff_dec)
 
     guarded_primary = _wrap(model)
 
@@ -761,6 +818,12 @@ def create_llm_agent(
     caps: list[_Any] = [
         cap_mod.Instrumentation(isettings),
         _InfraLlmCapability(),
+        cap_mod.RetryOnModelErrors(
+            max_attempts=max_attempts,
+            initial_delay=0.5,
+            max_delay=8.0,
+            retry_on=_retry_on,
+        ),
     ]
     caps.extend(capabilities)
 
@@ -779,8 +842,13 @@ async def stream_text(
     usage_out: dict[str, int] | None = None,
     **run_kwargs: _Any,
 ) -> _AsyncIterator[str]:
-    """Stream text deltas from an agent via a bounded single-producer queue with safe cancel."""
+    """Stream text deltas from an agent via a bounded single-producer queue with safe cancel.
+
+    A failure is ``LlmError`` or an exception of pydantic_ai that is not a provider error
+    (for example a usage limit). The text of another exception does not leave.
+    """
     queue: _asyncio.Queue[tuple[str, _Any]] = _asyncio.Queue(maxsize=1)
+    model_api_error = _require_optional("pydantic_ai.exceptions", extra="llm").ModelAPIError
 
     async def _produce() -> None:
         try:
@@ -798,7 +866,12 @@ async def stream_text(
             await queue.put(("done", None))
         except _asyncio.CancelledError:
             raise
-        except BaseException as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if not _passes_unchanged(exc, model_api_error):
+                error = _to_llm_error(exc, model_name="unknown", model_api_error=model_api_error)
+                exc = error.with_traceback(exc.__traceback__)
+            await queue.put(("error", exc))
+        except BaseException as exc:
             await queue.put(("error", exc))
 
     producer = _asyncio.create_task(_produce())

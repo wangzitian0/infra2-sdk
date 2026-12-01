@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pickle
 import sys
 import threading
 import traceback
@@ -23,7 +24,9 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic_ai import UsageLimits, models
+from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import (
+    ModelAPIError,
     ModelHTTPError,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
@@ -231,10 +234,8 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
     otel_metrics._internal._METER_PROVIDER = None
     otel_metrics.set_meter_provider(mp)
 
-    sleeps: list[float] = []
-
-    async def _fast_sleep(delay: float) -> None:
-        sleeps.append(delay)
+    async def _fast_sleep(_delay: float) -> None:
+        return None
 
     monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
 
@@ -291,7 +292,7 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
         assert models_seen >= {"test", "ovr-run", "ovr-ctx"}
         assert sum(1 for a in metric_attrs if a.get("infra.llm.call_site") == "unit.summary") >= 3
 
-        # A transport timeout is tried again. The wait is the backoff of the first attempt.
+        # A transport timeout is tried again.
         timeout_calls = {"n": 0}
 
         def _timeout_then_ok(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -305,10 +306,8 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
             model=FunctionModel(_timeout_then_ok),
             max_attempts=3,
         )
-        sleeps.clear()
         assert (await retrying_agent.run("hi")).output == "recovered-timeout"
         assert timeout_calls["n"] == 2
-        assert len(sleeps) == 1 and 0.25 <= sleeps[0] <= 0.5
 
         # A terminal provider code fails with no retry, on a status that is retried without
         # the code. The error holds safe fields only.
@@ -332,24 +331,33 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
             await fail_agent.run("hi")
         terminal = exc_info.value
         assert terminal_calls["n"] == 1
+        assert type(terminal) is LlmError
         assert str(terminal) == "RateLimitError (http=429, provider_code=1113)"
         assert (terminal.status_code, terminal.provider_code) == (429, "1113")
         assert (terminal.retryable, terminal.retry_after) == (False, None)
         assert terminal.model_name == "function:_terminal_fail:"
-        assert terminal.__cause__ is None and terminal.__suppress_context__ is True
+        # The original exception is not the cause and not the context.
+        assert terminal.__cause__ is None and terminal.__context__ is None
         # The traceback shows where the failure started.
-        assert traceback.extract_tb(terminal.__traceback__)[-1].name != "_guarded_span"
         assert "_terminal_fail" in [f.name for f in traceback.extract_tb(terminal.__traceback__)]
         rendered = "".join(traceback.format_exception(terminal))
         assert terminal_secret not in rendered and terminal_param not in rendered
+        # A pickle is the plain class with the same fields.
+        copy = pickle.loads(pickle.dumps(terminal))
+        assert type(copy) is LlmError and str(copy) == str(terminal)
+        assert vars(copy) == vars(terminal)
 
-        # A provider error of pydantic_ai: the body and the headers do not leave.
+        # A provider error of pydantic_ai: the object is LlmError and that class also. The
+        # body and each credential of the headers do not leave.
+        body_secret = "-".join(("sk", "body", "leak", "1"))
+        header_secret = "-".join(("sk", "hdr", "leak", "2"))
+
         def _http_err(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
             raise ModelHTTPError(
                 status_code=500,
                 model_name="glm",
-                body="Bearer sk-body-leak-1",
-                headers={"Authorization": "Bearer sk-hdr-leak-2"},
+                body=f"Bearer {body_secret}",
+                headers={"Authorization": f"Bearer {header_secret}", "x-request-id": "req-1"},
             )
 
         http_err_agent = create_llm_agent(
@@ -359,13 +367,18 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
         )
         with pytest.raises(LlmError) as http_exc:
             await http_err_agent.run("hi")
-        assert str(http_exc.value) == "ModelHTTPError (http=500, provider_code=none)"
-        assert (http_exc.value.status_code, http_exc.value.retryable) == (500, True)
-        assert not hasattr(http_exc.value, "headers") and not hasattr(http_exc.value, "body")
-        leaked = "".join(traceback.format_exception(http_exc.value))
-        assert "sk-body-leak-1" not in leaked and "sk-hdr-leak-2" not in leaked
+        http_error = http_exc.value
+        assert isinstance(http_error, ModelHTTPError) and type(http_error) is not ModelHTTPError
+        assert str(http_error) == "ModelHTTPError (http=500, provider_code=none)"
+        assert (http_error.status_code, http_error.retryable) == (500, True)
+        assert http_error.body == str(http_error) and http_error.message == str(http_error)
+        assert http_error.headers == {"authorization": "[REDACTED]", "x-request-id": "req-1"}
+        leaked = "".join(traceback.format_exception(http_error)) + repr(vars(http_error))
+        assert body_secret not in leaked and header_secret not in leaked
+        assert type(pickle.loads(pickle.dumps(http_error))) is LlmError
 
-        # The wait of the provider is used. A wait that is too long gets no retry.
+        # The retry capability of pydantic_ai reads the wait of the provider from the safe
+        # error: a short wait gets the next attempt, a wait that is too long gets none.
         def _limited(retry_after: float) -> tuple[Any, dict[str, int]]:
             calls = {"n": 0}
 
@@ -379,18 +392,16 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
 
             return create_llm_agent("unit.limit", model=FunctionModel(_fn), max_attempts=3), calls
 
-        limited_agent, limited_calls = _limited(3.0)
-        sleeps.clear()
+        limited_agent, limited_calls = _limited(0.01)
         assert (await limited_agent.run("hi")).output == "after-limit"
-        assert (limited_calls["n"], sleeps) == (2, [3.0])
+        assert limited_calls["n"] == 2
 
         long_agent, long_calls = _limited(30.0)
-        sleeps.clear()
         with pytest.raises(LlmError) as long_exc:
             await long_agent.run("hi")
-        assert (long_calls["n"], sleeps) == (1, [])
+        assert long_calls["n"] == 1
         assert (long_exc.value.status_code, long_exc.value.retry_after) == (429, 30.0)
-        assert long_exc.value.retryable is True
+        assert long_exc.value.retryable is True and isinstance(long_exc.value, ModelAPIError)
 
         # The provider says that a retry does not help: no other attempt.
         hint_calls = {"n": 0}
@@ -401,31 +412,44 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
                 status_code=503, model_name="glm", body=None, headers={"x-should-retry": "false"}
             )
 
-        sleeps.clear()
         with pytest.raises(LlmError) as hint_exc:
             await create_llm_agent(
                 "unit.hint", model=FunctionModel(_no_retry_hint), max_attempts=3
             ).run("hi")
-        assert (hint_calls["n"], sleeps, hint_exc.value.retryable) == (1, [], False)
+        assert (hint_calls["n"], hint_exc.value.retryable) == (1, False)
 
         # Each attempt fails: the last error is raised after max_attempts.
         always_calls = {"n": 0}
 
         def _always_503(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
             always_calls["n"] += 1
-            raise ModelHTTPError(status_code=503, model_name="glm", body=None)
+            raise ModelHTTPError(status_code=503, model_name="glm", body=None, retry_after=0.01)
 
-        sleeps.clear()
         with pytest.raises(LlmError, match="http=503"):
             await create_llm_agent(
                 "unit.always", model=FunctionModel(_always_503), max_attempts=3
             ).run("hi")
         assert always_calls["n"] == 3
-        assert len(sleeps) == 2 and 0.25 <= sleeps[0] <= 0.5 <= sleeps[1] <= 1.0
 
         for bad_attempts in (0, -1, True, 1.5):
             with pytest.raises(ValueError, match="max_attempts"):
                 create_llm_agent("unit.bad", model=TestModel(), max_attempts=bad_attempts)  # type: ignore[arg-type]
+
+        # The fallback capability of pydantic_ai selects the safe error by its class.
+        backup_calls = {"n": 0}
+
+        def _backup(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            backup_calls["n"] += 1
+            return ModelResponse(parts=[TextPart("from-backup")])
+
+        fallback_agent = create_llm_agent(
+            "unit.fallback",
+            model=FunctionModel(_always_503),
+            max_attempts=1,
+            capabilities=[ModelFallback(FunctionModel(_backup))],
+        )
+        assert (await fallback_agent.run("hi")).output == "from-backup"
+        assert backup_calls["n"] == 1
 
         # An exception of pydantic_ai that is not a provider error passes unchanged.
         def _bad_output(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -515,6 +539,24 @@ async def test_stream_text_usage_redaction_and_limit_passthrough(
     )
     assert "".join([chunk async for chunk in stream_text(flaky_agent, "hello")]) == "opened again"
     assert opens["n"] == 2
+
+    # Other code fails after the stream opened: stream_text gives the safe error.
+    stream_secret = "-".join(("sk", "stream", "value"))
+
+    async def _value_error_midstream(_msgs: list[ModelMessage], _info: AgentInfo) -> Any:
+        yield "partial "
+        raise ValueError(f"bad chunk {stream_secret}")
+
+    value_agent = create_llm_agent(
+        "unit.stream_value",
+        model=FunctionModel(stream_function=_value_error_midstream),
+        max_attempts=1,
+    )
+    with pytest.raises(LlmError) as value_exc:
+        _ = [chunk async for chunk in stream_text(value_agent, "hello")]
+    assert str(value_exc.value) == "ValueError (http=none, provider_code=none)"
+    assert value_exc.value.__cause__ is None and value_exc.value.__context__ is None
+    assert stream_secret not in "".join(traceback.format_exception(value_exc.value))
 
     # A provider failure after the stream opened: the safe error, and no other attempt.
     mid_calls = {"n": 0}
