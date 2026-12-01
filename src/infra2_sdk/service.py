@@ -1,4 +1,4 @@
-"""FastAPI health/readiness bootstrap, fail-before-headers SSE responses, and uvicorn runner."""
+"""FastAPI liveness and health bootstrap, fail-before-headers SSE responses, and uvicorn runner."""
 
 from __future__ import annotations
 
@@ -16,18 +16,16 @@ from contextlib import suppress as _suppress
 from contextvars import copy_context as _copy_context
 from enum import StrEnum as _StrEnum
 from functools import partial as _partial
+from threading import Lock as _Lock
 from threading import Thread as _Thread
 from typing import Any as _Any
-from weakref import WeakKeyDictionary as _WeakKeyDictionary
 
 from opentelemetry import trace as _otel_trace
 from pydantic import ConfigDict as _ConfigDict
+from pydantic import create_model as _create_model
 
 from infra2_sdk._core import (
     PROBE_PATHS as _PROBE_PATHS,
-)
-from infra2_sdk._core import (
-    ContractModel as _ContractModel,
 )
 from infra2_sdk._core import (
     OtelSettings as _OtelSettings,
@@ -63,11 +61,6 @@ _HTTP_OK, _HTTP_UNAVAILABLE = 200, 503
 _LOGGER = _logging.getLogger("infra2_sdk.service")
 _INITIALIZED_ATTR = "infra2_service_name"
 
-_MAX_CONCURRENT_SYNC_PROBES = 16
-_SYNC_SEMAPHORES: _WeakKeyDictionary[_asyncio.AbstractEventLoop, _asyncio.Semaphore] = (
-    _WeakKeyDictionary()
-)
-
 
 class _HealthStatus(_StrEnum):
     HEALTHY = "healthy"
@@ -94,24 +87,38 @@ def _coerce_checks(raw: _Mapping[str, _ProbeFn] | None) -> tuple[tuple[str, _Pro
     return tuple(items)
 
 
-def _sync_semaphore() -> _asyncio.Semaphore:
-    loop = _asyncio.get_running_loop()
-    if (sem := _SYNC_SEMAPHORES.get(loop)) is None:
-        sem = _SYNC_SEMAPHORES[loop] = _asyncio.Semaphore(_MAX_CONCURRENT_SYNC_PROBES)
-    return sem
+class _RunningProbes:
+    """The names of the sync probes whose thread has not returned."""
+
+    def __init__(self) -> None:
+        self._names: set[str] = set()
+        self._lock = _Lock()
+
+    def start(self, name: str) -> bool:
+        with self._lock:
+            if name in self._names:
+                return False
+            self._names.add(name)
+            return True
+
+    def finish(self, name: str) -> None:
+        with self._lock:
+            self._names.discard(name)
 
 
-async def _run_sync_probe(probe: _Callable[[], _Any], *, name: str) -> _Any:
+async def _run_sync_probe(
+    probe: _Callable[[], _Any], *, name: str, running: _RunningProbes
+) -> _Any:
+    """Run a sync probe in one thread. A probe that has not returned gets no second thread."""
+    if not running.start(name):
+        raise RuntimeError(f"the previous run of probe {name!r} has not returned")
     loop = _asyncio.get_running_loop()
     fut = loop.create_future()
-    sem = _sync_semaphore()
     ctx = _copy_context()
 
     def publish(*, result: _Any = None, error: BaseException | None = None) -> None:
         if not fut.done():
             fut.set_exception(error) if error is not None else fut.set_result(result)
-
-    await sem.acquire()
 
     def worker() -> None:
         try:
@@ -119,15 +126,14 @@ async def _run_sync_probe(probe: _Callable[[], _Any], *, name: str) -> _Any:
         except BaseException as exc:  # noqa: BLE001
             cb = _partial(publish, error=exc)
         finally:
-            with _suppress(RuntimeError):
-                loop.call_soon_threadsafe(sem.release)
+            running.finish(name)
         with _suppress(RuntimeError):
             loop.call_soon_threadsafe(cb)
 
     try:
         _Thread(target=worker, name=f"infra2-probe-{name}", daemon=True).start()
     except BaseException:
-        sem.release()
+        running.finish(name)
         raise
     try:
         return await fut
@@ -163,6 +169,7 @@ def _normalize_probe_outcome(name: str, outcome: _Any, elapsed_ms: float) -> Pro
 async def _evaluate_health(
     entries: tuple[tuple[str, _ProbeFn], ...],
     *,
+    running: _RunningProbes,
     timeout_seconds: float = 10.0,
 ) -> tuple[int, dict[str, _Any]]:
     timeout_seconds = _validate_positive_float(timeout_seconds, label="timeout_seconds")
@@ -174,7 +181,10 @@ async def _evaluate_health(
     async def execute(name: str, fn: _ProbeFn) -> ProbeResult:
         started = _time.perf_counter()
         try:
-            raw = fn() if _inspect.iscoroutinefunction(fn) else await _run_sync_probe(fn, name=name)
+            if _inspect.iscoroutinefunction(fn):
+                raw = fn()
+            else:
+                raw = await _run_sync_probe(fn, name=name, running=running)
             if _inspect.isawaitable(raw):
                 raw = await raw
             elapsed_ms = (_time.perf_counter() - started) * 1000
@@ -217,33 +227,27 @@ async def _evaluate_health(
     return (_HTTP_UNAVAILABLE if status is _HealthStatus.UNHEALTHY else _HTTP_OK), body
 
 
-def _build_response_models() -> tuple[
-    type[_ContractModel], type[_ContractModel], type[_ContractModel]
-]:
-    class ProbeResponse(_ContractModel):
-        status: str
-        service: str
-        reasons: list[str] | None = None
-
-    class CheckDetail(_ContractModel):
-        ok: bool
-        detail: str
-        duration_ms: float
-
-    class HealthResponse(_ContractModel):
-        model_config = _ConfigDict(frozen=True, extra="allow", populate_by_name=True)
-
-        status: str
-        service: str
-        version: str
-        git_sha: str
-        checks: dict[str, CheckDetail]
-        reasons: list[str]
-
-    return ProbeResponse, CheckDetail, HealthResponse
-
-
-_ProbeResponse, _CheckDetail, _HealthResponse = _build_response_models()
+#: The OpenAPI response models. ``create_model`` gives each one its public schema name.
+_ProbeResponse = _create_model(
+    "ProbeResponse", __config__=_ConfigDict(frozen=True), status=(str, ...), service=(str, ...)
+)
+_CheckDetail = _create_model(
+    "CheckDetail",
+    __config__=_ConfigDict(frozen=True),
+    ok=(bool, ...),
+    detail=(str, ...),
+    duration_ms=(float, ...),
+)
+_HealthResponse = _create_model(
+    "HealthResponse",
+    __config__=_ConfigDict(frozen=True, extra="allow"),
+    status=(str, ...),
+    service=(str, ...),
+    version=(str, ...),
+    git_sha=(str, ...),
+    checks=(dict[str, _CheckDetail], ...),
+    reasons=(list[str], ...),
+)
 
 
 async def _rid_middleware(inner: _Any, scope: _Any, receive: _Any, send: _Any) -> None:
@@ -308,9 +312,15 @@ def init_service(
     environ: _Mapping[str, str] | None = None,
     strict_otel: bool = True,
     check_timeout_seconds: float = 10.0,
+    cache_seconds: float = 5.0,
     log_level: int | None = _logging.INFO,
 ) -> None:
-    """Mount /livez, /readyz, /health, request-ID middleware, JSON logging, and OTel lifespan."""
+    """Mount /livez, /health, request-ID middleware, JSON logging, and OTel lifespan.
+
+    ``/livez`` runs no check. ``/health`` runs each check and keeps the result for
+    ``cache_seconds`` (0 runs the checks on each request). ``app.state.health_report`` is
+    the same result for the routes of the application: ``code, body = await report()``.
+    """
     JSONResponse = _require_optional("fastapi.responses", extra="fastapi").JSONResponse
     if hasattr(app.state, _INITIALIZED_ATTR):
         raise RuntimeError("init_service was already called for this app")
@@ -319,6 +329,12 @@ def init_service(
     check_timeout_seconds = _validate_positive_float(
         check_timeout_seconds, label="check_timeout_seconds"
     )
+    if (
+        isinstance(cache_seconds, bool)
+        or not isinstance(cache_seconds, int | float)
+        or not (0 <= cache_seconds < float("inf"))
+    ):
+        raise ValueError("cache_seconds must be a finite number that is not negative")
 
     all_entries = _coerce_checks(checks)
     extra_keys = manifest._sensitive_env_names() if manifest is not None else ()
@@ -350,30 +366,42 @@ def init_service(
     app.build_middleware_stack = lambda: _partial(_rid_middleware, orig_stack())
     app.middleware_stack = None
 
-    async def report() -> tuple[int, dict[str, _Any]]:
-        return await _evaluate_health(all_entries, timeout_seconds=check_timeout_seconds)
+    running, extra_running = _RunningProbes(), _RunningProbes()
+    cached: dict[str, _Any] = {"at": 0.0, "result": None, "lock": None, "loop": None}
 
+    async def evaluate() -> tuple[int, dict[str, _Any]]:
+        return await _evaluate_health(
+            all_entries, running=running, timeout_seconds=check_timeout_seconds
+        )
+
+    def is_fresh() -> bool:
+        return cached["result"] is not None and _time.monotonic() - cached["at"] < cache_seconds
+
+    def copy_of_cached() -> tuple[int, dict[str, _Any]]:
+        code, body = cached["result"]
+        checks = {key: dict(value) for key, value in body["checks"].items()}
+        return code, {**body, "checks": checks, "reasons": list(body["reasons"])}
+
+    async def report() -> tuple[int, dict[str, _Any]]:
+        """The result of the checks. Requests in the cache time share one run."""
+        if cache_seconds <= 0:
+            return await evaluate()
+        if not is_fresh():
+            loop = _asyncio.get_running_loop()
+            if cached["loop"] is not loop:
+                cached["lock"], cached["loop"] = _asyncio.Lock(), loop
+            async with cached["lock"]:
+                if not is_fresh():
+                    cached["result"] = await evaluate()
+                    cached["at"] = _time.monotonic()
+        return copy_of_cached()
+
+    app.state.health_report = report
     tags = ["Observability"]
 
     @app.get("/livez", tags=tags, response_model=_ProbeResponse)
     async def livez():
         return JSONResponse({"status": "alive", "service": name})
-
-    @app.get(
-        "/readyz",
-        tags=tags,
-        response_model=_ProbeResponse,
-        responses={503: {"model": _ProbeResponse}},
-    )
-    async def readyz():
-        code, body = await report()
-        payload: dict[str, _Any] = {
-            "status": "ready" if code == _HTTP_OK else "not_ready",
-            "service": name,
-        }
-        if code != _HTTP_OK:
-            payload["reasons"] = body["reasons"]
-        return JSONResponse(payload, status_code=code)
 
     @app.get(
         "/health",
@@ -391,7 +419,7 @@ def init_service(
                     )
                 else:
                     raw_extra = await _asyncio.wait_for(
-                        _run_sync_probe(health_extra, name="health_extra"),
+                        _run_sync_probe(health_extra, name="health_extra", running=extra_running),
                         timeout=check_timeout_seconds,
                     )
                     if _inspect.isawaitable(raw_extra):
@@ -425,8 +453,6 @@ async def sse_response(
     def _map_error(exc: BaseException) -> tuple[int, str, str]:
         if on_error is not None:
             return on_error(exc)
-        if type(exc).__name__ == "UsageLimitExceeded":
-            return (429, "Usage limit exceeded", type(exc).__name__)
         return (503, "Stream unavailable", _redact(exc))
 
     aiter_obj = text_stream.__aiter__()

@@ -73,7 +73,7 @@ SECRET_LOG_KEY_RE = re.compile(
     re.I,
 )
 
-PROBE_PATHS: frozenset[str] = frozenset({"/livez", "/readyz", "/health", "/api/health"})
+PROBE_PATHS: frozenset[str] = frozenset({"/livez", "/health", "/api/health"})
 _REQUIRED_ISSUED_ATTRIBUTES: tuple[str, ...] = (
     "deployment.environment.name",
     "infra.service.id",

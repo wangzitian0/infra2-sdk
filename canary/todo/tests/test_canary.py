@@ -82,7 +82,7 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     }
 
     assert client.get("/livez").status_code == 200
-    assert client.get("/readyz").status_code == 200
+    assert client.get("/readyz").status_code == 404
     assert client.get("/health").status_code == 200
     api_health = client.get("/api/health", headers={"X-Request-ID": "req-99"})
     assert api_health.status_code == 200 and api_health.headers["X-Request-ID"] == "req-99"
@@ -94,7 +94,7 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
         todo_mod, "_check_redis", lambda _u: {"status": "fail", "latency_ms": 1.0, "detail": "down"}
     )
     assert client.get("/api/canary/status").status_code == 503
-    assert client.get("/readyz").status_code == 503
+    assert client.get("/health").status_code == 503
 
     # Full CRUD lifecycle on /api/todos + 400 validation + 404.
     assert client.post("/api/todos", json={"title": "   "}).status_code == 400
@@ -154,7 +154,6 @@ def test_canary_rate_limit_logging_settings_and_schema(monkeypatch) -> None:
         "/",
         "/index.html",
         "/livez",
-        "/readyz",
         "/health",
         "/api/health",
         "/api/canary/status",
@@ -174,18 +173,18 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     responses = [
         httpx.Response(
             503,
-            json={"status": "not_ready"},
-            request=httpx.Request("GET", "http://127.0.0.1:8000/readyz"),
+            json={"status": "unhealthy"},
+            request=httpx.Request("GET", "http://127.0.0.1:8000/health"),
         ),
         httpx.Response(
             200,
-            json={"status": "ready", "service": "platform-todo"},
-            request=httpx.Request("GET", "http://127.0.0.1:8000/readyz"),
+            json={"status": "healthy", "service": "platform-todo"},
+            request=httpx.Request("GET", "http://127.0.0.1:8000/health"),
         ),
     ]
 
     out = worker.run_once(
-        health_url="http://127.0.0.1:8000/readyz",
+        health_url="http://127.0.0.1:8000/health",
         client=create_http_client(
             max_attempts=3,
             backoff_base=0.0,
@@ -200,7 +199,7 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
         worker, "run_once", lambda *, health_url: {"ok": True, "health_url": health_url}
     )
-    assert worker.main(["--once", "--health-url", "http://127.0.0.1:8000/readyz"]) == 0
+    assert worker.main(["--once", "--health-url", "http://127.0.0.1:8000/health"]) == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
     hooks = RuntimeHooksManifest.from_file(Path(TODO_DIR) / "runtime-hooks.manifest.json")
