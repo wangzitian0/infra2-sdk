@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio as _asyncio
+import copy as _copy
 import inspect as _inspect
 import json as _json
 import logging as _logging
@@ -11,6 +12,7 @@ from collections.abc import AsyncIterator as _AsyncIterator
 from collections.abc import Awaitable as _Awaitable
 from collections.abc import Callable as _Callable
 from collections.abc import Mapping as _Mapping
+from concurrent.futures import Future as _Future
 from contextlib import asynccontextmanager as _asynccontextmanager
 from contextlib import suppress as _suppress
 from contextvars import copy_context as _copy_context
@@ -83,63 +85,79 @@ def _coerce_checks(raw: _Mapping[str, _ProbeFn] | None) -> tuple[tuple[str, _Pro
             raise ValueError("probe name must not be blank")
         if not callable(fn):
             raise TypeError(f"probe {name!r} must be callable")
+        if any(name == known for known, _ in items):
+            raise ValueError(f"duplicate check name {name!r}")
         items.append((name, fn))
     return tuple(items)
 
 
-class _RunningProbes:
-    """The names of the sync probes whose thread has not returned."""
+class _SyncProbeRuns:
+    """The sync probes that run now. Each probe has at most one thread."""
 
     def __init__(self) -> None:
-        self._names: set[str] = set()
+        self._runs: dict[str, tuple[_Future[_Any], float]] = {}
         self._lock = _Lock()
 
-    def start(self, name: str) -> bool:
+    def join(self, name: str, probe: _Callable[[], _Any]) -> tuple[_Future[_Any], float]:
+        """Return the run of ``name`` and its start time. Start the run when there is none."""
         with self._lock:
-            if name in self._names:
-                return False
-            self._names.add(name)
-            return True
+            if (run := self._runs.get(name)) is not None:
+                return run
+            fut: _Future[_Any] = _Future()
+            run = self._runs[name] = (fut, _time.monotonic())
+        ctx = _copy_context()
 
-    def finish(self, name: str) -> None:
-        with self._lock:
-            self._names.discard(name)
+        def finish(result: _Any, error: BaseException | None) -> None:
+            with self._lock:
+                self._runs.pop(name, None)
+            fut.set_exception(error) if error is not None else fut.set_result(result)
+
+        def worker() -> None:
+            try:
+                result = ctx.run(probe)
+            except BaseException as exc:  # noqa: BLE001
+                finish(None, exc)
+            else:
+                finish(result, None)
+
+        try:
+            _Thread(target=worker, name=f"infra2-probe-{name}", daemon=True).start()
+        except BaseException as exc:
+            finish(None, exc)
+            raise
+        return run
 
 
 async def _run_sync_probe(
-    probe: _Callable[[], _Any], *, name: str, running: _RunningProbes
+    probe: _Callable[[], _Any], *, name: str, runs: _SyncProbeRuns, timeout_seconds: float
 ) -> _Any:
-    """Run a sync probe in one thread. A probe that has not returned gets no second thread."""
-    if not running.start(name):
-        raise RuntimeError(f"the previous run of probe {name!r} has not returned")
+    """Await the one run of a sync probe. Callers at the same time share its result.
+
+    A run that is older than ``timeout_seconds`` gets no second thread: the caller fails
+    immediately.
+    """
+    fut, started = runs.join(name, probe)
+    age = _time.monotonic() - started
+    if age >= timeout_seconds:
+        raise RuntimeError(f"probe {name!r} started {age:.1f}s ago and has not returned")
     loop = _asyncio.get_running_loop()
-    fut = loop.create_future()
-    ctx = _copy_context()
+    waiter = loop.create_future()
 
-    def publish(*, result: _Any = None, error: BaseException | None = None) -> None:
-        if not fut.done():
-            fut.set_exception(error) if error is not None else fut.set_result(result)
+    def copy_result(done: _Future[_Any]) -> None:
+        if waiter.done():
+            return
+        if (error := done.exception()) is not None:
+            waiter.set_exception(error)
+        else:
+            waiter.set_result(done.result())
 
-    def worker() -> None:
-        try:
-            cb = _partial(publish, result=ctx.run(probe))
-        except BaseException as exc:  # noqa: BLE001
-            cb = _partial(publish, error=exc)
-        finally:
-            running.finish(name)
+    def publish(done: _Future[_Any]) -> None:
+        # The probe thread calls this. The loop of the caller can be closed by then.
         with _suppress(RuntimeError):
-            loop.call_soon_threadsafe(cb)
+            loop.call_soon_threadsafe(copy_result, done)
 
-    try:
-        _Thread(target=worker, name=f"infra2-probe-{name}", daemon=True).start()
-    except BaseException:
-        running.finish(name)
-        raise
-    try:
-        return await fut
-    finally:
-        if not fut.done():
-            fut.cancel()
+    fut.add_done_callback(publish)
+    return await waiter
 
 
 def _normalize_probe_outcome(name: str, outcome: _Any, elapsed_ms: float) -> ProbeResult:
@@ -169,12 +187,10 @@ def _normalize_probe_outcome(name: str, outcome: _Any, elapsed_ms: float) -> Pro
 async def _evaluate_health(
     entries: tuple[tuple[str, _ProbeFn], ...],
     *,
-    running: _RunningProbes,
+    runs: _SyncProbeRuns,
     timeout_seconds: float = 10.0,
 ) -> tuple[int, dict[str, _Any]]:
     timeout_seconds = _validate_positive_float(timeout_seconds, label="timeout_seconds")
-    if len(entries) != len({name for name, _ in entries}):
-        raise ValueError("duplicate check name")
     if not entries:
         return _HTTP_OK, {"status": _HealthStatus.HEALTHY.value, "checks": {}, "reasons": []}
 
@@ -184,7 +200,9 @@ async def _evaluate_health(
             if _inspect.iscoroutinefunction(fn):
                 raw = fn()
             else:
-                raw = await _run_sync_probe(fn, name=name, running=running)
+                raw = await _run_sync_probe(
+                    fn, name=name, runs=runs, timeout_seconds=timeout_seconds
+                )
             if _inspect.isawaitable(raw):
                 raw = await raw
             elapsed_ms = (_time.perf_counter() - started) * 1000
@@ -229,11 +247,14 @@ async def _evaluate_health(
 
 #: The OpenAPI response models. ``create_model`` gives each one its public schema name.
 _ProbeResponse = _create_model(
-    "ProbeResponse", __config__=_ConfigDict(frozen=True), status=(str, ...), service=(str, ...)
+    "ProbeResponse",
+    __config__=_ConfigDict(frozen=True, extra="forbid"),
+    status=(str, ...),
+    service=(str, ...),
 )
 _CheckDetail = _create_model(
     "CheckDetail",
-    __config__=_ConfigDict(frozen=True),
+    __config__=_ConfigDict(frozen=True, extra="forbid"),
     ok=(bool, ...),
     detail=(str, ...),
     duration_ms=(float, ...),
@@ -317,9 +338,10 @@ def init_service(
 ) -> None:
     """Mount /livez, /health, request-ID middleware, JSON logging, and OTel lifespan.
 
-    ``/livez`` runs no check. ``/health`` runs each check and keeps the result for
-    ``cache_seconds`` (0 runs the checks on each request). ``app.state.health_report`` is
-    the same result for the routes of the application: ``code, body = await report()``.
+    ``/livez`` runs no check. ``/health`` runs each check and ``health_extra``, and keeps
+    the result for ``cache_seconds`` (0 keeps no result). Callers at the same time share one
+    run of a sync check. ``app.state.health_report`` gives the same result to a route of
+    the application: ``code, body = await app.state.health_report()``.
     """
     JSONResponse = _require_optional("fastapi.responses", extra="fastapi").JSONResponse
     if hasattr(app.state, _INITIALIZED_ATTR):
@@ -366,24 +388,50 @@ def init_service(
     app.build_middleware_stack = lambda: _partial(_rid_middleware, orig_stack())
     app.middleware_stack = None
 
-    running, extra_running = _RunningProbes(), _RunningProbes()
+    runs, extra_runs = _SyncProbeRuns(), _SyncProbeRuns()
     cached: dict[str, _Any] = {"at": 0.0, "result": None, "lock": None, "loop": None}
 
+    async def extra_fields() -> dict[str, _Any]:
+        if health_extra is None:
+            return {}
+        if _inspect.iscoroutinefunction(health_extra):
+            raw = await _asyncio.wait_for(health_extra(), timeout=check_timeout_seconds)
+        else:
+            raw = await _asyncio.wait_for(
+                _run_sync_probe(
+                    health_extra,
+                    name="health_extra",
+                    runs=extra_runs,
+                    timeout_seconds=check_timeout_seconds,
+                ),
+                timeout=check_timeout_seconds,
+            )
+            if _inspect.isawaitable(raw):
+                raw = await _asyncio.wait_for(raw, timeout=check_timeout_seconds)
+        return dict(raw)
+
     async def evaluate() -> tuple[int, dict[str, _Any]]:
-        return await _evaluate_health(
-            all_entries, running=running, timeout_seconds=check_timeout_seconds
+        """Run each check, then ``health_extra``."""
+        code, body = await _evaluate_health(
+            all_entries, runs=runs, timeout_seconds=check_timeout_seconds
         )
+        try:
+            extra = await extra_fields()
+        except Exception as exc:  # noqa: BLE001
+            extra = {"health_extra_error": type(exc).__name__}
+            body = {
+                **body,
+                "status": _HealthStatus.UNHEALTHY.value,
+                "reasons": [*body["reasons"], f"health_extra:{type(exc).__name__}"],
+            }
+            code = _HTTP_UNAVAILABLE
+        return code, {**extra, **body}
 
     def is_fresh() -> bool:
         return cached["result"] is not None and _time.monotonic() - cached["at"] < cache_seconds
 
-    def copy_of_cached() -> tuple[int, dict[str, _Any]]:
-        code, body = cached["result"]
-        checks = {key: dict(value) for key, value in body["checks"].items()}
-        return code, {**body, "checks": checks, "reasons": list(body["reasons"])}
-
     async def report() -> tuple[int, dict[str, _Any]]:
-        """The result of the checks. Requests in the cache time share one run."""
+        """The status code and the body of ``/health``. Callers in the cache time share one run."""
         if cache_seconds <= 0:
             return await evaluate()
         if not is_fresh():
@@ -394,7 +442,8 @@ def init_service(
                 if not is_fresh():
                     cached["result"] = await evaluate()
                     cached["at"] = _time.monotonic()
-        return copy_of_cached()
+        code, body = cached["result"]
+        return code, _copy.deepcopy(body)
 
     app.state.health_report = report
     tags = ["Observability"]
@@ -411,33 +460,7 @@ def init_service(
     )
     async def health():
         code, body = await report()
-        if health_extra is not None:
-            try:
-                if _inspect.iscoroutinefunction(health_extra):
-                    raw_extra = await _asyncio.wait_for(
-                        health_extra(), timeout=check_timeout_seconds
-                    )
-                else:
-                    raw_extra = await _asyncio.wait_for(
-                        _run_sync_probe(health_extra, name="health_extra", running=extra_running),
-                        timeout=check_timeout_seconds,
-                    )
-                    if _inspect.isawaitable(raw_extra):
-                        raw_extra = await _asyncio.wait_for(
-                            raw_extra, timeout=check_timeout_seconds
-                        )
-                extra = dict(raw_extra)
-            except Exception as exc:  # noqa: BLE001
-                extra = {"health_extra_error": type(exc).__name__}
-                body = {
-                    **body,
-                    "status": _HealthStatus.UNHEALTHY.value,
-                    "reasons": [*body.get("reasons", ()), f"health_extra:{type(exc).__name__}"],
-                }
-                code = _HTTP_UNAVAILABLE
-        else:
-            extra = {}
-        return JSONResponse({**extra, **body, "service": name, **release_info}, status_code=code)
+        return JSONResponse({**body, "service": name, **release_info}, status_code=code)
 
 
 async def sse_response(

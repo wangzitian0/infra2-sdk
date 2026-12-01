@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -107,7 +108,7 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
     exclude_fn = ok_app._telemetry.get("exclude")
     assert callable(exclude_fn)
     assert exclude_fn({"path": "/livez"}) is True
-    assert exclude_fn({"path": "/readyz"}) is False
+    assert exclude_fn({"path": "/readyz"}) is True
     assert exclude_fn({"path": "/health"}) is True
     assert exclude_fn({"path": "/api/health"}) is True
     assert exclude_fn({"path": "/api/todos"}) is False
@@ -221,44 +222,119 @@ def test_health_result_is_cached_and_shared_with_the_application(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ENVIRONMENT", "local_dev")
-    calls = {"n": 0}
+    calls = {"check": 0, "extra": 0}
 
     def _count() -> bool:
-        calls["n"] += 1
+        calls["check"] += 1
         return True
+
+    async def _extra() -> dict[str, Any]:
+        calls["extra"] += 1
+        return {"nested": {"n": calls["extra"]}}
 
     for bad in (-1, float("nan"), float("inf"), True, "5"):
         with pytest.raises(ValueError, match="cache_seconds"):
             init_service(FastAPI(), "bad-cache", cache_seconds=bad, log_level=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duplicate check name 'db'"):
+        init_service(FastAPI(), "dup", checks={"db": _count, " db ": _count}, log_level=None)
 
     app = FastAPI()
-    init_service(app, "cache-api", checks={"count": _count}, cache_seconds=60.0, log_level=None)
+    init_service(
+        app,
+        "cache-api",
+        checks={"count": _count},
+        health_extra=_extra,
+        cache_seconds=60.0,
+        log_level=None,
+    )
 
     @app.get("/api/status")
     async def _status() -> dict[str, Any]:
         code, body = await app.state.health_report()
         body["checks"]["count"]["detail"] = "changed by the caller"
+        body["nested"]["n"] = -1
         return {"code": code, "checks": sorted(body["checks"])}
 
     with TestClient(app) as client:
         for _ in range(10):
             assert client.get("/health").status_code == 200
         assert client.get("/api/status").json() == {"code": 200, "checks": ["count"]}
-        # Ten requests and one route of the application: one run of the check.
-        assert calls["n"] == 1
+        # Ten requests and one route of the application: one run of the check and the extra.
+        assert calls == {"check": 1, "extra": 1}
         # A caller that changes its copy does not change the cached result.
-        assert client.get("/health").json()["checks"]["count"]["detail"] == "ok"
+        body = client.get("/health").json()
+        assert body["checks"]["count"]["detail"] == "ok"
+        assert body["nested"] == {"n": 1}
         assert client.get("/readyz").status_code == 404
+    # A second event loop serves the same result.
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+    assert calls == {"check": 1, "extra": 1}
 
-    no_cache = FastAPI()
-    calls["n"] = 0
-    init_service(
-        no_cache, "no-cache-api", checks={"count": _count}, cache_seconds=0, log_level=None
-    )
-    with TestClient(no_cache) as client:
-        for _ in range(3):
+    for cache_seconds, pause, runs in ((0.2, 0.25, 2), (0, 0.0, 2), (60.0, 0.0, 1)):
+        calls["check"] = 0
+        other = FastAPI()
+        init_service(
+            other,
+            "other-api",
+            checks={"count": _count},
+            cache_seconds=cache_seconds,
+            log_level=None,
+        )
+        with TestClient(other) as client:
             assert client.get("/health").status_code == 200
-    assert calls["n"] == 3
+            time.sleep(pause)
+            assert client.get("/health").status_code == 200
+        assert calls["check"] == runs, cache_seconds
+
+
+async def test_callers_at_the_same_time_share_one_run_of_a_sync_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "local_dev")
+    calls = {"check": 0, "extra": 0}
+
+    def _slow() -> bool:
+        calls["check"] += 1
+        time.sleep(0.2)
+        return True
+
+    def _slow_extra() -> dict[str, Any]:
+        calls["extra"] += 1
+        time.sleep(0.2)
+        return {"extra": True}
+
+    # No cache: each caller evaluates, and the callers share the thread of each function.
+    app = FastAPI()
+    init_service(
+        app,
+        "share-api",
+        checks={"slow": _slow},
+        health_extra=_slow_extra,
+        cache_seconds=0,
+        log_level=None,
+    )
+    results = await asyncio.gather(*(app.state.health_report() for _ in range(5)))
+    assert [(code, body["checks"]["slow"]["ok"], body["extra"]) for code, body in results] == [
+        (200, True, True)
+    ] * 5
+    assert calls == {"check": 1, "extra": 1}
+
+    # The caller that runs the checks is cancelled: the caller that waits gets the result.
+    calls["check"] = 0
+    cached = FastAPI()
+    init_service(cached, "cancel-api", checks={"slow": _slow}, cache_seconds=60.0, log_level=None)
+    first = asyncio.create_task(cached.state.health_report())
+    await asyncio.sleep(0.05)
+    second = asyncio.create_task(cached.state.health_report())
+    await asyncio.sleep(0.01)
+    first.cancel()
+    code, body = await second
+    assert (code, body["checks"]["slow"]["ok"]) == (200, True)
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert (await cached.state.health_report())[0] == 200
+    assert calls["check"] == 1
 
 
 def test_a_probe_that_has_not_returned_gets_no_second_thread(
@@ -270,7 +346,7 @@ def test_a_probe_that_has_not_returned_gets_no_second_thread(
 
     def _stuck() -> bool:
         calls["stuck"] += 1
-        release.wait(10)
+        release.wait(20)
         return True
 
     app = FastAPI()
@@ -278,7 +354,7 @@ def test_a_probe_that_has_not_returned_gets_no_second_thread(
         app,
         "stuck-api",
         checks={"stuck": _stuck, "fast": lambda: True},
-        check_timeout_seconds=0.05,
+        check_timeout_seconds=0.3,
         cache_seconds=0,
         log_level=None,
     )
@@ -286,9 +362,10 @@ def test_a_probe_that_has_not_returned_gets_no_second_thread(
         with TestClient(app) as client:
             first = client.get("/health").json()["checks"]
             assert "timed out" in first["stuck"]["detail"]
+            assert first["fast"]["ok"] is True
             for _ in range(3):
                 checks = client.get("/health").json()["checks"]
-                assert "has not returned" in checks["stuck"]["detail"]
+                assert "ago and has not returned" in checks["stuck"]["detail"]
                 assert checks["fast"]["ok"] is True
             assert calls["stuck"] == 1
             assert sum(t.name == "infra2-probe-stuck" for t in threading.enumerate()) == 1
