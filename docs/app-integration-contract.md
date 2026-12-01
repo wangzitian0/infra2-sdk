@@ -1,6 +1,6 @@
-# App Integration Contract (`v4.15.1`)
+# App Integration Contract (`v4.15.2`)
 
-This contract defines how an application integrates with `infra2-sdk` `v4.15.1` ([README.md](../README.md) specifies extras and exports; `src/infra2_sdk/data/shared_env.yaml` and `stages.yaml` are the runtime data contracts).
+This contract defines how an application integrates with `infra2-sdk` `v4.15.2` ([README.md](../README.md) specifies extras and exports; `src/infra2_sdk/data/shared_env.yaml` and `stages.yaml` are the runtime data contracts).
 
 1. **Pin one SDK release**:
    - Lock the exact wheel URL and SHA-256 from GitHub Releases (`wangzitian0/infra2-sdk`) and install only the extras the service calls (`[fastapi]`, `[postgres]`, `[redis]`, `[s3]`, `[llm]`, `[telemetry]`, `[http]`).
@@ -26,5 +26,5 @@ This contract defines how an application integrates with `infra2-sdk` `v4.15.1` 
    - Stream deltas safely via `llm.stream_text()` and pass the iterator to `service.sse_response()`: a failure before the first delta is an HTTP 503 response with no stream; map another status with `on_error`.
 
 6. **Declare and run delivery hooks and pre-deploy schema gate (`infra2_sdk.delivery`)**:
-   - Declare Schema v3 `runtime-hooks.manifest.json` (`delivery.RuntimeHooksManifest` / `delivery.CheckRow`) against `delivery.CELL_POLICIES` (`stages.yaml`) and resolve cells with `check.resolve_cells()`. Checks with `writes=True` are forbidden in `prod`.
+   - Declare Schema v3 `runtime-hooks.manifest.json` (`delivery.RuntimeHooksManifest` / `delivery.CheckRow`) against `delivery.CELL_POLICIES` and `delivery.STAGE_METADATA` (`stages.yaml`) and resolve cells with `check.resolve_cells()`. Checks with `writes=True` are forbidden in `prod`.
    - Validate hooks manifests, poll live health, or run schema verification with `python -m infra2_sdk.delivery check-hooks|poll|check-schema` (requires `infra2-sdk[postgres]` for `check-schema`; exits `0` ok, `1` blocked, `3` not evaluated).

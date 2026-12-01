@@ -2,80 +2,58 @@
 
 from __future__ import annotations
 
-import asyncio as _asyncio
-import copy as _copy
-import inspect as _inspect
-import json as _json
-import logging as _logging
-import time as _time
-from collections.abc import AsyncIterator as _AsyncIterator
-from collections.abc import Awaitable as _Awaitable
-from collections.abc import Callable as _Callable
-from collections.abc import Mapping as _Mapping
-from contextlib import asynccontextmanager as _asynccontextmanager
-from contextlib import suppress as _suppress
-from contextvars import copy_context as _copy_context
-from enum import StrEnum as _StrEnum
-from functools import partial as _partial
-from threading import Lock as _Lock
-from threading import Thread as _Thread
-from typing import Any as _Any
+import asyncio
+import copy
+import inspect
+import json
+import logging
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager, suppress
+from contextvars import copy_context
+from enum import StrEnum
+from functools import partial
+from threading import Lock, Thread
+from typing import Any
 
-from opentelemetry import trace as _otel_trace
-from pydantic import ConfigDict as _ConfigDict
-from pydantic import create_model as _create_model
+from opentelemetry import trace
+from pydantic import ConfigDict, create_model
 
 from infra2_sdk._core import (
-    PROBE_PATHS as _PROBE_PATHS,
-)
-from infra2_sdk._core import (
-    OtelSettings as _OtelSettings,
-)
-from infra2_sdk._core import (
+    PROBE_PATHS,
     ProbeResult,
+    RuntimeEnvKey,
+    bind_request_id,
+    read_runtime_env,
+    require_optional,
+    validate_positive_float,
 )
-from infra2_sdk._core import (
-    RuntimeEnvKey as _RuntimeEnvKey,
+from infra2_sdk._telemetry_runtime import (
+    OtelSettings,
+    bootstrap_telemetry,
+    configure_telemetry,
 )
-from infra2_sdk._core import (
-    bind_request_id as _bind_request_id,
-)
-from infra2_sdk._core import (
-    bootstrap_telemetry as _bootstrap_telemetry,
-)
-from infra2_sdk._core import (
-    configure_telemetry as _configure_telemetry,
-)
-from infra2_sdk._core import (
-    read_runtime_env as _read_runtime_env,
-)
-from infra2_sdk._core import (
-    require_optional as _require_optional,
-)
-from infra2_sdk._core import (
-    validate_positive_float as _validate_positive_float,
-)
-from infra2_sdk.config import EnvironmentManifest as _EnvironmentManifest
-from infra2_sdk.telemetry import redact as _redact
+from infra2_sdk.config import EnvironmentManifest
+from infra2_sdk.telemetry import redact
 
 _HTTP_OK, _HTTP_UNAVAILABLE = 200, 503
-_LOGGER = _logging.getLogger("infra2_sdk.service")
+_LOGGER = logging.getLogger("infra2_sdk.service")
 _INITIALIZED_ATTR = "infra2_service_name"
 
 
-class _HealthStatus(_StrEnum):
+class _HealthStatus(StrEnum):
     HEALTHY = "healthy"
     UNHEALTHY = "unhealthy"
 
 
 _CheckOutcome = ProbeResult | tuple[bool, str] | bool
-_ProbeFn = _Callable[[], _CheckOutcome | _Awaitable[_CheckOutcome]]
+_ProbeFn = Callable[[], _CheckOutcome | Awaitable[_CheckOutcome]]
 
 
-def _coerce_checks(raw: _Mapping[str, _ProbeFn] | None) -> tuple[tuple[str, _ProbeFn], ...]:
+def _coerce_checks(raw: Mapping[str, _ProbeFn] | None) -> tuple[tuple[str, _ProbeFn], ...]:
     if raw is None:
         return ()
-    if not isinstance(raw, _Mapping):
+    if not isinstance(raw, Mapping):
         raise TypeError("checks must be a Mapping[name, callable]")
     items: list[tuple[str, _ProbeFn]] = []
     for raw_name, fn in raw.items():
@@ -98,14 +76,14 @@ class _RunningProbes:
     """
 
     def __init__(self) -> None:
-        self._alive: dict[str, list[tuple[_asyncio.AbstractEventLoop, float]]] = {}
-        self._lock = _Lock()
+        self._alive: dict[str, list[tuple[asyncio.AbstractEventLoop, float]]] = {}
+        self._lock = Lock()
 
     def start(
-        self, name: str, loop: _asyncio.AbstractEventLoop
-    ) -> tuple[_asyncio.AbstractEventLoop, float]:
+        self, name: str, loop: asyncio.AbstractEventLoop
+    ) -> tuple[asyncio.AbstractEventLoop, float]:
         """Record a new thread of ``name``. Refuse it when ``loop`` has one that is alive."""
-        now = _time.monotonic()
+        now = time.monotonic()
         with self._lock:
             alive = self._alive.setdefault(name, [])
             for owner, started in alive:
@@ -118,36 +96,34 @@ class _RunningProbes:
             alive.append(entry)
         return entry
 
-    def finish(self, name: str, entry: tuple[_asyncio.AbstractEventLoop, float]) -> None:
+    def finish(self, name: str, entry: tuple[asyncio.AbstractEventLoop, float]) -> None:
         with self._lock:
             self._alive[name].remove(entry)
 
 
-async def _run_sync_probe(
-    probe: _Callable[[], _Any], *, name: str, running: _RunningProbes
-) -> _Any:
+async def _run_sync_probe(probe: Callable[[], Any], *, name: str, running: _RunningProbes) -> Any:
     """Run a sync probe in a thread. A probe whose thread is alive gets no second thread."""
-    loop = _asyncio.get_running_loop()
+    loop = asyncio.get_running_loop()
     entry = running.start(name, loop)
     fut = loop.create_future()
-    ctx = _copy_context()
+    ctx = copy_context()
 
-    def publish(*, result: _Any = None, error: BaseException | None = None) -> None:
+    def publish(*, result: Any = None, error: BaseException | None = None) -> None:
         if not fut.done():
             fut.set_exception(error) if error is not None else fut.set_result(result)
 
     def worker() -> None:
         try:
-            cb = _partial(publish, result=ctx.run(probe))
+            cb = partial(publish, result=ctx.run(probe))
         except BaseException as exc:  # noqa: BLE001
-            cb = _partial(publish, error=exc)
+            cb = partial(publish, error=exc)
         finally:
             running.finish(name, entry)
-        with _suppress(RuntimeError):
+        with suppress(RuntimeError):
             loop.call_soon_threadsafe(cb)
 
     try:
-        _Thread(target=worker, name=f"infra2-probe-{name}", daemon=True).start()
+        Thread(target=worker, name=f"infra2-probe-{name}", daemon=True).start()
     except BaseException:
         running.finish(name, entry)
         raise
@@ -158,7 +134,7 @@ async def _run_sync_probe(
             fut.cancel()
 
 
-def _normalize_probe_outcome(name: str, outcome: _Any, elapsed_ms: float) -> ProbeResult:
+def _normalize_probe_outcome(name: str, outcome: Any, elapsed_ms: float) -> ProbeResult:
     if isinstance(outcome, ProbeResult):
         eff_ms = outcome.duration_ms if outcome.duration_ms > 0 else elapsed_ms
         if outcome.name != name or outcome.duration_ms <= 0:
@@ -187,33 +163,33 @@ async def _evaluate_health(
     *,
     running: _RunningProbes,
     timeout_seconds: float = 10.0,
-) -> tuple[int, dict[str, _Any]]:
-    timeout_seconds = _validate_positive_float(timeout_seconds, label="timeout_seconds")
+) -> tuple[int, dict[str, Any]]:
+    timeout_seconds = validate_positive_float(timeout_seconds, label="timeout_seconds")
     if not entries:
         return _HTTP_OK, {"status": _HealthStatus.HEALTHY.value, "checks": {}, "reasons": []}
 
     async def execute(name: str, fn: _ProbeFn) -> ProbeResult:
-        started = _time.perf_counter()
+        started = time.perf_counter()
         try:
-            if _inspect.iscoroutinefunction(fn):
+            if inspect.iscoroutinefunction(fn):
                 raw = fn()
             else:
                 raw = await _run_sync_probe(fn, name=name, running=running)
-            if _inspect.isawaitable(raw):
+            if inspect.isawaitable(raw):
                 raw = await raw
-            elapsed_ms = (_time.perf_counter() - started) * 1000
+            elapsed_ms = (time.perf_counter() - started) * 1000
             return _normalize_probe_outcome(name, raw, elapsed_ms)
         except Exception as exc:  # noqa: BLE001
             return ProbeResult(
                 name=name,
                 ok=False,
-                detail=_redact(exc),
-                duration_ms=(_time.perf_counter() - started) * 1000,
+                detail=redact(exc),
+                duration_ms=(time.perf_counter() - started) * 1000,
             )
 
     async def bounded(name: str, fn: _ProbeFn) -> ProbeResult:
         try:
-            return await _asyncio.wait_for(execute(name, fn), timeout=timeout_seconds)
+            return await asyncio.wait_for(execute(name, fn), timeout=timeout_seconds)
         except TimeoutError:
             return ProbeResult(
                 name=name,
@@ -222,8 +198,8 @@ async def _evaluate_health(
                 duration_ms=timeout_seconds * 1000,
             )
 
-    results = tuple(await _asyncio.gather(*(bounded(name, fn) for name, fn in entries)))
-    entry_map: dict[str, dict[str, _Any]] = {
+    results = tuple(await asyncio.gather(*(bounded(name, fn) for name, fn in entries)))
+    entry_map: dict[str, dict[str, Any]] = {
         r.name: {
             "ok": r.ok,
             "detail": r.detail,
@@ -242,22 +218,22 @@ async def _evaluate_health(
 
 
 #: The OpenAPI response models. ``create_model`` gives each one its public schema name.
-_ProbeResponse = _create_model(
+_ProbeResponse = create_model(
     "ProbeResponse",
-    __config__=_ConfigDict(frozen=True, extra="forbid"),
+    __config__=ConfigDict(frozen=True, extra="forbid"),
     status=(str, ...),
     service=(str, ...),
 )
-_CheckDetail = _create_model(
+_CheckDetail = create_model(
     "CheckDetail",
-    __config__=_ConfigDict(frozen=True, extra="forbid"),
+    __config__=ConfigDict(frozen=True, extra="forbid"),
     ok=(bool, ...),
     detail=(str, ...),
     duration_ms=(float, ...),
 )
-_HealthResponse = _create_model(
+_HealthResponse = create_model(
     "HealthResponse",
-    __config__=_ConfigDict(frozen=True, extra="allow"),
+    __config__=ConfigDict(frozen=True, extra="allow"),
     status=(str, ...),
     service=(str, ...),
     version=(str, ...),
@@ -267,19 +243,19 @@ _HealthResponse = _create_model(
 )
 
 
-async def _rid_middleware(inner: _Any, scope: _Any, receive: _Any, send: _Any) -> None:
+async def _rid_middleware(inner: Any, scope: Any, receive: Any, send: Any) -> None:
     if scope["type"] != "http":
         await inner(scope, receive, send)
         return
     raw = next((v for k, v in scope.get("headers") or () if k.lower() == b"x-request-id"), b"")
-    with _bind_request_id(raw.decode("latin1").strip() or None) as rid:
+    with bind_request_id(raw.decode("latin1").strip() or None) as rid:
         scope.setdefault("state", {})["request_id"] = rid
-        span = _otel_trace.get_current_span()
+        span = trace.get_current_span()
         if span is not None and span.is_recording():
             span.set_attribute("request_id", rid)
         hdr = (b"x-request-id", rid.encode("latin1"))
 
-        async def _send(msg: _Any) -> None:
+        async def _send(msg: Any) -> None:
             if msg["type"] == "http.response.start":
                 headers = [p for p in msg.get("headers", ()) if p[0].lower() != b"x-request-id"]
                 msg = {**msg, "headers": [*headers, hdr]}
@@ -288,9 +264,9 @@ async def _rid_middleware(inner: _Any, scope: _Any, receive: _Any, send: _Any) -
         await inner(scope, receive, _send)
 
 
-def _attach_telemetry(app: _Any, settings: _OtelSettings, *, strict: bool) -> None:
+def _attach_telemetry(app: Any, settings: OtelSettings, *, strict: bool) -> None:
     try:
-        providers = _configure_telemetry(settings, set_global=True)
+        providers = configure_telemetry(settings, set_global=True)
         app.state.telemetry_providers = providers
         if isinstance(tel := getattr(app, "_telemetry", None), dict):
             tel["tracer_provider"] = providers.tracer_provider
@@ -299,13 +275,13 @@ def _attach_telemetry(app: _Any, settings: _OtelSettings, *, strict: bool) -> No
             tel["auto_configure"] = False
         original = app.router.lifespan_context
 
-        @_asynccontextmanager
-        async def _lifespan(scope_app: _Any):
+        @asynccontextmanager
+        async def _lifespan(scope_app: Any):
             try:
                 async with original(scope_app) as state:
                     yield state
             finally:
-                with _suppress(Exception):
+                with suppress(Exception):
                     providers.force_flush()
                 providers.shutdown()
 
@@ -320,17 +296,17 @@ def _attach_telemetry(app: _Any, settings: _OtelSettings, *, strict: bool) -> No
 
 
 def init_service(
-    app: _Any,
+    app: Any,
     name: str,
     *,
-    checks: _Mapping[str, _ProbeFn] | None = None,
-    manifest: _EnvironmentManifest | None = None,
-    health_extra: _Callable[[], _Mapping[str, _Any]] | None = None,
-    environ: _Mapping[str, str] | None = None,
+    checks: Mapping[str, _ProbeFn] | None = None,
+    manifest: EnvironmentManifest | None = None,
+    health_extra: Callable[[], Mapping[str, Any]] | None = None,
+    environ: Mapping[str, str] | None = None,
     strict_otel: bool = True,
     check_timeout_seconds: float = 10.0,
     cache_seconds: float = 5.0,
-    log_level: int | None = _logging.INFO,
+    log_level: int | None = logging.INFO,
 ) -> None:
     """Mount /livez, /health, request-ID middleware, JSON logging, and OTel lifespan.
 
@@ -339,12 +315,12 @@ def init_service(
     one evaluation. ``app.state.health_report`` gives the same status code and body to a
     route of the application: ``code, body = await app.state.health_report()``.
     """
-    JSONResponse = _require_optional("fastapi.responses", extra="fastapi").JSONResponse
+    JSONResponse = require_optional("fastapi.responses", extra="fastapi").JSONResponse
     if hasattr(app.state, _INITIALIZED_ATTR):
         raise RuntimeError("init_service was already called for this app")
     if not isinstance(name, str) or not name.strip():
         raise ValueError("name must not be blank")
-    check_timeout_seconds = _validate_positive_float(
+    check_timeout_seconds = validate_positive_float(
         check_timeout_seconds, label="check_timeout_seconds"
     )
     if (
@@ -356,7 +332,7 @@ def init_service(
 
     all_entries = _coerce_checks(checks)
     extra_keys = manifest._sensitive_env_names() if manifest is not None else ()
-    _parsed, active_settings, _tier, release_info = _bootstrap_telemetry(
+    _parsed, active_settings, _tier, release_info = bootstrap_telemetry(
         name,
         environ=environ,
         strict_otel=strict_otel,
@@ -371,7 +347,7 @@ def init_service(
     if isinstance(tel := getattr(app, "_telemetry", None), dict):
         prev_exclude = tel.get("exclude")
         tel["exclude"] = lambda scope, p=prev_exclude: (
-            (scope.get("path") in _PROBE_PATHS) or bool(p and p(scope))
+            (scope.get("path") in PROBE_PATHS) or bool(p and p(scope))
         )
 
     if active_settings is not None:
@@ -381,30 +357,30 @@ def init_service(
     setattr(app.state, _INITIALIZED_ATTR, name)
 
     orig_stack = app.build_middleware_stack
-    app.build_middleware_stack = lambda: _partial(_rid_middleware, orig_stack())
+    app.build_middleware_stack = lambda: partial(_rid_middleware, orig_stack())
     app.middleware_stack = None
 
     running, extra_running = _RunningProbes(), _RunningProbes()
-    kept: dict[str, _Any] = {"at": 0.0, "result": None, "task": None}
+    kept: dict[str, Any] = {"at": 0.0, "result": None, "task": None}
 
-    async def extra_fields() -> dict[str, _Any]:
+    async def extra_fields() -> dict[str, Any]:
         if health_extra is None:
             return {}
-        if _inspect.iscoroutinefunction(health_extra):
+        if inspect.iscoroutinefunction(health_extra):
             raw = health_extra()
         else:
             raw = await _run_sync_probe(health_extra, name="health_extra", running=extra_running)
-        if _inspect.isawaitable(raw):
+        if inspect.isawaitable(raw):
             raw = await raw
         return dict(raw)
 
-    async def evaluate() -> tuple[int, dict[str, _Any]]:
+    async def evaluate() -> tuple[int, dict[str, Any]]:
         """Run each check, then ``health_extra``. Keep the result for ``cache_seconds``."""
         code, body = await _evaluate_health(
             all_entries, running=running, timeout_seconds=check_timeout_seconds
         )
         try:
-            extra = await _asyncio.wait_for(extra_fields(), timeout=check_timeout_seconds)
+            extra = await asyncio.wait_for(extra_fields(), timeout=check_timeout_seconds)
         except Exception as exc:  # noqa: BLE001
             extra = {"health_extra_error": type(exc).__name__}
             body = {
@@ -415,24 +391,24 @@ def init_service(
             code = _HTTP_UNAVAILABLE
         result = code, {**extra, **body, "service": name, **release_info}
         if cache_seconds > 0:
-            kept["result"], kept["at"] = result, _time.monotonic()
+            kept["result"], kept["at"] = result, time.monotonic()
         return result
 
-    async def report() -> tuple[int, dict[str, _Any]]:
+    async def report() -> tuple[int, dict[str, Any]]:
         """The status code and the body of ``/health``.
 
         Callers at the same time await one evaluation. A caller that is cancelled does not
         stop it. The evaluation uses the context variables of the caller that starts it.
         """
-        if kept["result"] is not None and _time.monotonic() - kept["at"] < cache_seconds:
+        if kept["result"] is not None and time.monotonic() - kept["at"] < cache_seconds:
             code, body = kept["result"]
         else:
-            loop = _asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
             task = kept["task"]
             if task is None or task.done() or task.get_loop() is not loop:
                 task = kept["task"] = loop.create_task(evaluate())
-            code, body = await _asyncio.shield(task)
-        return code, _copy.deepcopy(body)
+            code, body = await asyncio.shield(task)
+        return code, copy.deepcopy(body)
 
     app.state.health_report = report
     tags = ["Observability"]
@@ -453,19 +429,19 @@ def init_service(
 
 
 async def sse_response(
-    text_stream: _AsyncIterator[str],
+    text_stream: AsyncIterator[str],
     *,
-    meta: _Mapping[str, _Any] | None = None,
-    done: _Mapping[str, _Any] | _Callable[[], _Mapping[str, _Any]] | None = None,
-    on_error: _Callable[[BaseException], tuple[int, str, str]] | None = None,
-) -> _Any:
+    meta: Mapping[str, Any] | None = None,
+    done: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
+    on_error: Callable[[BaseException], tuple[int, str, str]] | None = None,
+) -> Any:
     """Turn an async text delta iterator into a fail-before-headers SSE ``StreamingResponse``."""
-    responses = _require_optional("fastapi.responses", extra="fastapi")
+    responses = require_optional("fastapi.responses", extra="fastapi")
 
     def _map_error(exc: BaseException) -> tuple[int, str, str]:
         if on_error is not None:
             return on_error(exc)
-        return (503, "Stream unavailable", _redact(exc))
+        return (503, "Stream unavailable", redact(exc))
 
     aiter_obj = text_stream.__aiter__()
 
@@ -473,17 +449,15 @@ async def sse_response(
         for obj in (aiter_obj, text_stream):
             aclose = getattr(obj, "aclose", None)
             if callable(aclose):
-                with _suppress(Exception):
+                with suppress(Exception):
                     await aclose()
                 break
 
-    def _sse_frame(event: str, payload: _Mapping[str, _Any]) -> bytes:
-        return (
-            f"event: {event}\ndata: {_json.dumps(dict(payload), ensure_ascii=False)}\n\n".encode()
-        )
+    def _sse_frame(event: str, payload: Mapping[str, Any]) -> bytes:
+        return f"event: {event}\ndata: {json.dumps(dict(payload), ensure_ascii=False)}\n\n".encode()
 
     sentinel = object()
-    first_chunk: _Any = sentinel
+    first_chunk: Any = sentinel
     try:
         first_chunk = await anext(aiter_obj, sentinel)
     except Exception as exc:  # noqa: BLE001
@@ -497,7 +471,7 @@ async def sse_response(
         await _close_stream()
         raise
 
-    async def _generate() -> _Any:
+    async def _generate() -> Any:
         try:
             yield _sse_frame("meta", dict(meta) if meta is not None else {})
             if first_chunk is not sentinel:
@@ -507,7 +481,7 @@ async def sse_response(
             raw_done = done() if callable(done) else done
             done_payload = dict(raw_done) if raw_done else {}
             yield _sse_frame("done", done_payload)
-        except _asyncio.CancelledError:
+        except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             _, _, detail = _map_error(exc)
@@ -523,18 +497,18 @@ async def sse_response(
 
 
 def serve(
-    app: _Any,
+    app: Any,
     *,
     host: str = "0.0.0.0",
     port: int | None = None,
-    environ: _Mapping[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
     log_level: str | None = None,
-    **kwargs: _Any,
+    **kwargs: Any,
 ) -> None:
     """Serve a FastAPI/ASGI app via uvicorn keeping SDK JSON logging and PORT default."""
-    uvicorn = _require_optional("uvicorn", extra="fastapi")
+    uvicorn = require_optional("uvicorn", extra="fastapi")
     if port is None:
-        raw_port = _read_runtime_env(_RuntimeEnvKey.PORT, environ)
+        raw_port = read_runtime_env(RuntimeEnvKey.PORT, environ)
         try:
             resolved_port = int(raw_port) if raw_port else 8000
         except ValueError:

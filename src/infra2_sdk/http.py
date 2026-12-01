@@ -2,49 +2,38 @@
 
 from __future__ import annotations
 
-import asyncio as _asyncio
-import math as _math
-import threading as _threading
-import time as _time
-from collections import deque as _deque
-from collections.abc import Callable as _Callable
-from collections.abc import Collection as _Collection
-from collections.abc import Mapping as _Mapping
-from datetime import UTC as _UTC
-from datetime import datetime as _datetime
-from email.utils import parsedate_to_datetime as _parsedate_to_datetime
-from typing import Any as _Any
+import asyncio
+import math
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Collection, Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from typing import Any
 
-from opentelemetry import propagate as _otel_propagate
+from opentelemetry import propagate
 
 from infra2_sdk._core import (
-    TRANSIENT_HTTP_STATUSES as _DEFAULT_RETRY_STATUSES,
+    TRANSIENT_HTTP_STATUSES,
+    default_user_agent,
+    is_transient_http_transport_error,
+    require_optional,
+    validate_positive_float,
 )
-from infra2_sdk._core import (
-    default_user_agent as _default_user_agent,
-)
-from infra2_sdk._core import (
-    is_transient_http_transport_error as _is_transient_transport_error,
-)
-from infra2_sdk._core import (
-    require_optional as _require_optional,
-)
-from infra2_sdk._core import (
-    validate_positive_float as _validate_positive_float,
-)
-from infra2_sdk.telemetry import current_request_id as _current_request_id
+from infra2_sdk.telemetry import current_request_id
 
 _IDEMPOTENT_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
 
 
-def _inject_correlation_headers(headers: _Any) -> None:
-    if "X-Request-ID" not in headers and (rid := _current_request_id()):
+def _inject_correlation_headers(headers: Any) -> None:
+    if "X-Request-ID" not in headers and (rid := current_request_id()):
         headers["X-Request-ID"] = rid
-    _otel_propagate.inject(headers)
+    propagate.inject(headers)
 
 
 def _retry_delay(
-    headers: _Any,
+    headers: Any,
     attempt: int,
     *,
     backoff_base: float,
@@ -58,22 +47,22 @@ def _retry_delay(
     if raw:
         try:
             delay_val = float(raw)
-            if _math.isfinite(delay_val):
+            if math.isfinite(delay_val):
                 return min(max_backoff, max(0.0, delay_val))
         except ValueError:
             try:
-                dt = _parsedate_to_datetime(raw)
+                dt = parsedate_to_datetime(raw)
                 if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=_UTC)
-                return min(max_backoff, max(0.0, (dt - _datetime.now(_UTC)).total_seconds()))
+                    dt = dt.replace(tzinfo=UTC)
+                return min(max_backoff, max(0.0, (dt - datetime.now(UTC)).total_seconds()))
             except (TypeError, ValueError, OverflowError):
                 pass
     return min(max_backoff, backoff_base * (2 ** min(attempt, 60)))
 
 
 def _effective_attempts(
-    httpx: _Any,
-    request: _Any,
+    httpx: Any,
+    request: Any,
     max_attempts: int,
     retry_non_idempotent: bool,
 ) -> int:
@@ -87,24 +76,24 @@ def _effective_attempts(
 
 
 def _build_retry_transport(
-    httpx: _Any,
-    inner: _Any,
+    httpx: Any,
+    inner: Any,
     *,
     async_client: bool,
     max_attempts: int,
-    retry_statuses: _Collection[int],
+    retry_statuses: Collection[int],
     backoff_base: float,
     max_backoff: float,
     retry_non_idempotent: bool,
-) -> _Any:
+) -> Any:
     statuses = frozenset(int(code) for code in retry_statuses)
 
     def _exc_delay(exc: Exception, attempt: int, attempts: int) -> float | None:
-        if not _is_transient_transport_error(exc) or attempt + 1 >= attempts:
+        if not is_transient_http_transport_error(exc) or attempt + 1 >= attempts:
             return None
         return _retry_delay(None, attempt, backoff_base=backoff_base, max_backoff=max_backoff)
 
-    def _resp_delay(resp: _Any, attempt: int, attempts: int) -> float | None:
+    def _resp_delay(resp: Any, attempt: int, attempts: int) -> float | None:
         if int(resp.status_code) not in statuses or attempt + 1 >= attempts:
             return None
         return _retry_delay(
@@ -114,7 +103,7 @@ def _build_retry_transport(
     if async_client:
 
         class _AsyncRetryTransport(httpx.AsyncBaseTransport):
-            async def handle_async_request(self, request: _Any) -> _Any:
+            async def handle_async_request(self, request: Any) -> Any:
                 attempts = _effective_attempts(httpx, request, max_attempts, retry_non_idempotent)
                 for attempt in range(attempts):
                     try:
@@ -122,12 +111,12 @@ def _build_retry_transport(
                     except Exception as exc:
                         if (wait := _exc_delay(exc, attempt, attempts)) is None:
                             raise
-                        await _asyncio.sleep(wait)
+                        await asyncio.sleep(wait)
                         continue
                     if (wait := _resp_delay(resp, attempt, attempts)) is None:
                         return resp
                     await resp.aclose()
-                    await _asyncio.sleep(wait)
+                    await asyncio.sleep(wait)
                 raise AssertionError("unreachable")  # pragma: no cover
 
             async def aclose(self) -> None:
@@ -136,7 +125,7 @@ def _build_retry_transport(
         return _AsyncRetryTransport()
 
     class _SyncRetryTransport(httpx.BaseTransport):
-        def handle_request(self, request: _Any) -> _Any:
+        def handle_request(self, request: Any) -> Any:
             attempts = _effective_attempts(httpx, request, max_attempts, retry_non_idempotent)
             for attempt in range(attempts):
                 try:
@@ -144,12 +133,12 @@ def _build_retry_transport(
                 except Exception as exc:
                     if (wait := _exc_delay(exc, attempt, attempts)) is None:
                         raise
-                    _time.sleep(wait)
+                    time.sleep(wait)
                     continue
                 if (wait := _resp_delay(resp, attempt, attempts)) is None:
                     return resp
                 resp.close()
-                _time.sleep(wait)
+                time.sleep(wait)
             raise AssertionError("unreachable")  # pragma: no cover
 
         def close(self) -> None:
@@ -166,24 +155,24 @@ def _build_httpx_client(
     max_connections: int,
     max_keepalive_connections: int,
     base_url: str,
-    headers: _Mapping[str, str] | None,
+    headers: Mapping[str, str] | None,
     user_agent: str,
-    verify: _Any,
+    verify: Any,
     follow_redirects: bool,
     propagate_trace: bool,
     max_attempts: int,
-    retry_statuses: _Collection[int],
+    retry_statuses: Collection[int],
     backoff_base: float,
     max_backoff: float,
     retry_non_idempotent: bool,
-    transport: _Any | None,
-    **client_kwargs: _Any,
-) -> _Any:
-    timeout = _validate_positive_float(timeout, label="timeout")
+    transport: Any | None,
+    **client_kwargs: Any,
+) -> Any:
+    timeout = validate_positive_float(timeout, label="timeout")
     eff_connect = (
         min(5.0, float(timeout))
         if connect_timeout is None
-        else _validate_positive_float(connect_timeout, label="connect_timeout")
+        else validate_positive_float(connect_timeout, label="connect_timeout")
     )
     if isinstance(max_connections, bool) or max_connections < 1:
         raise ValueError("max_connections must be at least 1")
@@ -195,12 +184,12 @@ def _build_httpx_client(
         raise ValueError("max_keepalive_connections must be between 0 and max_connections")
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
         raise ValueError("max_attempts must be at least 1")
-    if isinstance(backoff_base, bool) or not _math.isfinite(backoff_base) or backoff_base < 0:
+    if isinstance(backoff_base, bool) or not math.isfinite(backoff_base) or backoff_base < 0:
         raise ValueError("backoff_base must be non-negative")
-    if isinstance(max_backoff, bool) or not _math.isfinite(max_backoff) or max_backoff < 0:
+    if isinstance(max_backoff, bool) or not math.isfinite(max_backoff) or max_backoff < 0:
         raise ValueError("max_backoff must be non-negative")
 
-    httpx = _require_optional("httpx", extra="http")
+    httpx = require_optional("httpx", extra="http")
     limits = httpx.Limits(
         max_connections=max_connections,
         max_keepalive_connections=max_keepalive_connections,
@@ -210,26 +199,26 @@ def _build_httpx_client(
 
     extra = dict(client_kwargs)
     caller_hooks = extra.pop("event_hooks", None)
-    merged_hooks: dict[str, list[_Any]] = {}
-    if isinstance(caller_hooks, _Mapping):
+    merged_hooks: dict[str, list[Any]] = {}
+    if isinstance(caller_hooks, Mapping):
         for event_name, handlers in caller_hooks.items():
             merged_hooks[event_name] = list(handlers)
     if propagate_trace:
         if async_client:
 
-            async def _hook(request: _Any) -> None:
+            async def _hook(request: Any) -> None:
                 _inject_correlation_headers(request.headers)
         else:
 
-            def _hook(request: _Any) -> None:
+            def _hook(request: Any) -> None:
                 _inject_correlation_headers(request.headers)
 
         merged_hooks["request"] = [_hook, *merged_hooks.get("request", [])]
 
     merged_headers = httpx.Headers(headers or {})
     if "user-agent" not in merged_headers:
-        merged_headers["User-Agent"] = user_agent or _default_user_agent()
-    client_kw: dict[str, _Any] = {
+        merged_headers["User-Agent"] = user_agent or default_user_agent()
+    client_kw: dict[str, Any] = {
         "timeout": timeout_cfg,
         "limits": limits,
         "verify": verify,
@@ -247,7 +236,7 @@ def _build_httpx_client(
     client = client_cls(**client_kw)
     if max_attempts > 1:
 
-        def _wrap(tr: _Any) -> _Any:
+        def _wrap(tr: Any) -> Any:
             return _build_retry_transport(
                 httpx,
                 tr,
@@ -276,19 +265,19 @@ def create_http_client(
     max_connections: int = 100,
     max_keepalive_connections: int = 20,
     base_url: str = "",
-    headers: _Mapping[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
     user_agent: str = "",
-    verify: _Any = True,
+    verify: Any = True,
     follow_redirects: bool = False,
     propagate_trace: bool = True,
     max_attempts: int = 1,
-    retry_statuses: _Collection[int] = _DEFAULT_RETRY_STATUSES,
+    retry_statuses: Collection[int] = TRANSIENT_HTTP_STATUSES,
     backoff_base: float = 0.5,
     max_backoff: float = 30.0,
     retry_non_idempotent: bool = False,
-    transport: _Any | None = None,
-    **client_kwargs: _Any,
-) -> _Any:
+    transport: Any | None = None,
+    **client_kwargs: Any,
+) -> Any:
     """Create a configured ``httpx.Client`` with correlation and optional retry transport."""
     return _build_httpx_client(
         async_client=False,
@@ -319,19 +308,19 @@ def create_async_http_client(
     max_connections: int = 100,
     max_keepalive_connections: int = 20,
     base_url: str = "",
-    headers: _Mapping[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
     user_agent: str = "",
-    verify: _Any = True,
+    verify: Any = True,
     follow_redirects: bool = False,
     propagate_trace: bool = True,
     max_attempts: int = 1,
-    retry_statuses: _Collection[int] = _DEFAULT_RETRY_STATUSES,
+    retry_statuses: Collection[int] = TRANSIENT_HTTP_STATUSES,
     backoff_base: float = 0.5,
     max_backoff: float = 30.0,
     retry_non_idempotent: bool = False,
-    transport: _Any | None = None,
-    **client_kwargs: _Any,
-) -> _Any:
+    transport: Any | None = None,
+    **client_kwargs: Any,
+) -> Any:
     """Create a configured ``httpx.AsyncClient`` with correlation and optional retry transport."""
     return _build_httpx_client(
         async_client=True,
@@ -363,16 +352,16 @@ class RateLimitWindow:
         max_requests: int,
         window_seconds: float,
         *,
-        clock: _Callable[[], float] = _time.monotonic,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests <= 0:
             raise ValueError("max_requests must be finite and positive")
         self.limit = max_requests
-        self.window_seconds = _validate_positive_float(window_seconds, label="window_seconds")
+        self.window_seconds = validate_positive_float(window_seconds, label="window_seconds")
         self._clock = clock
-        self._events: _deque[tuple[float, int]] = _deque()
+        self._events: deque[tuple[float, int]] = deque()
         self._used = 0
-        self._lock = _threading.Lock()
+        self._lock = threading.Lock()
 
     def _evict(self, now: float) -> None:
         cutoff = now - self.window_seconds

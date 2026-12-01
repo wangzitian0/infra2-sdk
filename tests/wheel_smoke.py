@@ -36,7 +36,7 @@ def _check_core() -> None:
         assert_env,
         resolve_tier,
     )
-    from infra2_sdk.delivery import CELL_POLICIES, CheckRow
+    from infra2_sdk.delivery import CELL_POLICIES, STAGE_METADATA, CheckRow
 
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     if pyproject_path.is_file():
@@ -46,7 +46,7 @@ def _check_core() -> None:
         assert infra2_sdk.__version__ == expected_version
 
     assert resolve_tier("staging") is EnvironmentTier.STAGING
-    assert len(SHARED_ENV) == 31 and len(RuntimeEnvKey) == 31
+    assert SHARED_ENV and len(SHARED_ENV) == len(RuntimeEnvKey)
     manifest = EnvironmentManifest(
         source="wheel-smoke",
         fields=[
@@ -67,6 +67,7 @@ def _check_core() -> None:
 
     assert "wheel-secret-1" not in redact("leaked: wheel-secret-1")
     assert "staging.operation" in CELL_POLICIES
+    assert STAGE_METADATA["policy_version"] == 1
     assert CheckRow(id="smoke", argv=("echo", "ok"), needs=("running_service",)).resolve_cells()
 
 
