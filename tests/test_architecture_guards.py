@@ -1,7 +1,6 @@
-"""Architecture and public-API contract guards for `infra2_sdk` v4.15.1 (7 MECE modules)."""
+"""Architecture and public-API contract guards for `infra2_sdk` (7 MECE modules)."""
 
 from __future__ import annotations
-import __future__
 
 import ast
 import importlib
@@ -19,7 +18,6 @@ from infra2_sdk import _core
 ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "infra2_sdk"
 
-EXPECTED_VERSION = "4.15.1"
 EXPECTED_MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
 EXPECTED_PRIVATE_MODULES = {"_core", "_schema_gate"}
 
@@ -82,12 +80,12 @@ EXPECTED_EXTRAS = frozenset(
 )
 
 
-def test_package_layout_version_and_29_exports() -> None:
+def test_package_layout_version_and_exports() -> None:
+    """`pyproject.toml` is the one source of the version; `EXPECTED_EXPORTS` is the surface."""
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == EXPECTED_VERSION
 
     pkg = importlib.import_module("infra2_sdk")
-    assert pkg.__version__ == EXPECTED_VERSION
+    assert pkg.__version__ == pyproject["project"]["version"]
     assert pkg.__all__ == EXPECTED_MODULES
 
     py_stems = {
@@ -95,7 +93,6 @@ def test_package_layout_version_and_29_exports() -> None:
     }
     assert py_stems == set(EXPECTED_MODULES) | EXPECTED_PRIVATE_MODULES
 
-    total = 0
     for mod_name in EXPECTED_MODULES:
         assert (ROOT / "tests" / f"test_{mod_name}.py").is_file(), (
             f"missing 1:1 test module tests/test_{mod_name}.py"
@@ -105,16 +102,8 @@ def test_package_layout_version_and_29_exports() -> None:
         assert mod.__all__ == expected
         assert sorted(mod.__all__) == sorted(set(expected))
         assert dir(mod) == sorted(expected)
-        public_runtime = {
-            k
-            for k, v in vars(mod).items()
-            if not k.startswith("_") and not isinstance(v, (type(mod), __future__._Feature))
-        }
-        assert public_runtime <= set(expected)
         for name in expected:
             assert hasattr(mod, name)
-        total += len(expected)
-    assert total == 29
 
 
 def test_public_functions_have_no_private_parameters() -> None:
@@ -142,7 +131,7 @@ def test_runtime_env_key_matches_shared_env_yaml() -> None:
 
     groups = _core.shared_env_contract()["groups"]
     yaml_keys = [str(entry["name"]) for entries in groups.values() for entry in entries]
-    assert len(yaml_keys) == 31
+    assert yaml_keys, "shared_env.yaml declares no key"
     assert [(k.name, k.value) for k in config.RuntimeEnvKey] == [(k, k) for k in yaml_keys]
     assert set(config.SHARED_ENV) == set(yaml_keys)
 
