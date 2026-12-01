@@ -251,20 +251,24 @@ def test_health_result_is_cached_and_shared_with_the_application(
     @app.get("/api/status")
     async def _status() -> dict[str, Any]:
         code, body = await app.state.health_report()
+        keys = sorted(body)
         body["checks"]["count"]["detail"] = "changed by the caller"
         body["nested"]["n"] = -1
-        return {"code": code, "checks": sorted(body["checks"])}
+        return {"code": code, "keys": keys}
 
     with TestClient(app) as client:
         for _ in range(10):
             assert client.get("/health").status_code == 200
-        assert client.get("/api/status").json() == {"code": 200, "checks": ["count"]}
+        # The application gets the status code and the body of /health.
+        status = client.get("/api/status").json()
+        assert status == {"code": 200, "keys": sorted(client.get("/health").json())}
         # Ten requests and one route of the application: one run of the check and the extra.
         assert calls == {"check": 1, "extra": 1}
         # A caller that changes its copy does not change the cached result.
         body = client.get("/health").json()
         assert body["checks"]["count"]["detail"] == "ok"
         assert body["nested"] == {"n": 1}
+        assert {"service", "version", "git_sha", "status", "checks", "reasons"} <= set(body)
         assert client.get("/readyz").status_code == 404
     # A second event loop serves the same result.
     with TestClient(app) as client:
@@ -319,6 +323,49 @@ async def test_callers_at_the_same_time_share_one_run_of_a_sync_check(
         (200, True, True)
     ] * 5
     assert calls == {"check": 1, "extra": 1}
+
+    # A sync check that returns a coroutine: the run awaits it one time.
+    awaited = {"n": 0}
+
+    async def _answer() -> bool:
+        awaited["n"] += 1
+        await asyncio.sleep(0.1)
+        return True
+
+    def _returns_coroutine() -> Any:
+        time.sleep(0.1)
+        return _answer()
+
+    wrapped = FastAPI()
+    init_service(
+        wrapped, "wrapped-api", checks={"db": _returns_coroutine}, cache_seconds=0, log_level=None
+    )
+    results = await asyncio.gather(*(wrapped.state.health_report() for _ in range(3)))
+    assert [(code, body["reasons"]) for code, body in results] == [(200, [])] * 3
+    assert awaited["n"] == 1
+
+    # The timeout counts from the start of the run: a caller that comes late gets no new time.
+    def _too_slow() -> bool:
+        time.sleep(0.3)
+        return True
+
+    slow = FastAPI()
+    init_service(
+        slow,
+        "slow-api",
+        checks={"db": _too_slow},
+        check_timeout_seconds=0.2,
+        cache_seconds=0,
+        log_level=None,
+    )
+
+    async def _late() -> tuple[int, dict[str, Any]]:
+        await asyncio.sleep(0.15)
+        return await slow.state.health_report()
+
+    results = await asyncio.gather(slow.state.health_report(), _late())
+    assert [code for code, _ in results] == [503, 503]
+    assert all("timed out after 0.2s" in body["reasons"][0] for _, body in results)
 
     # The caller that runs the checks is cancelled: the caller that waits gets the result.
     calls["check"] = 0

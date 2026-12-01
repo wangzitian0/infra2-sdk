@@ -91,6 +91,10 @@ def _coerce_checks(raw: _Mapping[str, _ProbeFn] | None) -> tuple[tuple[str, _Pro
     return tuple(items)
 
 
+async def _await(awaitable: _Awaitable[_Any]) -> _Any:
+    return await awaitable
+
+
 class _SyncProbeRuns:
     """The sync probes that run now. Each probe has at most one thread."""
 
@@ -98,8 +102,14 @@ class _SyncProbeRuns:
         self._runs: dict[str, tuple[_Future[_Any], float]] = {}
         self._lock = _Lock()
 
-    def join(self, name: str, probe: _Callable[[], _Any]) -> tuple[_Future[_Any], float]:
-        """Return the run of ``name`` and its start time. Start the run when there is none."""
+    def join(
+        self, name: str, probe: _Callable[[], _Any], loop: _asyncio.AbstractEventLoop
+    ) -> tuple[_Future[_Any], float]:
+        """Return the run of ``name`` and its start time. Start the run when there is none.
+
+        The run uses the context variables of the caller that starts it. A probe that
+        returns an awaitable: the run awaits it one time, on ``loop`` of that caller.
+        """
         with self._lock:
             if (run := self._runs.get(name)) is not None:
                 return run
@@ -112,9 +122,26 @@ class _SyncProbeRuns:
                 self._runs.pop(name, None)
             fut.set_exception(error) if error is not None else fut.set_result(result)
 
+        def finish_awaited(done: _Future[_Any]) -> None:
+            try:
+                result = done.result()
+            except BaseException as exc:  # noqa: BLE001
+                finish(None, exc)
+            else:
+                finish(result, None)
+
         def worker() -> None:
             try:
                 result = ctx.run(probe)
+                if _inspect.isawaitable(result):
+                    coro = _await(result)
+                    try:
+                        awaited = _asyncio.run_coroutine_threadsafe(coro, loop)
+                    except BaseException:
+                        coro.close()
+                        raise
+                    awaited.add_done_callback(finish_awaited)
+                    return
             except BaseException as exc:  # noqa: BLE001
                 finish(None, exc)
             else:
@@ -133,14 +160,14 @@ async def _run_sync_probe(
 ) -> _Any:
     """Await the one run of a sync probe. Callers at the same time share its result.
 
-    A run that is older than ``timeout_seconds`` gets no second thread: the caller fails
-    immediately.
+    The timeout counts from the start of the run. A run that is older than
+    ``timeout_seconds`` gets no second thread: the caller fails immediately.
     """
-    fut, started = runs.join(name, probe)
+    loop = _asyncio.get_running_loop()
+    fut, started = runs.join(name, probe, loop)
     age = _time.monotonic() - started
     if age >= timeout_seconds:
         raise RuntimeError(f"probe {name!r} started {age:.1f}s ago and has not returned")
-    loop = _asyncio.get_running_loop()
     waiter = loop.create_future()
 
     def copy_result(done: _Future[_Any]) -> None:
@@ -157,7 +184,10 @@ async def _run_sync_probe(
             loop.call_soon_threadsafe(copy_result, done)
 
     fut.add_done_callback(publish)
-    return await waiter
+    try:
+        return await _asyncio.wait_for(waiter, timeout=timeout_seconds - age)
+    except TimeoutError:
+        raise TimeoutError(f"probe timed out after {timeout_seconds:g}s") from None
 
 
 def _normalize_probe_outcome(name: str, outcome: _Any, elapsed_ms: float) -> ProbeResult:
@@ -198,13 +228,11 @@ async def _evaluate_health(
         started = _time.perf_counter()
         try:
             if _inspect.iscoroutinefunction(fn):
-                raw = fn()
+                raw = await fn()
             else:
                 raw = await _run_sync_probe(
                     fn, name=name, runs=runs, timeout_seconds=timeout_seconds
                 )
-            if _inspect.isawaitable(raw):
-                raw = await raw
             elapsed_ms = (_time.perf_counter() - started) * 1000
             return _normalize_probe_outcome(name, raw, elapsed_ms)
         except Exception as exc:  # noqa: BLE001
@@ -406,8 +434,6 @@ def init_service(
                 ),
                 timeout=check_timeout_seconds,
             )
-            if _inspect.isawaitable(raw):
-                raw = await _asyncio.wait_for(raw, timeout=check_timeout_seconds)
         return dict(raw)
 
     async def evaluate() -> tuple[int, dict[str, _Any]]:
@@ -425,7 +451,7 @@ def init_service(
                 "reasons": [*body["reasons"], f"health_extra:{type(exc).__name__}"],
             }
             code = _HTTP_UNAVAILABLE
-        return code, {**extra, **body}
+        return code, {**extra, **body, "service": name, **release_info}
 
     def is_fresh() -> bool:
         return cached["result"] is not None and _time.monotonic() - cached["at"] < cache_seconds
@@ -460,7 +486,7 @@ def init_service(
     )
     async def health():
         code, body = await report()
-        return JSONResponse({**body, "service": name, **release_info}, status_code=code)
+        return JSONResponse(body, status_code=code)
 
 
 async def sse_response(
