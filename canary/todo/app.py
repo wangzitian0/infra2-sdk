@@ -713,7 +713,7 @@ def fastapi_delete_todo(todo_id: int) -> Response:
     return _run_todo_db(_do)
 
 
-@functools.cache
+@functools.lru_cache(maxsize=4)
 def _summary_agent(settings: LlmSettings, *, structured: bool, max_attempts: int) -> Any:
     """One agent for each configuration: its requests share connections."""
     output: dict[str, Any] = {"output_type": TodoSummaryOutput} if structured else {}
@@ -743,6 +743,7 @@ def _prepare_todo_summary(
     try:
         settings = LlmSettings.from_env(environ)
         model_label = settings.role_model("small")
+        agent = _summary_agent(settings, structured=structured, max_attempts=max_attempts)
     except ValueError as exc:
         raise _LlmNotConfigured(redact(exc)) from None
 
@@ -762,7 +763,6 @@ def _prepare_todo_summary(
         total_tokens_limit=4096,
         cost_limit=Decimal("0.05"),
     )
-    agent = _summary_agent(settings, structured=structured, max_attempts=max_attempts)
     return items, prompt_text, p_sha, model_label, agent, eff_limits
 
 
@@ -879,14 +879,16 @@ def _summary_error(exc: BaseException) -> tuple[int, str, str]:
     502: the provider refused the request, or the application failed.
     """
     from pydantic_ai.capabilities import TRANSIENT_MODEL_ERRORS
-    from pydantic_ai.exceptions import UsageLimitExceeded
+    from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
 
     if isinstance(exc, UsageLimitExceeded):
         return 429, "LLM usage limit exceeded", type(exc).__name__
     if isinstance(exc, _LlmNotConfigured):
         return 503, "LLM is not configured", str(exc)
     status = 503 if isinstance(exc, TRANSIENT_MODEL_ERRORS) else 502
-    return status, "LLM summary failed", redact(exc)
+    # Only the SDK removes the provider text, and only from a `ModelAPIError`.
+    detail = str(exc) if isinstance(exc, ModelAPIError) else type(exc).__name__
+    return status, "LLM summary failed", detail
 
 
 def _summary_error_response(exc: Exception) -> Response:

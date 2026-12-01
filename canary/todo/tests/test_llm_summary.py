@@ -447,7 +447,7 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
         resp_502 = client.post("/api/todos/summary", json={"limit": 5})
         assert resp_502.status_code == 502
         body_text = resp_502.text
-        assert resp_502.json()["detail"].startswith("ModelHTTPError: ModelHTTPError (http=401")
+        assert resp_502.json()["detail"].startswith("ModelHTTPError (http=401")
         assert leaked_token not in body_text
         assert leaked_param not in body_text
 

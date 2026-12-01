@@ -37,6 +37,7 @@ _REQUEST_TIMEOUT_SECONDS = 60.0
 
 _CALL_SITE_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_HEADER_TOKEN_RE = re.compile(r"^[\x21-\x7e]+$")
 #: The attributes of a provider error that hold a short code and no free text.
 _CODE_ATTRIBUTES = frozenset({"provider_error_code", "provider_error_type", "phase", "setting"})
 
@@ -64,6 +65,9 @@ class LlmSettings(ContractModel):
         object.__setattr__(self, "provider", prov)
         if not self.api_key.strip():
             raise ValueError(f"LlmSettings.api_key is required for provider {prov!r}")
+        # The error of a header that cannot be encoded holds the header, with the key in it.
+        if not _HEADER_TOKEN_RE.fullmatch(self.api_key):
+            raise ValueError("LLM api_key must be printable ASCII with no space")
         resolved_base = (
             self.base_url.strip()
             if isinstance(self.base_url, str) and self.base_url.strip()
@@ -162,7 +166,7 @@ def _scrub_provider_error(error: Any) -> None:
     The message of a provider error holds the response body, and a body can repeat the
     prompt. The error keeps its class, so the retry and the fallback of pydantic_ai select
     it as before. Numbers, the model name and short codes stay, and headers lose each
-    credential. Other text becomes the safe message. Each other value becomes None.
+    credential. The message becomes a safe message. Each other value becomes None.
     """
     status = getattr(error, "status_code", None)
     code = _safe_code(getattr(error, "provider_error_code", None))
@@ -178,7 +182,7 @@ def _scrub_provider_error(error: Any) -> None:
         elif name == "headers" and isinstance(value, Mapping):
             safe = sanitize_headers(value)
         else:
-            safe = message if isinstance(value, str) else None
+            safe = message if name == "message" else None
         setattr(error, name, safe)
     if hasattr(error, "__notes__"):
         del error.__notes__
@@ -259,12 +263,21 @@ def _call_site_model_class() -> type[Any]:
     """The wrapper around the model of one request attempt. It needs the ``llm`` extra."""
     import pydantic_ai
     from pydantic_ai.exceptions import ModelAPIError
+    from pydantic_ai.models.fallback import FallbackModel
     from pydantic_ai.models.wrapper import WrapperModel
 
     pydantic_ai.BANNER_ENABLED = False
 
+    def _refuse_fallback_model(model: Any) -> None:
+        while isinstance(model, WrapperModel):
+            model = model.wrapped
+        if isinstance(model, FallbackModel):
+            # It records the error of each of its models, with the provider text, out of reach.
+            raise ValueError("use the pydantic_ai ModelFallback capability, not FallbackModel")
+
     class _CallSiteModel(WrapperModel):
         def __init__(self, wrapped: Any, *, call_site: str, decoding_version: str) -> None:
+            _refuse_fallback_model(wrapped)
             super().__init__(wrapped)
             self._call_site = call_site
             self._decoding_version = decoding_version
@@ -294,6 +307,13 @@ def _call_site_model_class() -> type[Any]:
                 raise
             finally:
                 _record_llm_duration(time.perf_counter() - started, metric)
+
+        async def count_tokens(self, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return await super().count_tokens(*args, **kwargs)
+            except ModelAPIError as error:
+                _scrub_provider_error(error)
+                raise
 
         async def request(self, *args: Any, **kwargs: Any) -> Any:
             with self._attempt() as metric:
@@ -330,11 +350,13 @@ def create_llm_agent(
     """Build a ``pydantic_ai.Agent`` with call-site telemetry, retries and safe provider errors.
 
     A failed request raises the error class of pydantic_ai, for example
-    ``ModelRateLimitError``, with no text of the provider. An exception of the application
-    passes unchanged. ``RetryOnModelErrors`` sends a request that failed with a transient
-    error again, ``max_attempts`` times in total.
+    ``ModelRateLimitError``, with no text of the provider. Each exception that is not a
+    ``ModelAPIError`` passes unchanged. It can hold text of the model or of the provider, for
+    example ``UnexpectedModelBehavior``. ``RetryOnModelErrors`` sends a request that failed
+    with a transient error again, ``max_attempts`` times in total.
 
-    Build one agent for each call site and use it again: its requests share connections.
+    Build one agent for each call site and use it again in one event loop: its requests share
+    connections. To use a second model after a failure, add the ``ModelFallback`` capability.
     For an agent that lives for one call, use ``async with agent:``, which closes them.
     Pass ``usage_limits`` to ``agent.run``.
     """

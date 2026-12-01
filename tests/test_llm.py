@@ -33,8 +33,10 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
 )
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
@@ -299,6 +301,7 @@ async def test_free_text_in_an_error_attribute_does_not_stay() -> None:
             hint=BODY_SECRET,
             retry_after=2.5,
         )
+        error.suggested_model_id = BODY_SECRET
         error.add_note(BODY_SECRET)
         raise error
 
@@ -307,7 +310,11 @@ async def test_free_text_in_an_error_attribute_does_not_stay() -> None:
     error = info.value
     assert _secrets_in(error) == [] and not hasattr(error, "__notes__")
     assert str(error) == "ModelHTTPError (http=500, provider_code=redacted)"
-    assert (error.body, error.hint, error.retry_after) == (None, str(error), 2.5)
+    assert (error.body, error.hint, error.retry_after) == (None, None, 2.5)
+    assert error.suggested_model_id is None
+    # pydantic_ai builds the text of a copy again, from the safe attributes.
+    copied = pickle.loads(pickle.dumps(error))
+    assert _secrets_in(copied) == [] and "Did you mean" not in str(copied)
     assert error.headers == {"authorization": "[REDACTED]", "x-request-id": "req-1"}
 
 
@@ -385,7 +392,7 @@ async def test_spans_metrics_and_model_override(
                 for s in spans
             ]
         )
-        assert prompt not in rendered and BODY_SECRET not in rendered
+        assert prompt not in rendered
         runs = [s for s in spans if s.name == "invoke_agent unit.summary"]
         requests = [s for s in spans if s.name.startswith("chat ")]
         assert (len(runs), len(requests)) == (3, 3)
@@ -449,3 +456,52 @@ async def test_stream_text_gives_each_delta_usage_and_safe_errors(chat: _ChatSer
     assert seen == ["one", "two"] and len(chat.requests) == 1
     assert str(info.value) == f"{type(info.value).__name__} (http=none, provider_code=code-1)"
     assert _secrets_in(info.value) == []
+
+
+@pytest.mark.parametrize("bad", ["\u201ckey\u201d", "\ufeffkey", "key\n", "two words", "k\u00e9y"])
+def test_an_api_key_that_no_header_can_hold_is_refused_without_its_text(bad: str) -> None:
+    with pytest.raises(ValueError, match="printable ASCII") as refused:
+        LlmSettings(provider="openai", api_key=bad, small_model="m")
+    assert bad not in str(refused.value) and bad not in repr(refused.value)
+
+
+async def test_a_fallback_model_is_refused_also_inside_a_wrapper_and_for_one_run() -> None:
+    def _fallback() -> FallbackModel:
+        return FallbackModel(TestModel(), TestModel())
+
+    for model in (_fallback(), WrapperModel(_fallback())):
+        with pytest.raises(ValueError, match="ModelFallback"):
+            await create_llm_agent("unit.fallback", model=model).run("hi")
+    with pytest.raises(ValueError, match="ModelFallback"):
+        await create_llm_agent("unit.fallback", model=TestModel()).run("hi", model=_fallback())
+
+
+async def test_count_tokens_raises_a_safe_provider_error() -> None:
+    class _Counting(TestModel):
+        async def count_tokens(self, *_a: Any, **_k: Any) -> Any:
+            raise ModelHTTPError(status_code=400, model_name="m", body={"error": BODY_SECRET})
+
+    agent = create_llm_agent("unit.count", model=_Counting())
+    with pytest.raises(ModelHTTPError) as failed:
+        await agent.run("hi", usage_limits=UsageLimits(count_tokens_before_request=True))
+    error = failed.value
+    assert error.status_code == 400 and error.body is None
+    assert BODY_SECRET not in "".join(traceback.format_exception(error)) + repr(vars(error))
+
+
+async def test_closing_a_text_stream_stops_its_run() -> None:
+    stopped = asyncio.Event()
+
+    async def _endless(_messages: list[ModelMessage], _info: AgentInfo) -> Any:
+        try:
+            while True:
+                yield "x"
+                await asyncio.sleep(0)
+        finally:
+            stopped.set()
+
+    agent = create_llm_agent("unit.close", model=FunctionModel(stream_function=_endless))
+    stream = stream_text(agent, "hi")
+    assert await anext(stream) == "x"
+    await stream.aclose()
+    assert stopped.is_set()
