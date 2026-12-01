@@ -161,32 +161,64 @@ def test_strict_dag_internal_imports_ast() -> None:
         )
 
 
+def _module_level_bindings(body: list[ast.stmt]) -> set[str]:
+    """Names that module-level statements bind. Compound statements count; imports do not."""
+    names: set[str] = set()
+
+    def bind(target: ast.expr) -> None:
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                bind(element)
+        elif isinstance(target, ast.Starred):
+            bind(target.value)
+
+    def visit(statements: list[ast.stmt]) -> None:
+        for node in statements:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    bind(target)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                bind(node.target)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                bind(node.target)
+                visit(node.body)
+                visit(node.orelse)
+            elif isinstance(node, (ast.If, ast.While)):
+                visit(node.body)
+                visit(node.orelse)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        bind(item.optional_vars)
+                visit(node.body)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                visit(node.body)
+                visit(node.orelse)
+                visit(node.finalbody)
+                for handler in node.handlers:
+                    visit(handler.body)
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    visit(case.body)
+
+    visit(body)
+    return names
+
+
 def test_ast_no_stray_top_level_public_defs() -> None:
-    """Every top-level public def/class/assign in a public module must be in __all__."""
+    """Each public name that a public module binds at module level must be in __all__."""
     for mod_name in EXPECTED_MODULES:
         path = SRC_PKG / f"{mod_name}.py"
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        defined_public: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if not node.name.startswith("_"):
-                    defined_public.add(node.name)
-            elif isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if (
-                        isinstance(target, ast.Name)
-                        and not target.id.startswith("_")
-                        and target.id != "__all__"
-                    ):
-                        defined_public.add(target.id)
-            elif isinstance(node, ast.AnnAssign):
-                target = node.target
-                if (
-                    isinstance(target, ast.Name)
-                    and not target.id.startswith("_")
-                    and target.id != "__all__"
-                ):
-                    defined_public.add(target.id)
+        defined_public = {
+            name
+            for name in _module_level_bindings(tree.body)
+            if not name.startswith("_") and name != "__all__"
+        }
         extra = defined_public - set(EXPECTED_EXPORTS[mod_name])
         assert not extra, f"{mod_name}.py defines unexported public names: {sorted(extra)}"
 

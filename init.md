@@ -16,6 +16,6 @@
    - Shared configuration and manifest models inherit `infra2_sdk._core.ContractModel` (`frozen=True`, `extra="forbid"`, `populate_by_name=True`).
 4. **Minimal MECE public surface (P4)**:
    - Every symbol in each module's `__all__` (`29` total exports across `7` modules) injects `infra` schemas or policies while leaving open-source package interfaces unchanged across `infra2`, `finance_report`, `truealpha`, and `canary/todo`.
-   - `tests/test_architecture_guards.py` enforces `__all__` parity for each name that a module defines, strict DAG AST imports, `RuntimeEnvKey` / `SHARED_ENV` parity with `shared_env.yaml` (including `PORT`), black-box public-surface-only test isolation, OpenAPI schema naming, optional-extra alignment, and `README.md` table accuracy.
+   - `tests/test_architecture_guards.py` enforces `__all__` parity for each name that a module binds at module level (imports excluded), strict DAG AST imports, `RuntimeEnvKey` / `SHARED_ENV` parity with `shared_env.yaml` (including `PORT`), black-box public-surface-only test isolation, OpenAPI schema naming, optional-extra alignment, and `README.md` table accuracy.
 5. **End-to-end Canary proof (P5)**:
    - `canary/todo` exercises all seven modules against real PostgreSQL, Redis, RustFS S3, OTLP HTTP, worker `SIGTERM` lifecycle, `delivery check-schema`, delivery hooks, and VCR LLM cassettes (`scripts/check_canary_standalone.sh`).

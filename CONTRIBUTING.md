@@ -6,7 +6,7 @@
 
 - Keep public modules flat (`config`, `telemetry`, `http`, `service`, `storage`, `llm`, `delivery`) with `_core.py` and `_schema_gate.py` as the internal helper modules.
 - Keep module imports lazy with zero filesystem, network, or global OTel provider mutation.
-- Prefix each module-internal helper and constant with `_`. `tests/test_architecture_guards.py` checks that each public name that a module defines is in `__all__`. An imported name needs no alias.
+- Prefix each module-internal helper and constant with `_`. `tests/test_architecture_guards.py` checks that each public name that a module binds at module level is in `__all__`. `__all__` and `__dir__` state the public surface, so an imported name can keep its plain name.
 - Maintain 1:1 test modules (`tests/test_<module>.py`) without legacy shims or tombstone tests.
 
 ## Local Pre-Flight & Releasing
