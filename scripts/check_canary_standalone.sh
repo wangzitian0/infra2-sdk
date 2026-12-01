@@ -70,7 +70,7 @@ if enum_name != "canary_todo_capability":
 print(f"standalone Canary: ok, {checks}")
 PY
 
-for path in /livez /readyz /health /api/health; do
+for path in /livez /health /api/health; do
   code="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' "http://127.0.0.1:8000${path}")"
   if [[ "$code" != "200" ]]; then
     echo "expected HTTP 200 on ${path}, got ${code}: $(cat "$body")" >&2
@@ -83,7 +83,7 @@ doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc.get("ok") is True and doc.get("status") == "healthy", doc
 assert doc.get("canary", {}).get("ok") is True, doc
 PY
-echo "standalone Canary /livez, /readyz, /health, /api/health: verified"
+echo "standalone Canary /livez, /health, /api/health: verified"
 
 crud_out="$(python3 - <<'PY'
 import json, urllib.request
@@ -141,7 +141,7 @@ assert (
     result.get("ok") is True
     and result.get("status_code") == 200
     and result.get("service") == "platform-todo"
-    and result.get("health_url", "").endswith("/readyz")
+    and result.get("health_url", "").endswith("/health")
 ), result
 assert any(
     r.get("logger") == "platform-todo-worker" and r.get("service.name") == "platform-todo-worker"
@@ -187,23 +187,23 @@ if [[ "$fault_code" != "503" ]]; then
   echo "expected 503 on /api/canary/status with redis stopped, got ${fault_code}" >&2
   exit 1
 fi
-ready_fault_code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/readyz || true)"
+ready_fault_code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health || true)"
 if [[ "$ready_fault_code" != "503" ]]; then
-  echo "expected 503 on /readyz with redis stopped, got ${ready_fault_code}" >&2
+  echo "expected 503 on /health with redis stopped, got ${ready_fault_code}" >&2
   exit 1
 fi
 "${compose[@]}" start redis >/dev/null
 recovered_code="000"
 for _ in $(seq 1 15); do
   recovered_code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
-    http://127.0.0.1:8000/readyz 2>/dev/null || true)"
+    http://127.0.0.1:8000/health 2>/dev/null || true)"
   if [[ "$recovered_code" == "200" ]]; then
     break
   fi
   sleep 3
 done
 if [[ "$recovered_code" != "200" ]]; then
-  echo "expected /readyz recovery to 200 after redis restart, got ${recovered_code}" >&2
+  echo "expected /health recovery to 200 after redis restart, got ${recovered_code}" >&2
   exit 1
 fi
 echo "standalone Canary fault injection (503 -> 200): verified"

@@ -62,9 +62,7 @@ def run_once(
             ok = (
                 status_code == 200
                 and isinstance(payload, Mapping)
-                and (
-                    payload.get("ok") is True or payload.get("status") in {"ready", "healthy", "ok"}
-                )
+                and (payload.get("ok") is True or payload.get("status") in {"healthy", "ok"})
             )
             detail = (
                 f"health ok (service={service or 'unknown'})"
@@ -96,7 +94,7 @@ def run_once(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Canary Todo background health worker")
     parser.add_argument("--once", action="store_true", help="Run one probe tick and exit.")
-    parser.add_argument("--health-url", default="", help="Target /readyz URL.")
+    parser.add_argument("--health-url", default="", help="Target /health URL.")
     parser.add_argument("--validate-env", action="store_true")
     args = parser.parse_args(argv)
 
@@ -107,7 +105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = CanarySettings.from_environ(os.environ)
     raw_port = os.environ.get(RuntimeEnvKey.PORT, "").strip()
     port = int(raw_port) if raw_port else 8000
-    health_url = args.health_url.strip() or f"http://127.0.0.1:{port}/readyz"
+    health_url = args.health_url.strip() or f"http://127.0.0.1:{port}/health"
     with Telemetry.init(
         f"{cfg.canary_service_name}-worker",
         environ=os.environ,

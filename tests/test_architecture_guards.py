@@ -315,7 +315,8 @@ def test_fastapi_service_openapi_schema_and_routes(monkeypatch) -> None:
     init_service(app, "guard-openapi-test", log_level=None)
     schema = app.openapi()
     paths = set(schema["paths"])
-    assert {"/livez", "/readyz", "/health"} <= paths
+    assert {"/livez", "/health"} <= paths
+    assert "/readyz" not in paths
 
     components = schema["components"]["schemas"]
     assert {"ProbeResponse", "CheckDetail", "HealthResponse"} <= set(components)

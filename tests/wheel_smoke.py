@@ -169,7 +169,6 @@ def _check_fastapi() -> None:
 
     with TestClient(app) as client:
         assert client.get("/livez").status_code == 200
-        assert client.get("/readyz").status_code == 200
         assert client.get("/health").json()["status"] == "healthy"
         sse = client.get("/sse")
         assert sse.status_code == 200 and "stream-ok" in sse.text

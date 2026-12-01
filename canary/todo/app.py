@@ -540,6 +540,8 @@ init_service(
     checks={dep: (lambda name=dep: _readiness_probe(name)) for dep in GATING_CHECKS},
     manifest=CANARY_ENV_MANIFEST,
     check_timeout_seconds=READINESS_TIMEOUT_SECONDS,
+    # The status cache of this application holds the check results.
+    cache_seconds=0,
     health_extra=_todo_health_extra,
 )
 
@@ -878,6 +880,15 @@ async def fastapi_summarize_todos(
     return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
 
 
+def _stream_error(exc: BaseException) -> tuple[int, str, str]:
+    """Map a stream failure to an HTTP status. A usage limit is 429."""
+    from pydantic_ai.exceptions import UsageLimitExceeded
+
+    if isinstance(exc, UsageLimitExceeded):
+        return 429, "Usage limit exceeded", type(exc).__name__
+    return 503, "Stream unavailable", redact(exc)
+
+
 async def _stream_todos_summary_sse(
     *,
     limit: int = 20,
@@ -908,6 +919,7 @@ async def _stream_todos_summary_sse(
             "prompt_sha256": p_sha,
         },
         done=usage_out,
+        on_error=_stream_error,
     )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -70,12 +71,12 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
 
     with TestClient(app) as client:
         assert client.get("/livez").status_code == 200
-        ready = client.get("/readyz", headers={"X-Request-ID": "req-abc-123"})
-        assert ready.status_code == 503
-        assert ready.headers["X-Request-ID"] == "req-abc-123"
-        assert any("postgres" in reason for reason in ready.json()["reasons"])
+        unhealthy = client.get("/health", headers={"X-Request-ID": "req-abc-123"})
+        assert unhealthy.status_code == 503
+        assert unhealthy.headers["X-Request-ID"] == "req-abc-123"
+        assert any("postgres" in reason for reason in unhealthy.json()["reasons"])
 
-        health = client.get("/health").json()
+        health = unhealthy.json()
         assert health["status"] == "unhealthy"
         assert health["custom_flag"] is True
         assert health["checks"]["postgres"]["ok"] is False
@@ -117,7 +118,7 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
         raise RuntimeError("unhandled boom")
 
     with TestClient(ok_app, raise_server_exceptions=False) as client:
-        assert client.get("/readyz").status_code == 200
+        assert client.get("/readyz").status_code == 404
         health_body = client.get("/health").json()
         assert health_body["status"] == "healthy"
         assert health_body["checks"]["db"]["duration_ms"] > 0
@@ -167,8 +168,16 @@ async def test_sse_response_ok_429_503_midstream_and_custom_error(
             done=lambda: {"output_tokens": 2},
         )
 
+    def _limit_error(exc: BaseException) -> tuple[int, str, str]:
+        assert isinstance(exc, UsageLimitExceeded)
+        return 429, "Usage limit exceeded", type(exc).__name__
+
     @app.get("/sse-429")
     async def _sse_429():
+        return await sse_response(_fail_limit(), meta={"model": "m"}, on_error=_limit_error)
+
+    @app.get("/sse-limit-default")
+    async def _sse_limit_default():
         return await sse_response(_fail_limit(), meta={"model": "m"})
 
     @app.get("/sse-503")
@@ -195,6 +204,8 @@ async def test_sse_response_ok_429_503_midstream_and_custom_error(
 
         r_429 = client.get("/sse-429")
         assert r_429.status_code == 429 and "UsageLimitExceeded" in r_429.text
+        # The SDK knows no exception class of another library: the default is 503.
+        assert client.get("/sse-limit-default").status_code == 503
 
         r_503 = client.get("/sse-503")
         assert r_503.status_code == 503 and "sk-sse-secret-999" not in r_503.text
@@ -205,6 +216,261 @@ async def test_sse_response_ok_429_503_midstream_and_custom_error(
 
         r_pre = client.get("/sse-pre")
         assert r_pre.status_code == 502 and r_pre.json()["detail"] == "scrubbed:RuntimeError"
+
+
+def test_health_result_is_cached_and_shared_with_the_application(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "local_dev")
+    calls = {"check": 0, "extra": 0}
+
+    def _count() -> bool:
+        calls["check"] += 1
+        return True
+
+    async def _extra() -> dict[str, Any]:
+        calls["extra"] += 1
+        return {"nested": {"n": calls["extra"]}}
+
+    for bad in (-1, float("nan"), float("inf"), True, "5"):
+        with pytest.raises(ValueError, match="cache_seconds"):
+            init_service(FastAPI(), "bad-cache", cache_seconds=bad, log_level=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duplicate check name 'db'"):
+        init_service(FastAPI(), "dup", checks={"db": _count, " db ": _count}, log_level=None)
+
+    app = FastAPI()
+    init_service(
+        app,
+        "cache-api",
+        checks={"count": _count},
+        health_extra=_extra,
+        cache_seconds=60.0,
+        log_level=None,
+    )
+
+    @app.get("/api/status")
+    async def _status() -> dict[str, Any]:
+        code, body = await app.state.health_report()
+        keys = sorted(body)
+        body["checks"]["count"]["detail"] = "changed by the caller"
+        body["nested"]["n"] = -1
+        return {"code": code, "keys": keys}
+
+    with TestClient(app) as client:
+        for _ in range(10):
+            assert client.get("/health").status_code == 200
+        # The application gets the status code and the body of /health.
+        status = client.get("/api/status").json()
+        assert status == {"code": 200, "keys": sorted(client.get("/health").json())}
+        # Ten requests and one route of the application: one run of the check and the extra.
+        assert calls == {"check": 1, "extra": 1}
+        # A caller that changes its copy does not change the cached result.
+        body = client.get("/health").json()
+        assert body["checks"]["count"]["detail"] == "ok"
+        assert body["nested"] == {"n": 1}
+        assert {"service", "version", "git_sha", "status", "checks", "reasons"} <= set(body)
+        assert client.get("/readyz").status_code == 404
+    # A second event loop serves the same result.
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+    assert calls == {"check": 1, "extra": 1}
+
+    for cache_seconds, pause, runs in ((0.2, 0.25, 2), (0, 0.0, 2), (60.0, 0.0, 1)):
+        calls["check"] = 0
+        other = FastAPI()
+        init_service(
+            other,
+            "other-api",
+            checks={"count": _count},
+            cache_seconds=cache_seconds,
+            log_level=None,
+        )
+        with TestClient(other) as client:
+            assert client.get("/health").status_code == 200
+            time.sleep(pause)
+            assert client.get("/health").status_code == 200
+        assert calls["check"] == runs, cache_seconds
+
+
+async def test_callers_at_the_same_time_share_one_run_of_a_sync_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "local_dev")
+    calls = {"check": 0, "extra": 0}
+
+    def _slow() -> bool:
+        calls["check"] += 1
+        time.sleep(0.2)
+        return True
+
+    def _slow_extra() -> dict[str, Any]:
+        calls["extra"] += 1
+        time.sleep(0.2)
+        return {"extra": True}
+
+    # No cache: each caller evaluates, and the callers share the thread of each function.
+    app = FastAPI()
+    init_service(
+        app,
+        "share-api",
+        checks={"slow": _slow},
+        health_extra=_slow_extra,
+        cache_seconds=0,
+        log_level=None,
+    )
+    results = await asyncio.gather(*(app.state.health_report() for _ in range(5)))
+    assert [(code, body["checks"]["slow"]["ok"], body["extra"]) for code, body in results] == [
+        (200, True, True)
+    ] * 5
+    assert calls == {"check": 1, "extra": 1}
+
+    # A sync check that returns a coroutine: the callers share one evaluation.
+    awaited = {"n": 0}
+
+    async def _answer() -> bool:
+        awaited["n"] += 1
+        await asyncio.sleep(0.1)
+        return True
+
+    def _returns_coroutine() -> Any:
+        time.sleep(0.1)
+        return _answer()
+
+    wrapped = FastAPI()
+    init_service(
+        wrapped, "wrapped-api", checks={"db": _returns_coroutine}, cache_seconds=0, log_level=None
+    )
+    results = await asyncio.gather(*(wrapped.state.health_report() for _ in range(3)))
+    assert [(code, body["reasons"]) for code, body in results] == [(200, [])] * 3
+    assert awaited["n"] == 1
+
+    # A caller that comes late into an evaluation gets its result: no new time.
+    def _too_slow() -> bool:
+        time.sleep(0.3)
+        return True
+
+    slow = FastAPI()
+    init_service(
+        slow,
+        "slow-api",
+        checks={"db": _too_slow},
+        check_timeout_seconds=0.2,
+        cache_seconds=0,
+        log_level=None,
+    )
+
+    async def _late() -> tuple[int, dict[str, Any]]:
+        await asyncio.sleep(0.02)
+        return await slow.state.health_report()
+
+    results = await asyncio.gather(slow.state.health_report(), _late())
+    assert [(code, body["reasons"]) for code, body in results] == [
+        (503, ["db: probe timed out after 0.2s"])
+    ] * 2
+
+    # A returned coroutine that does not end is cancelled at the timeout. The next
+    # evaluation runs the check again.
+    cancelled = {"n": 0}
+
+    async def _hang() -> bool:
+        try:
+            await asyncio.sleep(100)
+        except asyncio.CancelledError:
+            cancelled["n"] += 1
+            raise
+        return True
+
+    hanging = FastAPI()
+    init_service(
+        hanging,
+        "hang-api",
+        checks={"db": lambda: _hang()},
+        check_timeout_seconds=0.2,
+        cache_seconds=0,
+        log_level=None,
+    )
+    for expected in (1, 2):
+        code, body = await hanging.state.health_report()
+        assert (code, body["reasons"]) == (503, ["db: probe timed out after 0.2s"])
+        assert cancelled["n"] == expected
+
+    # A health_extra that does not end is cancelled at the timeout.
+    async def _extra_hangs() -> dict[str, Any]:
+        await asyncio.sleep(100)
+        return {}
+
+    extra_app = FastAPI()
+    init_service(
+        extra_app,
+        "extra-hang-api",
+        health_extra=_extra_hangs,
+        check_timeout_seconds=0.2,
+        cache_seconds=0,
+        log_level=None,
+    )
+    code, body = await asyncio.wait_for(extra_app.state.health_report(), timeout=5)
+    assert (code, body["reasons"]) == (503, ["health_extra:TimeoutError"])
+
+    # The caller that runs the checks is cancelled: the caller that waits gets the result.
+    calls["check"] = 0
+    cached = FastAPI()
+    init_service(cached, "cancel-api", checks={"slow": _slow}, cache_seconds=60.0, log_level=None)
+    first = asyncio.create_task(cached.state.health_report())
+    await asyncio.sleep(0.05)
+    second = asyncio.create_task(cached.state.health_report())
+    await asyncio.sleep(0.01)
+    first.cancel()
+    code, body = await second
+    assert (code, body["checks"]["slow"]["ok"]) == (200, True)
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert (await cached.state.health_report())[0] == 200
+    assert calls["check"] == 1
+
+
+def test_a_probe_that_has_not_returned_gets_no_second_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "local_dev")
+    calls = {"stuck": 0}
+    release = threading.Event()
+
+    def _stuck() -> bool:
+        calls["stuck"] += 1
+        release.wait(20)
+        return True
+
+    app = FastAPI()
+    init_service(
+        app,
+        "stuck-api",
+        checks={"stuck": _stuck, "fast": lambda: True},
+        check_timeout_seconds=0.3,
+        cache_seconds=0,
+        log_level=None,
+    )
+    try:
+        with TestClient(app) as client:
+            first = client.get("/health").json()["checks"]
+            assert "timed out" in first["stuck"]["detail"]
+            assert first["fast"]["ok"] is True
+            for _ in range(3):
+                checks = client.get("/health").json()["checks"]
+                assert "ago and has not returned" in checks["stuck"]["detail"]
+                assert checks["fast"]["ok"] is True
+            assert calls["stuck"] == 1
+            assert sum(t.name == "infra2-probe-stuck" for t in threading.enumerate()) == 1
+
+            release.set()
+            for _ in range(100):
+                checks = client.get("/health").json()["checks"]
+                if checks["stuck"]["ok"]:
+                    break
+                time.sleep(0.02)
+            assert checks["stuck"]["ok"] is True
+            assert calls["stuck"] == 2
+    finally:
+        release.set()
 
 
 def test_serve_port_derivation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -279,7 +545,6 @@ def test_init_service_attaches_fastapi_telemetry_excludes_probes_and_filters_acc
 
         with TestClient(app) as client:
             assert client.get("/livez").status_code == 200
-            assert client.get("/readyz").status_code == 200
             assert client.get("/health").status_code == 200
             assert span_exporter.get_finished_spans() == ()
 
@@ -300,7 +565,7 @@ def test_init_service_attaches_fastapi_telemetry_excludes_probes_and_filters_acc
             "",
             0,
             '%s - "%s %s HTTP/%s" %d',
-            ("127.0.0.1", "GET", "/readyz", "1.1", 200),
+            ("127.0.0.1", "GET", "/health", "1.1", 200),
             None,
         )
         api_rec = logging.LogRecord(
