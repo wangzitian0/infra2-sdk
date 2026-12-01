@@ -507,6 +507,9 @@ METADATA = _Meta(
         )
     }
 )
+_AUDIT = _Table("audit", (_Col("id", _Type("integer")),), schema="app")
+TWO_SCHEMAS = _Meta(tables={**METADATA.tables, "app.audit": _AUDIT})
+APP_ONLY = _Meta(tables={"app.audit": _AUDIT})
 """
 
 _GATE_URL = "postgresql://u:p@127.0.0.1:5432/db"
@@ -775,3 +778,71 @@ def test_schema_gate_needs_an_input_and_honors_ignore_table(
     # A name that is not SCHEMA.TABLE is an input error: exit 3.
     assert _run_delivery_cli(monkeypatch, [*base, *_GATE_META, "--ignore-table", "bad name"]) == 3
     assert "invalid table name" in capsys.readouterr().err
+
+
+_AUDIT_ROW = ("app", "audit", "id", "integer", False, False)
+_OLD_ROW = ("app", "old", "id", "integer", False, False)
+#: (metadata, database, table to ignore, exit code, a text of the blocking reason).
+#: The ignored table is equal in the code and in the database.
+_IGNORE_SCOPE_CASES: list[tuple[str, dict[str, Any], str, int, str]] = [
+    # The only declared table is ignored: an unknown table of its schema still blocks.
+    ("METADATA", _EXTRA_TABLE, "public.todos", 1, "public.legacy"),
+    # The only declared table of schema `app` is ignored: `app` stays in the comparison.
+    (
+        "TWO_SCHEMAS",
+        {
+            "columns": [*_TODOS, _AUDIT_ROW, _OLD_ROW],
+            "enums": {("public", "todo_kind"): ["a", "b"], ("app", "e"): ["x"]},
+        },
+        "app.audit",
+        1,
+        "app.old",
+    ),
+    # No declared table stays: a schema that the code does not use does not enter.
+    ("APP_ONLY", {"columns": [_AUDIT_ROW], "enums": {("other", "e"): ["x"]}}, "app.audit", 0, ""),
+]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "database", "ignored", "exit_code", "reason"),
+    _IGNORE_SCOPE_CASES,
+    ids=[case[0] for case in _IGNORE_SCOPE_CASES],
+)
+def test_schema_gate_ignore_table_keeps_the_scope(
+    metadata: str,
+    database: dict[str, Any],
+    ignored: str,
+    exit_code: int,
+    reason: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--ignore-table` on a table that is in sync changes no line of the report."""
+    state: dict[str, Any] = {
+        "enums": {("public", "todo_kind"): ["a", "b"]},
+        "extension_enums": set(),
+        "rev": "rev-1",
+        "heads": ["rev-1"],
+        "connects": 0,
+        **database,
+    }
+    alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
+    base = ["check-schema", "--database-url", _GATE_URL, "--json", "--metadata"]
+
+    def run(*extra: str) -> tuple[int, dict[str, Any]]:
+        capsys.readouterr()
+        code = _run_delivery_cli(monkeypatch, [*base, f"gate_meta:{metadata}", *extra])
+        return code, json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+    for state["heads"], managed in (
+        (["rev-1"], ()),
+        (["rev-2"], ("--alembic-config", alembic_ini)),
+        (["rev-1"], ("--alembic-config", alembic_ini)),
+    ):
+        plain = run(*managed)
+        assert run(*managed, "--ignore-table", ignored) == plain
+        if not managed:
+            assert plain[0] == exit_code, plain[1]
+            assert (plain[1]["blocking_reason"] == "") == (reason == "")
+            assert reason in plain[1]["blocking_reason"]

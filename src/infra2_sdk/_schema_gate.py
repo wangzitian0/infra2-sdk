@@ -452,7 +452,6 @@ def check_schema(
 
     ignored = {(str(schema), str(table)) for schema, table in ignore_tables}
     live_tables = {key: cols for key, cols in live_tables.items() if key not in ignored}
-    target_tables = {key: cols for key, cols in target_tables.items() if key not in ignored}
 
     additive_cols: list[TableColumn] = []
     dropped_cols: list[TableColumn] = []
@@ -475,11 +474,14 @@ def check_schema(
     )
 
     if target_tables:
-        new_tables = sorted(set(target_tables) - set(scoped_live_tables))
+        # `--ignore-table` removes one table from the two sides. The declared tables still
+        # set the scope: the schemas that the gate compares do not change.
+        declared = {key: cols for key, cols in target_tables.items() if key not in ignored}
+        new_tables = sorted(set(declared) - set(scoped_live_tables))
         # A table that an extension owns is not a table that the release can remove.
-        dropped_tables = sorted(set(scoped_live_tables) - set(target_tables) - extension_tables)
-        for table_key in sorted(set(target_tables) & set(scoped_live_tables)):
-            exp_cols = target_tables[table_key]
+        dropped_tables = sorted(set(scoped_live_tables) - set(declared) - extension_tables)
+        for table_key in sorted(set(declared) & set(scoped_live_tables)):
+            exp_cols = declared[table_key]
             act_cols = scoped_live_tables[table_key]
             for cname in sorted(set(exp_cols) - set(act_cols)):
                 additive_cols.append(
