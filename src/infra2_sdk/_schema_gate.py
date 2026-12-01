@@ -452,6 +452,7 @@ def check_schema(
 
     ignored = {(str(schema), str(table)) for schema, table in ignore_tables}
     live_tables = {key: cols for key, cols in live_tables.items() if key not in ignored}
+    target_tables = {key: cols for key, cols in target_tables.items() if key not in ignored}
 
     additive_cols: list[TableColumn] = []
     dropped_cols: list[TableColumn] = []

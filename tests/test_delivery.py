@@ -745,7 +745,7 @@ def test_schema_gate_needs_an_input_and_honors_ignore_table(
         "connects": 0,
         **_EXTRA_TABLE,
     }
-    _install_gate_fakes(monkeypatch, tmp_path, state)
+    alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
     base = ["check-schema", "--database-url", _GATE_URL]
 
     # No metadata and no Alembic configuration: nothing to compare. Exit 3, no connection.
@@ -761,6 +761,16 @@ def test_schema_gate_needs_an_input_and_honors_ignore_table(
     )
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert (code, report["rollback_class"], report["dropped_tables"]) == (0, "A", [])
+
+    # A table that the code declares: `--ignore-table` removes it from the two sides.
+    # The report names it in no list.
+    managed = [*base, *_GATE_META, "--alembic-config", alembic_ini, "--json"]
+    state["columns"] = _MISSING_COLUMN["columns"]
+    assert _run_delivery_cli(monkeypatch, managed) == 1
+    capsys.readouterr()
+    code = _run_delivery_cli(monkeypatch, [*managed, "--ignore-table", "public.todos"])
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert (code, report["new_tables"], report["additive_columns"]) == (0, [], [])
 
     # A name that is not SCHEMA.TABLE is an input error: exit 3.
     assert _run_delivery_cli(monkeypatch, [*base, *_GATE_META, "--ignore-table", "bad name"]) == 3
