@@ -27,10 +27,10 @@ Standalone runtime contracts and open-protocol adapters for `infra2`, consumer a
 | `infra2-sdk[postgres]==4.15.1` | `psycopg[binary]` | `storage.Postgres` (`.dsn`, `.connect()`, `.probe()`), `python -m infra2_sdk.delivery check-schema` |
 | `infra2-sdk[redis]==4.15.1` | `redis` | `storage.Redis` (`.client()`, `.async_client()`, `.probe()`) |
 | `infra2-sdk[s3]==4.15.1` | `boto3` | `storage.S3` (`.client(**kwargs)`, `.ensure_bucket()`, `.presign_get()`, `.probe()`) |
-| `infra2-sdk[llm]==4.15.1` | `pydantic-ai-slim[openai,openrouter,zai]`, `http`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()` |
+| `infra2-sdk[llm]==4.15.1` | `pydantic-ai-slim[openai,openrouter,zai]`, `http`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()`, `LlmError` |
 | `infra2-sdk[all]==4.15.1` | All optional extras | Full SDK runtime surface |
 
-## 3. Public Module Surface (MECE 7-Module Contract — 29 Exports)
+## 3. Public Module Surface (MECE 7-Module Contract — 30 Exports)
 
 | Module | Ownership | Exports & CLI Entrypoints |
 |---|---|---|
@@ -39,7 +39,7 @@ Standalone runtime contracts and open-protocol adapters for `infra2`, consumer a
 | `infra2_sdk.http` | Outbound `httpx` client factories with transport/mount retries, `**client_kwargs`, correlation headers, and sliding-window rate limiter | `RateLimitWindow`, `create_async_http_client`, `create_http_client` |
 | `infra2_sdk.service` | FastAPI `/livez`/`/health` bootstrap (`ProbeResult`): `/livez` runs no check; `/health` runs each check, keeps the result for `cache_seconds` (default 5), and gives a sync probe that has not returned no second thread, fail-before-headers SSE responses, and uvicorn runner (`serve(..., environ=...)`) | `ProbeResult`, `init_service`, `serve`, `sse_response` |
 | `infra2_sdk.storage` | Symmetrical PostgreSQL, Redis, and S3 standard-package client adapters and readiness probes | `Postgres`, `Redis`, `S3` |
-| `infra2_sdk.llm` | `LlmSettings`, `DecodingSpec`, explicit call-site `create_llm_agent()` (`propagate_trace=False` HTTP), and delta streaming | `DecodingSpec`, `LlmSettings`, `create_llm_agent`, `stream_text` |
+| `infra2_sdk.llm` | `LlmSettings`, `DecodingSpec`, explicit call-site `create_llm_agent()` (`propagate_trace=False` HTTP), and delta streaming. A failed model request raises `LlmError` with `status_code`, `provider_code`, `retryable`, `retry_after` and `model_name`. Its message is the class name of the original exception, the HTTP status and the provider code; the body of the provider response and each credential do not leave. A failure that a later attempt can fix is tried again, `max_attempts` times in total (the wait of the provider, or a backoff from 0.5 s to 8 s). For a provider error of `pydantic_ai`, and for a transport failure that a later attempt can fix, the raised object is also an instance of the `pydantic_ai` provider error class, so `ModelFallback` and `RetryOnModelErrors` select it as before. An exception of `pydantic_ai` that is not a provider error (for example `UsageLimitExceeded`) passes unchanged. Pass `usage_limits` to `agent.run()` | `DecodingSpec`, `LlmError`, `LlmSettings`, `create_llm_agent`, `stream_text` |
 | `infra2_sdk.delivery` | Lazy `stages.yaml` policy (`CELL_POLICIES`), schema v3 `RuntimeHooksManifest`, `CheckRow.resolve_cells()`, poll & schema gate CLI | `CELL_POLICIES`, `CellPolicy`, `CheckRow`, `RuntimeHooksManifest`; CLI `python -m infra2_sdk.delivery {check-hooks\|poll\|check-schema}` |
 
 ## 4. Quickstart

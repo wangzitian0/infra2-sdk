@@ -51,6 +51,7 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
     "storage": ("Postgres", "Redis", "S3"),
     "llm": (
         "DecodingSpec",
+        "LlmError",
         "LlmSettings",
         "create_llm_agent",
         "stream_text",
