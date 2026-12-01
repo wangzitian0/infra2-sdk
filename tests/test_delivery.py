@@ -460,3 +460,220 @@ def test_schema_gate_cli_scoping_alembic_and_redaction(
     assert rc_err == 3
     err_cap = capsys.readouterr()
     assert "pg-cli-secret-99" not in err_cap.err + err_cap.out
+
+
+_GATE_META_MODULE = '''
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class _Type:
+    name: str
+    enums: tuple = ()
+    native_enum: bool = False
+
+
+@dataclass(frozen=True)
+class _Col:
+    name: str
+    type: _Type
+
+
+@dataclass(frozen=True)
+class _Table:
+    name: str
+    columns: tuple
+    schema: str | None = None
+
+
+@dataclass(frozen=True)
+class _Meta:
+    tables: dict
+
+
+METADATA = _Meta(
+    tables={
+        "todos": _Table(
+            "todos",
+            (
+                _Col("id", _Type("integer")),
+                _Col("title", _Type("text")),
+                _Col("done", _Type("boolean")),
+                _Col("kind", _Type("todo_kind", ("a", "b"), True)),
+            ),
+        )
+    }
+)
+'''
+
+
+def _gate_state() -> dict[str, Any]:
+    return {
+        "columns": [
+            ("public", "todos", "id", "integer"),
+            ("public", "todos", "title", "text"),
+            ("public", "todos", "done", "boolean"),
+            ("public", "todos", "kind", "todo_kind"),
+        ],
+        "enums": {("public", "todo_kind"): ["a", "b"]},
+        "rev": "rev-1",
+        "heads": ["rev-1"],
+        "connects": 0,
+    }
+
+
+def _install_gate_fakes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: dict[str, Any]
+) -> str:
+    """Install a fake database and a fake Alembic; return the Alembic configuration path."""
+    from types import ModuleType
+
+    (tmp_path / "gate_meta.py").write_text(_GATE_META_MODULE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    class _Cur(AbstractContextManager["_Cur"]):
+        def __init__(self) -> None:
+            self._rows: list[tuple[Any, ...]] = []
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execute(self, sql: str) -> None:
+            if "pg_enum" in sql:
+                self._rows = [
+                    (schema, name, label)
+                    for (schema, name), labels in state["enums"].items()
+                    for label in labels
+                ]
+            elif "format_type" in sql:
+                self._rows = list(state["columns"])
+            elif "to_regclass" in sql:
+                self._rows = [("public.alembic_version",)]
+            elif "alembic_version" in sql:
+                self._rows = [(state["rev"],)]
+            else:
+                self._rows = [(1,)]
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._rows)
+
+        def fetchone(self) -> tuple[Any, ...]:
+            return self._rows[0]
+
+    class _Conn(AbstractContextManager["_Conn"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def cursor(self) -> _Cur:
+            return _Cur()
+
+    def _connect(*_args: object, **_kwargs: object) -> _Conn:
+        state["connects"] += 1
+        return _Conn()
+
+    monkeypatch.setattr(psycopg, "connect", _connect)
+
+    alembic_cfg = ModuleType("alembic.config")
+    alembic_cfg.Config = lambda _path: object()  # type: ignore[attr-defined]
+    alembic_script = ModuleType("alembic.script")
+    script_dir = type(
+        "_ScriptDirectory",
+        (),
+        {
+            "from_config": staticmethod(
+                lambda _cfg: type("_Script", (), {"get_heads": lambda self: state["heads"]})()
+            )
+        },
+    )
+    alembic_script.ScriptDirectory = script_dir  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "alembic", ModuleType("alembic"))
+    monkeypatch.setitem(sys.modules, "alembic.config", alembic_cfg)
+    monkeypatch.setitem(sys.modules, "alembic.script", alembic_script)
+    alembic_ini = tmp_path / "alembic.ini"
+    alembic_ini.write_text("[alembic]\n", encoding="utf-8")
+    return str(alembic_ini)
+
+
+_GATE_URL = "postgresql://u:p@127.0.0.1:5432/db"
+_GATE_META = ["--metadata", "gate_meta:METADATA"]
+
+
+def test_schema_gate_decision_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The five rules of `check-schema`: exit code, rollback class and blocking reason."""
+    state = _gate_state()
+    alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
+    managed = ["--alembic-config", alembic_ini]
+
+    def run(*extra: str) -> tuple[int, dict[str, Any]]:
+        capsys.readouterr()
+        code = _run_delivery_cli(
+            monkeypatch, ["check-schema", "--database-url", _GATE_URL, "--json", *extra]
+        )
+        out = capsys.readouterr().out.strip().splitlines()
+        return code, (json.loads(out[-1]) if out else {})
+
+    # Rule 1: no metadata and no Alembic configuration. Nothing to compare: exit 3, no connection.
+    code, _ = run()
+    assert code == 3
+    assert state["connects"] == 0
+
+    # Rule 5: the database agrees with the code. Class A, exit 0. The report says what it compared.
+    code, report = run(*_GATE_META)
+    assert (code, report["rollback_class"], report["blocking_reason"]) == (0, "A", "")
+    assert report["migrations_managed"] is False
+    assert report["checked"] == ["tables", "columns", "enum_labels"]
+
+    # Rule 5: a table that the code does not know, and no migration to run. Reported, not blocked.
+    state["columns"].append(("public", "legacy", "id", "integer"))
+    code, report = run(*_GATE_META)
+    assert (code, report["rollback_class"]) == (0, "A")
+    assert report["dropped_tables"] == [["public", "legacy"]]
+
+    # Rule 2: the same table and a pending migration. The migration can remove it: class C, exit 1.
+    state["heads"] = ["rev-2"]
+    code, report = run(*_GATE_META, *managed)
+    assert (code, report["rollback_class"]) == (1, "C")
+    assert "public.legacy" in report["blocking_reason"]
+    assert report["checked"] == ["tables", "columns", "enum_labels", "alembic_heads"]
+
+    # `--ignore-table` takes the table out of the comparison.
+    code, report = run(*_GATE_META, *managed, "--ignore-table", "public.legacy")
+    assert (code, report["rollback_class"], report["dropped_tables"]) == (0, "A", [])
+    state["columns"].pop()
+    state["heads"] = ["rev-1"]
+
+    # Rule 4: the database lacks a column that the code needs.
+    state["columns"].remove(("public", "todos", "title", "text"))
+    code, report = run(*_GATE_META)
+    assert code == 0, "an application with no migration tool makes its own schema"
+    code, report = run(*_GATE_META, *managed)
+    assert (code, report["rollback_class"]) == (1, "A")
+    assert "public.todos.title" in report["blocking_reason"]
+    state["heads"] = ["rev-2"]
+    code, report = run(*_GATE_META, *managed)
+    assert (code, report["blocking_reason"]) == (0, ""), "the pending migration adds the column"
+    state["heads"] = ["rev-1"]
+    state["columns"].insert(1, ("public", "todos", "title", "text"))
+
+    # Rule 3: the database lacks an enum label that the code needs.
+    state["enums"][("public", "todo_kind")] = ["a"]
+    code, report = run(*_GATE_META)
+    assert code == 1
+    assert "todo_kind" in report["blocking_reason"]
+    state["heads"] = ["rev-2"]
+    code, report = run(*_GATE_META, *managed)
+    assert code == 0, "the pending migration adds the label"
+    state["enums"][("public", "todo_kind")] = ["a", "b"]
+
+    # An enum type that no column uses does not block, with or without a pending migration.
+    state["enums"][("public", "old_kind")] = ["x"]
+    code, report = run(*_GATE_META, *managed)
+    assert (code, report["rollback_class"]) == (0, "A")
+
+    # An enum type that a column uses, and that the code does not know, blocks a migration.
+    state["columns"][1] = ("public", "todos", "title", "old_kind")
+    code, report = run(*_GATE_META, *managed)
+    assert (code, report["rollback_class"]) == (1, "C")
+    assert "old_kind" in report["blocking_reason"]
