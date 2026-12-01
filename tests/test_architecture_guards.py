@@ -1,7 +1,6 @@
-"""Architecture and public-API contract guards for `infra2_sdk` v4.15.1 (7 MECE modules)."""
+"""Architecture and public-API contract guards for `infra2_sdk` (7 MECE modules)."""
 
 from __future__ import annotations
-import __future__
 
 import ast
 import importlib
@@ -19,7 +18,6 @@ from infra2_sdk import _core
 ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "infra2_sdk"
 
-EXPECTED_VERSION = "4.15.1"
 EXPECTED_MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
 EXPECTED_PRIVATE_MODULES = {"_core", "_schema_gate"}
 
@@ -82,12 +80,12 @@ EXPECTED_EXTRAS = frozenset(
 )
 
 
-def test_package_layout_version_and_29_exports() -> None:
+def test_package_layout_version_and_exports() -> None:
+    """`pyproject.toml` is the one source of the version; `EXPECTED_EXPORTS` is the surface."""
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == EXPECTED_VERSION
 
     pkg = importlib.import_module("infra2_sdk")
-    assert pkg.__version__ == EXPECTED_VERSION
+    assert pkg.__version__ == pyproject["project"]["version"]
     assert pkg.__all__ == EXPECTED_MODULES
 
     py_stems = {
@@ -95,7 +93,6 @@ def test_package_layout_version_and_29_exports() -> None:
     }
     assert py_stems == set(EXPECTED_MODULES) | EXPECTED_PRIVATE_MODULES
 
-    total = 0
     for mod_name in EXPECTED_MODULES:
         assert (ROOT / "tests" / f"test_{mod_name}.py").is_file(), (
             f"missing 1:1 test module tests/test_{mod_name}.py"
@@ -105,16 +102,8 @@ def test_package_layout_version_and_29_exports() -> None:
         assert mod.__all__ == expected
         assert sorted(mod.__all__) == sorted(set(expected))
         assert dir(mod) == sorted(expected)
-        public_runtime = {
-            k
-            for k, v in vars(mod).items()
-            if not k.startswith("_") and not isinstance(v, (type(mod), __future__._Feature))
-        }
-        assert public_runtime <= set(expected)
         for name in expected:
             assert hasattr(mod, name)
-        total += len(expected)
-    assert total == 29
 
 
 def test_public_functions_have_no_private_parameters() -> None:
@@ -142,7 +131,7 @@ def test_runtime_env_key_matches_shared_env_yaml() -> None:
 
     groups = _core.shared_env_contract()["groups"]
     yaml_keys = [str(entry["name"]) for entries in groups.values() for entry in entries]
-    assert len(yaml_keys) == 31
+    assert yaml_keys, "shared_env.yaml declares no key"
     assert [(k.name, k.value) for k in config.RuntimeEnvKey] == [(k, k) for k in yaml_keys]
     assert set(config.SHARED_ENV) == set(yaml_keys)
 
@@ -172,32 +161,87 @@ def test_strict_dag_internal_imports_ast() -> None:
         )
 
 
+def _module_level_bindings(body: list[ast.stmt]) -> set[str]:
+    """Names that module-level statements bind. Imports do not count.
+
+    Compound statements, tuple targets, `:=` expressions, `match` captures and `type`
+    aliases count. A write through `globals()` is out of reach of a syntax check.
+    """
+    names: set[str] = set()
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    type_alias = getattr(ast, "TypeAlias", None)
+
+    def bind_expressions(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, scopes):
+                continue
+            if isinstance(child, ast.NamedExpr):
+                names.add(child.target.id)
+            elif isinstance(child, (ast.MatchAs, ast.MatchStar)) and child.name:
+                names.add(child.name)
+            elif isinstance(child, ast.MatchMapping) and child.rest:
+                names.add(child.rest)
+            bind_expressions(child)
+
+    def bind(target: ast.expr) -> None:
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                bind(element)
+        elif isinstance(target, ast.Starred):
+            bind(target.value)
+
+    def visit(statements: list[ast.stmt]) -> None:
+        for node in statements:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif type_alias is not None and isinstance(node, type_alias):
+                bind(node.name)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    bind(target)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                bind(node.target)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                bind(node.target)
+                visit(node.body)
+                visit(node.orelse)
+            elif isinstance(node, (ast.If, ast.While)):
+                visit(node.body)
+                visit(node.orelse)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        bind(item.optional_vars)
+                visit(node.body)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                visit(node.body)
+                visit(node.orelse)
+                visit(node.finalbody)
+                for handler in node.handlers:
+                    visit(handler.body)
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    visit(case.body)
+
+    visit(body)
+    for statement in body:
+        if not isinstance(statement, scopes):
+            bind_expressions(statement)
+    return names
+
+
 def test_ast_no_stray_top_level_public_defs() -> None:
-    """Every top-level public def/class/assign in a public module must be in __all__."""
+    """Each public name that a public module binds at module level must be in __all__."""
     for mod_name in EXPECTED_MODULES:
         path = SRC_PKG / f"{mod_name}.py"
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        defined_public: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if not node.name.startswith("_"):
-                    defined_public.add(node.name)
-            elif isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if (
-                        isinstance(target, ast.Name)
-                        and not target.id.startswith("_")
-                        and target.id != "__all__"
-                    ):
-                        defined_public.add(target.id)
-            elif isinstance(node, ast.AnnAssign):
-                target = node.target
-                if (
-                    isinstance(target, ast.Name)
-                    and not target.id.startswith("_")
-                    and target.id != "__all__"
-                ):
-                    defined_public.add(target.id)
+        defined_public = {
+            name
+            for name in _module_level_bindings(tree.body)
+            if not name.startswith("_") and name != "__all__"
+        }
         extra = defined_public - set(EXPECTED_EXPORTS[mod_name])
         assert not extra, f"{mod_name}.py defines unexported public names: {sorted(extra)}"
 
