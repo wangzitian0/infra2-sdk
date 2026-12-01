@@ -12,7 +12,6 @@ from collections.abc import AsyncIterator as _AsyncIterator
 from collections.abc import Awaitable as _Awaitable
 from collections.abc import Callable as _Callable
 from collections.abc import Mapping as _Mapping
-from concurrent.futures import Future as _Future
 from contextlib import asynccontextmanager as _asynccontextmanager
 from contextlib import suppress as _suppress
 from contextvars import copy_context as _copy_context
@@ -91,103 +90,72 @@ def _coerce_checks(raw: _Mapping[str, _ProbeFn] | None) -> tuple[tuple[str, _Pro
     return tuple(items)
 
 
-async def _await(awaitable: _Awaitable[_Any]) -> _Any:
-    return await awaitable
+class _RunningProbes:
+    """The sync probe threads that have not returned.
 
-
-class _SyncProbeRuns:
-    """The sync probes that run now. Each probe has at most one thread."""
+    One event loop runs one evaluation at a time. A thread of a probe that is alive when
+    the next evaluation of that loop starts did not return in the time of an earlier one.
+    """
 
     def __init__(self) -> None:
-        self._runs: dict[str, tuple[_Future[_Any], float]] = {}
+        self._alive: dict[str, list[tuple[_asyncio.AbstractEventLoop, float]]] = {}
         self._lock = _Lock()
 
-    def join(
-        self, name: str, probe: _Callable[[], _Any], loop: _asyncio.AbstractEventLoop
-    ) -> tuple[_Future[_Any], float]:
-        """Return the run of ``name`` and its start time. Start the run when there is none.
-
-        The run uses the context variables of the caller that starts it. A probe that
-        returns an awaitable: the run awaits it one time, on ``loop`` of that caller.
-        """
+    def start(
+        self, name: str, loop: _asyncio.AbstractEventLoop
+    ) -> tuple[_asyncio.AbstractEventLoop, float]:
+        """Record a new thread of ``name``. Refuse it when ``loop`` has one that is alive."""
+        now = _time.monotonic()
         with self._lock:
-            if (run := self._runs.get(name)) is not None:
-                return run
-            fut: _Future[_Any] = _Future()
-            run = self._runs[name] = (fut, _time.monotonic())
-        ctx = _copy_context()
+            alive = self._alive.setdefault(name, [])
+            for owner, started in alive:
+                if owner is loop:
+                    age = now - started
+                    raise RuntimeError(
+                        f"probe {name!r} started {age:.1f}s ago and has not returned"
+                    )
+            entry = (loop, now)
+            alive.append(entry)
+        return entry
 
-        def finish(result: _Any, error: BaseException | None) -> None:
-            with self._lock:
-                self._runs.pop(name, None)
-            fut.set_exception(error) if error is not None else fut.set_result(result)
-
-        def finish_awaited(done: _Future[_Any]) -> None:
-            try:
-                result = done.result()
-            except BaseException as exc:  # noqa: BLE001
-                finish(None, exc)
-            else:
-                finish(result, None)
-
-        def worker() -> None:
-            try:
-                result = ctx.run(probe)
-                if _inspect.isawaitable(result):
-                    coro = _await(result)
-                    try:
-                        awaited = _asyncio.run_coroutine_threadsafe(coro, loop)
-                    except BaseException:
-                        coro.close()
-                        raise
-                    awaited.add_done_callback(finish_awaited)
-                    return
-            except BaseException as exc:  # noqa: BLE001
-                finish(None, exc)
-            else:
-                finish(result, None)
-
-        try:
-            _Thread(target=worker, name=f"infra2-probe-{name}", daemon=True).start()
-        except BaseException as exc:
-            finish(None, exc)
-            raise
-        return run
+    def finish(self, name: str, entry: tuple[_asyncio.AbstractEventLoop, float]) -> None:
+        with self._lock:
+            self._alive[name].remove(entry)
 
 
 async def _run_sync_probe(
-    probe: _Callable[[], _Any], *, name: str, runs: _SyncProbeRuns, timeout_seconds: float
+    probe: _Callable[[], _Any], *, name: str, running: _RunningProbes
 ) -> _Any:
-    """Await the one run of a sync probe. Callers at the same time share its result.
-
-    The timeout counts from the start of the run. A run that is older than
-    ``timeout_seconds`` gets no second thread: the caller fails immediately.
-    """
+    """Run a sync probe in a thread. A probe whose thread is alive gets no second thread."""
     loop = _asyncio.get_running_loop()
-    fut, started = runs.join(name, probe, loop)
-    age = _time.monotonic() - started
-    if age >= timeout_seconds:
-        raise RuntimeError(f"probe {name!r} started {age:.1f}s ago and has not returned")
-    waiter = loop.create_future()
+    entry = running.start(name, loop)
+    fut = loop.create_future()
+    ctx = _copy_context()
 
-    def copy_result(done: _Future[_Any]) -> None:
-        if waiter.done():
-            return
-        if (error := done.exception()) is not None:
-            waiter.set_exception(error)
-        else:
-            waiter.set_result(done.result())
+    def publish(*, result: _Any = None, error: BaseException | None = None) -> None:
+        if not fut.done():
+            fut.set_exception(error) if error is not None else fut.set_result(result)
 
-    def publish(done: _Future[_Any]) -> None:
-        # The probe thread calls this. The loop of the caller can be closed by then.
+    def worker() -> None:
+        try:
+            cb = _partial(publish, result=ctx.run(probe))
+        except BaseException as exc:  # noqa: BLE001
+            cb = _partial(publish, error=exc)
+        finally:
+            running.finish(name, entry)
         with _suppress(RuntimeError):
-            loop.call_soon_threadsafe(copy_result, done)
+            loop.call_soon_threadsafe(cb)
 
-    fut.add_done_callback(publish)
     try:
-        return await _asyncio.wait_for(waiter, timeout=timeout_seconds - age)
-    except TimeoutError:
-        raise TimeoutError(f"probe timed out after {timeout_seconds:g}s") from None
+        _Thread(target=worker, name=f"infra2-probe-{name}", daemon=True).start()
+    except BaseException:
+        running.finish(name, entry)
+        raise
+    try:
+        return await fut
+    finally:
+        if not fut.done():
+            fut.cancel()
 
 
 def _normalize_probe_outcome(name: str, outcome: _Any, elapsed_ms: float) -> ProbeResult:
@@ -217,7 +185,7 @@ def _normalize_probe_outcome(name: str, outcome: _Any, elapsed_ms: float) -> Pro
 async def _evaluate_health(
     entries: tuple[tuple[str, _ProbeFn], ...],
     *,
-    runs: _SyncProbeRuns,
+    running: _RunningProbes,
     timeout_seconds: float = 10.0,
 ) -> tuple[int, dict[str, _Any]]:
     timeout_seconds = _validate_positive_float(timeout_seconds, label="timeout_seconds")
@@ -228,11 +196,11 @@ async def _evaluate_health(
         started = _time.perf_counter()
         try:
             if _inspect.iscoroutinefunction(fn):
-                raw = await fn()
+                raw = fn()
             else:
-                raw = await _run_sync_probe(
-                    fn, name=name, runs=runs, timeout_seconds=timeout_seconds
-                )
+                raw = await _run_sync_probe(fn, name=name, running=running)
+            if _inspect.isawaitable(raw):
+                raw = await raw
             elapsed_ms = (_time.perf_counter() - started) * 1000
             return _normalize_probe_outcome(name, raw, elapsed_ms)
         except Exception as exc:  # noqa: BLE001
@@ -367,9 +335,9 @@ def init_service(
     """Mount /livez, /health, request-ID middleware, JSON logging, and OTel lifespan.
 
     ``/livez`` runs no check. ``/health`` runs each check and ``health_extra``, and keeps
-    the result for ``cache_seconds`` (0 keeps no result). Callers at the same time share one
-    run of a sync check. ``app.state.health_report`` gives the same result to a route of
-    the application: ``code, body = await app.state.health_report()``.
+    the result for ``cache_seconds`` (0 keeps no result). Requests at the same time share
+    one evaluation. ``app.state.health_report`` gives the same status code and body to a
+    route of the application: ``code, body = await app.state.health_report()``.
     """
     JSONResponse = _require_optional("fastapi.responses", extra="fastapi").JSONResponse
     if hasattr(app.state, _INITIALIZED_ATTR):
@@ -416,33 +384,27 @@ def init_service(
     app.build_middleware_stack = lambda: _partial(_rid_middleware, orig_stack())
     app.middleware_stack = None
 
-    runs, extra_runs = _SyncProbeRuns(), _SyncProbeRuns()
-    cached: dict[str, _Any] = {"at": 0.0, "result": None, "lock": None, "loop": None}
+    running, extra_running = _RunningProbes(), _RunningProbes()
+    kept: dict[str, _Any] = {"at": 0.0, "result": None, "task": None}
 
     async def extra_fields() -> dict[str, _Any]:
         if health_extra is None:
             return {}
         if _inspect.iscoroutinefunction(health_extra):
-            raw = await _asyncio.wait_for(health_extra(), timeout=check_timeout_seconds)
+            raw = health_extra()
         else:
-            raw = await _asyncio.wait_for(
-                _run_sync_probe(
-                    health_extra,
-                    name="health_extra",
-                    runs=extra_runs,
-                    timeout_seconds=check_timeout_seconds,
-                ),
-                timeout=check_timeout_seconds,
-            )
+            raw = await _run_sync_probe(health_extra, name="health_extra", running=extra_running)
+        if _inspect.isawaitable(raw):
+            raw = await raw
         return dict(raw)
 
     async def evaluate() -> tuple[int, dict[str, _Any]]:
-        """Run each check, then ``health_extra``."""
+        """Run each check, then ``health_extra``. Keep the result for ``cache_seconds``."""
         code, body = await _evaluate_health(
-            all_entries, runs=runs, timeout_seconds=check_timeout_seconds
+            all_entries, running=running, timeout_seconds=check_timeout_seconds
         )
         try:
-            extra = await extra_fields()
+            extra = await _asyncio.wait_for(extra_fields(), timeout=check_timeout_seconds)
         except Exception as exc:  # noqa: BLE001
             extra = {"health_extra_error": type(exc).__name__}
             body = {
@@ -451,24 +413,25 @@ def init_service(
                 "reasons": [*body["reasons"], f"health_extra:{type(exc).__name__}"],
             }
             code = _HTTP_UNAVAILABLE
-        return code, {**extra, **body, "service": name, **release_info}
-
-    def is_fresh() -> bool:
-        return cached["result"] is not None and _time.monotonic() - cached["at"] < cache_seconds
+        result = code, {**extra, **body, "service": name, **release_info}
+        if cache_seconds > 0:
+            kept["result"], kept["at"] = result, _time.monotonic()
+        return result
 
     async def report() -> tuple[int, dict[str, _Any]]:
-        """The status code and the body of ``/health``. Callers in the cache time share one run."""
-        if cache_seconds <= 0:
-            return await evaluate()
-        if not is_fresh():
+        """The status code and the body of ``/health``.
+
+        Callers at the same time await one evaluation. A caller that is cancelled does not
+        stop it. The evaluation uses the context variables of the caller that starts it.
+        """
+        if kept["result"] is not None and _time.monotonic() - kept["at"] < cache_seconds:
+            code, body = kept["result"]
+        else:
             loop = _asyncio.get_running_loop()
-            if cached["loop"] is not loop:
-                cached["lock"], cached["loop"] = _asyncio.Lock(), loop
-            async with cached["lock"]:
-                if not is_fresh():
-                    cached["result"] = await evaluate()
-                    cached["at"] = _time.monotonic()
-        code, body = cached["result"]
+            task = kept["task"]
+            if task is None or task.done() or task.get_loop() is not loop:
+                task = kept["task"] = loop.create_task(evaluate())
+            code, body = await _asyncio.shield(task)
         return code, _copy.deepcopy(body)
 
     app.state.health_report = report

@@ -324,7 +324,7 @@ async def test_callers_at_the_same_time_share_one_run_of_a_sync_check(
     ] * 5
     assert calls == {"check": 1, "extra": 1}
 
-    # A sync check that returns a coroutine: the run awaits it one time.
+    # A sync check that returns a coroutine: the callers share one evaluation.
     awaited = {"n": 0}
 
     async def _answer() -> bool:
@@ -344,7 +344,7 @@ async def test_callers_at_the_same_time_share_one_run_of_a_sync_check(
     assert [(code, body["reasons"]) for code, body in results] == [(200, [])] * 3
     assert awaited["n"] == 1
 
-    # The timeout counts from the start of the run: a caller that comes late gets no new time.
+    # A caller that comes late into an evaluation gets its result: no new time.
     def _too_slow() -> bool:
         time.sleep(0.3)
         return True
@@ -360,12 +360,56 @@ async def test_callers_at_the_same_time_share_one_run_of_a_sync_check(
     )
 
     async def _late() -> tuple[int, dict[str, Any]]:
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.1)
         return await slow.state.health_report()
 
     results = await asyncio.gather(slow.state.health_report(), _late())
-    assert [code for code, _ in results] == [503, 503]
-    assert all("timed out after 0.2s" in body["reasons"][0] for _, body in results)
+    assert [(code, body["reasons"]) for code, body in results] == [
+        (503, ["db: probe timed out after 0.2s"])
+    ] * 2
+
+    # A returned coroutine that does not end is cancelled at the timeout. The next
+    # evaluation runs the check again.
+    cancelled = {"n": 0}
+
+    async def _hang() -> bool:
+        try:
+            await asyncio.sleep(100)
+        except asyncio.CancelledError:
+            cancelled["n"] += 1
+            raise
+        return True
+
+    hanging = FastAPI()
+    init_service(
+        hanging,
+        "hang-api",
+        checks={"db": lambda: _hang()},
+        check_timeout_seconds=0.2,
+        cache_seconds=0,
+        log_level=None,
+    )
+    for expected in (1, 2):
+        code, body = await hanging.state.health_report()
+        assert (code, body["reasons"]) == (503, ["db: probe timed out after 0.2s"])
+        assert cancelled["n"] == expected
+
+    # A health_extra that does not end is cancelled at the timeout.
+    async def _extra_hangs() -> dict[str, Any]:
+        await asyncio.sleep(100)
+        return {}
+
+    extra_app = FastAPI()
+    init_service(
+        extra_app,
+        "extra-hang-api",
+        health_extra=_extra_hangs,
+        check_timeout_seconds=0.2,
+        cache_seconds=0,
+        log_level=None,
+    )
+    code, body = await asyncio.wait_for(extra_app.state.health_report(), timeout=5)
+    assert (code, body["reasons"]) == (503, ["health_extra:TimeoutError"])
 
     # The caller that runs the checks is cancelled: the caller that waits gets the result.
     calls["check"] = 0
