@@ -27,7 +27,7 @@ Standalone runtime contracts and open-protocol adapters for `infra2`, consumer a
 | `infra2-sdk[postgres]==4.15.1` | `psycopg[binary]` | `storage.Postgres` (`.dsn`, `.connect()`, `.probe()`), `python -m infra2_sdk.delivery check-schema` |
 | `infra2-sdk[redis]==4.15.1` | `redis` | `storage.Redis` (`.client()`, `.async_client()`, `.probe()`) |
 | `infra2-sdk[s3]==4.15.1` | `boto3` | `storage.S3` (`.client(**kwargs)`, `.ensure_bucket()`, `.presign_get()`, `.probe()`) |
-| `infra2-sdk[llm]==4.15.1` | `pydantic-ai-slim[openai,openrouter,zai]`, `http`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()` |
+| `infra2-sdk[llm]==4.15.1` | `pydantic-ai-slim[openai,openrouter,zai]`, `http`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()`, `LlmError` |
 | `infra2-sdk[all]==4.15.1` | All optional extras | Full SDK runtime surface |
 
 ## 3. Public Module Surface (MECE 7-Module Contract — 30 Exports)
