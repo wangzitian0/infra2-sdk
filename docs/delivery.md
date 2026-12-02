@@ -3,6 +3,8 @@
 An App declares the checks that infra2 runs at each stage, and checks its database schema before
 a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
 
+**Not here:** the deploy itself (infra2), the health route that the checks call (`service`), the configuration check at start (`config`).
+
 ## Public names
 
 | Name | What it gives |

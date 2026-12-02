@@ -12,6 +12,7 @@ import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 
 from infra2_sdk import _core
@@ -28,7 +29,6 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
         "EnvironmentManifest",
         "EnvironmentTier",
         "RuntimeEnvKey",
-        "SHARED_ENV",
         "assert_env",
         "resolve_tier",
     ),
@@ -137,7 +137,11 @@ def test_runtime_env_key_matches_shared_env_yaml() -> None:
     yaml_keys = [str(entry["name"]) for entries in groups.values() for entry in entries]
     assert yaml_keys, "shared_env.yaml declares no key"
     assert [(k.name, k.value) for k in config.RuntimeEnvKey] == [(k, k) for k in yaml_keys]
-    assert set(config.SHARED_ENV) == set(yaml_keys)
+    shared = _core.shared_env_map()
+    assert set(shared) == set(yaml_keys)
+    with pytest.raises(TypeError):
+        shared["DATABASE_URL"] = {}  # type: ignore[index]
+    assert not hasattr(config, "SHARED_ENV"), "the shared table is private (#324 Slice 7)"
 
 
 def test_strict_dag_internal_imports_ast() -> None:
@@ -333,6 +337,28 @@ def test_readme_and_module_documents_match_the_code() -> None:
             assert found, f"{doc_path} misses the public name {symbol}"
 
 
+def test_each_need_of_an_app_has_one_module_and_each_module_one_need() -> None:
+    """MECE (#324 criterion 1): the README module table maps each need to one module, and the
+    "Not here" line of each module document names only other modules."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split("## Modules", 1)[1].split("\n## ", 1)[0]
+    rows = [
+        [cell.strip() for cell in line.strip().strip("|").split("|")]
+        for line in section.splitlines()
+        if line.startswith("| ") and not line.startswith("| Need of an App")
+    ]
+    needs = [row[0] for row in rows]
+    modules = [row[1].strip("`") for row in rows]
+    assert sorted(modules) == sorted(EXPECTED_EXPORTS), modules
+    assert len(set(needs)) == len(needs) == len(EXPECTED_EXPORTS), needs
+    for module in EXPECTED_EXPORTS:
+        doc = (ROOT / "docs" / f"{module}.md").read_text(encoding="utf-8")
+        lines = [line for line in doc.splitlines() if line.startswith("**Not here:**")]
+        assert len(lines) == 1, f"docs/{module}.md needs one **Not here:** line"
+        named = set(re.findall(r"`([a-z]+)`", lines[0])) & set(EXPECTED_EXPORTS)
+        assert named and module not in named, f"docs/{module}.md: {lines[0]}"
+
+
 def test_the_relative_links_of_the_documents_resolve() -> None:
     documents = [
         ROOT / "README.md",
@@ -445,5 +471,5 @@ def test_functional_tests_use_public_surface_only() -> None:
 def test_runtime_env_key_matches_shared_env_yaml_and_port() -> None:
     from infra2_sdk import config
 
-    assert "PORT" in config.SHARED_ENV
+    assert "PORT" in _core.shared_env_map()
     assert config.RuntimeEnvKey.PORT.value == "PORT"

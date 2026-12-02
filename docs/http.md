@@ -3,6 +3,8 @@
 An App calls HTTP services with a standard `httpx` client that carries the request ID and the
 trace, and that can try a transient failure again. Install the `http` extra.
 
+**Not here:** requests that the App serves (`service`), LLM calls (`llm`, through its provider client).
+
 ## Public names
 
 | Name | What it gives |

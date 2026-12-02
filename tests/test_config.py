@@ -12,7 +12,6 @@ import pytest
 from pydantic import BaseModel, Field, SecretStr
 
 from infra2_sdk.config import (
-    SHARED_ENV,
     EnvironmentField,
     EnvironmentManifest,
     EnvironmentTier,
@@ -114,11 +113,6 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
 
 
 def test_offline_validation_shared_env_and_field_invariants() -> None:
-    assert SHARED_ENV["DATABASE_URL"] == {"group": "storage", "sensitive": True}
-    assert SHARED_ENV["OTEL_SERVICE_NAME"] == {"group": "telemetry", "sensitive": False}
-    with pytest.raises(TypeError):
-        SHARED_ENV["DATABASE_URL"] = {}  # type: ignore[index]
-
     bad = EnvironmentManifest(
         source="bad-shared",
         fields=(

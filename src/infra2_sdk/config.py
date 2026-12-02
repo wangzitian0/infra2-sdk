@@ -11,7 +11,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
 
 from pydantic import BaseModel, SecretStr, field_validator, model_validator
 
@@ -27,9 +27,6 @@ from infra2_sdk._core import (
     resolve_tier,
     shared_env_map,
 )
-
-if TYPE_CHECKING:
-    SHARED_ENV: Mapping[str, Mapping[str, str | bool]]
 
 _MANIFEST_CONTRACT_VERSION: Final[int] = 3
 _ENV_VAR_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
@@ -300,12 +297,6 @@ def _main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
-def __getattr__(name: str) -> Any:
-    if name == "SHARED_ENV":
-        return shared_env_map()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 def __dir__() -> list[str]:
     return sorted(__all__)
 
@@ -315,7 +306,6 @@ __all__ = (
     "EnvironmentManifest",
     "EnvironmentTier",
     "RuntimeEnvKey",
-    "SHARED_ENV",
     "assert_env",
     "resolve_tier",
 )
