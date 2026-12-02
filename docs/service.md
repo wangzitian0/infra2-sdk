@@ -3,6 +3,8 @@
 A FastAPI App gets one health route, request IDs, logs and telemetry with one call, and streams
 text as SSE. Install the `fastapi` extra.
 
+**Not here:** the clients and probes of stores (`storage`), outbound calls (`http`), the setup of logs and OTLP (`telemetry`; `init_service` runs the same setup).
+
 ## Public names
 
 | Name | What it gives |

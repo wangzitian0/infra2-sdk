@@ -191,6 +191,36 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
         )
 
 
+def test_cell_policies_are_the_stage_table() -> None:
+    """`CELL_POLICIES` holds one read-only `CellPolicy` for each cell of `stages.yaml`, with its
+    owner, budget, enforcement and capabilities."""
+    import importlib.resources
+
+    import yaml
+
+    table = yaml.safe_load(
+        importlib.resources.files("infra2_sdk").joinpath("data/stages.yaml").read_text("utf-8")
+    )
+    assert set(CELL_POLICIES) == set(table["cells"])
+    for cell_id, raw in table["cells"].items():
+        policy = CELL_POLICIES[cell_id]
+        assert isinstance(policy, CellPolicy)
+        assert (policy.stage, policy.phase, policy.owner) == (
+            raw["stage"],
+            raw["phase"],
+            raw["owner"],
+        )
+        assert policy.budget_seconds == raw["budget_seconds"] > 0
+        assert policy.enforcement == raw["enforcement"]
+        assert policy.stop_on_fail is raw["stop_on_fail"]
+        assert policy.capabilities == tuple(raw.get("capabilities") or ())
+    assert CELL_POLICIES["local.pre"].budget_seconds <= CELL_POLICIES["ci.pre"].budget_seconds
+    with pytest.raises(TypeError):
+        CELL_POLICIES["local.pre"] = CELL_POLICIES["ci.pre"]  # type: ignore[index]
+    with pytest.raises(ValueError):
+        CellPolicy(**{**CELL_POLICIES["local.pre"].model_dump(), "owner": "nobody"})
+
+
 def test_check_hooks_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

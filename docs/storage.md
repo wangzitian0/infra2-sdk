@@ -3,6 +3,8 @@
 An App connects to PostgreSQL, Redis and S3 with the standard client, and checks each one.
 Install the extra of each store: `postgres`, `redis`, `s3`.
 
+**Not here:** schema migrations (the Alembic files of the App) and the schema check before a deploy (`delivery`), the health route (`service`).
+
 ## Public names
 
 | Name | Reads | Gives |

@@ -14,8 +14,8 @@ an App of the platform. Each rule names its proof.
 1. **Standard packages stay visible.** The SDK gives the standard object: `httpx.Client`, a
    `psycopg` connection, a `redis` client, a `boto3` client, a `pydantic_ai.Agent`. The App
    calls OpenTelemetry, `logging` and FastAPI directly.
-2. **A small public surface.** 30 names in 7 modules. A name that is not in the `__all__` of
-   its module is private. Proof: `tests/test_architecture_guards.py`.
+2. **A small public surface.** One module for each need of an App (see Modules). A name that
+   is not in the `__all__` of its module is private. Proof: `tests/test_architecture_guards.py`.
 3. **An import loads no data.** Importing a module reads no data file of the SDK.
    Proof: `test_zero_import_time_io_and_lazy_metadata`.
 4. **No secret leaves.** JSON logs, the spans that the SDK exports, the errors of the storage
@@ -103,17 +103,19 @@ with Telemetry.init("price-sync"), create_http_client(timeout=5.0, max_attempts=
 
 ## Modules
 
+Each need of an App on the platform has one module, and each module has one need. A module
+does only its job: the "Not here" line of its document names the module that does the next job.
 Each module has one document: its public names, how it behaves, and its commands.
 
-| Module | An App uses it to | Extra | Document |
-|---|---|---|---|
-| `config` | declare its environment variables and check them at start | none | [docs/config.md](docs/config.md) |
-| `telemetry` | write JSON logs and send OpenTelemetry data without secrets | `telemetry` | [docs/telemetry.md](docs/telemetry.md) |
-| `http` | call HTTP services with retries and request IDs | `http` | [docs/http.md](docs/http.md) |
-| `service` | serve one health route, `/health`, and SSE streams from FastAPI | `fastapi` | [docs/service.md](docs/service.md) |
-| `storage` | connect to PostgreSQL, Redis and S3, and check them | `postgres`, `redis`, `s3` | [docs/storage.md](docs/storage.md) |
-| `llm` | call an LLM through `pydantic_ai`, with safe errors and retries | `llm` | [docs/llm.md](docs/llm.md) |
-| `delivery` | check its runtime hooks and its database schema before a deploy | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
+| Need of an App | Module | An App uses it to | Extra | Document |
+|---|---|---|---|---|
+| Configuration | `config` | declare its environment variables and check them at start | none | [docs/config.md](docs/config.md) |
+| Logs, traces and metrics | `telemetry` | write JSON logs and send OpenTelemetry data without secrets | `telemetry` | [docs/telemetry.md](docs/telemetry.md) |
+| Calls to other services | `http` | call HTTP services with retries and request IDs | `http` | [docs/http.md](docs/http.md) |
+| Requests to the App, and its health | `service` | serve one health route, `/health`, and SSE streams from FastAPI | `fastapi` | [docs/service.md](docs/service.md) |
+| Data stores | `storage` | connect to PostgreSQL, Redis and S3, and check them | `postgres`, `redis`, `s3` | [docs/storage.md](docs/storage.md) |
+| LLM calls | `llm` | call an LLM through `pydantic_ai`, with safe errors and retries | `llm` | [docs/llm.md](docs/llm.md) |
+| Checks before and after a deploy | `delivery` | check its runtime hooks and its database schema before a deploy | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
 
 ## More
 

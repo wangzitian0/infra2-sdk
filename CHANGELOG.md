@@ -4,7 +4,18 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
-### Documents
+### Breaking & Removed
+
+- **`config`**: `config.SHARED_ENV` is private. It had no user outside the SDK; `validate_offline()` and `assert_env` apply the `group` and `sensitive` flag of each shared variable, and `src/infra2_sdk/data/shared_env.yaml` lists them.
+
+### Tests
+
+- `tests/test_contract_coverage.py`: each public name and each command names its contract test; a new name or command without one fails. `tests/public_surface.json` holds the public names of the newest release; a name added or removed since then must be in this section, and the release PR updates the file.
+- `test_cell_policies_are_the_stage_table`: each `CellPolicy` in `CELL_POLICIES` equals its cell in `stages.yaml`.
+
+### Documents (MECE, #324)
+
+- The README module table maps each need of an App to one module. Each module document has a "Not here" line that names the module of the next job. `test_each_need_of_an_app_has_one_module_and_each_module_one_need` checks both.
 
 - `README.md` is the one entry: install, quick start (two examples that CI runs, `tests/test_readme_examples.py`), a module index and the version rule. Each module has one document, `docs/<module>.md`, with its public names, behavior and commands. `docs/app-integration-contract.md` and `init.md` are removed; their rules are in the module documents and in `CONTRIBUTING.md`, which also holds the release checklist.
 - The guard test checks the README version and extras, a link to each module document, each public name in its module document, and each relative link. The live use of each public name by the Canary is #338, not a copied count.

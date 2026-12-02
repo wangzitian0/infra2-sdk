@@ -3,6 +3,8 @@
 An App declares its environment variables once, as a Pydantic model, and checks them at start.
 No extra is needed.
 
+**Not here:** reading a store or a service (`storage`, `http`), log and OTLP setup (`telemetry`).
+
 ## Public names
 
 | Name | What it gives |
@@ -11,11 +13,10 @@ No extra is needed.
 | `EnvironmentField` | One variable: `field`, `env`, `required`, `has_default`, `sensitive`, `empty_ok`, `group`, `description` |
 | `assert_env(manifest, environ=None)` | Checks the manifest and the environment at start; see below |
 | `RuntimeEnvKey` | The 31 variable names that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
-| `SHARED_ENV` | The same 31 names, each with its `group` and `sensitive` flag; read only |
 | `EnvironmentTier` | `local_dev`, `local_test`, `github_ci`, `preview`, `staging`, `production` |
 | `resolve_tier(value)` | The tier of a raw `ENVIRONMENT` value: `prod` → `production`, `dev` → `local_dev`, `pr-12` → `preview` |
 
-The 31 variables are in [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml), in 4 groups:
+The 31 variables, each with its `group` and `sensitive` flag, are in [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml); `validate_offline()` and `assert_env` apply them. There are 4 groups:
 `runtime_identity` (8), `telemetry` (8), `storage` (9) and `llm` (6).
 
 ## Make a manifest

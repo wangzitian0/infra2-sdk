@@ -29,7 +29,6 @@ class _Ok200Handler(BaseHTTPRequestHandler):
 def _check_core() -> None:
     import infra2_sdk
     from infra2_sdk.config import (
-        SHARED_ENV,
         EnvironmentField,
         EnvironmentManifest,
         EnvironmentTier,
@@ -47,7 +46,12 @@ def _check_core() -> None:
         assert infra2_sdk.__version__ == expected_version
 
     assert resolve_tier("staging") is EnvironmentTier.STAGING
-    assert SHARED_ENV and len(SHARED_ENV) == len(RuntimeEnvKey)
+    # The packaged shared_env.yaml has content: offline validation knows the canonical spelling.
+    spelled = EnvironmentManifest(
+        source="wheel-smoke",
+        fields=[EnvironmentField(field="db", env="database_url", sensitive=False)],
+    ).validate_offline()
+    assert any("DATABASE_URL" in issue for issue in spelled), spelled
     manifest = EnvironmentManifest(
         source="wheel-smoke",
         fields=[

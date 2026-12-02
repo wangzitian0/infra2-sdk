@@ -3,6 +3,8 @@
 An App calls an LLM through a standard `pydantic_ai.Agent` that has call-site telemetry,
 retries, and provider errors without provider text. Install the `llm` extra.
 
+**Not here:** calls to services that are not LLM providers (`http`), the setup of logs and OTLP (`telemetry`).
+
 ## Public names
 
 | Name | What it gives |

@@ -19,7 +19,6 @@ from pydantic_ai import models
 
 import infra2_sdk
 from infra2_sdk.config import (
-    SHARED_ENV,
     EnvironmentField,
     EnvironmentManifest,
     EnvironmentTier,
@@ -86,7 +85,7 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
             EnvironmentField(
                 field="database_url",
                 env=RuntimeEnvKey.DATABASE_URL.value,
-                sensitive=bool(SHARED_ENV[RuntimeEnvKey.DATABASE_URL.value]["sensitive"]),
+                sensitive=True,
                 required=True,
             ),
             EnvironmentField(
