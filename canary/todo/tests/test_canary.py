@@ -305,3 +305,38 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
     assert sse.headers["content-type"].startswith("text/event-stream")
     assert "event: meta" in sse.text and "event: delta" in sse.text and "event: done" in sse.text
     assert "open " in sse.text and "summary" in sse.text
+
+
+def test_the_postgres_check_fails_without_the_table_and_runs_no_ddl(monkeypatch) -> None:
+    todo_mod = load_todo_module("todo_app_no_table")
+    statements: list[str] = []
+
+    class _Rows:
+        def fetchone(self) -> tuple[None]:
+            return (None,)
+
+    class _Conn:
+        def __enter__(self) -> _Conn:
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+        def execute(self, sql: str, *_args: object) -> _Rows:
+            statements.append(sql)
+            return _Rows()
+
+    class _Postgres:
+        def __init__(self, **_kwargs: object) -> None:
+            return None
+
+        def probe(self, *, write: bool = False) -> ProbeResult:
+            return ProbeResult(name="postgres", ok=True, detail="ok")
+
+        def connect(self, **_kwargs: object) -> _Conn:
+            return _Conn()
+
+    monkeypatch.setattr(todo_mod, "Postgres", _Postgres)
+    outcome = todo_mod._check_postgres("postgresql://u:p@db:5432/todo")
+    assert outcome["status"] == "fail" and "alembic" in outcome["detail"]
+    assert statements == ["SELECT to_regclass('public.todos')"]
