@@ -17,6 +17,12 @@ Versions follow the [README Compatibility](README.md#compatibility) rule. Releas
 - **`telemetry` & `service`**: a provider that the application set stays. Span attributes, events and status text are redacted before export, as log records are. `configure_logging` replaces only console handlers: a file handler stays. A flush (`Telemetry.force_flush`, the end of a `with` block, the shutdown of an `init_service` app) waits 5 s at most; the batch processors of OpenTelemetry do not stop at their timeout when no collector answers. `_telemetry_runtime.py` goes from 975 to about 420 lines.
 - **`llm` (#331)**: the `pydantic_ai` provider owns the HTTP client (60 s default request timeout); the `llm` extra no longer needs `http`. `stream_text()` gives each delta when it arrives. Z.AI gets only `max_tokens`.
 
+### Security
+
+- **`ContractModel.to_dict()` and `to_json()`**: a field with `repr=False` (`Postgres.url`, `Redis.url`, `S3.access_key_id`, `S3.secret_access_key`, `LlmSettings.api_key`) is `[REDACTED]`. Pass `reveal_secrets=True` to get the value, also for a round trip through `from_dict(to_dict())`: without it, `Postgres` and `Redis` refuse the masked URL, and `S3` and `LlmSettings` accept `[REDACTED]` as the credential. Only the top-level fields are masked; no SDK contract holds another contract with a secret.
+- **`http` retries**: only a timeout, a network error (`httpx.NetworkError`, `ConnectionError`) and `httpx.RemoteProtocolError` are tried again. A certificate that does not verify, another `OSError`, a bad URL and a proxy error are not.
+- **`EnvironmentManifest.from_model()`**: a settings field with 2 or more environment names (`AliasChoices`) raises `ValueError`. Before, the manifest named only the first one.
+
 ## 4.15.2 - 2026-12-01
 
 ### Breaking & Removed

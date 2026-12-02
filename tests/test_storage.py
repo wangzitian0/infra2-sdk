@@ -340,3 +340,28 @@ def test_s3_from_env_close_reopen_operations_and_redaction(
 
 def assert_eq(a: Any, b: Any) -> None:
     assert a == b
+
+
+def test_to_dict_masks_each_secret_field_unless_revealed() -> None:
+    from infra2_sdk.llm import LlmSettings
+
+    contracts = {
+        Postgres(url="postgresql://app:pg-secret-1@db:5432/app"): {"url"},
+        Redis(url="redis://:rd-secret-2@cache:6379/0"): {"url"},
+        S3(
+            endpoint_url="http://s3:9000",
+            bucket="b",
+            access_key_id="ak-secret-3",
+            secret_access_key="sk-secret-4",
+        ): {"access_key_id", "secret_access_key"},
+        LlmSettings(provider="openai", api_key="llm-secret-5", small_model="m"): {"api_key"},
+    }
+    for contract, secret_fields in contracts.items():
+        shown = contract.to_dict()
+        revealed = contract.to_dict(reveal_secrets=True)
+        assert {k for k, v in shown.items() if v == "[REDACTED]"} == secret_fields
+        assert "-secret-" not in contract.to_json()
+        assert all("-secret-" in str(revealed[name]) for name in secret_fields)
+        assert {k: v for k, v in shown.items() if k not in secret_fields} == {
+            k: v for k, v in revealed.items() if k not in secret_fields
+        }
