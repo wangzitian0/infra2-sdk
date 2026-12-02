@@ -2,7 +2,9 @@
 
 Versions follow the [README Compatibility](README.md#compatibility) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## 4.15.3 - 2026-12-02
+
+No App pins 4.15. The removals below change the 4.15 line in place, as 4.15.2 did with `/readyz`.
 
 ### Breaking & Removed
 
@@ -23,6 +25,11 @@ Versions follow the [README Compatibility](README.md#compatibility) rule. Releas
 - **`ContractModel.to_dict()` and `to_json()`**: a field with `repr=False` (`Postgres.url`, `Redis.url`, `S3.access_key_id`, `S3.secret_access_key`, `LlmSettings.api_key`) is `[REDACTED]`. Pass `reveal_secrets=True` to get the value, also for a round trip through `from_dict(to_dict())`: without it, `Postgres` and `Redis` refuse the masked URL, and `S3` and `LlmSettings` accept `[REDACTED]` as the credential. Only the top-level fields are masked; no SDK contract holds another contract with a secret.
 - **`http` retries**: only a timeout, a network error (`httpx.NetworkError`, `ConnectionError`) and `httpx.RemoteProtocolError` are tried again. A certificate that does not verify, another `OSError`, a bad URL and a proxy error are not.
 - **`EnvironmentManifest.from_model()`**: a settings field with 2 or more environment names (`AliasChoices`) raises `ValueError`. Before, the manifest named only the first one.
+
+### Canary Todo
+
+- **Schema (#334)**: `canary_schema.METADATA` is SQLAlchemy metadata, the one source for the Alembic migrations (`canary/todo/migrations/`) and `delivery check-schema`. Run `alembic -c alembic.ini upgrade head` before the app; the app runs no DDL, and a request without the `todos` table gets HTTP 503. The first revision adopts a table that a platform made, with its rows, and has no downgrade. The dependency group `canary` holds SQLAlchemy and Alembic; the wheel does not depend on them. The standalone check runs `alembic check` and the gate with `--alembic-config`.
+- **CORS (#336)**: cross-origin requests are allowed only when `ENVIRONMENT` is `local_dev` or `local_test`.
 
 ## 4.15.2 - 2026-12-01
 
