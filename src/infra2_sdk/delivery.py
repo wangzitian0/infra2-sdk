@@ -534,10 +534,11 @@ def _poll_until_healthy(
         sleep(min(interval_seconds, remaining))
 
 
-# The tier that each stage gives to ENVIRONMENT, when the ambient environment does not set it.
+# ENVIRONMENT of a check: the tier of the first word of the `stage_id` of its cell
+# (`scheduled_audit` is `staging.provider_regression`, so it runs as staging).
 _STAGE_TIER = {
     "local": "local_test",
-    "ci": "github_ci",
+    "github_ci": "github_ci",
     "preview": "preview",
     "staging": "staging",
     "prod": "production",
@@ -601,14 +602,16 @@ def _run_cell_cli(
             "HOOK_POLICY_VERSION": str(_POLICY_VERSION),
             "HOOK_ARTIFACTS_DIR": manifest.artifacts_dir,
             # The tier of the stage, as in infra2: never the ENVIRONMENT of the caller.
-            "ENVIRONMENT": _STAGE_TIER.get(policy.stage, policy.stage),
+            "ENVIRONMENT": _STAGE_TIER[policy.stage_id.split(".", 1)[0]],
             "APP_VERSION_REF": version_ref,
             "HOOK_SLOT": cell,
             **({"APP_URL": app_url.strip()} if app_url else {}),
             **({"HOOK_SCALE": policy.scale} if any(r.accepts_scale for r in rows) else {}),
         }
         try:
-            env = _runner.hook_env(environ, required=required, optional=optional, extra=extra)
+            # --app-url gives APP_URL, also to a check that requires it.
+            given = {**environ, **({"APP_URL": app_url.strip()} if app_url else {})}
+            env = _runner.hook_env(given, required=required, optional=optional, extra=extra)
         except ValueError as exc:
             results.append(_runner.StepResult("env", False, 2, 0.0, str(exc)))
         else:

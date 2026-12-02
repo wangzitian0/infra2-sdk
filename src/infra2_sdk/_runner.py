@@ -8,8 +8,8 @@ this one.
 
 from __future__ import annotations
 
+import contextlib
 import os
-import re
 import signal
 import subprocess
 import threading
@@ -36,12 +36,15 @@ PASSTHROUGH_ENV = frozenset(
         "PLAYWRIGHT_BROWSERS_PATH",
     }
 )
-_SECRET_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
+# A word of a variable name that marks a secret: DB_PASSWORD, LLM_API_KEY, not LLM_MAX_TOKENS.
+_SECRET_WORDS = frozenset(
+    {"KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASS", "PWD", "CREDENTIAL", "CREDENTIALS"}
+)
 STALL_SECONDS = 90.0
 TIMEOUT_EXIT = 124
 NOT_FOUND_EXIT = 127
 _TAIL = 2000
-_MIN_SECRET = 8  # a shorter value (a count, a flag) is not a secret to redact
+_MIN_SECRET = 4  # a shorter value (a flag, a digit) is not redacted
 
 
 @dataclass(frozen=True)
@@ -97,11 +100,14 @@ def run_step(
     env: Mapping[str, str],
     cwd: Path,
     stall_seconds: float = STALL_SECONDS,
+    keep_group: list[int] | None = None,
 ) -> tuple[int, str, str, str]:
     """Run ``argv``; return ``(exit_code, stdout, stderr, timeout_kind)``.
 
     ``timeout_kind`` is ``""``, ``"overall"`` or ``"stall"`` (no output for ``stall_seconds``).
-    A timeout kills the process group of the check, so no child keeps running.
+    A timeout kills the process group of the check, so no child keeps running. After a normal
+    exit the group goes too, unless ``keep_group`` collects its id for a later kill (a
+    bootstrap may start a helper that the checks use).
     """
     start = time.monotonic()
     proc = subprocess.Popen(
@@ -154,9 +160,10 @@ def run_step(
                 continue
     finally:
         # The whole group goes, also after a normal exit: a check leaves no process behind.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
+        if keep_group is not None and not kind and proc.poll() is not None:
+            keep_group.append(proc.pid)
+        else:
+            _kill_group(proc.pid)
             if proc.poll() is None:
                 proc.kill()
         proc.wait()
@@ -169,6 +176,15 @@ def run_step(
         b"".join(chunks["err"]).decode("utf-8", "replace"),
         kind,
     )
+
+
+def _kill_group(pgid: int) -> None:
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
+def _is_secret(name: str, value: str) -> bool:
+    return len(value) >= _MIN_SECRET and bool(_SECRET_WORDS & set(name.upper().split("_")))
 
 
 def run_checks(
@@ -187,7 +203,36 @@ def run_checks(
     check gets ``min(its timeout, the rest of the budget)``. With ``stop_on_fail``, the first
     failure ends the run.
     """
-    secrets = [v for k, v in env.items() if _SECRET_NAME.search(k) and len(v) >= _MIN_SECRET]
+    secrets = [v for k, v in env.items() if _is_secret(k, v)]
+    groups: list[int] = []
+    try:
+        return _run_all(
+            steps,
+            bootstrap,
+            bootstrap_cap_seconds,
+            budget_seconds,
+            stop_on_fail,
+            env,
+            cwd,
+            secrets,
+            groups,
+        )
+    finally:
+        for pgid in groups:  # the helpers of the bootstrap end with the run
+            _kill_group(pgid)
+
+
+def _run_all(
+    steps: Sequence[Step],
+    bootstrap: Sequence[str],
+    bootstrap_cap_seconds: float,
+    budget_seconds: int,
+    stop_on_fail: bool,
+    env: Mapping[str, str],
+    cwd: Path,
+    secrets: Sequence[str],
+    groups: list[int],
+) -> list[StepResult]:
     results: list[StepResult] = []
     boot_end = time.monotonic() + bootstrap_cap_seconds
     for command in dict.fromkeys(c.strip() for c in bootstrap if c.strip()):
@@ -198,6 +243,7 @@ def run_checks(
                 timeout=max(boot_end - t0, 0.001),
                 env=env,
                 cwd=cwd,
+                keep_group=groups,
             )
         except OSError as exc:
             code, out, err, kind = NOT_FOUND_EXIT, "", str(exc), ""

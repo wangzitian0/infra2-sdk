@@ -395,23 +395,25 @@ def test_run_cli_sets_the_stage_and_shows_why_a_check_failed(tmp_path: Path) -> 
 
 def test_run_cli_redacts_before_it_cuts_and_keeps_short_values(tmp_path: Path) -> None:
     secret = "tok-" + "s" * 30
-    # The secret ends 10 characters before the end of 2000 kept characters: a cut first would
-    # keep its last part.
+    # 1990 characters follow the secret, so the cut at 2000 falls inside it: a cut first would
+    # keep its last 10 characters.
     code_text = (
-        "import os, sys; t = os.environ['APP_TOKEN']; "
-        "sys.stdout.write('x' * 3000 + t + 'y' * 1985 + ' max=' + os.environ['LLM_MAX_TOKENS'])"
+        "import os, sys; e = os.environ; "
+        "sys.stdout.write('x' * 3000 + e['APP_TOKEN'] + 'y' * 1970"
+        " + ' pw=' + e['DB_PASSWORD'] + ' max=' + e['LLM_MAX_TOKENS'])"
     )
     code, out, res = _delivery(
         tmp_path,
-        [_py(code_text, "leak", required_env=["APP_TOKEN", "LLM_MAX_TOKENS"])],
+        [_py(code_text, "leak", required_env=["APP_TOKEN", "DB_PASSWORD", "LLM_MAX_TOKENS"])],
         "run",
         "ci.pre",
-        env={"APP_TOKEN": secret, "LLM_MAX_TOKENS": "1"},
+        env={"APP_TOKEN": secret, "DB_PASSWORD": "pw-1234", "LLM_MAX_TOKENS": "1024"},
     )
     assert code == 0, out
     tail = res["checks"][1]["stdout_tail"]  # type: ignore[index]
     assert "sssss" not in tail, "no part of the secret stays"
-    assert tail.endswith(" max=1"), "a short value is not a secret"
+    assert "pw-1234" not in tail, "a 7-character password is redacted"
+    assert tail.endswith(" max=1024"), "LLM_MAX_TOKENS is a count, not a secret"
 
 
 def test_run_cli_leaves_no_process_and_reads_the_manifest_in_cwd(tmp_path: Path) -> None:
@@ -476,6 +478,49 @@ def test_run_cli_leaves_no_process_and_reads_the_manifest_in_cwd(tmp_path: Path)
     assert bad.returncode == 1 and "is not a directory" in bad.stderr
 
 
+@pytest.mark.parametrize("cell", sorted(c for c, p in CELL_POLICIES.items() if p.owner == "app"))
+def test_each_cell_of_the_app_runs_with_a_valid_tier(tmp_path: Path, cell: str) -> None:
+    """ENVIRONMENT is a tier that `resolve_tier` reads in each cell, `scheduled_audit` too."""
+    tier = (
+        "import os; from infra2_sdk.config import resolve_tier; "
+        "print(resolve_tier(os.environ['ENVIRONMENT']).value)"
+    )
+    service = "running_service" in CELL_POLICIES[cell].capabilities
+    check = _py(tier, "tier", needs=["code", "running_service"] if service else ["code"])
+    args = ["run", cell, *(["--app-url", "http://127.0.0.1:9"] if service else [])]
+    code, out, res = _delivery(tmp_path, [check], *args)
+    if cell not in {r for r in CheckRow(**check).resolve_cells()}:  # type: ignore[arg-type]
+        assert code == 1 and "has no check for" in out
+        return
+    assert code == 0, out
+    assert res["checks"][1]["stdout_tail"].strip() in {
+        "local_test",
+        "github_ci",
+        "preview",
+        "staging",
+        "production",
+    }  # type: ignore[index]
+
+
+def test_a_bootstrap_helper_lives_through_the_checks_and_ends_with_the_run(tmp_path: Path) -> None:
+    pid_file = tmp_path / "helper.pid"
+    check = _py(
+        f"import os; os.kill(int(open({str(pid_file)!r}).read()), 0); print('helper alive')",
+        "uses_helper",
+        bootstrap=f"sleep 30 >/dev/null 2>&1 & echo $! > {pid_file}",
+    )
+    code, out, res = _delivery(tmp_path, [check], "run", "ci.pre")
+    assert code == 0, out
+    assert res["checks"][1]["stdout_tail"].strip() == "helper alive"  # type: ignore[index]
+    time.sleep(0.3)
+    try:
+        os.kill(int(pid_file.read_text().strip()), 0)
+    except ProcessLookupError:
+        return
+    os.kill(int(pid_file.read_text().strip()), 9)
+    raise AssertionError("the helper of the bootstrap still runs after the run")
+
+
 def test_run_cli_refuses_an_empty_cell_and_a_cell_it_cannot_run(tmp_path: Path) -> None:
     # The id `smoke` maps only to the platform smoke cells, so this check is `gate`.
     service_check = _py("print(1)", "gate", needs=["code", "running_service"])
@@ -492,6 +537,7 @@ def test_run_cli_refuses_an_empty_cell_and_a_cell_it_cannot_run(tmp_path: Path) 
                 "import os; print(os.environ['APP_URL'])",
                 "gate",
                 needs=["code", "running_service"],
+                required_env=["APP_URL"],
             )
         ],
         "run",
