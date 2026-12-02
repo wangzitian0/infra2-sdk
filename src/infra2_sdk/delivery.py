@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import os
 import re
 import sys
 import time
@@ -19,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from infra2_sdk import _schema_gate
+from infra2_sdk import _runner, _schema_gate
 from infra2_sdk._core import (
     ContractModel,
     default_user_agent,
@@ -533,6 +534,129 @@ def _poll_until_healthy(
         sleep(min(interval_seconds, remaining))
 
 
+# ENVIRONMENT of a check: the tier of the first word of the `stage_id` of its cell
+# (`scheduled_audit` is `staging.provider_regression`, so it runs as staging).
+_STAGE_TIER = {
+    "local": "local_test",
+    "github_ci": "github_ci",
+    "preview": "preview",
+    "staging": "staging",
+    "prod": "production",
+}
+
+
+def _run_cell_cli(
+    cell: str,
+    *,
+    manifest_path: Path,
+    cwd: Path,
+    app_url: str | None,
+    version_ref: str,
+    json_path: Path | None,
+    environ: Mapping[str, str],
+) -> int:
+    """``delivery run``: the default pipeline of an App for one cell (#324 Slice 9)."""
+    metadata, cells = _load_stages_cached()
+    if cell not in cells:
+        raise ValueError(f"unknown cell {cell!r}; cells: {', '.join(sorted(cells))}")
+    policy = cells[cell]
+    if policy.owner != "app":
+        raise ValueError(f"cell {cell} belongs to the platform: infra2 runs it")
+    if "running_service" in policy.capabilities and not (app_url or "").strip():
+        raise ValueError(f"cell {cell} checks a running service: give --app-url")
+    if not cwd.is_dir():
+        raise ValueError(f"--cwd {cwd} is not a directory")
+    manifest_path = manifest_path if manifest_path.is_absolute() else cwd / manifest_path
+    started = time.monotonic()
+    manifest = RuntimeHooksManifest.from_file(manifest_path)
+    rows = [c for c in manifest.checks if cell in c.resolve_cells()]
+    # The check of the SDK: the manifest is valid for this SDK version.
+    results = [
+        _runner.StepResult(
+            "hooks",
+            True,
+            0,
+            time.monotonic() - started,
+            f"{manifest_path.name}: {len(manifest.checks)} checks, {len(rows)} in {cell}",
+        )
+    ]
+    budget = min(sum(r.timeout_seconds for r in rows), policy.budget_seconds) if rows else 0
+    if not rows:
+        # A cell with no check of the App is red: nothing of the App was checked.
+        results.append(
+            _runner.StepResult("checks", False, 1, 0.0, f"the manifest has no check for {cell}")
+        )
+    else:
+        required = tuple(
+            dict.fromkeys([*manifest.required_env, *(e for r in rows for e in r.required_env)])
+        )
+        optional = tuple(
+            dict.fromkeys(
+                e
+                for e in [*manifest.optional_env, *(e for r in rows for e in r.optional_env)]
+                if e not in required
+            )
+        )
+        extra = {
+            "HOOK_CELL": cell,
+            "HOOK_POLICY_VERSION": str(_POLICY_VERSION),
+            "HOOK_ARTIFACTS_DIR": manifest.artifacts_dir,
+            # The tier of the stage, as in infra2: never the ENVIRONMENT of the caller.
+            "ENVIRONMENT": _STAGE_TIER[policy.stage_id.split(".", 1)[0]],
+            "APP_VERSION_REF": version_ref,
+            "HOOK_SLOT": cell,
+            **({"APP_URL": app_url.strip()} if app_url else {}),
+            **({"HOOK_SCALE": policy.scale} if any(r.accepts_scale for r in rows) else {}),
+        }
+        try:
+            # --app-url gives APP_URL, also to a check that requires it.
+            given = {**environ, **({"APP_URL": app_url.strip()} if app_url else {})}
+            env = _runner.hook_env(given, required=required, optional=optional, extra=extra)
+        except ValueError as exc:
+            results.append(_runner.StepResult("env", False, 2, 0.0, str(exc)))
+        else:
+            results += _runner.run_checks(
+                [_runner.Step(r.id, r.argv, r.timeout_seconds) for r in rows],
+                bootstrap=[r.bootstrap for r in rows],
+                bootstrap_cap_seconds=float(metadata["bootstrap_cap_seconds"]),
+                budget_seconds=budget,
+                stop_on_fail=policy.stop_on_fail,
+                env=env,
+                cwd=cwd,
+            )
+    passed = all(r.passed for r in results)
+    seconds = time.monotonic() - started
+    for r in results:
+        line = f"{'PASS' if r.passed else 'FAIL'} {r.id} {r.seconds:.1f}s"
+        print(f"{line} {r.detail}".rstrip())
+        if not r.passed:
+            for tail in (r.stdout_tail, r.stderr_tail):
+                if tail.strip():
+                    print("  " + tail.strip().replace("\n", "\n  "))
+    print(
+        f"{cell}: {'passed' if passed else 'failed'} ({len(rows)} checks of {manifest.service}, "
+        f"{seconds:.1f} s of {policy.budget_seconds} s)"
+    )
+    if json_path is not None:
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(
+            json.dumps(
+                {
+                    "cell": cell,
+                    "service": manifest.service,
+                    "passed": passed,
+                    "budget_seconds": budget,
+                    "seconds": round(seconds, 3),
+                    "checks": [r.to_dict() for r in results],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    return 0 if passed else 1
+
+
 def _main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``python -m infra2_sdk.delivery`` subcommands."""
     arg_list = list(sys.argv[1:] if argv is None else argv)
@@ -553,8 +677,33 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     sub.add_parser("check-schema", help="Run PostgreSQL schema/enum/Alembic pre-deploy gate.")
 
+    run_p = sub.add_parser("run", help="Run the checks of one stage cell (local.pre, ci.pre, ...).")
+    run_p.add_argument("cell", help="a cell of stages.yaml that the App owns")
+    run_p.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path("runtime-hooks.manifest.json"),
+        help="relative to --cwd",
+    )
+    run_p.add_argument("--cwd", type=Path, default=Path())
+    run_p.add_argument("--app-url", help="the running App, for a cell that checks a service")
+    run_p.add_argument(
+        "--version-ref", default="local", help="APP_VERSION_REF of the checks (a tag or a commit)"
+    )
+    run_p.add_argument("--json", type=Path, help="write the result as JSON")
+
     args = parser.parse_args(arg_list)
     try:
+        if args.command == "run":
+            return _run_cell_cli(
+                args.cell,
+                manifest_path=args.manifest,
+                cwd=args.cwd,
+                app_url=args.app_url,
+                version_ref=args.version_ref,
+                json_path=args.json,
+                environ=os.environ,
+            )
         if args.command == "check-hooks":
             manifest = RuntimeHooksManifest.from_file(args.manifest)
             resolved = {c.id: c.resolve_cells() for c in manifest.checks}

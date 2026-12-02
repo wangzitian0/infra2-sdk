@@ -100,6 +100,7 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
         "test_delivery",
         "test_stages_cell_policies_and_hooks_manifest_validation",
     ),
+    "delivery run": ("test_delivery", "test_run_cli_runs_the_checks_of_a_cell"),
     "delivery check-hooks": ("test_delivery", "test_check_hooks_cli"),
     "delivery poll": (
         "test_delivery",

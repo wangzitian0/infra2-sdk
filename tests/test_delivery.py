@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import runpy
+import subprocess
 import sys
 import threading
+import time
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -219,6 +222,336 @@ def test_cell_policies_are_the_stage_table() -> None:
         CELL_POLICIES["local.pre"] = CELL_POLICIES["ci.pre"]  # type: ignore[index]
     with pytest.raises(ValueError):
         CellPolicy(**{**CELL_POLICIES["local.pre"].model_dump(), "owner": "nobody"})
+
+
+def _delivery(
+    tmp_path: Path,
+    checks: list[dict[str, object]],
+    *args: str,
+    env: dict[str, str] | None = None,
+    required_env: list[str] | None = None,
+) -> tuple[int, str, dict[str, object]]:
+    """Write a manifest, run `python -m infra2_sdk.delivery <args>`, return code, output, JSON."""
+    manifest = tmp_path / "runtime-hooks.manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "demo-app",
+                "required_env": required_env or [],
+                "checks": checks,
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = tmp_path / "result.json"
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "infra2_sdk.delivery",
+            *args,
+            "--manifest",
+            str(manifest),
+            "--cwd",
+            str(tmp_path),
+            "--json",
+            str(result),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, **(env or {})},
+        check=False,
+    )
+    payload = json.loads(result.read_text("utf-8")) if result.exists() else {}
+    return done.returncode, done.stdout + done.stderr, payload
+
+
+def _py(code: str, check_id: str, timeout: int = 20, **extra: object) -> dict[str, object]:
+    return {
+        "id": check_id,
+        "argv": [sys.executable, "-c", code],
+        "timeout_seconds": timeout,
+        **extra,
+    }
+
+
+def test_run_cli_runs_the_checks_of_a_cell(tmp_path: Path) -> None:
+    """`delivery run <cell>` is the default pipeline of an App (#324 Slice 9): the check of the
+    SDK first, then each check of the App in that cell, with one result format."""
+    code, out, res = _delivery(
+        tmp_path,
+        [_py("print('unit ok')", "unit"), _py("import sys; sys.exit(0)", "lint")],
+        "run",
+        "local.pre",
+    )
+    assert code == 0, out
+    assert res["cell"] == "local.pre" and res["service"] == "demo-app" and res["passed"] is True
+    assert [c["id"] for c in res["checks"]] == ["hooks", "unit", "lint"]  # type: ignore[index]
+    assert res["checks"][1]["stdout_tail"].strip() == "unit ok"  # type: ignore[index]
+    assert res["budget_seconds"] == min(40, CELL_POLICIES["local.pre"].budget_seconds)
+    assert "local.pre: passed (2 checks of demo-app" in out
+
+
+def test_run_cli_stops_at_the_first_failure_only_when_the_cell_says_so(tmp_path: Path) -> None:
+    checks = [_py("import sys; sys.exit(3)", "first"), _py("print('ran')", "second")]
+    assert CELL_POLICIES["local.pre"].stop_on_fail and not CELL_POLICIES["ci.pre"].stop_on_fail
+    code, out, local = _delivery(tmp_path, checks, "run", "local.pre")
+    assert code == 1 and local["passed"] is False
+    assert [(c["id"], c["exit_code"]) for c in local["checks"]] == [  # type: ignore[index]
+        ("hooks", 0),
+        ("first", 3),
+        ("second", -1),
+    ]
+    assert local["checks"][2]["detail"] == "not run: an earlier check failed"  # type: ignore[index]
+    code, out, ci = _delivery(tmp_path, checks, "run", "ci.pre")
+    assert code == 1
+    assert [c["id"] for c in ci["checks"]] == ["hooks", "first", "second"]  # type: ignore[index]
+    assert "FAIL first" in out and "exited with code 3" in out
+
+
+def test_run_cli_kills_a_check_at_its_timeout(tmp_path: Path) -> None:
+    started = time.monotonic()
+    code, out, res = _delivery(
+        tmp_path, [_py("import time; time.sleep(30)", "slow", timeout=1)], "run", "ci.pre"
+    )
+    assert code == 1 and time.monotonic() - started < 15
+    slow = res["checks"][1]  # type: ignore[index]
+    assert (slow["exit_code"], slow["passed"]) == (124, False)
+    assert slow["detail"] == "timed out after 1 s (check timeout)"
+
+
+def test_run_cli_kills_the_children_of_a_check_at_its_timeout(tmp_path: Path) -> None:
+    """A timeout kills the process group, so a child of the check does not keep running."""
+    pid_file = tmp_path / "child.pid"
+    check = {
+        "id": "spawns",
+        "argv": ["sh", "-c", f"sleep 30 & echo $! > {pid_file}; wait"],
+        "timeout_seconds": 1,
+    }
+    code, out, _ = _delivery(tmp_path, [check], "run", "ci.pre")
+    assert code == 1 and pid_file.exists()
+    child = int(pid_file.read_text().strip())
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(child, 9)
+        raise AssertionError("the child of the check is still running after the timeout")
+
+
+def test_run_cli_gives_a_check_only_the_listed_environment(tmp_path: Path) -> None:
+    show = "import json, os; print(json.dumps(dict(os.environ)))"
+    code, out, res = _delivery(
+        tmp_path,
+        [_py(show, "env", required_env=["APP_TOKEN"])],
+        "run",
+        "ci.pre",
+        env={"APP_TOKEN": "tok-123456-secret", "UNLISTED_VAR": "leak", "ENVIRONMENT": ""},
+    )
+    assert code == 0, out
+    seen = res["checks"][1]["stdout_tail"]  # type: ignore[index]
+    assert "UNLISTED_VAR" not in seen and "leak" not in seen
+    assert '"HOOK_CELL": "ci.pre"' in seen and '"ENVIRONMENT": "github_ci"' in seen
+    assert '"PYTHONPATH": "."' in seen
+    assert "tok-123456-secret" not in seen, "a value of a secret variable is redacted"
+
+    code, out, res = _delivery(
+        tmp_path, [_py("print(1)", "env", required_env=["NOT_SET_VAR"])], "run", "ci.pre"
+    )
+    assert code == 1 and "missing required hook env: NOT_SET_VAR" in out
+
+
+def test_run_cli_sets_the_stage_and_shows_why_a_check_failed(tmp_path: Path) -> None:
+    """ENVIRONMENT is the tier of the stage, never the shell of the caller; APP_VERSION_REF and
+    HOOK_SLOT are set as in infra2; a failed check shows its stdout (pytest writes there)."""
+    names = "('ENVIRONMENT', 'APP_VERSION_REF', 'HOOK_SLOT')"
+    show = f"import json, os; print(json.dumps({{k: os.environ.get(k) for k in {names}}}))"
+    code, out, res = _delivery(
+        tmp_path,
+        [_py(show, "env")],
+        "run",
+        "ci.pre",
+        "--version-ref",
+        "v1.2.3",
+        env={"ENVIRONMENT": "production"},
+    )
+    assert code == 0, out
+    seen = json.loads(res["checks"][1]["stdout_tail"])  # type: ignore[index]
+    assert seen == {"ENVIRONMENT": "github_ci", "APP_VERSION_REF": "v1.2.3", "HOOK_SLOT": "ci.pre"}
+    code, out, _ = _delivery(
+        tmp_path,
+        [_py("print('assert 1 == 2 in test_x'); raise SystemExit(1)", "unit")],
+        "run",
+        "ci.pre",
+    )
+    assert code == 1 and "assert 1 == 2 in test_x" in out
+
+
+def test_run_cli_redacts_before_it_cuts_and_keeps_short_values(tmp_path: Path) -> None:
+    secret = "tok-" + "s" * 30
+    # 1990 characters follow the secret, so the cut at 2000 falls inside it: a cut first would
+    # keep its last 10 characters.
+    code_text = (
+        "import os, sys; e = os.environ; "
+        "sys.stdout.write('x' * 3000 + e['APP_TOKEN'] + 'y' * 1970"
+        " + ' pw=' + e['DB_PASSWORD'] + ' max=' + e['LLM_MAX_TOKENS'])"
+    )
+    code, out, res = _delivery(
+        tmp_path,
+        [_py(code_text, "leak", required_env=["APP_TOKEN", "DB_PASSWORD", "LLM_MAX_TOKENS"])],
+        "run",
+        "ci.pre",
+        env={"APP_TOKEN": secret, "DB_PASSWORD": "pw-1234", "LLM_MAX_TOKENS": "1024"},
+    )
+    assert code == 0, out
+    tail = res["checks"][1]["stdout_tail"]  # type: ignore[index]
+    assert "sssss" not in tail, "no part of the secret stays"
+    assert "pw-1234" not in tail, "a 7-character password is redacted"
+    assert tail.endswith(" max=1024"), "LLM_MAX_TOKENS is a count, not a secret"
+
+
+def test_run_cli_leaves_no_process_and_reads_the_manifest_in_cwd(tmp_path: Path) -> None:
+    pid_file = tmp_path / "bg.pid"
+    check = {
+        "id": "bg",
+        "argv": [
+            "sh",
+            "-c",
+            f"(sleep 30 >/dev/null 2>&1 &) ; sleep 30 & echo $! > {pid_file}; exit 0",
+        ],
+        "timeout_seconds": 20,
+    }
+    code, out, _ = _delivery(tmp_path, [check], "run", "ci.pre")
+    assert code == 0, out
+    child = int(pid_file.read_text().strip())
+    time.sleep(0.3)
+    try:
+        os.kill(child, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        os.kill(child, 9)
+        raise AssertionError("a child of a check that passed still runs")
+
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "runtime-hooks.manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "in-app",
+                "checks": [_py("import os; print(os.getcwd())", "where")],
+            }
+        ),
+        encoding="utf-8",
+    )
+    done = subprocess.run(
+        [sys.executable, "-m", "infra2_sdk.delivery", "run", "ci.pre", "--cwd", str(app)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        cwd=tmp_path,
+    )
+    assert done.returncode == 0 and "in-app" in done.stdout, done.stdout + done.stderr
+    bad = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "infra2_sdk.delivery",
+            "run",
+            "ci.pre",
+            "--cwd",
+            str(tmp_path / "none"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert bad.returncode == 1 and "is not a directory" in bad.stderr
+
+
+@pytest.mark.parametrize("cell", sorted(c for c, p in CELL_POLICIES.items() if p.owner == "app"))
+def test_each_cell_of_the_app_runs_with_a_valid_tier(tmp_path: Path, cell: str) -> None:
+    """ENVIRONMENT is a tier that `resolve_tier` reads in each cell, `scheduled_audit` too."""
+    tier = (
+        "import os; from infra2_sdk.config import resolve_tier; "
+        "print(resolve_tier(os.environ['ENVIRONMENT']).value)"
+    )
+    service = "running_service" in CELL_POLICIES[cell].capabilities
+    check = _py(tier, "tier", needs=["code", "running_service"] if service else ["code"])
+    args = ["run", cell, *(["--app-url", "http://127.0.0.1:9"] if service else [])]
+    code, out, res = _delivery(tmp_path, [check], *args)
+    if cell not in {r for r in CheckRow(**check).resolve_cells()}:  # type: ignore[arg-type]
+        assert code == 1 and "has no check for" in out
+        return
+    assert code == 0, out
+    assert res["checks"][1]["stdout_tail"].strip() in {
+        "local_test",
+        "github_ci",
+        "preview",
+        "staging",
+        "production",
+    }  # type: ignore[index]
+
+
+def test_a_bootstrap_helper_lives_through_the_checks_and_ends_with_the_run(tmp_path: Path) -> None:
+    pid_file = tmp_path / "helper.pid"
+    check = _py(
+        f"import os; os.kill(int(open({str(pid_file)!r}).read()), 0); print('helper alive')",
+        "uses_helper",
+        bootstrap=f"sleep 30 >/dev/null 2>&1 & echo $! > {pid_file}",
+    )
+    code, out, res = _delivery(tmp_path, [check], "run", "ci.pre")
+    assert code == 0, out
+    assert res["checks"][1]["stdout_tail"].strip() == "helper alive"  # type: ignore[index]
+    time.sleep(0.3)
+    try:
+        os.kill(int(pid_file.read_text().strip()), 0)
+    except ProcessLookupError:
+        return
+    os.kill(int(pid_file.read_text().strip()), 9)
+    raise AssertionError("the helper of the bootstrap still runs after the run")
+
+
+def test_run_cli_refuses_an_empty_cell_and_a_cell_it_cannot_run(tmp_path: Path) -> None:
+    # The id `smoke` maps only to the platform smoke cells, so this check is `gate`.
+    service_check = _py("print(1)", "gate", needs=["code", "running_service"])
+    code, out, res = _delivery(tmp_path, [service_check], "run", "local.pre")
+    assert code == 1 and res["passed"] is False
+    assert "the manifest has no check for local.pre" in out, "an empty cell is red"
+
+    code, out, _ = _delivery(tmp_path, [service_check], "run", "preview.post")
+    assert code == 1 and "checks a running service: give --app-url" in out
+    code, out, res = _delivery(
+        tmp_path,
+        [
+            _py(
+                "import os; print(os.environ['APP_URL'])",
+                "gate",
+                needs=["code", "running_service"],
+                required_env=["APP_URL"],
+            )
+        ],
+        "run",
+        "preview.post",
+        "--app-url",
+        "http://127.0.0.1:9",
+    )
+    assert code == 0, out
+    assert res["checks"][1]["stdout_tail"].strip() == "http://127.0.0.1:9"  # type: ignore[index]
+
+    code, out, _ = _delivery(tmp_path, [service_check], "run", "staging.operation")
+    assert code == 1 and "belongs to the platform" in out
+    code, out, _ = _delivery(tmp_path, [service_check], "run", "nowhere.pre")
+    assert code == 1 and "unknown cell 'nowhere.pre'" in out
 
 
 def test_check_hooks_cli(
