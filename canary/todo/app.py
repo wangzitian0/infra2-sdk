@@ -28,6 +28,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from opentelemetry import metrics as otel_metrics
 from opentelemetry import trace as otel_trace
 from pydantic import BaseModel, Field, StrictBool, StrictStr
+from pydantic_ai.exceptions import UserError
 
 from infra2_sdk import __version__ as _SDK_VERSION
 from infra2_sdk.config import EnvironmentManifest, RuntimeEnvKey, assert_env
@@ -744,7 +745,8 @@ def _prepare_todo_summary(
         settings = LlmSettings.from_env(environ)
         model_label = settings.role_model("small")
         agent = _summary_agent(settings, structured=structured, max_attempts=max_attempts)
-    except ValueError as exc:
+    except (ValueError, UserError) as exc:
+        # pydantic_ai raises UserError for a model name that the provider cannot use.
         raise _LlmNotConfigured(redact(exc)) from None
 
     bounded = max(1, min(int(limit), 50))

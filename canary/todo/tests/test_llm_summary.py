@@ -276,6 +276,21 @@ def test_summary_names_a_missing_llm_variable(
     assert f"{missing} is required" in resp.json()["detail"]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_summary_reports_a_model_that_the_provider_cannot_use_as_configuration(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """OpenRouter needs a vendor prefix: pydantic_ai refuses the name with a UserError."""
+    _configure_llm(monkeypatch, "test-openrouter-key")
+    monkeypatch.setenv("LLM_PROVIDER", "openrouter")
+    monkeypatch.setenv("LLM_SMALL_MODEL", "no-vendor-prefix")
+    client = TestClient(_load_todo_app().fastapi_app, raise_server_exceptions=False)
+    resp = client.post("/api/todos/summary", json={"limit": 5, "stream": stream})
+    assert resp.status_code == 503
+    assert resp.json()["error"] == "LLM is not configured"
+    assert "test-openrouter-key" not in resp.text
+
+
 def test_summary_uses_one_agent_for_one_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     _configure_llm(monkeypatch, "test-zai-key")
     todo_mod = _load_todo_app()
