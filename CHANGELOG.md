@@ -8,6 +8,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 - **`config`**: `config.SHARED_ENV` is private. It had no user outside the SDK; `validate_offline()` and `assert_env` apply the `group` and `sensitive` flag of each shared variable, and `src/infra2_sdk/data/shared_env.yaml` lists them.
 
+### Canary
+
+- The Canary Todo image installs the built wheel, as an App does, not the source tree (#324 Slice 11). CI builds it from the wheel of the `package` job; a release builds it from the wheel of the GitHub release. `.dockerignore` keeps `src/` out of the build context, and `scripts/check_canary_image_sdk.sh` fails when the SDK in the image does not come from a `.whl`.
+
 ### Tests
 
 - `tests/test_contract_coverage.py`: each public name and each command names its contract test; a new name or command without one fails. `tests/public_surface.json` holds the public names of the newest release; a name added or removed since then must be in this section, and the release PR updates the file.

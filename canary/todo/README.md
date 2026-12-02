@@ -43,7 +43,11 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
   the Alembic configuration (class A, no pending migration), the health routes, Todo CRUD, the
   worker, a stop of Redis (503, then 200 again), and `delivery check-hooks` and `poll`. CI runs
   it as the job `canary-todo`.
-- Image: `Dockerfile` installs the SDK from this repository with the `canary` group.
+- Image: `Dockerfile` installs the built wheel from `dist/` (`uv build --wheel`), as an App
+  installs the SDK, and the `canary` group from `uv.lock`. `.dockerignore` keeps `src/` out of
+  the build context. `scripts/check_canary_image_sdk.sh` fails when the image runs another SDK
+  version or an SDK that is not from a wheel. A release builds the image from the wheel of
+  the GitHub release.
 
 ## Not covered here
 

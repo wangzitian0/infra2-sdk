@@ -1,0 +1,12 @@
+# The Canary image installs the built wheel from dist/, never the source (#324 Slice 11).
+.git
+.github
+.venv
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+src
+tests
+docs
+scripts
+dist/*.tar.gz
