@@ -6,6 +6,7 @@ Versions follow the [README Compatibility](README.md#compatibility) rule. Releas
 
 ### Breaking & Removed
 
+- **`service`**: `init_service()` mounts one health route, `/health` (200, or 503 when a check fails); `/livez` is removed. A container check that called `/livez` to prove that the process answers calls `/health` and accepts a 503 too, for example `curl -s -o /dev/null --max-time 5 http://127.0.0.1:8000/health`: with `curl -f` or `urlopen`, a failed dependency makes the container unhealthy, and a router can stop sending it traffic. The default `check_timeout_seconds` is 2 s (was 10 s); with `health_extra` an answer takes up to twice that. Give a probe a timeout of its own below it (the storage adapters connect in 5 s by default). `PROBE_PATHS` is `/health` and `/api/health`.
 - **`llm` (#331)**: remove `llm.LlmError`, which 4.15.2 exported. A failed model request raises the provider error class of `pydantic_ai` (`ModelAPIError` and its subclasses), with the provider text removed from the object: the message is the class name, the HTTP status and the provider code. Catch the `pydantic_ai` classes.
 - **`llm` (#331)**: each exception that is not a `ModelAPIError` passes unchanged, also through `stream_text()`. It can hold text of the model or of the provider: show its class name only.
 - **`llm` (#331)**: `create_llm_agent()` refuses a `FallbackModel`; use the `ModelFallback` capability. `LlmSettings` refuses an API key that is not printable ASCII.

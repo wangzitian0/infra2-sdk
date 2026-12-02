@@ -338,11 +338,11 @@ def test_fastapi_service_openapi_schema_and_routes(monkeypatch) -> None:
     init_service(app, "guard-openapi-test", log_level=None)
     schema = app.openapi()
     paths = set(schema["paths"])
-    assert {"/livez", "/health"} <= paths
-    assert "/readyz" not in paths
+    assert "/health" in paths
+    assert not {"/livez", "/readyz"} & paths
 
     components = schema["components"]["schemas"]
-    assert {"ProbeResponse", "CheckDetail", "HealthResponse"} <= set(components)
+    assert {"CheckDetail", "HealthResponse"} <= set(components)
     check_props = components["CheckDetail"]["properties"]
     assert set(check_props) == {"ok", "duration_ms", "detail"}
     assert check_props["ok"]["type"] == "boolean"

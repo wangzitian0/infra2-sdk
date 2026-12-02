@@ -1,4 +1,4 @@
-"""FastAPI liveness and health bootstrap, fail-before-headers SSE responses, and uvicorn runner."""
+"""FastAPI health route, fail-before-headers SSE responses, and uvicorn runner."""
 
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ from infra2_sdk.telemetry import redact
 
 _HTTP_OK, _HTTP_UNAVAILABLE = 200, 503
 _LOGGER = logging.getLogger("infra2_sdk.service")
+#: The default time of one check of ``/health``. A container check gets a few seconds.
+_DEFAULT_CHECK_TIMEOUT_SECONDS = 2.0
 _INITIALIZED_ATTR = "infra2_service_name"
 
 
@@ -158,7 +160,7 @@ async def _evaluate_health(
     entries: tuple[tuple[str, _ProbeFn], ...],
     *,
     running: _RunningProbes,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = _DEFAULT_CHECK_TIMEOUT_SECONDS,
 ) -> tuple[int, dict[str, Any]]:
     timeout_seconds = validate_positive_float(timeout_seconds, label="timeout_seconds")
     if not entries:
@@ -214,12 +216,6 @@ async def _evaluate_health(
 
 
 #: The OpenAPI response models. ``create_model`` gives each one its public schema name.
-_ProbeResponse = create_model(
-    "ProbeResponse",
-    __config__=ConfigDict(frozen=True, extra="forbid"),
-    status=(str, ...),
-    service=(str, ...),
-)
 _CheckDetail = create_model(
     "CheckDetail",
     __config__=ConfigDict(frozen=True, extra="forbid"),
@@ -282,19 +278,28 @@ def init_service(
     checks: Mapping[str, _ProbeFn] | None = None,
     manifest: EnvironmentManifest | None = None,
     health_extra: Callable[[], Mapping[str, Any]] | None = None,
-    check_timeout_seconds: float = 10.0,
+    check_timeout_seconds: float = _DEFAULT_CHECK_TIMEOUT_SECONDS,
     cache_seconds: float = 5.0,
     log_level: int | None = logging.INFO,
 ) -> None:
-    """Mount /livez, /health and the request-ID middleware, and start logs and telemetry.
+    """Mount /health and the request-ID middleware, and start logs and telemetry.
 
     The standard OpenTelemetry variables configure the export, as for ``Telemetry.init``.
     The shutdown of the application sends the buffered telemetry.
 
-    ``/livez`` runs no check. ``/health`` runs each check and ``health_extra``, and keeps
-    the result for ``cache_seconds`` (0 keeps no result). Requests at the same time share
-    one evaluation. ``app.state.health_report`` gives the same status code and body to a
-    route of the application: ``code, body = await app.state.health_report()``.
+    ``/health`` is the one health route: 200, or 503 when a check fails. The checks run at the
+    same time, each for ``check_timeout_seconds`` at most; then ``health_extra`` runs, for the
+    same time at most. So an answer takes up to twice ``check_timeout_seconds``. Give a probe a
+    timeout of its own below that value: a probe that is cut off keeps its thread, and the
+    next evaluation reports it as still running. The result stays for ``cache_seconds`` (0
+    keeps no result). Requests at the same time share one evaluation.
+    ``app.state.health_report`` gives the same status code and body to a route of the
+    application: ``code, body = await app.state.health_report()``.
+
+    A container check that only proves that the process answers must accept a 503 too, for
+    example ``curl -s -o /dev/null --max-time 5 http://127.0.0.1:8000/health``. With
+    ``curl -f``, a failed dependency makes the container unhealthy, and a router can then
+    stop sending it traffic.
     """
     JSONResponse = require_optional("fastapi.responses", extra="fastapi").JSONResponse
     if hasattr(app.state, _INITIALIZED_ATTR):
@@ -399,10 +404,6 @@ def init_service(
 
     app.state.health_report = report
     tags = ["Observability"]
-
-    @app.get("/livez", tags=tags, response_model=_ProbeResponse)
-    async def livez():
-        return JSONResponse({"status": "alive", "service": name})
 
     @app.get(
         "/health",

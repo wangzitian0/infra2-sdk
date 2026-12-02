@@ -161,7 +161,7 @@ def _check_fastapi() -> None:
         return await sse_response(_chunks(), meta={"service": "wheel-smoke"})
 
     with TestClient(app) as client:
-        assert client.get("/livez").status_code == 200
+        assert client.get("/livez").status_code == 404
         assert client.get("/health").json()["status"] == "healthy"
         sse = client.get("/sse")
         assert sse.status_code == 200 and "stream-ok" in sse.text

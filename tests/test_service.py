@@ -68,7 +68,8 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
         init_service(app, "orders-api")
 
     with TestClient(app) as client:
-        assert client.get("/livez").status_code == 200
+        # /health is the one health route.
+        assert client.get("/livez").status_code == 404
         unhealthy = client.get("/health", headers={"X-Request-ID": "req-abc-123"})
         assert unhealthy.status_code == 503
         assert unhealthy.headers["X-Request-ID"] == "req-abc-123"
@@ -105,8 +106,8 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
     )
     exclude_fn = ok_app._telemetry.get("exclude")
     assert callable(exclude_fn)
-    assert exclude_fn({"path": "/livez"}) is True
-    assert exclude_fn({"path": "/readyz"}) is True
+    assert exclude_fn({"path": "/livez"}) is False
+    assert exclude_fn({"path": "/readyz"}) is False
     assert exclude_fn({"path": "/health"}) is True
     assert exclude_fn({"path": "/api/health"}) is True
     assert exclude_fn({"path": "/api/todos"}) is False
@@ -512,7 +513,6 @@ def test_init_service_exports_requests_excludes_probes_and_filters_access(
         return {"ok": True}
 
     with TestClient(app) as client:
-        assert client.get("/livez").status_code == 200
         assert client.get("/health").json()["version"] == "4.15.1"
         # The exclude function of the application stays.
         assert client.get("/quiet").status_code == 200
@@ -524,7 +524,7 @@ def test_init_service_exports_requests_excludes_probes_and_filters_access(
     assert collector.resource()["service.name"] == "otel-service-test"
     spans = collector.spans()
     assert any("/ping" in name for name in spans)
-    assert not any(path in name for name in spans for path in ("/livez", "/health", "/quiet"))
+    assert not any(path in name for name in spans for path in ("/health", "/quiet"))
     request_ids = {a.value.string_value for s in spans.values() for a in s.attributes}
     assert "svc-trace-rid" in request_ids
     (record,) = [r for r in collector.logs() if r.body.string_value == "in the request"]
@@ -567,3 +567,15 @@ def test_init_service_keeps_fastapi_from_adding_exporters(
     assert sum(n for name, n in counts.items() if "/work" in name) == 1
     assert [r.body.string_value for r in collector.logs()].count("did work") == 1
     assert not any(secret.encode() in b for bodies in collector.bodies.values() for b in bodies)
+
+
+def test_a_check_waits_2_s_by_default() -> None:
+    """A container check has a few seconds: one slow dependency does not use them all."""
+    app = FastAPI()
+    init_service(app, "default-timeout", checks={"slow": lambda: time.sleep(3)}, log_level=None)
+    started = time.monotonic()
+    with TestClient(app) as client:
+        answer = client.get("/health")
+    assert answer.status_code == 503
+    assert answer.json()["checks"]["slow"]["detail"] == "probe timed out after 2s"
+    assert time.monotonic() - started < 2.9
