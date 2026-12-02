@@ -1,14 +1,24 @@
-"""Shared pytest isolation fixtures for global logging, OTel, and redaction state."""
+"""Shared fixtures: process-state isolation and a local OTLP receiver."""
 
 from __future__ import annotations
 
+import gzip
 import logging
 import sys
+import threading
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import pytest
+from opentelemetry import _logs, metrics, trace
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
+    ExportMetricsServiceRequest,
+)
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
-from infra2_sdk import _core, _telemetry_runtime
+from infra2_sdk import _core
 
 _MONITORED_LOGGERS = ("httpx", "httpcore", "botocore.credentials", "uvicorn.access")
 
@@ -24,6 +34,22 @@ def _reset_otel_globals() -> None:
                 once._done = False
             if hasattr(mod, val_attr):
                 setattr(mod, val_attr, None)
+
+
+def _stop_telemetry() -> None:
+    providers = [
+        provider
+        for provider in (
+            trace.get_tracer_provider(),
+            metrics.get_meter_provider(),
+            _logs.get_logger_provider(),
+        )
+        if type(provider).__module__.startswith("opentelemetry.sdk")
+    ]
+    # A shutdown without a collector waits up to 30 s for its exporter: do not wait for it.
+    stopper = threading.Thread(target=lambda: [p.shutdown() for p in providers], daemon=True)
+    stopper.start()
+    stopper.join(2)
 
 
 @pytest.fixture(autouse=True)
@@ -53,14 +79,87 @@ def _isolate_process_singletons() -> Iterator[None]:
             logging.getLogger(name).setLevel(lvl)
         access_logger.filters[:] = saved_access_filters
 
-        with _telemetry_runtime._GLOBAL_LOCK:
-            if _telemetry_runtime._ACTIVE_GLOBAL is not None:
-                active, _ = _telemetry_runtime._ACTIVE_GLOBAL
-                active.shutdown()
-            _telemetry_runtime._ACTIVE_GLOBAL = None
+        _stop_telemetry()
         _reset_otel_globals()
 
         with _core._REDACTION_LOCK:
             _core._REGISTERED_SENSITIVE_KEYS.clear()
             _core._REGISTERED_SENSITIVE_KEYS.update(saved_keys)
             _core._REDACTION_SNAPSHOT = saved_snapshot
+
+
+class _Collector:
+    """A local OTLP receiver that decodes what arrives."""
+
+    def __init__(self) -> None:
+        self.bodies: dict[str, list[bytes]] = {"traces": [], "metrics": [], "logs": []}
+        self.headers: dict[str, dict[str, str]] = {}
+        collector = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+                kind = self.path.rsplit("/", 1)[1]
+                collector.headers[kind] = {k.lower(): v for k, v in self.headers.items()}
+                collector.bodies[kind].append(body)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self._server.server_port}"
+        self._open = True
+
+    def close(self) -> None:
+        if self._open:
+            self._open = False
+            self._server.shutdown()
+            self._server.server_close()
+
+    def spans(self) -> dict[str, Any]:
+        return {
+            span.name: span
+            for body in self.bodies["traces"]
+            for resource in ExportTraceServiceRequest.FromString(body).resource_spans
+            for scope in resource.scope_spans
+            for span in scope.spans
+        }
+
+    def resource(self) -> dict[str, str]:
+        request = ExportTraceServiceRequest.FromString(self.bodies["traces"][0])
+        attributes = request.resource_spans[0].resource.attributes
+        return {item.key: item.value.string_value for item in attributes}
+
+    def metric_names(self) -> set[str]:
+        return {
+            metric.name
+            for body in self.bodies["metrics"]
+            for resource in ExportMetricsServiceRequest.FromString(body).resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+        }
+
+    def logs(self) -> list[Any]:
+        return [
+            record
+            for body in self.bodies["logs"]
+            for resource in ExportLogsServiceRequest.FromString(body).resource_logs
+            for scope in resource.scope_logs
+            for record in scope.log_records
+        ]
+
+
+@pytest.fixture
+def collector() -> Iterator[_Collector]:
+    server = _Collector()
+    try:
+        yield server
+    finally:
+        # Stop the exporters first: an exporter without its receiver tries again for seconds.
+        _stop_telemetry()
+        server.close()

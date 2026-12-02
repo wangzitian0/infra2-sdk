@@ -12,6 +12,7 @@ from datetime import UTC
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import httpx
 import openai
@@ -161,6 +162,7 @@ def _load_todo_app_with_sdk_formatter() -> tuple[Any, logging.Formatter]:
 
 @contextmanager
 def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Formatter):
+    """Traces and metrics of the test; logs of the SDK, to a local OTLP receiver."""
     from opentelemetry import _logs as otel_logs
     from opentelemetry import metrics as otel_metrics
     from opentelemetry import trace as otel_trace
@@ -168,40 +170,31 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Ok200Handler)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
+    root = logging.getLogger()
+    saved_handlers = list(root.handlers)
 
-    telemetry = Telemetry.init(
-        "platform-todo",
-        environ={
-            "ENVIRONMENT": "staging",
-            "OTEL_SERVICE_NAME": "platform-todo",
-            "OTEL_RESOURCE_ATTRIBUTES": (
-                "deployment.environment.name=staging,"
-                "infra.service.id=platform/todo,"
-                "service.version=4.15.1,"
-                "infra.iac.ref=0123456789abcdef0123456789abcdef01234567"
-            ),
-            "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
-        },
-        log_level=logging.INFO,
-    )
-    assert telemetry.enabled is True
     span_exporter = InMemorySpanExporter()
     tracer_provider = TracerProvider()
     tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
-
     metric_reader = InMemoryMetricReader()
     meter_provider = MeterProvider(metric_readers=[metric_reader])
-
-    otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
-    otel_trace._TRACER_PROVIDER = None
     otel_trace.set_tracer_provider(tracer_provider)
-    otel_metrics._internal._METER_PROVIDER_SET_ONCE._done = False
-    otel_metrics._internal._METER_PROVIDER = None
     otel_metrics.set_meter_provider(meter_provider)
 
+    variables = {
+        "ENVIRONMENT": "staging",
+        "OTEL_SERVICE_NAME": "platform-todo",
+        "OTEL_RESOURCE_ATTRIBUTES": "service.version=4.15.2",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
+    }
+    with mock.patch.dict(os.environ, variables):
+        telemetry = Telemetry.init("platform-todo", log_level=logging.INFO)
+    assert telemetry.enabled is True
+    # The providers of the application stay; the SDK adds only the logs.
+    assert otel_trace.get_tracer_provider() is tracer_provider
+    assert otel_metrics.get_meter_provider() is meter_provider
     log_exporter = InMemoryLogRecordExporter()
-    assert telemetry.logger_provider is not None
-    telemetry.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    otel_logs.get_logger_provider().add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
 
     stream_buf = io.StringIO()
     json_handler = logging.StreamHandler(stream_buf)
@@ -223,9 +216,9 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
     finally:
         logger.removeHandler(json_handler)
         logger.setLevel(prev_level)
-        tracer_provider.shutdown()
-        meter_provider.shutdown()
-        telemetry.shutdown()
+        root.handlers[:] = saved_handlers
+        for provider in (tracer_provider, meter_provider, otel_logs.get_logger_provider()):
+            provider.shutdown()
         otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
         otel_trace._TRACER_PROVIDER = None
         otel_metrics._internal._METER_PROVIDER_SET_ONCE._done = False

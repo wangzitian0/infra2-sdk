@@ -14,6 +14,7 @@ import psycopg
 import redis
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from opentelemetry import trace
 from pydantic_ai import models
 
 import infra2_sdk
@@ -123,20 +124,18 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
             assert leaked not in redact(f"leaked value: {leaked}")
 
         # 2. telemetry: Telemetry lifecycle derives issued identity and snapshot.
-        telemetry = Telemetry.init("chain-svc", environ=environ, manifest=manifest)
+        for k, v in environ.items():
+            monkeypatch.setenv(k, v)
+        telemetry = Telemetry.init("chain-svc", manifest=manifest)
         assert telemetry.enabled is True
-        assert telemetry.tracer_provider is not None
-        res_attrs = dict(telemetry.tracer_provider.resource.attributes)
+        res_attrs = dict(trace.get_tracer_provider().resource.attributes)
         assert res_attrs["service.name"] == "chain-svc"
         assert res_attrs["deployment.environment.name"] == "staging"
         assert res_attrs["infra.service.id"] == "platform/chain"
         assert res_attrs["service.version"] == "4.15.1"
-        telemetry.shutdown()
+        assert telemetry.force_flush() is True
 
         # 3. http + 4. service: httpx UA and FastAPI health derive cleanly.
-        for k, v in environ.items():
-            monkeypatch.setenv(k, v)
-        monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
         app = FastAPI()
         init_service(
             app,

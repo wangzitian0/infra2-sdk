@@ -65,6 +65,7 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+
 ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "_core": set(),
     "_schema_gate": {"_core"},
@@ -382,10 +383,8 @@ def test_functional_tests_use_public_surface_only() -> None:
                     "_main",
                     "_to_model_settings",
                     "_sensitive_env_names",
-                    "_RedactingLogRecordProcessor",
                     "_internal_client",
                     "_public_client",
-                    "_closed",
                 }:
                     findings.append(
                         f"{path.name}:{node.lineno}: accesses private attribute .{node.attr}"

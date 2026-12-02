@@ -28,11 +28,7 @@ from infra2_sdk._core import (
     require_optional,
     validate_positive_float,
 )
-from infra2_sdk._telemetry_runtime import (
-    OtelSettings,
-    bootstrap_telemetry,
-    configure_telemetry,
-)
+from infra2_sdk._telemetry_runtime import flush_pipeline, process_identity, start_process
 from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.telemetry import redact
 
@@ -264,35 +260,19 @@ async def _rid_middleware(inner: Any, scope: Any, receive: Any, send: Any) -> No
         await inner(scope, receive, _send)
 
 
-def _attach_telemetry(app: Any, settings: OtelSettings, *, strict: bool) -> None:
-    try:
-        providers = configure_telemetry(settings, set_global=True)
-        app.state.telemetry_providers = providers
-        if isinstance(tel := getattr(app, "_telemetry", None), dict):
-            tel["tracer_provider"] = providers.tracer_provider
-            tel["meter_provider"] = providers.meter_provider
-            tel["logger_provider"] = providers.logger_provider
-            tel["auto_configure"] = False
-        original = app.router.lifespan_context
-
-        @asynccontextmanager
-        async def _lifespan(scope_app: Any):
-            try:
-                async with original(scope_app) as state:
-                    yield state
-            finally:
-                with suppress(Exception):
-                    providers.force_flush()
-                providers.shutdown()
-
-        app.router.lifespan_context = _lifespan
-        _LOGGER.info(
-            "OpenTelemetry started for '%s' -> %s", settings.service_name, settings.endpoint
-        )
-    except Exception as exc:  # noqa: BLE001
-        if strict:
-            raise
-        _LOGGER.warning("Could not initialize OpenTelemetry: %s", exc)
+def _release_info(name: str) -> dict[str, str]:
+    """The release that the health answer states."""
+    version = process_identity(name)["service.version"]
+    git_sha = read_runtime_env(RuntimeEnvKey.GIT_COMMIT_SHA) or "unknown"
+    info = {"version": git_sha if version == "unknown" else version, "git_sha": git_sha}
+    for key in (
+        RuntimeEnvKey.CONFIGURATION_SHA256,
+        RuntimeEnvKey.IMAGE_DIGEST,
+        RuntimeEnvKey.RELEASE_ID,
+    ):
+        if value := read_runtime_env(key):
+            info[key.value.lower()] = value
+    return info
 
 
 def init_service(
@@ -302,13 +282,14 @@ def init_service(
     checks: Mapping[str, _ProbeFn] | None = None,
     manifest: EnvironmentManifest | None = None,
     health_extra: Callable[[], Mapping[str, Any]] | None = None,
-    environ: Mapping[str, str] | None = None,
-    strict_otel: bool = True,
     check_timeout_seconds: float = 10.0,
     cache_seconds: float = 5.0,
     log_level: int | None = logging.INFO,
 ) -> None:
-    """Mount /livez, /health, request-ID middleware, JSON logging, and OTel lifespan.
+    """Mount /livez, /health and the request-ID middleware, and start logs and telemetry.
+
+    The standard OpenTelemetry variables configure the export, as for ``Telemetry.init``.
+    The shutdown of the application sends the buffered telemetry.
 
     ``/livez`` runs no check. ``/health`` runs each check and ``health_extra``, and keeps
     the result for ``cache_seconds`` (0 keeps no result). Requests at the same time share
@@ -331,27 +312,31 @@ def init_service(
         raise ValueError("cache_seconds must be a finite number that is not negative")
 
     all_entries = _coerce_checks(checks)
-    extra_keys = manifest._sensitive_env_names() if manifest is not None else ()
-    _parsed, active_settings, _tier, release_info = bootstrap_telemetry(
+    start_process(
         name,
-        environ=environ,
-        strict_otel=strict_otel,
-        suppress_probes=True,
+        sensitive_keys=manifest._sensitive_env_names() if manifest is not None else (),
         log_level=log_level,
-        clear_root_handlers=False,
-        extra_sensitive_keys=extra_keys,
-        logger=_LOGGER,
-        strict_hint="pass strict_otel=False only for emergency alerting bridges",
+        suppress_probes=True,
     )
+    release_info = _release_info(name)
 
+    # FastAPI makes its request spans and metrics with the global providers.
     if isinstance(tel := getattr(app, "_telemetry", None), dict):
         prev_exclude = tel.get("exclude")
         tel["exclude"] = lambda scope, p=prev_exclude: (
             (scope.get("path") in PROBE_PATHS) or bool(p and p(scope))
         )
+    app_lifespan = app.router.lifespan_context
 
-    if active_settings is not None:
-        _attach_telemetry(app, active_settings, strict=strict_otel)
+    @asynccontextmanager
+    async def _lifespan(scope_app: Any) -> AsyncIterator[Any]:
+        try:
+            async with app_lifespan(scope_app) as state:
+                yield state
+        finally:
+            await asyncio.to_thread(flush_pipeline)
+
+    app.router.lifespan_context = _lifespan
 
     app.state.service_release = release_info
     setattr(app.state, _INITIALIZED_ATTR, name)
