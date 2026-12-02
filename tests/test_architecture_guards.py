@@ -328,7 +328,9 @@ def test_readme_and_module_documents_match_the_code() -> None:
         assert f"]({doc_path})" in readme, f"README.md does not link {doc_path}"
         doc = (ROOT / doc_path).read_text(encoding="utf-8")
         for symbol in exports:
-            assert f"`{symbol}" in doc, f"{doc_path} misses the public name {symbol}"
+            # Inline code that starts with the whole name: `S3` or `S3.from_env()`, not `S3Client`.
+            found = re.search(rf"`{re.escape(symbol)}(?![A-Za-z0-9_])[^`\n]*`", doc)
+            assert found, f"{doc_path} misses the public name {symbol}"
 
 
 def test_the_relative_links_of_the_documents_resolve() -> None:
