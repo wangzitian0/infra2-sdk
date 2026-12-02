@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import importlib
 import json
+import pkgutil
 import re
 import subprocess
 import sys
@@ -17,7 +18,6 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
 
 # "module.Name" or "module command" -> (test file in tests/, test function).
 CONTRACT_TESTS: dict[str, tuple[str, str]] = {
@@ -112,10 +112,21 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
 }
 
 
+def _modules() -> list[str]:
+    """The public modules of the package: the one list is the package itself."""
+    import infra2_sdk
+
+    found = sorted(
+        m.name for m in pkgutil.iter_modules(infra2_sdk.__path__) if not m.name.startswith("_")
+    )
+    assert len(found) >= 7, found
+    return found
+
+
 def _public_names() -> set[str]:
     return {
         f"{module}.{name}"
-        for module in MODULES
+        for module in _modules()
         for name in importlib.import_module(f"infra2_sdk.{module}").__all__
     }
 
@@ -123,7 +134,7 @@ def _public_names() -> set[str]:
 def _commands() -> set[str]:
     """The subcommands that `python -m infra2_sdk.<module> --help` lists."""
     found: set[str] = set()
-    for module in MODULES:
+    for module in _modules():
         shown = subprocess.run(
             [sys.executable, "-m", f"infra2_sdk.{module}", "--help"],
             capture_output=True,
@@ -131,18 +142,34 @@ def _commands() -> set[str]:
             timeout=60,
             check=False,
         )
-        usage = re.search(r"\{([a-z,-]+)\}", shown.stdout)
+        assert shown.returncode == 0, f"infra2_sdk.{module} --help: {shown.stderr[-300:]}"
+        usage = re.search(r"\{([a-z0-9_,-]+)\}", shown.stdout)
         if usage:
             found.update(f"{module} {command}" for command in usage.group(1).split(","))
     return found
 
 
-def _test_source(test: tuple[str, str]) -> str:
+def _body_words(test: tuple[str, str]) -> set[str] | None:
+    """The names, attributes and string words in the body of a test; ``None`` if it is gone.
+
+    The ``def`` line is not part of the body, so the name of the test proves nothing.
+    """
     text = (ROOT / "tests" / f"{test[0]}.py").read_text(encoding="utf-8")
     for node in ast.parse(text).body:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == test[1]:
-            return ast.get_source_segment(text, node) or ""
-    return ""
+            words: set[str] = set()
+            for part in node.body:
+                for sub in ast.walk(part):
+                    if isinstance(sub, ast.Name):
+                        words.add(sub.id)
+                    elif isinstance(sub, ast.Attribute):
+                        words.add(sub.attr)
+                    elif isinstance(sub, ast.alias):
+                        words.add(sub.asname or sub.name)
+                    elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        words.update(re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", sub.value))
+            return words
+    return None
 
 
 def test_each_public_name_and_command_has_a_contract_test() -> None:
@@ -154,10 +181,10 @@ def test_each_public_name_and_command_has_a_contract_test() -> None:
         f"no such name or command: {sorted(set(CONTRACT_TESTS) - expected)}"
     )
     for key, test in CONTRACT_TESTS.items():
-        source = _test_source(test)
-        assert source, f"{key}: {test} does not exist"
+        words = _body_words(test)
+        assert words is not None, f"{key}: {test} does not exist"
         used = key.split(".", 1)[1] if "." in key else key.split(" ", 1)[1]
-        assert used in source, f"{key}: {test} does not use {used!r}"
+        assert used in words, f"{key}: the body of {test} does not use {used!r}"
 
 
 def _released_surface() -> dict[str, object]:
@@ -165,18 +192,19 @@ def _released_surface() -> dict[str, object]:
 
 
 def test_a_change_of_the_public_surface_is_in_the_changelog() -> None:
-    """`public_surface.json` holds the names of the newest release. A name added or removed
-    since then is named in the Unreleased part of the CHANGELOG; the release PR updates the
-    file together with the version."""
+    """`public_surface.json` holds the version and the names of the newest release: its version
+    is the version of `pyproject.toml`. A name added or removed since then is named in the
+    Unreleased part of the CHANGELOG. The release PR writes the new version and names into the
+    file, and renames Unreleased, so the names then must equal the surface."""
     released = _released_surface()
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
         "version"
     ]
     names = set(released["names"])  # type: ignore[arg-type]
     current = _public_names()
-    if released["version"] != version:
-        assert names == current, "the release PR writes the new surface into public_surface.json"
-        return
+    assert released["version"] == version, (
+        "the release PR writes its version and its names into tests/public_surface.json"
+    )
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     unreleased = (
         changelog.split("## Unreleased", 1)[1].split("\n## ", 1)[0]

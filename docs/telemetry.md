@@ -3,7 +3,7 @@
 A process writes JSON logs and sends traces, metrics and logs over OTLP, without secrets.
 Install the `telemetry` extra for the export; without it, the process writes JSON logs only.
 
-**Not here:** the routes and the request IDs of a FastAPI App (`service`), outbound calls (`http`).
+**Not here:** the routes of a FastAPI App and the request ID that each request starts with (`service`; `current_request_id()` here reads it), outbound calls (`http`).
 
 ## Public names
 
