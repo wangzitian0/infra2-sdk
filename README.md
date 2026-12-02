@@ -1,134 +1,139 @@
-# infra2-sdk (`v4.15.3`)
+# infra2-sdk
 
-Standalone runtime contracts and open-protocol adapters for `infra2`, consumer applications, and `canary/todo`.
+The runtime library that each App of the infra2 platform uses. Python 3.11 or later.
+Release: `v4.15.3`. History: [CHANGELOG.md](CHANGELOG.md).
 
-## 1. Architecture & Guarantees
+The SDK has no deploy logic: Vault, Traefik, Compose files and the release train are in
+infra2.
 
-- **Strict bottom-up DAG across seven public modules (`infra2_sdk.*`)**:
-  - `_core` (`0` internal imports) -> `_schema_gate` (`_core`), `_telemetry_runtime` (`_core`)
-  - `config` (`_core`) -> `telemetry` (`_core`, `_telemetry_runtime`, `config`)
-  - `http` (`_core`, `telemetry`)
-  - `service` (`_core`, `_telemetry_runtime`, `config`, `telemetry`)
-  - `storage` (`_core`)
-  - `llm` (`_core`, `telemetry`)
-  - `delivery` (`_core`, `_schema_gate`)
-- **Minimal zero-I/O core (`infra2_sdk._core`)**: depends only on `pydantic>=2.7,<3`, `pyyaml>=6.0,<7`, and `opentelemetry-api>=1.24,<2`. Importing any module performs zero disk, network, or global provider I/O.
-- **Unchanged open-source interfaces**: callers use `opentelemetry` (`trace`, `metrics`), `logging`, `structlog`, `httpx`, `FastAPI`, `psycopg`, `redis`, `boto3`, and `pydantic-ai` directly while the SDK injects `infra` schemas, redaction, and correlation.
-- **Single-direction derivation**: process configuration derives once from environment variables and manifests and flows forward through telemetry, HTTP, FastAPI service, storage, LLM, and delivery hooks.
+## Rules
 
-## 2. Installation Extras
+The SDK and its reference App, the [Canary Todo](canary/todo/README.md), are the model for
+an App of the platform. Each rule names its proof.
 
-| Install Spec | Packages Added | Capabilities Unlocked |
+1. **Standard packages stay visible.** The SDK gives the standard object: `httpx.Client`, a
+   `psycopg` connection, a `redis` client, a `boto3` client, a `pydantic_ai.Agent`. The App
+   calls OpenTelemetry, `logging` and FastAPI directly.
+2. **A small public surface.** 30 names in 7 modules. A name that is not in the `__all__` of
+   its module is private. Proof: `tests/test_architecture_guards.py`.
+3. **An import loads no data.** Importing a module reads no data file of the SDK.
+   Proof: `test_zero_import_time_io_and_lazy_metadata`.
+4. **No secret leaves.** JSON logs, the spans that the SDK exports, the errors of the storage
+   adapters and of `pydantic_ai` providers, and `to_dict()` hide credentials. Proof: the
+   redaction tests of `telemetry`, `storage` and `llm`.
+5. **A failure names its cause.** `/health` gives 503 and names the failed check. `assert_env`
+   stops the start and names each missing variable.
+6. **Each release runs in an App first.** The Canary image of a release runs that SDK version.
+   CI runs it with PostgreSQL, Redis, S3, an OTLP stub and an LLM stub; infra2 Staging runs it
+   with a real LLM call.
+
+## Install
+
+Pin the wheel of one GitHub release, and only the extras that the App calls:
+
+    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.15.3/infra2_sdk-4.15.3-py3-none-any.whl
+
+| Extra | Adds | For |
 |---|---|---|
-| `infra2-sdk==4.15.3` | `pydantic`, `pyyaml`, `opentelemetry-api` | All 7 modules: `config` & `delivery` contracts/CLIs, `service.ProbeResult`, native OTel proxy/no-op API, stdout JSON logs when OTLP is unset |
-| `infra2-sdk[telemetry]==4.15.3` | `opentelemetry-sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs + `OTEL_EXPORTER_OTLP_HEADERS`) for `Telemetry.init`, `bind_log_context`, `current_request_id`, `redact` |
-| `infra2-sdk[http]==4.15.3` | `httpx` | `create_http_client`, `create_async_http_client` (with transport retries, proxy mount wrapping, `**client_kwargs`, and trace/request-ID propagation), `RateLimitWindow` |
-| `infra2-sdk[fastapi]==4.15.3` | `fastapi`, `uvicorn[standard]`, `telemetry`, `http` | `service.init_service` (one route `/health` with a result cache, `app.state.health_report`, OTel `_telemetry` lifespan, probe exclusion, `X-Request-ID`), `service.sse_response`, `service.serve` |
-| `infra2-sdk[postgres]==4.15.3` | `psycopg[binary]` | `storage.Postgres` (`.dsn`, `.connect()`, `.probe()`), `python -m infra2_sdk.delivery check-schema` |
-| `infra2-sdk[redis]==4.15.3` | `redis` | `storage.Redis` (`.client()`, `.async_client()`, `.probe()`) |
-| `infra2-sdk[s3]==4.15.3` | `boto3` | `storage.S3` (`.client(**kwargs)`, `.ensure_bucket()`, `.presign_get()`, `.probe()`) |
-| `infra2-sdk[llm]==4.15.3` | `pydantic-ai-slim[openai,openrouter,zai]`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()` |
-| `infra2-sdk[all]==4.15.3` | All optional extras | Full SDK runtime surface |
+| none | `pydantic`, `pyyaml`, `opentelemetry-api` | `config`, `delivery` without a database, JSON logs |
+| `telemetry` | OpenTelemetry SDK, OTLP HTTP exporter, logging instrumentation | OTLP export |
+| `http` | `httpx` | `http` |
+| `fastapi` | `fastapi`, `uvicorn[standard]`, `httpx`, the `telemetry` packages | `service` |
+| `postgres` | `psycopg[binary]` | `storage.Postgres`, `delivery check-schema` |
+| `redis` | `redis` | `storage.Redis` |
+| `s3` | `boto3` | `storage.S3` |
+| `llm` | `pydantic-ai-slim[openai,openrouter,zai]`, the `telemetry` packages | `llm` |
+| `all` | each extra above | — |
 
-## 3. Public Module Surface (MECE 7-Module Contract — 30 Exports)
+## Quick start
 
-| Module | Ownership | Exports & CLI Entrypoints |
-|---|---|---|
-| `infra2_sdk.config` | Canonical environment tiers, 31-key `RuntimeEnvKey` & `SHARED_ENV`, v3 `EnvironmentManifest`, and startup checks | `EnvironmentField`, `EnvironmentManifest`, `EnvironmentTier`, `RuntimeEnvKey`, `SHARED_ENV`, `assert_env`, `resolve_tier`; CLI `python -m infra2_sdk.config {export\|check}` |
-| `infra2_sdk.telemetry` | `Telemetry.init(name)`: JSON logs and an OTLP HTTP export that the standard OpenTelemetry variables configure (`OTEL_EXPORTER_OTLP_ENDPOINT`, `_HEADERS`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_*_EXPORTER=none`, `OTEL_SDK_DISABLED`, the sampler and interval variables). No endpoint: no export, also in production. A provider that the application set stays. The exporter of the SDK redacts span names, attributes, events, links and status text, and each log record; a span processor that the application adds sees the span before that, and metric attributes are not redacted. A flush waits 5 s at most, and the shutdown at exit 5 s at most, for the three providers together. Context propagation and secret scrubbing | `Telemetry`, `bind_log_context`, `current_request_id`, `redact` |
-| `infra2_sdk.http` | Outbound `httpx` client factories with transport/mount retries, `**client_kwargs`, correlation headers, and sliding-window rate limiter | `RateLimitWindow`, `create_async_http_client`, `create_http_client` |
-| `infra2_sdk.service` | FastAPI `/health` bootstrap (`ProbeResult`): `/health` is the one health route (200 or 503); it runs the checks at the same time (`check_timeout_seconds` each, default 2) and then `health_extra`, keeps the result for `cache_seconds` (default 5), and gives a sync probe that has not returned no second thread, fail-before-headers SSE responses, and uvicorn runner (`serve(..., environ=...)`) | `ProbeResult`, `init_service`, `serve`, `sse_response` |
-| `infra2_sdk.storage` | Symmetrical PostgreSQL, Redis, and S3 standard-package client adapters and readiness probes | `Postgres`, `Redis`, `S3` |
-| `infra2_sdk.llm` | `LlmSettings`, `DecodingSpec`, and `create_llm_agent()`: a native `pydantic_ai.Agent` with a call site, spans without content, the metric `gen_ai.client.operation.duration`, and `RetryOnModelErrors` (`max_attempts`, backoff from 0.5 s to 8 s; a provider wait of up to 8 s is used, and a longer wait raises the error at once). A failed request raises the error class of `pydantic_ai` (for example `ModelRateLimitError`, `ModelHTTPError`); its message is the class name, the HTTP status and the provider code. The response body, the prompt in it and each credential of the headers do not stay on the error. Each exception that is not a `ModelAPIError` passes unchanged and can hold text of the model or of the provider. `FallbackModel` is refused: use the `ModelFallback` capability. Test for a transient error with `isinstance(error, pydantic_ai.capabilities.TRANSIENT_MODEL_ERRORS)`. Use one agent for each call site, in one event loop: its requests share connections. Use `async with agent:` for an agent that lives for one call. `stream_text()` gives each delta when it arrives. Pass `usage_limits` to `agent.run()` | `DecodingSpec`, `LlmSettings`, `create_llm_agent`, `stream_text` |
-| `infra2_sdk.delivery` | Lazy `stages.yaml` policy (`CELL_POLICIES`) & metadata (`STAGE_METADATA`), schema v3 `RuntimeHooksManifest`, `CheckRow.resolve_cells()`, poll & schema gate CLI | `CELL_POLICIES`, `CellPolicy`, `CheckRow`, `RuntimeHooksManifest`, `STAGE_METADATA`; CLI `python -m infra2_sdk.delivery {check-hooks\|poll\|check-schema}` |
+`tests/test_readme_examples.py` runs both examples in CI.
 
-## 4. Quickstart
-
-### HTTP Service (`config` + `service`)
+An HTTP App: it declares its variables, stops when one is missing, and reports its database
+in `/health`.
 
 ```python
 from fastapi import FastAPI
-from infra2_sdk.config import EnvironmentManifest, assert_env
-from infra2_sdk.service import ProbeResult, init_service, serve
+from pydantic import BaseModel, Field
 
-manifest = EnvironmentManifest.from_model(Settings, source="app/api")
-assert_env(manifest)
+from infra2_sdk.config import EnvironmentManifest, assert_env
+from infra2_sdk.service import init_service, serve
+from infra2_sdk.storage import Postgres
+
+
+class Settings(BaseModel):
+    database_url: str = Field(description="PostgreSQL URL", json_schema_extra={"sensitive": True})
+
+
+manifest = EnvironmentManifest.from_model(Settings, source="orders-api")
+assert_env(manifest)  # Stops the start and names each missing variable.
+db = Postgres.from_env()
 
 app = FastAPI()
-init_service(
-    app,
-    "my-api",
-    manifest=manifest,
-    checks={"cache": lambda: ProbeResult(name="cache", ok=True, detail="ok")},
-)
-serve(app)
+init_service(app, "orders-api", manifest=manifest, checks={"postgres": db.probe})
+
+
+@app.get("/orders/count")
+def count_orders() -> int:
+    with db.connect() as conn:
+        return conn.execute("SELECT count(*) FROM orders").fetchone()[0]
+
+
+if __name__ == "__main__":
+    serve(app)
 ```
 
-### Worker Lifecycle, Storage & Outbound HTTP (`telemetry` + `storage` + `http`)
+A worker: one span and one log context for a job, and an HTTP call that tries a transient
+failure again.
 
 ```python
+import os
+
+from opentelemetry import trace
+
 from infra2_sdk.http import create_http_client
-from infra2_sdk.storage import Postgres, Redis, S3
-from infra2_sdk.telemetry import Telemetry, bind_log_context, redact
+from infra2_sdk.telemetry import Telemetry, bind_log_context
 
-with Telemetry.init("my-worker"), bind_log_context(job="sync"):
-    pg = Postgres.from_env()
-    rds = Redis.from_env()
-    assert pg.probe().ok and rds.probe().ok
-    with S3.from_env() as s3:
-        s3.ensure_bucket()
-        s3.client().put_object(Bucket=s3.bucket, Key="reports/latest.pdf", Body=b"pdf")
-        signed = s3.presign_get("reports/latest.pdf", public=True)
-    try:
-        with create_http_client(timeout=5.0, max_attempts=3) as client:
-            client.get(f"https://api.example.com/health?signed={signed}")
-    except Exception as exc:
-        raise RuntimeError(redact(exc)) from exc
+tracer = trace.get_tracer("price-sync")
+
+with Telemetry.init("price-sync"), create_http_client(timeout=5.0, max_attempts=3) as client:
+    with tracer.start_as_current_span("sync"), bind_log_context(job="prices"):
+        prices = client.get(os.environ["PRICES_URL"]).json()
 ```
 
-### Guarded LLM Streaming (`llm` + `service`)
+## Modules
 
-```python
-from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
-from infra2_sdk.service import sse_response
+Each module has one document: its public names, how it behaves, and its commands.
 
-agent = create_llm_agent(
-    "api.summary",
-    role="small",
-    settings=LlmSettings.from_env(),
-    decoding=DecodingSpec(decoding_version="v1", max_tokens=512),
-)
-return await sse_response(
-    stream_text(agent, "Summarize today."),
-    meta={"model": agent.model.model_name},
-)
-```
+| Module | An App uses it to | Extra | Document |
+|---|---|---|---|
+| `config` | declare its environment variables and check them at start | none | [docs/config.md](docs/config.md) |
+| `telemetry` | write JSON logs and send OpenTelemetry data without secrets | `telemetry` | [docs/telemetry.md](docs/telemetry.md) |
+| `http` | call HTTP services with retries and request IDs | `http` | [docs/http.md](docs/http.md) |
+| `service` | serve one health route, `/health`, and SSE streams from FastAPI | `fastapi` | [docs/service.md](docs/service.md) |
+| `storage` | connect to PostgreSQL, Redis and S3, and check them | `postgres`, `redis`, `s3` | [docs/storage.md](docs/storage.md) |
+| `llm` | call an LLM through `pydantic_ai`, with safe errors and retries | `llm` | [docs/llm.md](docs/llm.md) |
+| `delivery` | check its runtime hooks and its database schema before a deploy | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
 
-### CLI Entrypoints
+## More
 
-| Command | Purpose & Key Flags | Exit Codes |
-|---|---|---|
-| `python -m infra2_sdk.config export <mod:Settings> --json <path> [--source <label>]` | Export Settings model as an `EnvironmentManifest` JSON file | `0` ok, `1` error |
-| `python -m infra2_sdk.config check <mod:Settings> --json <path> [--source <label>]` | Fail if checked-in manifest differs from `<mod:Settings>` | `0` match, `1` drift |
-| `python -m infra2_sdk.delivery check-hooks <manifest.json>` | Validate Schema v3 `RuntimeHooksManifest` and cell schedule | `0` valid, `1` invalid |
-| `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--timeout-seconds 60] [--interval-seconds 2]` | Poll endpoint until HTTP 200 JSON (`ok=true` or healthy status) and version match | `0` healthy, `1` timeout |
-| `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--label <name>] [--metadata <mod:ATTR>] [--import <mod>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--timeout 15.0] [--json]` | Compare table names, column names and enum labels of the code with the database, and the Alembic heads when `--alembic-config` is given. It does not compare column types. Without `--alembic-config` the gate does not know if the release migrates: a table, column, enum type or enum label that the code does not know blocks with class `C`, and a missing enum type or label blocks. With a pending migration: the same unknown objects block with class `C`. With no pending migration: an unknown table or optional column is a report only; a missing column, a missing enum type or label, an unknown enum type or label, and an unknown column that needs a value block. No `--metadata` and no `--alembic-config`: not evaluated. An object that an extension owns never blocks. `--ignore-table` takes one table out of the comparison, on the code side and on the database side; the schemas and the enum types that the gate compares do not change. The JSON report states `checked`, `migrations_managed` and `blocking_reason`. | `0` ok, `1` blocked, `3` not evaluated |
+| Question | Where |
+|---|---|
+| What does a complete App look like? | [canary/todo/README.md](canary/todo/README.md) |
+| Which public names does the Canary use? | [#338](https://github.com/wangzitian0/infra2-sdk/issues/338), updated by CI |
+| What changed in a release? | [CHANGELOG.md](CHANGELOG.md) |
+| How do I change the SDK or release it? | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Which variables does the SDK read? | [src/infra2_sdk/data/shared_env.yaml](src/infra2_sdk/data/shared_env.yaml) |
+| Which stages and budgets does delivery use? | [src/infra2_sdk/data/stages.yaml](src/infra2_sdk/data/stages.yaml) |
 
-## 5. Data Contracts & Environment Knobs
+## Versions
 
-- **Canonical variable registry**: [`src/infra2_sdk/data/shared_env.yaml`](src/infra2_sdk/data/shared_env.yaml) (Schema v3) defines all 31 shared Python SDK variables across `runtime_identity` (including `PORT`), `telemetry`, `storage`, and `llm` (matched 1:1 by `config.RuntimeEnvKey` and lazy `config.SHARED_ENV`).
-- **Delivery stage budgets**: [`src/infra2_sdk/data/stages.yaml`](src/infra2_sdk/data/stages.yaml) is the single source of stage cells, budgets, and capabilities (`delivery.CELL_POLICIES`, `delivery.STAGE_METADATA`).
-
-## 6. Further Documentation & Canary Proof
-
-- App onboarding and contract checklist: [docs/app-integration-contract.md](docs/app-integration-contract.md)
-- Architectural charter and P1–P5 boundaries: [init.md](init.md)
-- Development and release guide: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Canary Todo reference app: [canary/todo/README.md](canary/todo/README.md) (`pytest canary/todo/tests -q` and `scripts/check_canary_standalone.sh`)
-
-## Compatibility
-
-- Semantic versions govern the public Python and serialized JSON contracts.
-- Default releases increment the patch number (`vX.Y.Z+1`); increment the minor number (`vX.Y+1.0`) when requested in task scope, and use a major release for incompatible wire changes across external consumers.
-- Receivers validate each serialized contract's documented integer version field (`EnvironmentManifest.contract_version == 3`, `RuntimeHooksManifest.schema_version == 3`), rejecting booleans and unsupported values before side effects.
-- Removed symbols and replacements are recorded in [CHANGELOG.md](CHANGELOG.md).
+- A release tag `vX.Y.Z` equals `version` in `pyproject.toml`, and points to a commit of
+  `main` that passed CI. The release workflow refuses another tag.
+- A release increments the patch number.
+- A line that no App pins (today `4.15`) can change in place: an incompatible change goes into
+  the next patch release and into the CHANGELOG.
+- When an App pins a line, an incompatible change needs the approval of the repository owner
+  and a new minor line, with its own Canary slot in infra2.
+- A serialized contract carries an integer version (`EnvironmentManifest.contract_version` and
+  `RuntimeHooksManifest.schema_version` are 3); a receiver refuses another value.

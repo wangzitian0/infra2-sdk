@@ -310,20 +310,42 @@ def test_optional_extras_dev_and_ci_smoke_parity() -> None:
     assert ci_extras == ({"core"} | EXPECTED_EXTRAS)
 
 
-def test_readme_api_table_extras_and_compatibility_anchor() -> None:
+def test_readme_and_module_documents_match_the_code() -> None:
+    """README: the version, the extras, a link to each module document, no copied count.
+    Each module document: each public name of its module."""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "## Compatibility" in readme or 'id="compatibility"' in readme
-    for mod_name, exports in EXPECTED_EXPORTS.items():
-        for symbol in exports:
-            assert symbol in readme, f"README.md missing exported symbol {mod_name}.{symbol}"
-
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    opt = pyproject["project"]["optional-dependencies"]
-    llm_row = next((line for line in readme.splitlines() if "`infra2-sdk[llm]==" in line), "")
-    assert llm_row, "README.md missing infra2-sdk[llm] row"
-    if not any(dep.startswith("fastapi") for dep in opt["llm"]):
-        packages_col = llm_row.split("|")[2]
-        assert "fastapi" not in packages_col.lower()
+    version = pyproject["project"]["version"]
+    assert f"Release: `v{version}`" in readme
+    assert f"/releases/download/v{version}/infra2_sdk-{version}-py3-none-any.whl" in readme
+    assert "## Versions" in readme
+    for extra in pyproject["project"]["optional-dependencies"]:
+        assert f"| `{extra}` |" in readme, f"README.md misses the extra {extra}"
+    # The live count is #338; a copied one goes stale.
+    assert not re.search(r"\b\d+ of (the )?30\b", readme)
+    for mod_name, exports in EXPECTED_EXPORTS.items():
+        doc_path = f"docs/{mod_name}.md"
+        assert f"]({doc_path})" in readme, f"README.md does not link {doc_path}"
+        doc = (ROOT / doc_path).read_text(encoding="utf-8")
+        for symbol in exports:
+            # Inline code that starts with the whole name: `S3` or `S3.from_env()`, not `S3Client`.
+            found = re.search(rf"`{re.escape(symbol)}(?![A-Za-z0-9_])[^`\n]*`", doc)
+            assert found, f"{doc_path} misses the public name {symbol}"
+
+
+def test_the_relative_links_of_the_documents_resolve() -> None:
+    documents = [
+        ROOT / "README.md",
+        ROOT / "CONTRIBUTING.md",
+        ROOT / "AGENTS.md",
+        ROOT / "canary" / "todo" / "README.md",
+        *sorted((ROOT / "docs").glob("*.md")),
+    ]
+    for doc in documents:
+        for target in re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", doc.read_text(encoding="utf-8")):
+            if target.startswith(("http://", "https://", "mailto:")):
+                continue
+            assert (doc.parent / target).exists(), f"{doc.relative_to(ROOT)} links {target}"
 
 
 def test_fastapi_service_openapi_schema_and_routes(monkeypatch) -> None:

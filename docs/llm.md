@@ -1,0 +1,56 @@
+# `infra2_sdk.llm`
+
+An App calls an LLM through a standard `pydantic_ai.Agent` that has call-site telemetry,
+retries, and provider errors without provider text. Install the `llm` extra.
+
+## Public names
+
+| Name | What it gives |
+|---|---|
+| `LlmSettings` | `provider`, `api_key`, `base_url`, `large_model`, `small_model`, `multimodal_model`; `from_env()` reads `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_LARGE_MODEL`, `LLM_SMALL_MODEL`, `LLM_MULTIMODAL_MODEL` |
+| `DecodingSpec` | `decoding_version`, `thinking`, `temperature`, `top_p`, `seed`, `max_tokens`, `timeout` |
+| `create_llm_agent(call_site, *, role="small", settings=None, model=None, decoding=None, max_attempts=3, model_settings=None, capabilities=(), **agent_kwargs)` | A `pydantic_ai.Agent` |
+| `stream_text(agent, prompt, *, usage_limits=None, usage_out=None, **run_kwargs)` | An async iterator of each text delta when it arrives |
+
+## Settings
+
+- `provider` is `openai`, `openai-compatible`, `openrouter` or `zai`. `zai` and `openrouter`
+  have a default `base_url`; `openai-compatible` needs one.
+- `api_key` must be printable ASCII with no space; `repr()` and `to_dict()` hide it.
+- `role_model("small")` gives the model of a role and names the missing variable when it is
+  blank.
+
+## The agent
+
+- `call_site` (for example `orders.summary`) matches `^[a-z][a-z0-9_.-]{1,63}$`. It names the
+  agent, the `invoke_agent` span, and the `infra.llm.call_site` attribute on spans, logs and
+  the metric `gen_ai.client.operation.duration`. `decoding.decoding_version` goes on them too.
+- Spans hold no prompt and no answer.
+- A request waits 60 s by default; `DecodingSpec.timeout` changes it. Z.AI gets only
+  `max_tokens`.
+- `pydantic_ai` tries a transient error again, `max_attempts` times in total, with a backoff
+  from 0.5 s to 8 s. A provider wait of up to 8 s is used; a longer wait raises the error at
+  once. `isinstance(error, pydantic_ai.capabilities.TRANSIENT_MODEL_ERRORS)` tells which errors
+  are transient; an error event in a stream is not.
+- Use one agent for each call site, in one event loop: its requests share connections. Use
+  `async with agent:` for an agent that lives for one call.
+- `FallbackModel` is refused, because it keeps provider text where the SDK cannot remove it.
+  Use the `ModelFallback` capability.
+- Pass `usage_limits` to `agent.run()` or to `stream_text()`.
+
+## Errors
+
+- A failed request raises the provider error class of `pydantic_ai` (`ModelAPIError` and its
+  subclasses). The SDK removes the provider text from it: the message is the class name, the
+  HTTP status and the provider code, for example
+  `ModelHTTPError (http=500, provider_code=redacted)`.
+- Each other exception passes unchanged, also through `stream_text()`: `UsageLimitExceeded`,
+  `UnexpectedModelBehavior`, a `ValidationError` of a malformed answer, an exception of the App
+  or of a tool. It can hold text of the model or of the provider, and `telemetry.redact()`
+  does not remove that text: show its class name only.
+
+## Streams
+
+`stream_text()` gives each delta when it arrives; one task owns the run, so another task can
+read or close the iterator. Pass it to `service.sse_response()`: a failure before the first
+delta is an HTTP 503 answer with no stream.

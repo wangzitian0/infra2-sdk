@@ -1,0 +1,36 @@
+# `infra2_sdk.storage`
+
+An App connects to PostgreSQL, Redis and S3 with the standard client, and checks each one.
+Install the extra of each store: `postgres`, `redis`, `s3`.
+
+## Public names
+
+| Name | Reads | Gives |
+|---|---|---|
+| `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a `psycopg` connection; `.probe(write=False)` |
+| `Redis` | `REDIS_URL` | `.client(**kwargs)`: a `redis.Redis`; `.async_client(**kwargs)`; `.probe(write=False)` |
+| `S3` | `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION`, `S3_USE_PATH_STYLE` | `.client(public=False, **kwargs)`: a `boto3` client; `.ensure_bucket()`; `.presign_get(key, expires_in=3600, public=True)`; `.probe(write=False)` |
+
+## Make one
+
+- `Postgres.from_env()`, `Redis.from_env()` and `S3.from_env()` read the variables above; an
+  argument `environ` gives another mapping. The constructors take the values directly.
+- The default connect timeout is 5 s; `S3` reads for 10 s at most. `Postgres` takes a
+  `statement_timeout` too.
+- `S3.client()` keeps one client; `client(**kwargs)` with arguments makes a new one. `with
+  S3.from_env() as s3:` and `s3.close()` close the kept clients. `public=True` and
+  `presign_get` use `S3_PUBLIC_ENDPOINT` when it is set.
+
+## Check one
+
+- `probe()` gives a `ProbeResult` and never raises. Its detail is redacted.
+- `probe(write=True)` also writes: a temporary table that the commit drops (PostgreSQL), a key
+  under `sdk:probe:` (Redis), an object under `sdk/probe/` (S3), each removed again.
+- A probe fits `service.init_service(checks=...)` as it is:
+  `checks={"postgres": db.probe}`.
+
+## Secrets
+
+`repr()` and `to_dict()` show `[REDACTED]` for `Postgres.url`, `Redis.url`,
+`S3.access_key_id` and `S3.secret_access_key`. `to_dict(reveal_secrets=True)` gives the
+values.

@@ -19,8 +19,8 @@ The `infra2-sdk` repository owns the public code contract between `infra2` and d
 1. **Contract and open-protocol adapter boundary (P1):** Own pure data contracts, offline validators, and explicitly invoked open-protocol adapters (`boto3`, `psycopg`, `redis`, `httpx`, `fastapi`, `uvicorn`, `opentelemetry`, `pydantic-ai-slim`). Never add import-time I/O, network calls, or global provider configuration (`tests/test_architecture_guards.py`). Applications must run and pass CI with plain environment variables and zero `infra2` runtime dependency.
 2. **One source per fact and Manifest v3 supply chain (P2):** `EnvironmentManifest` (`contract_version == 3`) holds a pure 8-field application variable schema (`field`, `env`, `required`, `has_default`, `sensitive`, `empty_ok`, `group`, `description`) with platform supply metadata kept in `infra2`. Cross-repository generic libraries (`config`, `telemetry`, `http`, `service`, `storage`, `llm`, `delivery`) live here so applications do not duplicate infrastructure logic. `LlmSettings.from_env()` reads `LLM_*_MODEL` roles directly from `shared_env.yaml` with no hardcoded model defaults.
 3. **100% consumer-reachable public surface (P3):** Every public symbol has a production caller across `infra2`, `finance_report`, or `truealpha`. Each public name that a module defines is in `__all__` (`tests/test_architecture_guards.py`). Prefix internal helpers with `_`.
-4. **Locked environment reads and bidirectional guards (P4):** `tests/test_config.py` and `tests/test_architecture_guards.py` guard `RuntimeEnvKey` 1:1 parity with `shared_env.yaml` (including `PORT`), package exports, lazy imports, black-box public-surface-only tests, and `README.md` parity. Keep `README.md` module tables accurate.
-5. **Pragmatic compatibility and release hygiene (P5):** Runtime and schema contracts subclass `ContractModel` (`_core.py`); keep additive config/field changes backwards-compatible where consumers depend on them. Do not add compatibility shims for unused symbols. A change under `src/infra2_sdk/` does not need a release. A release PR updates `pyproject.toml`, `uv.lock`, `CHANGELOG.md`, `README.md`, and `docs/app-integration-contract.md` together (`CONTRIBUTING.md`).
+4. **Locked environment reads and bidirectional guards (P4):** `tests/test_config.py` and `tests/test_architecture_guards.py` guard `RuntimeEnvKey` 1:1 parity with `shared_env.yaml` (including `PORT`), package exports, lazy imports, black-box public-surface-only tests, and the documents: each public name is in `docs/<module>.md`, and the README version and links match the code. Keep `README.md` and `docs/<module>.md` accurate.
+5. **Pragmatic compatibility and release hygiene (P5):** Runtime and schema contracts subclass `ContractModel` (`_core.py`); keep additive config/field changes backwards-compatible where consumers depend on them. Do not add compatibility shims for unused symbols. A change under `src/infra2_sdk/` does not need a release. A release PR updates `pyproject.toml`, `uv.lock`, `CHANGELOG.md` and `README.md` together, by the release checklist of `CONTRIBUTING.md`.
 
 ## Merge gate and release lifecycle
 
@@ -32,8 +32,7 @@ The `infra2-sdk` repository owns the public code contract between `infra2` and d
 
 | Task | Read |
 |---|---|
-| Read architectural charter and 7-module scope | [`init.md`](init.md) |
-| Check installation extras and public module surface | [`README.md`](README.md) |
-| Check application integration contract | [`docs/app-integration-contract.md`](docs/app-integration-contract.md) |
-| Follow development and release procedures | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
+| Read the layout, import rules and release checklist | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
+| Check installation, quick start and the module index | [`README.md`](README.md) |
+| Check how one module behaves | `docs/<module>.md` (linked from `README.md`) |
 | Verify package layout and architecture guards | [`tests/test_architecture_guards.py`](tests/test_architecture_guards.py) |
