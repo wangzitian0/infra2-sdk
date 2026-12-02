@@ -102,10 +102,16 @@ jobs:
           fi
 
   canary-todo:
+    needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: The wheel of the package job
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package
+          path: dist
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"

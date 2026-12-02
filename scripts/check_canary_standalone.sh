@@ -24,6 +24,8 @@ trap 'rm -f "$body"; "${compose[@]}" down --volumes >/dev/null 2>&1 || true' EXI
 if [[ "${SKIP_COMPOSE_BUILD:-0}" == "1" ]] && "$runtime" image inspect infra2-canary-todo:local >/dev/null 2>&1; then
   "${compose[@]}" up --no-build -d
 else
+  # The image installs the wheel in dist/: build it from this tree first.
+  rm -rf dist && uv build --wheel --out-dir dist >/dev/null
   "${compose[@]}" up --build -d
 fi
 
