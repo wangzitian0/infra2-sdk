@@ -358,3 +358,29 @@ def test_the_names_of_the_schema_load_no_sqlalchemy() -> None:
         [sys.executable, "-c", code], cwd=TODO_DIR, capture_output=True, timeout=60
     )
     assert done.returncode == 0, done.stderr.decode()[-400:]
+
+
+def test_the_schema_compiles_to_the_postgres_ddl_of_the_platform() -> None:
+    """A string server default is a quoted literal: the enum default is 'general'."""
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.schema import CreateTable
+
+    ddl = " ".join(
+        str(CreateTable(canary_schema.TODOS).compile(dialect=postgresql.dialect())).split()
+    )
+    assert "capability canary_todo_capability DEFAULT 'general' NOT NULL" in ddl
+    assert "completed BOOLEAN DEFAULT false NOT NULL" in ddl
+    assert "created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL" in ddl
+
+
+def test_the_migrations_refuse_a_database_url_that_is_not_postgres() -> None:
+    import os
+    import subprocess
+    import sys
+
+    alembic = [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "head"]
+    for url in ("not-a-url", "mysql://u:p@db/x"):
+        env = {**os.environ, "DATABASE_URL": url}
+        done = subprocess.run(alembic, cwd=TODO_DIR, env=env, capture_output=True, timeout=60)
+        assert done.returncode != 0
+        assert b"DATABASE_URL must be a postgresql:// URL" in done.stderr, done.stderr[-300:]

@@ -18,8 +18,11 @@ def _url() -> str:
     raw = os.environ.get("DATABASE_URL", "").strip()
     if not raw:
         raise SystemExit("DATABASE_URL is required for the migrations")
+    scheme, separator, rest = raw.partition("://")
+    if not separator or scheme.split("+", 1)[0] not in {"postgres", "postgresql"} or not rest:
+        raise SystemExit("DATABASE_URL must be a postgresql:// URL for the migrations")
     # psycopg 3 is the driver of the SDK Postgres extra.
-    return "postgresql+psycopg://" + raw.split("://", 1)[1]
+    return "postgresql+psycopg://" + rest
 
 
 def run_migrations_offline() -> None:
