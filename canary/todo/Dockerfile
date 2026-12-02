@@ -14,7 +14,7 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
     PATH="/app/.venv/bin:$PATH"
 
 COPY pyproject.toml uv.lock /tmp/sdk/
-RUN uv sync --locked --no-dev \
+RUN uv sync --locked --no-dev --group canary \
       --extra fastapi --extra postgres --extra redis --extra s3 --extra llm \
       --no-install-project --project /tmp/sdk
 
@@ -25,7 +25,8 @@ RUN uv pip install --no-cache --python /app/.venv/bin/python --no-deps /tmp/sdk 
 
 COPY canary/todo/app.py canary/todo/ui.py canary/todo/canary_settings.py \
      canary/todo/canary_schema.py canary/todo/worker.py \
-     canary/todo/runtime-hooks.manifest.json /app/
+     canary/todo/runtime-hooks.manifest.json canary/todo/alembic.ini /app/
+COPY canary/todo/migrations /app/migrations
 
 ENV PYTHONPATH=/app
 EXPOSE 8000

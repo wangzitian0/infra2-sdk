@@ -96,12 +96,19 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     assert client.get("/api/canary/status").status_code == 503
     assert client.get("/health").status_code == 503
 
+    # Before the migrations: 503 that names the step, and no table made by the app.
+    store.table_created = False
+    missing = client.get("/api/todos")
+    assert missing.status_code == 503 and "alembic" in missing.text
+    assert store.table_created is False
+    store.table_created = True  # what `alembic upgrade head` did
+
     # Full CRUD lifecycle on /api/todos + 400 validation + 404.
     assert client.post("/api/todos", json={"title": "   "}).status_code == 400
     created = client.post("/api/todos", json={"title": "verify sdk", "capability": "s3"})
     assert created.status_code == 201 and created.json()["capability"] == "s3"
     tid = created.json()["id"]
-    assert len(client.get("/api/todos").json()) == 1 and store.table_created is True
+    assert len(client.get("/api/todos").json()) == 1
     patched = client.patch(f"/api/todos/{tid}", json={"completed": True})
     assert patched.status_code == 200 and patched.json()["completed"] is True
     assert client.patch("/api/todos/9999", json={"completed": True}).status_code == 404

@@ -39,14 +39,14 @@ from infra2_sdk.storage import S3, Postgres, Redis
 from infra2_sdk.telemetry import bind_log_context, current_request_id, redact
 
 try:
-    from canary_schema import CANARY_CAPABILITY_ENUM_NAME, ENSURE_SCHEMA_SQL
+    from canary_schema import CANARY_CAPABILITY_ENUM_NAME
     from canary_settings import CanarySettings
     from ui import HTML_TEMPLATE
 except ImportError:
     _todo_dir = str(Path(__file__).resolve().parent)
     if _todo_dir not in sys.path:
         sys.path.insert(0, _todo_dir)
-    from canary_schema import CANARY_CAPABILITY_ENUM_NAME, ENSURE_SCHEMA_SQL
+    from canary_schema import CANARY_CAPABILITY_ENUM_NAME
     from canary_settings import CanarySettings
     from ui import HTML_TEMPLATE
 
@@ -104,6 +104,9 @@ def _unconfigured(start: float, detail: str) -> dict[str, Any]:
     return _outcome(UNCONFIGURED, detail, latency_ms=_elapsed_ms(start))
 
 
+_MISSING_TABLE = "the todos table is missing: run `alembic -c alembic.ini upgrade head`"
+
+
 def _with_todo_conn(fn: Callable[[Any], Any]) -> Any:
     raw = CanarySettings.read(os.environ, "database_url").strip()
     if not raw:
@@ -115,7 +118,8 @@ def _with_todo_conn(fn: Callable[[Any], Any]) -> Any:
     with conn:
         exists_row = conn.execute("SELECT to_regclass('public.todos')").fetchone()
         if not exists_row or not exists_row[0]:
-            conn.execute(ENSURE_SCHEMA_SQL)
+            # The app makes no table: a request has no right to, and two would race.
+            raise _TodoStoreUnavailable(_MISSING_TABLE)
         return fn(conn)
 
 
@@ -268,7 +272,7 @@ def _check_postgres(raw_url: str) -> dict[str, Any]:
         with pg.connect(autocommit=True) as conn:
             exists_row = conn.execute("SELECT to_regclass('public.todos')").fetchone()
             if not exists_row or not exists_row[0]:
-                conn.execute(ENSURE_SCHEMA_SQL)
+                return _outcome(FAIL, _MISSING_TABLE, latency_ms=_elapsed_ms(started))
             cap = conn.execute(f"SELECT 'postgres'::{CANARY_CAPABILITY_ENUM_NAME}::text").fetchone()
             cnt = conn.execute("SELECT count(*) FROM todos").fetchone()
             if not cap or cap[0] != "postgres" or cnt is None:

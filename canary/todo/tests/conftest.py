@@ -84,12 +84,9 @@ class FakeTodoPgConnection:
         normalized = " ".join(sql.split())
         if normalized.startswith("SELECT to_regclass"):
             return FakeTodoCursor([("todos" if self._store.table_created else None,)])
-        if normalized.startswith("DO $do$") or normalized.startswith(
-            "CREATE TABLE IF NOT EXISTS todos"
-        ):
-            if "CREATE TABLE IF NOT EXISTS todos" in normalized:
-                self._store.table_created = True
-            return FakeTodoCursor()
+        if normalized.startswith(("DO ", "CREATE ", "ALTER ", "DROP ")):
+            # The migrations make the schema; the app runs no DDL.
+            raise AssertionError(f"the app ran DDL: {normalized[:60]}")
         if normalized.startswith("SELECT id, title, completed, capability, created_at FROM todos"):
             reverse = "ORDER BY id DESC" in normalized
             rows = sorted(self._store.rows, key=lambda r: r["id"], reverse=reverse)
@@ -165,8 +162,9 @@ class FakeTodoPgConnection:
 
 
 class FakeTodoPgStore:
-    def __init__(self) -> None:
-        self.table_created = False
+    def __init__(self, *, migrated: bool = True) -> None:
+        # True: the migrations ran, as a deploy runs them before the app.
+        self.table_created = migrated
         self.next_id = 0
         self.rows: list[dict] = []
 
