@@ -14,7 +14,9 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
 | `worker.py` | A worker: `Telemetry.init`, a log context and one HTTP probe with `create_http_client` (`--once`, `--health-url`, `--validate-env`) |
 | `canary_settings.py` | `CanarySettings`, the one reader of the environment; the manifest comes from it at start |
 | `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
-| `runtime-hooks.manifest.json` | The `smoke` and `health` hooks of a standalone run |
+| `runtime-hooks.manifest.json` | The one hooks manifest: `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and `smoke`, the three gates and `scheduled_audit` for the stages after a deploy |
+| `gate.py` | The gate of a running slot: `/api/health` with a fresh verdict, the service, the version, and SSO on the LLM route |
+| `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
 | `ui.py` | The page at `/` |
 
 ## Rules it keeps
@@ -35,14 +37,23 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
 
 ## Run it
 
-- Tests: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
+The Canary runs the default pipeline of the SDK, from the repository root:
+
+| When | Command | Runs |
+|---|---|---|
+| Before a push (Git hook) | `python -m infra2_sdk.delivery run local.pre --manifest canary/todo/runtime-hooks.manifest.json` | `unit` |
+| By hand, the whole App | `... run local.post --manifest canary/todo/runtime-hooks.manifest.json` | `unit`, `stack` |
+| CI (job `canary-todo`) | `... run ci.pre --manifest canary/todo/runtime-hooks.manifest.json` | `unit`, `stack` |
+
+- `unit`: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
   are recorded (`tests/cassettes/`).
-- Standalone: `scripts/check_canary_standalone.sh` starts `compose.yaml` with `docker compose`
-  or `podman compose`: PostgreSQL 16, Redis 7, an S3 store (RustFS), an OTLP stub and an LLM
-  stub. It runs the migrations, `alembic check`, `delivery check-schema` with the metadata and
-  the Alembic configuration (class A, no pending migration), the health routes, Todo CRUD, the
-  worker, a stop of Redis (503, then 200 again), and `delivery check-hooks` and `poll`. CI runs
-  it as the job `canary-todo`.
+- `stack`: `stack_check.py` starts `compose.yaml` with `docker compose` or `podman compose`:
+  PostgreSQL 16, Redis 7, an S3 store (RustFS), an OTLP stub and an LLM stub. It checks the
+  migrations (`alembic check`), `delivery check-schema` (class A, no pending migration), the
+  health routes, Todo CRUD, the LLM summary and its SSE stream, the worker and the OTLP export.
+  Then it runs the gates of the App against the stack as in a preview
+  (`delivery run preview.post --app-url http://127.0.0.1:8000`), and stops Redis (503, then 200
+  again). It needs a container runtime and about one minute (55 s on a laptop), so it is not in `local.pre`.
 - Image: `Dockerfile` installs the built wheel from `dist/` (`uv build --wheel`), as an App
   installs the SDK, and the `canary` group from `uv.lock`. `.dockerignore` keeps `src/` out of
   the build context. `scripts/check_canary_image_sdk.sh` fails when the image runs another SDK
@@ -52,6 +63,7 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
 ## Not covered here
 
 - The Python names of `delivery`: the Canary uses its commands only (#338).
-- A worker that gets SIGTERM: `tests/test_telemetry.py` of the SDK covers it; the standalone
-  check does not.
+- A worker that gets SIGTERM: `tests/test_telemetry.py` of the SDK covers it; `stack` does not.
+- SSO on the LLM route: the local stack has no SSO, so `preview_gate` does not check it; the
+  Staging and production gates do (`--sso`).
 - A real LLM: only infra2 Staging calls one.

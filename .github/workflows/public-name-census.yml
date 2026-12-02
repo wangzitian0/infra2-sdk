@@ -8,7 +8,7 @@ on:
     paths:
       - "src/infra2_sdk/*.py"
       - "canary/todo/**"
-      - "scripts/check_canary_standalone.sh"
+      - ".github/workflows/ci.yml"
       - "scripts/public_name_census.py"
       - ".github/workflows/public-name-census.yml"
   schedule:

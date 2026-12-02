@@ -4,6 +4,12 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Canary pipeline
+
+- The Canary Todo runs the default pipeline of the SDK: `delivery run local.pre` (`unit`) and `delivery run ci.pre` (`unit`, `stack`), and CI calls the second. `scripts/check_canary_standalone.sh` is removed: its checks are in `canary/todo/stack_check.py`, which also runs the gates of the App against the local stack (`delivery run preview.post --app-url ...`).
+- One hooks manifest, `canary/todo/runtime-hooks.manifest.json`, service `platform/todo`: the pipeline checks of the repository and the checks after a deploy (`smoke`, `preview_gate`, `staging_gate`, `prod_gate`, `scheduled_audit`). The gates call `canary/todo/gate.py`, which checks what the App owns: `/api/health`, a fresh verdict, the service, the version and SSO on the LLM route. The platform checks its own facts (the image digest, the SDK pin) in its own code.
+- The census of #338 reads the SDK commands of the Canary from its stack check, its manifest and the CI workflow.
+
 ### Added
 
 - **`delivery`**: `python -m infra2_sdk.delivery run <cell>` runs the checks of one cell of `stages.yaml` from the runtime hooks manifest of the repository: the default pipeline of an App (`run local.pre` in a Git hook, `run ci.pre` in CI, `run preview.post --app-url ...` against a running App). It runs the `hooks` check of the SDK, then the checks of the App in order, inside the budget of the cell, with a clean environment and redacted output. A cell with no check of the App fails. See `docs/delivery.md`. The private module `_runner` holds the runner.

@@ -209,11 +209,22 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
     hooks = RuntimeHooksManifest.from_file(Path(TODO_DIR) / "runtime-hooks.manifest.json")
-    assert set(hooks.checks[0].resolve_cells()) >= {
-        "preview.operation",
-        "staging.operation",
-        "prod.operation",
-    }
+    by_id = {c.id: set(c.resolve_cells()) for c in hooks.checks}
+    assert hooks.service == "platform/todo" and not hooks.required_env
+    assert by_id["smoke"] == {"preview.operation", "staging.operation", "prod.operation"}
+    # One manifest for each stage: the pipeline of the repository and the gates after a deploy.
+    assert {"local.pre", "ci.pre"} <= by_id["unit"]
+    assert "ci.pre" in by_id["stack"] and "local.pre" not in by_id["stack"]
+    assert by_id["preview_gate"] == {"preview.post"}
+    assert by_id["staging_gate"] == {"staging.post"}
+    assert by_id["prod_gate"] == {"prod.post"}
+    assert by_id["scheduled_audit"] == {"scheduled_audit"}
+    # The deployed gates check SSO on the LLM route; the preview gate also runs on a local
+    # stack, which has no SSO.
+    argv = {c.id: " ".join(c.argv) for c in hooks.checks}
+    assert all("--sso" in argv[g] for g in ("staging_gate", "prod_gate", "scheduled_audit"))
+    assert "--sso" not in argv["preview_gate"]
+    assert all("--service platform/todo" in argv[g] for g in argv if "gate" in g)
     import subprocess
     import sys
 

@@ -1,13 +1,57 @@
 {
   "schema_version": 3,
-  "service": "canary/todo",
-  "required_env": [
-    "APP_URL"
-  ],
+  "service": "platform/todo",
+  "required_env": [],
   "optional_env": [
     "TARGET_URL"
   ],
   "checks": [
+    {
+      "id": "unit",
+      "argv": [
+        "python3",
+        "-m",
+        "pytest",
+        "canary/todo/tests",
+        "-q",
+        "-p",
+        "no:cacheprovider"
+      ],
+      "needs": [
+        "code"
+      ],
+      "writes": false,
+      "accepts_scale": false,
+      "timeout_seconds": 120
+    },
+    {
+      "id": "stack",
+      "argv": [
+        "python3",
+        "canary/todo/stack_check.py"
+      ],
+      "needs": [
+        "code"
+      ],
+      "writes": false,
+      "accepts_scale": false,
+      "timeout_seconds": 180,
+      "optional_env": [
+        "SKIP_COMPOSE_BUILD",
+        "DOCKER_HOST",
+        "DOCKER_CONFIG",
+        "CONTAINER_HOST",
+        "XDG_RUNTIME_DIR"
+      ],
+      "cells": {
+        "remove": {
+          "local.pre": {
+            "reason": "The stack needs a container runtime and about one minute; run `delivery run local.post` by hand.",
+            "issue": "wangzitian0/infra2-sdk#324"
+          }
+        }
+      }
+    },
     {
       "id": "smoke",
       "argv": [
@@ -19,47 +63,145 @@
         "code",
         "running_service"
       ],
+      "required_env": [
+        "APP_URL"
+      ],
       "writes": false,
       "accepts_scale": false,
       "timeout_seconds": 60
     },
     {
-      "id": "health",
+      "id": "preview_gate",
       "argv": [
         "sh",
         "-c",
-        "exec python3 -m infra2_sdk.delivery poll --url \"${TARGET_URL:-$APP_URL}/api/health\" --timeout-seconds 30 --interval-seconds 2"
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo"
       ],
       "needs": [
+        "code",
         "running_service"
+      ],
+      "required_env": [
+        "APP_URL"
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 35
+      "timeout_seconds": 60,
+      "cells": {
+        "remove": {
+          "staging.post": {
+            "reason": "preview_gate runs in preview.post only",
+            "issue": "wangzitian0/infra2-sdk#324"
+          },
+          "prod.post": {
+            "reason": "preview_gate runs in preview.post only",
+            "issue": "wangzitian0/infra2-sdk#324"
+          },
+          "scheduled_audit": {
+            "reason": "preview_gate runs in preview.post only",
+            "issue": "wangzitian0/infra2-sdk#324"
+          }
+        }
+      }
+    },
+    {
+      "id": "staging_gate",
+      "argv": [
+        "sh",
+        "-c",
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo --sso"
+      ],
+      "needs": [
+        "code",
+        "running_service"
+      ],
+      "required_env": [
+        "APP_URL"
+      ],
+      "writes": false,
+      "accepts_scale": false,
+      "timeout_seconds": 60,
+      "cells": {
+        "remove": {
+          "preview.post": {
+            "reason": "staging_gate runs in staging.post only",
+            "issue": "wangzitian0/infra2-sdk#324"
+          },
+          "prod.post": {
+            "reason": "staging_gate runs in staging.post only",
+            "issue": "wangzitian0/infra2-sdk#324"
+          },
+          "scheduled_audit": {
+            "reason": "staging_gate runs in staging.post only",
+            "issue": "wangzitian0/infra2-sdk#324"
+          }
+        }
+      }
+    },
+    {
+      "id": "prod_gate",
+      "argv": [
+        "sh",
+        "-c",
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo --sso"
+      ],
+      "needs": [
+        "code",
+        "running_service"
+      ],
+      "required_env": [
+        "APP_URL"
+      ],
+      "writes": false,
+      "accepts_scale": false,
+      "timeout_seconds": 60,
+      "cells": {
+        "remove": {
+          "preview.post": {
+            "reason": "prod_gate runs in prod.post only",
+            "issue": "wangzitian0/infra2-sdk#324"
+          },
+          "staging.post": {
+            "reason": "prod_gate runs in prod.post only",
+            "issue": "wangzitian0/infra2-sdk#324"
+          },
+          "scheduled_audit": {
+            "reason": "prod_gate runs in prod.post only",
+            "issue": "wangzitian0/infra2-sdk#324"
+          }
+        }
+      }
     },
     {
       "id": "scheduled_audit",
       "argv": [
         "sh",
         "-c",
-        "exec python3 -m infra2_sdk.delivery poll --url \"${TARGET_URL:-$APP_URL}/api/canary/status\" --timeout-seconds 30 --interval-seconds 2"
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo --sso"
       ],
       "needs": [
+        "code",
         "running_service"
+      ],
+      "required_env": [
+        "APP_URL"
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 35,
+      "timeout_seconds": 60,
       "cells": {
         "remove": {
           "preview.post": {
-            "reason": "Run canary status poll only in scheduled_audit."
+            "reason": "scheduled_audit runs in the schedule cell only",
+            "issue": "wangzitian0/infra2-sdk#324"
           },
           "staging.post": {
-            "reason": "Run canary status poll only in scheduled_audit."
+            "reason": "scheduled_audit runs in the schedule cell only",
+            "issue": "wangzitian0/infra2-sdk#324"
           },
           "prod.post": {
-            "reason": "Run canary status poll only in scheduled_audit."
+            "reason": "scheduled_audit runs in the schedule cell only",
+            "issue": "wangzitian0/infra2-sdk#324"
           }
         }
       }
