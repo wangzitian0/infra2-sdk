@@ -163,7 +163,52 @@ def test_the_exit_of_a_process_with_no_collector_is_short(tmp_path: Path) -> Non
     started = time.monotonic()
     done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, timeout=60)
     assert done.returncode == 0, done.stderr[-500:]
-    assert time.monotonic() - started < 6
+    assert time.monotonic() - started < 8
+
+
+def test_the_exit_sends_the_rest_to_a_slow_collector(collector: Any) -> None:
+    """Each answer takes 1.4 s, and a batch waits for the answer to the batch before it.
+
+    The 4 span batches leave at 0, 1.4, 2.8 and 4.2 s, inside the 5 s of the exit. The
+    providers stop at the same time: one after another, the metrics and the logs would
+    start after 5.6 s and not leave.
+    """
+    collector.delay = 1.4
+    code = (
+        "import logging\n"
+        "from opentelemetry import trace\n"
+        "from infra2_sdk.telemetry import Telemetry\n"
+        "Telemetry.init('slow')\n"
+        "for i in range(1600):\n"
+        "    trace.get_tracer('t').start_span(f'span {i}').end()\n"
+        "for i in range(10):\n"
+        "    logging.getLogger('t').info('line %d', i)\n"
+    )
+    env = {**os.environ, "OTEL_EXPORTER_OTLP_ENDPOINT": collector.url}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-500:]
+    assert sum(collector.span_counts().values()) == 1600
+    assert sum(r.body.string_value.startswith("line ") for r in collector.logs()) == 10
+    assert "process.uptime" in collector.metric_names()
+
+
+def test_a_second_flush_waits_for_the_first_and_sends_what_came_after(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    telemetry = Telemetry.init("join", log_level=None)
+    collector.delay = 0.5
+    tracer = trace.get_tracer("t")
+    tracer.start_span("early").end()
+    first: list[bool] = []
+    flushing = threading.Thread(target=lambda: first.append(telemetry.force_flush(4000)))
+    flushing.start()
+    time.sleep(0.2)
+    tracer.start_span("late").end()
+    assert telemetry.force_flush(timeout_millis=4000) is True
+    assert {"early", "late"} <= set(collector.span_counts())
+    flushing.join()
+    assert first == [True]
 
 
 def test_the_rebuilt_span_keeps_its_fields_and_dropped_counts(

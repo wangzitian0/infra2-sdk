@@ -51,8 +51,8 @@ _flusher: tuple[threading.Thread, tuple[Any, ...]] | None = None
 #: The providers that this module made. The exit shuts down only these.
 _OWN: weakref.WeakSet[Any] = weakref.WeakSet()
 _exit_registered = False
-#: The longest wait for the shutdown at exit, after a flush that may have waited already.
-EXIT_SECONDS = 2.0
+#: The longest wait for the shutdown at exit. The three providers stop at the same time.
+EXIT_SECONDS = 5.0
 #: The longest wait for the buffered telemetry at a stop. A container stop gives 10 s.
 FLUSH_SECONDS = 5.0
 
@@ -460,39 +460,52 @@ def _flush_all(providers: tuple[Any, ...], timeout_millis: int) -> bool:
     return ok
 
 
+def _flush_into(result: list[bool], providers: tuple[Any, ...], timeout_millis: int) -> None:
+    result.append(_flush_all(providers, timeout_millis))
+
+
 def flush_pipeline(timeout_seconds: float = FLUSH_SECONDS) -> bool:
     """Send the buffered spans, metrics and logs. False when they are not sent in time.
 
     The batch processors of OpenTelemetry do not stop a flush at its timeout: with no
     collector, each batch tries again for seconds. A daemon thread does the flush, so a
     stop waits for ``timeout_seconds`` at most. While a flush of the same providers runs, a
-    second call waits for it and starts no thread.
+    second call waits for it and then flushes again, for the data that came after it.
     """
     global _flusher
-    result: list[bool] = []
+    deadline = time.monotonic() + timeout_seconds
     providers = _global_providers()
-    with _FLUSH_LOCK:
-        if _flusher is None or not _flusher[0].is_alive() or _flusher[1] != providers:
-            worker = threading.Thread(
-                target=lambda: result.append(_flush_all(providers, int(timeout_seconds * 1000))),
-                name="infra2-telemetry-flush",
-                daemon=True,
-            )
-            _flusher = (worker, providers)
-            worker.start()
-        worker = _flusher[0]
-    worker.join(timeout_seconds)
+    while True:
+        with _FLUSH_LOCK:
+            running = _flusher
+            if running is None or not running[0].is_alive() or running[1] != providers:
+                result: list[bool] = []
+                worker = threading.Thread(
+                    target=_flush_into,
+                    args=(result, providers, max(1, int((deadline - time.monotonic()) * 1000))),
+                    name="infra2-telemetry-flush",
+                    daemon=True,
+                )
+                _flusher = (worker, providers)
+                worker.start()
+                break
+        running[0].join(max(0.0, deadline - time.monotonic()))
+        if running[0].is_alive():
+            return False
+    worker.join(max(0.0, deadline - time.monotonic()))
     return bool(result) and result[0]
 
 
 def _shutdown_at_exit() -> None:
-    """Shut down the providers of this module. A collector that does not answer waits
-    ``EXIT_SECONDS`` at most, not the 30 s of OpenTelemetry."""
-    own = [provider for provider in _global_providers() if provider in _OWN]
-    stopper = threading.Thread(
-        target=lambda: [provider.shutdown() for provider in own],
-        name="infra2-telemetry-exit",
-        daemon=True,
-    )
-    stopper.start()
-    stopper.join(EXIT_SECONDS)
+    """Shut down the providers of this module, each in its own thread. A collector that
+    does not answer waits ``EXIT_SECONDS`` at most, not the 30 s of OpenTelemetry."""
+    deadline = time.monotonic() + EXIT_SECONDS
+    stoppers = [
+        threading.Thread(target=provider.shutdown, name="infra2-telemetry-exit", daemon=True)
+        for provider in _global_providers()
+        if provider in _OWN
+    ]
+    for stopper in stoppers:
+        stopper.start()
+    for stopper in stoppers:
+        stopper.join(max(0.0, deadline - time.monotonic()))

@@ -6,6 +6,7 @@ import gzip
 import logging
 import sys
 import threading
+import time
 from collections import Counter
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -95,6 +96,8 @@ class _Collector:
     def __init__(self) -> None:
         self.bodies: dict[str, list[bytes]] = {"traces": [], "metrics": [], "logs": []}
         self.headers: dict[str, dict[str, str]] = {}
+        #: Seconds before each answer: a collector that is slow but works.
+        self.delay = 0.0
         collector = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -105,6 +108,7 @@ class _Collector:
                 kind = self.path.rsplit("/", 1)[1]
                 collector.headers[kind] = {k.lower(): v for k, v in self.headers.items()}
                 collector.bodies[kind].append(body)
+                time.sleep(collector.delay)
                 self.send_response(200)
                 self.end_headers()
 
