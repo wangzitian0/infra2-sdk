@@ -45,6 +45,7 @@ TIMEOUT_EXIT = 124
 NOT_FOUND_EXIT = 127
 _TAIL = 2000
 _MIN_SECRET = 4  # a shorter value (a flag, a digit) is not redacted
+_BUDGET_SLACK = 0.05
 
 
 @dataclass(frozen=True)
@@ -262,7 +263,11 @@ def _run_all(
     end = time.monotonic() + budget_seconds
     for step in steps:
         t0 = time.monotonic()
-        limit = min(float(step.timeout_seconds), max(end - t0, 0.001))
+        rest = max(end - t0, 0.001)
+        # The budget is the sum of the timeouts, so the rest for a check is its own timeout less
+        # the microseconds that the run took: only a real shortfall makes the budget the limit.
+        by_budget = rest < step.timeout_seconds - _BUDGET_SLACK
+        limit = rest if by_budget else float(step.timeout_seconds)
         try:
             code, out, err, kind = run_step(step.argv, timeout=limit, env=env, cwd=cwd)
         except OSError as exc:
@@ -271,7 +276,11 @@ def _run_all(
         if kind == "stall":
             detail = f"stalled with no output for {STALL_SECONDS:g} s"
         elif kind:
-            detail = f"timed out after {limit:g} s"
+            detail = (
+                f"timed out after {limit:.1f} s (end of the cell budget)"
+                if by_budget
+                else f"timed out after {step.timeout_seconds} s (check timeout)"
+            )
         else:
             detail = "" if code == 0 else f"exited with code {code}"
         results.append(

@@ -319,7 +319,7 @@ def test_run_cli_kills_a_check_at_its_timeout(tmp_path: Path) -> None:
     assert code == 1 and time.monotonic() - started < 15
     slow = res["checks"][1]  # type: ignore[index]
     assert (slow["exit_code"], slow["passed"]) == (124, False)
-    assert "timed out after 1 s" in slow["detail"]
+    assert slow["detail"] == "timed out after 1 s (check timeout)"
 
 
 def test_run_cli_kills_the_children_of_a_check_at_its_timeout(tmp_path: Path) -> None:
