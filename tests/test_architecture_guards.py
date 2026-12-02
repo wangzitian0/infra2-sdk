@@ -51,7 +51,6 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
     "storage": ("Postgres", "Redis", "S3"),
     "llm": (
         "DecodingSpec",
-        "LlmError",
         "LlmSettings",
         "create_llm_agent",
         "stream_text",
@@ -74,7 +73,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "http": {"_core", "telemetry"},
     "service": {"_core", "_telemetry_runtime", "config", "telemetry"},
     "storage": {"_core"},
-    "llm": {"_core", "telemetry", "http"},
+    "llm": {"_core", "telemetry"},
     "delivery": {"_core", "_schema_gate"},
 }
 

@@ -2,6 +2,19 @@
 
 Versions follow the [README Compatibility](README.md#compatibility) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Breaking & Removed
+
+- **`llm` (#331)**: remove `llm.LlmError`, which 4.15.2 exported. A failed model request raises the provider error class of `pydantic_ai` (`ModelAPIError` and its subclasses), with the provider text removed from the object: the message is the class name, the HTTP status and the provider code. Catch the `pydantic_ai` classes.
+- **`llm` (#331)**: each exception that is not a `ModelAPIError` passes unchanged, also through `stream_text()`. It can hold text of the model or of the provider: show its class name only.
+- **`llm` (#331)**: `create_llm_agent()` refuses a `FallbackModel`; use the `ModelFallback` capability. `LlmSettings` refuses an API key that is not printable ASCII.
+- **`llm` (#331)**: retries are the `RetryOnModelErrors` rules of `pydantic_ai`. Z.AI code `1312` with HTTP 429 is tried again; HTTP 400 with `1302` or `1305`, and an error event in a stream, are not. A provider wait longer than 8 s raises at once.
+
+### Changed
+
+- **`llm` (#331)**: the `pydantic_ai` provider owns the HTTP client (60 s default request timeout); the `llm` extra no longer needs `http`. `stream_text()` gives each delta when it arrives. Z.AI gets only `max_tokens`.
+
 ## 4.15.2 - 2026-12-01
 
 ### Breaking & Removed
