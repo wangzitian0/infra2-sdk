@@ -1,0 +1,86 @@
+"""The census script of #338: its table, the issue markers and the stale check."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _census():
+    spec = importlib.util.spec_from_file_location(
+        "public_name_census", ROOT / "scripts" / "public_name_census.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["public_name_census"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_each_public_name_is_in_one_row() -> None:
+    census = _census()
+    data = census.measure()
+    imported = {
+        f"{module}.{name}"
+        for module in census.MODULES
+        for name in importlib.import_module(f"infra2_sdk.{module}").__all__
+    }
+    rows = [name for names in data["rows"].values() for name in names]
+    assert sorted(rows) == sorted(imported)
+    assert data["total"] == len(imported) and data["modules"] == len(census.MODULES)
+
+
+def test_the_section_replaces_only_the_part_between_the_markers(tmp_path: Path) -> None:
+    census = _census()
+    body = tmp_path / "body.md"
+    body.write_text(
+        f"### Outcome\nkeep\n\n{census.START}\nold table\n{census.END}\n\n### Priority\nkeep\n"
+    )
+    assert census.main(["--replace-in", str(body), "--commit", "abc1234"]) == 0
+    text = body.read_text()
+    assert text.startswith("### Outcome\nkeep\n") and text.endswith("### Priority\nkeep\n")
+    assert "old table" not in text and "at `abc1234`" in text
+    assert census.main(["--check", str(body)]) == 0
+
+
+def test_a_stale_table_fails_the_check(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    census = _census()
+    body = tmp_path / "body.md"
+    body.write_text(census.section(census.measure(), "abc1234"))
+    body.write_text(body.read_text().replace("| not used |", "| unused |"))
+    assert census.main(["--check", str(body)]) == 1
+    assert "stale" in capsys.readouterr().out
+    body.write_text("no markers")
+    with pytest.raises(SystemExit, match="no census markers"):
+        census.main(["--check", str(body)])
+
+
+def test_the_rows_follow_the_imports_of_the_canary(tmp_path: Path) -> None:
+    """A tree of its own: one name in runtime code, one in tests only, one in neither."""
+    census = _census()
+    src = tmp_path / "src" / "infra2_sdk"
+    src.mkdir(parents=True)
+    for module in census.MODULES:
+        (src / f"{module}.py").write_text(f"__all__ = ('{module}_a', '{module}_b', '{module}_c')\n")
+    canary = tmp_path / "canary" / "todo"
+    (canary / "tests").mkdir(parents=True)
+    (canary / "app.py").write_text("from infra2_sdk.service import service_a\n")
+    (canary / "tests" / "test_app.py").write_text(
+        "from infra2_sdk.service import service_a, service_b\n"
+    )
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "check_canary_standalone.sh").write_text(
+        "python -m infra2_sdk.delivery poll --url x\n"
+    )
+    data = census.measure(tmp_path)
+    assert data["rows"]["runtime code"] == ["service.service_a"]
+    assert data["rows"]["tests only"] == ["service.service_b"]
+    assert "service.service_c" in data["rows"]["not used"]
+    assert len(data["rows"]["not used"]) == 3 * len(census.MODULES) - 2
+    assert data["commands"] == ["delivery poll"]
