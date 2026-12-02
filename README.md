@@ -1,4 +1,4 @@
-# infra2-sdk (`v4.15.2`)
+# infra2-sdk (`v4.15.3`)
 
 Standalone runtime contracts and open-protocol adapters for `infra2`, consumer applications, and `canary/todo`.
 
@@ -20,15 +20,15 @@ Standalone runtime contracts and open-protocol adapters for `infra2`, consumer a
 
 | Install Spec | Packages Added | Capabilities Unlocked |
 |---|---|---|
-| `infra2-sdk==4.15.2` | `pydantic`, `pyyaml`, `opentelemetry-api` | All 7 modules: `config` & `delivery` contracts/CLIs, `service.ProbeResult`, native OTel proxy/no-op API, stdout JSON logs when OTLP is unset |
-| `infra2-sdk[telemetry]==4.15.2` | `opentelemetry-sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs + `OTEL_EXPORTER_OTLP_HEADERS`) for `Telemetry.init`, `bind_log_context`, `current_request_id`, `redact` |
-| `infra2-sdk[http]==4.15.2` | `httpx` | `create_http_client`, `create_async_http_client` (with transport retries, proxy mount wrapping, `**client_kwargs`, and trace/request-ID propagation), `RateLimitWindow` |
-| `infra2-sdk[fastapi]==4.15.2` | `fastapi`, `uvicorn[standard]`, `telemetry`, `http` | `service.init_service` (one route `/health` with a result cache, `app.state.health_report`, OTel `_telemetry` lifespan, probe exclusion, `X-Request-ID`), `service.sse_response`, `service.serve` |
-| `infra2-sdk[postgres]==4.15.2` | `psycopg[binary]` | `storage.Postgres` (`.dsn`, `.connect()`, `.probe()`), `python -m infra2_sdk.delivery check-schema` |
-| `infra2-sdk[redis]==4.15.2` | `redis` | `storage.Redis` (`.client()`, `.async_client()`, `.probe()`) |
-| `infra2-sdk[s3]==4.15.2` | `boto3` | `storage.S3` (`.client(**kwargs)`, `.ensure_bucket()`, `.presign_get()`, `.probe()`) |
-| `infra2-sdk[llm]==4.15.2` | `pydantic-ai-slim[openai,openrouter,zai]`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()` |
-| `infra2-sdk[all]==4.15.2` | All optional extras | Full SDK runtime surface |
+| `infra2-sdk==4.15.3` | `pydantic`, `pyyaml`, `opentelemetry-api` | All 7 modules: `config` & `delivery` contracts/CLIs, `service.ProbeResult`, native OTel proxy/no-op API, stdout JSON logs when OTLP is unset |
+| `infra2-sdk[telemetry]==4.15.3` | `opentelemetry-sdk/exporter-otlp-proto-http/instrumentation-logging` | OTLP HTTP export (traces, metrics, logs + `OTEL_EXPORTER_OTLP_HEADERS`) for `Telemetry.init`, `bind_log_context`, `current_request_id`, `redact` |
+| `infra2-sdk[http]==4.15.3` | `httpx` | `create_http_client`, `create_async_http_client` (with transport retries, proxy mount wrapping, `**client_kwargs`, and trace/request-ID propagation), `RateLimitWindow` |
+| `infra2-sdk[fastapi]==4.15.3` | `fastapi`, `uvicorn[standard]`, `telemetry`, `http` | `service.init_service` (one route `/health` with a result cache, `app.state.health_report`, OTel `_telemetry` lifespan, probe exclusion, `X-Request-ID`), `service.sse_response`, `service.serve` |
+| `infra2-sdk[postgres]==4.15.3` | `psycopg[binary]` | `storage.Postgres` (`.dsn`, `.connect()`, `.probe()`), `python -m infra2_sdk.delivery check-schema` |
+| `infra2-sdk[redis]==4.15.3` | `redis` | `storage.Redis` (`.client()`, `.async_client()`, `.probe()`) |
+| `infra2-sdk[s3]==4.15.3` | `boto3` | `storage.S3` (`.client(**kwargs)`, `.ensure_bucket()`, `.presign_get()`, `.probe()`) |
+| `infra2-sdk[llm]==4.15.3` | `pydantic-ai-slim[openai,openrouter,zai]`, `telemetry` | `LlmSettings`, `DecodingSpec`, `create_llm_agent()`, `stream_text()` |
+| `infra2-sdk[all]==4.15.3` | All optional extras | Full SDK runtime surface |
 
 ## 3. Public Module Surface (MECE 7-Module Contract — 30 Exports)
 
