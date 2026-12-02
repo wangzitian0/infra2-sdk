@@ -73,7 +73,7 @@ def _check_core() -> None:
 
 
 def _check_telemetry() -> None:
-    from opentelemetry import metrics, trace
+    from opentelemetry import _logs, metrics, trace
 
     from infra2_sdk.telemetry import Telemetry, bind_log_context, redact
 
@@ -93,7 +93,12 @@ def _check_telemetry() -> None:
                 scrubbed = redact("Bearer sk-smoke-secret-123456")
                 assert "sk-smoke-secret" not in scrubbed
             assert tel.force_flush() is True
-        for provider in (trace.get_tracer_provider(), metrics.get_meter_provider()):
+        # The pipeline is global: stop all three exports before the receiver closes.
+        for provider in (
+            trace.get_tracer_provider(),
+            metrics.get_meter_provider(),
+            _logs.get_logger_provider(),
+        ):
             provider.shutdown()
     finally:
         del os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"]

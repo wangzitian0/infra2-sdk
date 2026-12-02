@@ -9,10 +9,12 @@ Versions follow the [README Compatibility](README.md#compatibility) rule. Releas
 - **`llm` (#331)**: remove `llm.LlmError`, which 4.15.2 exported. A failed model request raises the provider error class of `pydantic_ai` (`ModelAPIError` and its subclasses), with the provider text removed from the object: the message is the class name, the HTTP status and the provider code. Catch the `pydantic_ai` classes.
 - **`llm` (#331)**: each exception that is not a `ModelAPIError` passes unchanged, also through `stream_text()`. It can hold text of the model or of the provider: show its class name only.
 - **`llm` (#331)**: `create_llm_agent()` refuses a `FallbackModel`; use the `ModelFallback` capability. `LlmSettings` refuses an API key that is not printable ASCII.
+- **`telemetry` & `service`**: the standard OpenTelemetry variables configure the export, read by the OpenTelemetry classes. An export needs no infra2 identity, also in production; without an endpoint nothing is exported. Remove `Telemetry.init(environ=..., strict=...)`, `init_service(environ=..., strict_otel=...)`, `Telemetry.shutdown()` and the properties `tracer_provider`, `meter_provider` and `logger_provider`: use the `opentelemetry` API. OpenTelemetry shuts the providers down at process exit.
 - **`llm` (#331)**: retries are the `RetryOnModelErrors` rules of `pydantic_ai`. Z.AI code `1312` with HTTP 429 is tried again; HTTP 400 with `1302` or `1305`, and an error event in a stream, are not. A provider wait longer than 8 s raises at once.
 
 ### Changed
 
+- **`telemetry` & `service`**: a provider that the application set stays. Span attributes, events and status text are redacted before export, as log records are. `configure_logging` replaces only console handlers: a file handler stays. A flush (`Telemetry.force_flush`, the end of a `with` block, the shutdown of an `init_service` app) waits 5 s at most; the batch processors of OpenTelemetry do not stop at their timeout when no collector answers. `_telemetry_runtime.py` goes from 975 to about 420 lines.
 - **`llm` (#331)**: the `pydantic_ai` provider owns the HTTP client (60 s default request timeout); the `llm` extra no longer needs `http`. `stream_text()` gives each delta when it arrives. Z.AI gets only `max_tokens`.
 
 ## 4.15.2 - 2026-12-01
