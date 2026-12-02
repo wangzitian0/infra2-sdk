@@ -6,6 +6,7 @@ import gzip
 import logging
 import sys
 import threading
+from collections import Counter
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -124,6 +125,25 @@ class _Collector:
     def spans(self) -> dict[str, Any]:
         return {
             span.name: span
+            for body in self.bodies["traces"]
+            for resource in ExportTraceServiceRequest.FromString(body).resource_spans
+            for scope in resource.scope_spans
+            for span in scope.spans
+        }
+
+    def span_counts(self) -> Counter[str]:
+        """How many times each span name arrived: ``spans()`` hides a duplicate."""
+        return Counter(
+            span.name
+            for body in self.bodies["traces"]
+            for resource in ExportTraceServiceRequest.FromString(body).resource_spans
+            for scope in resource.scope_spans
+            for span in scope.spans
+        )
+
+    def span_scopes(self) -> dict[str, str]:
+        return {
+            span.name: scope.scope.name
             for body in self.bodies["traces"]
             for resource in ExportTraceServiceRequest.FromString(body).resource_spans
             for scope in resource.scope_spans

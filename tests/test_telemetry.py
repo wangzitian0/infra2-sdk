@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 from collections import namedtuple
 from pathlib import Path
@@ -19,7 +22,7 @@ from opentelemetry import metrics, trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import Status, StatusCode
+from opentelemetry.trace import Link, SpanKind, Status, StatusCode
 from pydantic import ValidationError
 
 from infra2_sdk.config import EnvironmentField, EnvironmentManifest
@@ -102,6 +105,7 @@ def test_standard_variables_configure_the_export_of_a_plain_service(
             {"traces", "logs"},
         ),
         ({"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "URL/v1/traces"}, True, {"traces"}),
+        ({"OTEL_EXPORTER_OTLP_ENDPOINT": "not a url"}, False, set()),
     ],
 )
 def test_the_variables_select_the_signals(
@@ -134,6 +138,88 @@ def test_a_flush_without_a_collector_stops_at_its_timeout(
     started = time.monotonic()
     assert telemetry.force_flush(timeout_millis=500) is False
     assert time.monotonic() - started < 1.5
+    # A flush that still runs is the one that the next call waits for: no second thread.
+    for _ in range(4):
+        telemetry.force_flush(timeout_millis=100)
+    flushers = [t for t in threading.enumerate() if t.name == "infra2-telemetry-flush"]
+    assert len(flushers) <= 1
+
+
+def test_the_exit_of_a_process_with_no_collector_is_short(tmp_path: Path) -> None:
+    """OpenTelemetry waits 30 s at exit for a collector that does not answer."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    code = (
+        "import logging\n"
+        "from opentelemetry import trace\n"
+        "from infra2_sdk.telemetry import Telemetry\n"
+        "Telemetry.init('exit')\n"
+        "for i in range(200):\n"
+        "    trace.get_tracer('t').start_span(f'span {i}').end()\n"
+        "    logging.getLogger('t').info('line %d', i)\n"
+    )
+    env = {**os.environ, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{closed_port}"}
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-500:]
+    assert time.monotonic() - started < 6
+
+
+def test_the_rebuilt_span_keeps_its_fields_and_dropped_counts(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "4")
+    monkeypatch.setenv("OTEL_SPAN_EVENT_COUNT_LIMIT", "2")
+    monkeypatch.setenv("OTEL_SPAN_LINK_COUNT_LIMIT", "1")
+    monkeypatch.setenv("CUSTOM_TOKEN", SECRET)
+    with Telemetry.init("fields", log_level=None):
+        tracer = trace.get_tracer("scope-x")
+        other = tracer.start_span("other")
+        other.end()
+        links = [Link(other.get_span_context(), {"note": f"pw {SECRET}"}) for _ in range(3)]
+        with tracer.start_as_current_span(
+            f"query {SECRET}", kind=SpanKind.CLIENT, links=links
+        ) as span:
+            span.set_attributes({f"a{index}": index for index in range(10)})
+            for _ in range(5):
+                span.add_event(f"retry {SECRET}")
+    assert not any(SECRET.encode() in body for body in collector.bodies["traces"])
+    query = collector.spans()["query [REDACTED]"]
+    assert query.kind == 3  # SPAN_KIND_CLIENT
+    assert collector.span_scopes()["query [REDACTED]"] == "scope-x"
+    assert (query.dropped_attributes_count, len(query.attributes)) == (6, 4)
+    assert (query.dropped_events_count, [e.name for e in query.events]) == (
+        3,
+        ["retry [REDACTED]"] * 2,
+    )
+    assert (query.dropped_links_count, len(query.links)) == (2, 1)
+    assert _attributes(query.links[0]) == {"note": "pw [REDACTED]"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "name"),
+    [
+        (None, "local_dev"),
+        ("prod", "production"),
+        ("Production", "production"),
+        ("dev", "local_dev"),
+    ],
+)
+def test_the_environment_name_is_canonical(
+    raw: str | None, name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES", raising=False)
+    if raw is None:
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
+    else:
+        monkeypatch.setenv("ENVIRONMENT", raw)
+    Telemetry.init("env-name")
+    capsys.readouterr()
+    logging.getLogger("t").warning("which environment")
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert line["deployment.environment.name"] == name
 
 
 def test_wrong_variables_do_not_stop_the_process(

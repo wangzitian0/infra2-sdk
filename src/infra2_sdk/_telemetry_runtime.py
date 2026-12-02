@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import math
@@ -9,10 +10,11 @@ import os
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from opentelemetry import _logs, metrics, trace
 
@@ -20,6 +22,7 @@ from infra2_sdk._core import (
     PROBE_PATHS,
     EnvironmentTier,
     RuntimeEnvKey,
+    canonicalize_preview_name,
     current_request_id,
     is_sensitive_log_key,
     merged_log_context,
@@ -42,6 +45,14 @@ _STD_LOG_ATTRS = frozenset(logging.makeLogRecord({}).__dict__) | {
 }
 _LOGGER = logging.getLogger("infra2_sdk.telemetry")
 _LOCK = threading.Lock()
+_FLUSH_LOCK = threading.Lock()
+#: The running flush and the providers that it flushes.
+_flusher: tuple[threading.Thread, tuple[Any, ...]] | None = None
+#: The providers that this module made. The exit shuts down only these.
+_OWN: weakref.WeakSet[Any] = weakref.WeakSet()
+_exit_registered = False
+#: The longest wait for the shutdown at exit, after a flush that may have waited already.
+EXIT_SECONDS = 2.0
 #: The longest wait for the buffered telemetry at a stop. A container stop gives 10 s.
 FLUSH_SECONDS = 5.0
 
@@ -154,9 +165,23 @@ def process_identity(name: str) -> dict[str, str]:
         or name,
         "service.version": version or "unknown",
         "deployment.environment.name": environment
-        or read_runtime_env(RuntimeEnvKey.ENVIRONMENT)
-        or "local",
+        or _environment_name(read_runtime_env(RuntimeEnvKey.ENVIRONMENT)),
     }
+
+
+def _environment_name(raw: str) -> str:
+    """The canonical name of ``ENVIRONMENT``: ``prod`` is ``production``, unset is local."""
+    if not raw:
+        return EnvironmentTier.LOCAL_DEV.value
+    github_actions = read_runtime_env(RuntimeEnvKey.GITHUB_ACTIONS).lower() == "true"
+    try:
+        tier = resolve_tier(raw, github_actions=github_actions)
+    except ValueError:
+        return raw
+    if tier is EnvironmentTier.PREVIEW:
+        preview = canonicalize_preview_name(raw.strip().lower())
+        return preview if preview != "preview" else tier.value
+    return tier.value
 
 
 class _ProbeAccessFilter(logging.Filter):
@@ -198,10 +223,15 @@ def _exports(signal: str) -> bool:
     """True when the standard variables ask for the OTLP export of ``signal``."""
     if os.environ.get(f"OTEL_{signal}_EXPORTER", "").strip().lower() == "none":
         return False
-    if not (
+    endpoint = (
         os.environ.get(f"OTEL_EXPORTER_OTLP_{signal}_ENDPOINT", "").strip()
         or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
-    ):
+    )
+    if not endpoint:
+        return False
+    parts = urlsplit(endpoint)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        _LOGGER.warning("%s: no export, the OTLP endpoint is not an http(s) URL", signal)
         return False
     protocol = (
         os.environ.get(f"OTEL_EXPORTER_OTLP_{signal}_PROTOCOL", "").strip()
@@ -226,20 +256,38 @@ def _scrubbed(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def _redacting_span_exporter(exporter: Any) -> Any:
+    from opentelemetry.attributes import BoundedAttributes
     from opentelemetry.sdk.trace import Event, ReadableSpan
     from opentelemetry.sdk.trace.export import SpanExporter
-    from opentelemetry.trace import Status
+    from opentelemetry.sdk.util import BoundedList
+    from opentelemetry.trace import Link, Status
+
+    def attrs(item: Any) -> Any:
+        """The redacted attributes of a span, an event or a link, with its dropped count."""
+        safe = BoundedAttributes(
+            maxlen=None, attributes=_scrubbed(item.attributes), immutable=False
+        )
+        safe.dropped = int(getattr(item, "dropped_attributes", 0) or 0)
+        return safe
+
+    def bounded(items: list[Any], dropped: int) -> Any:
+        out = BoundedList.from_seq(None, items)
+        out.dropped = dropped
+        return out
 
     def redacted(span: Any) -> ReadableSpan:
+        # The rebuild keeps each field, and the counts of what the span limits dropped.
         text = span.status.description
+        events = [Event(redact_value(e.name), attrs(e), e.timestamp) for e in span.events]
+        links = [Link(link.context, attrs(link)) for link in span.links]
         return ReadableSpan(
-            name=span.name,
+            name=redact_value(span.name),
             context=span.context,
             parent=span.parent,
             resource=span.resource,
-            attributes=_scrubbed(span.attributes),
-            events=[Event(e.name, _scrubbed(e.attributes), e.timestamp) for e in span.events],
-            links=span.links,
+            attributes=attrs(span),
+            events=bounded(events, span.dropped_events),
+            links=bounded(links, span.dropped_links),
             kind=span.kind,
             status=Status(span.status.status_code, redact_value(text) if text else None),
             start_time=span.start_time,
@@ -284,7 +332,8 @@ def _start_traces(resource: Any) -> None:
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-    provider = TracerProvider(resource=resource)
+    provider = TracerProvider(resource=resource, shutdown_on_exit=False)
+    _OWN.add(provider)
     provider.add_span_processor(BatchSpanProcessor(_redacting_span_exporter(OTLPSpanExporter())))
     trace.set_tracer_provider(provider)
 
@@ -295,7 +344,11 @@ def _start_metrics(resource: Any) -> None:
     from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 
     reader = PeriodicExportingMetricReader(OTLPMetricExporter())
-    metrics.set_meter_provider(MeterProvider(resource=resource, metric_readers=[reader]))
+    meter_provider = MeterProvider(
+        resource=resource, metric_readers=[reader], shutdown_on_exit=False
+    )
+    _OWN.add(meter_provider)
+    metrics.set_meter_provider(meter_provider)
     started = time.monotonic()
     # Alert rules read this heartbeat: no sample means that the process sends no telemetry.
     metrics.get_meter("infra2_sdk").create_observable_gauge(
@@ -318,7 +371,8 @@ def _start_logs(resource: Any) -> None:
             except Exception:  # noqa: BLE001 - a log call never fails its caller
                 self.handleError(record)
 
-    provider = LoggerProvider(resource=resource)
+    provider = LoggerProvider(resource=resource, shutdown_on_exit=False)
+    _OWN.add(provider)
     provider.add_log_record_processor(_RedactingLogProcessor())
     provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
     _logs.set_logger_provider(provider)
@@ -349,6 +403,10 @@ def _start_pipeline(identity: Mapping[str, str]) -> bool:
                 _start_metrics(resource)
             if "LOGS" in wanted and _is_placeholder(_logs.get_logger_provider()):
                 _start_logs(resource)
+            global _exit_registered
+            if not _exit_registered:
+                atexit.register(_shutdown_at_exit)
+                _exit_registered = True
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("OpenTelemetry did not start: %s", redact_value(exc))
             return False
@@ -386,13 +444,13 @@ def _is_deployed() -> bool:
     return tier in {EnvironmentTier.PREVIEW, EnvironmentTier.STAGING, EnvironmentTier.PRODUCTION}
 
 
-def _flush_all(timeout_millis: int) -> bool:
+def _global_providers() -> tuple[Any, Any, Any]:
+    return trace.get_tracer_provider(), metrics.get_meter_provider(), _logs.get_logger_provider()
+
+
+def _flush_all(providers: tuple[Any, ...], timeout_millis: int) -> bool:
     ok = True
-    for provider in (
-        trace.get_tracer_provider(),
-        metrics.get_meter_provider(),
-        _logs.get_logger_provider(),
-    ):
+    for provider in providers:
         flush = getattr(provider, "force_flush", None)
         if callable(flush):
             try:
@@ -407,14 +465,34 @@ def flush_pipeline(timeout_seconds: float = FLUSH_SECONDS) -> bool:
 
     The batch processors of OpenTelemetry do not stop a flush at its timeout: with no
     collector, each batch tries again for seconds. A daemon thread does the flush, so a
-    stop waits for ``timeout_seconds`` at most.
+    stop waits for ``timeout_seconds`` at most. While a flush of the same providers runs, a
+    second call waits for it and starts no thread.
     """
+    global _flusher
     result: list[bool] = []
-    worker = threading.Thread(
-        target=lambda: result.append(_flush_all(int(timeout_seconds * 1000))),
-        name="infra2-telemetry-flush",
-        daemon=True,
-    )
-    worker.start()
+    providers = _global_providers()
+    with _FLUSH_LOCK:
+        if _flusher is None or not _flusher[0].is_alive() or _flusher[1] != providers:
+            worker = threading.Thread(
+                target=lambda: result.append(_flush_all(providers, int(timeout_seconds * 1000))),
+                name="infra2-telemetry-flush",
+                daemon=True,
+            )
+            _flusher = (worker, providers)
+            worker.start()
+        worker = _flusher[0]
     worker.join(timeout_seconds)
     return bool(result) and result[0]
+
+
+def _shutdown_at_exit() -> None:
+    """Shut down the providers of this module. A collector that does not answer waits
+    ``EXIT_SECONDS`` at most, not the 30 s of OpenTelemetry."""
+    own = [provider for provider in _global_providers() if provider in _OWN]
+    stopper = threading.Thread(
+        target=lambda: [provider.shutdown() for provider in own],
+        name="infra2-telemetry-exit",
+        daemon=True,
+    )
+    stopper.start()
+    stopper.join(EXIT_SECONDS)

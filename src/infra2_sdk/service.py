@@ -322,6 +322,8 @@ def init_service(
 
     # FastAPI makes its request spans and metrics with the global providers.
     if isinstance(tel := getattr(app, "_telemetry", None), dict):
+        # FastAPI would add exporters of its own, outside the redaction, and send twice.
+        tel["auto_configure"] = False
         prev_exclude = tel.get("exclude")
         tel["exclude"] = lambda scope, p=prev_exclude: (
             (scope.get("path") in PROBE_PATHS) or bool(p and p(scope))

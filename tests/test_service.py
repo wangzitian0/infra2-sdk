@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from opentelemetry import trace
 
 from infra2_sdk.config import EnvironmentField, EnvironmentManifest
 from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
@@ -539,3 +540,30 @@ def test_init_service_exports_requests_excludes_probes_and_filters_access(
 
     assert access_logger.filter(_access("/health")) is False
     assert bool(access_logger.filter(_access("/ping"))) is True
+
+
+def test_init_service_keeps_fastapi_from_adding_exporters(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FastAPI would add its own exporters: each span twice, one copy not redacted."""
+    secret = "-".join(("svc", "secret", "4417"))
+    monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    monkeypatch.setenv("CUSTOM_TOKEN", secret)
+    app = FastAPI()
+    init_service(app, "auto-off", log_level=logging.INFO)
+
+    @app.get("/work")
+    def _work() -> dict[str, bool]:
+        with trace.get_tracer("t").start_as_current_span("inner") as span:
+            span.set_attribute("sql", f"pw {secret}")
+        logging.getLogger("t").info("did work")
+        return {"ok": True}
+
+    with TestClient(app) as client:
+        assert client.get("/work").status_code == 200
+    counts = collector.span_counts()
+    assert counts["inner"] == 1
+    assert sum(n for name, n in counts.items() if "/work" in name) == 1
+    assert [r.body.string_value for r in collector.logs()].count("did work") == 1
+    assert not any(secret.encode() in b for bodies in collector.bodies.values() for b in bodies)
