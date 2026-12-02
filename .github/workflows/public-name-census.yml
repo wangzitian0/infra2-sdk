@@ -1,0 +1,46 @@
+# Writes the table of wangzitian0/infra2-sdk#338: where the Canary Todo uses each public
+# name. It runs on each push to main that can change the table, each day, and on demand.
+name: Public name census
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/infra2_sdk/*.py"
+      - "canary/todo/**"
+      - "scripts/check_canary_standalone.sh"
+      - "scripts/public_name_census.py"
+      - ".github/workflows/public-name-census.yml"
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: public-name-census
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CENSUS_ISSUE: "338"
+
+jobs:
+  census:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Write the measured table into the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue view "$CENSUS_ISSUE" --json body --jq .body > body.md
+          python scripts/public_name_census.py --commit "${GITHUB_SHA::7}" --date "$(date -u +%F)" --replace-in body.md
+          gh issue edit "$CENSUS_ISSUE" --body-file body.md
+          gh issue view "$CENSUS_ISSUE" --json body --jq .body > written.md
+          python scripts/public_name_census.py --check written.md
