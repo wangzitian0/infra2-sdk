@@ -1,4 +1,4 @@
-"""Black-box tests for `infra2_sdk.telemetry`: environ -> OTel SDK pipeline, context & redaction."""
+"""Black-box tests for `infra2_sdk.telemetry`: OTLP export, log context, SIGTERM, redaction."""
 
 from __future__ import annotations
 
@@ -7,18 +7,23 @@ import json
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
-import warnings
+import time
 from collections import namedtuple
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import httpx
 import pytest
-from opentelemetry import metrics as otel_metrics
-from opentelemetry import trace as otel_trace
+from opentelemetry import metrics, trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import Link, SpanKind, Status, StatusCode
 from pydantic import ValidationError
 
 from infra2_sdk.config import EnvironmentField, EnvironmentManifest
@@ -27,323 +32,441 @@ from infra2_sdk.llm import LlmSettings
 from infra2_sdk.storage import Postgres, Redis
 from infra2_sdk.telemetry import Telemetry, bind_log_context, current_request_id, redact
 
-
-class _Ok200Handler(BaseHTTPRequestHandler):
-    captured_headers: list[dict[str, str]] = []
-    captured_paths: list[str] = []
-
-    def do_POST(self) -> None:  # noqa: N802
-        self.captured_paths.append(self.path)
-        self.captured_headers.append({k.lower(): v for k, v in self.headers.items()})
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length:
-            self.rfile.read(length)
-        self.send_response(200)
-        self.end_headers()
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        return
+SECRET = "worker-secret-alpha-991"
 
 
-def _issued_attrs(deployment_env: str = "staging") -> str:
-    return (
-        f"deployment.environment.name={deployment_env},"
-        "infra.service.id=platform/demo,"
-        "service.version=4.15.1,"
-        "infra.iac.ref=0123456789abcdef0123456789abcdef01234567"
+def _attributes(item: Any) -> dict[str, str]:
+    return {a.key: a.value.string_value for a in item.attributes}
+
+
+def _formatters() -> list[logging.Formatter]:
+    return [
+        h.formatter
+        for h in logging.getLogger().handlers
+        if h.formatter is not None and type(h.formatter).__module__.startswith("infra2_sdk")
+    ]
+
+
+def _json_handlers() -> list[logging.StreamHandler[Any]]:
+    return [
+        handler
+        for handler in logging.getLogger().handlers
+        if type(handler) is logging.StreamHandler
+        and type(handler.formatter).__module__.startswith("infra2_sdk")
+    ]
+
+
+def test_standard_variables_configure_the_export_of_a_plain_service(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Production with no infra2 identity: the standard variables are enough."""
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("SERVICE_VERSION", "v1.2.3")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-tenant=acme")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=data%20platform,service.version=old")
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "15000")
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", "parentbased_traceidratio")
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER_ARG", "1.0")
+    with Telemetry.init("plain-worker") as telemetry:
+        assert telemetry.enabled is True
+        with trace.get_tracer("t").start_as_current_span("job"):
+            logging.getLogger("t").info("hello")
+        metrics.get_meter("t").create_counter("jobs").add(1)
+        assert collector.bodies == {"traces": [], "metrics": [], "logs": []}
+    # The end of the block sent everything.
+    span = collector.spans()["job"]
+    (record,) = [item for item in collector.logs() if item.body.string_value == "hello"]
+    assert record.trace_id == span.trace_id and record.span_id == span.span_id
+    assert {"jobs", "process.uptime"} <= collector.metric_names()
+    assert {headers["x-tenant"] for headers in collector.headers.values()} == {"acme"}
+    resource = collector.resource()
+    assert resource["service.name"] == "plain-worker"
+    assert resource["service.version"] == "v1.2.3"
+    assert resource["deployment.environment.name"] == "production"
+    assert resource["team"] == "data platform" and resource["service.instance.id"]
+    description = trace.get_tracer_provider().sampler.get_description()
+    assert description.startswith("ParentBased") and "TraceIdRatioBased" in description
+
+    # Another block in the same process uses the same pipeline.
+    with Telemetry.init("plain-worker") as again:
+        assert again.enabled is True
+        trace.get_tracer("t").start_span("second").end()
+    assert "second" in collector.spans()
+    assert len(_json_handlers()) == 1
+    kinds = [type(handler).__name__ for handler in logging.getLogger().handlers]
+    assert sum("SafeHandler" in kind for kind in kinds) == 1
+
+
+@pytest.mark.parametrize(
+    ("variables", "enabled", "sent"),
+    [
+        ({}, False, set()),
+        ({"OTEL_EXPORTER_OTLP_ENDPOINT": "URL", "OTEL_SDK_DISABLED": "true"}, False, set()),
+        (
+            {"OTEL_EXPORTER_OTLP_ENDPOINT": "URL", "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc"},
+            False,
+            set(),
+        ),
+        (
+            {"OTEL_EXPORTER_OTLP_ENDPOINT": "URL", "OTEL_METRICS_EXPORTER": "none"},
+            True,
+            {"traces", "logs"},
+        ),
+        ({"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "URL/v1/traces"}, True, {"traces"}),
+        ({"OTEL_EXPORTER_OTLP_ENDPOINT": "not a url"}, False, set()),
+    ],
+)
+def test_the_variables_select_the_signals(
+    collector: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    variables: dict[str, str],
+    enabled: bool,
+    sent: set[str],
+) -> None:
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value.replace("URL", collector.url))
+    with Telemetry.init("select") as telemetry:
+        trace.get_tracer("t").start_span("job").end()
+        metrics.get_meter("t").create_counter("jobs").add(1)
+        logging.getLogger("t").info("hello")
+    assert telemetry.enabled is enabled
+    assert {kind for kind, bodies in collector.bodies.items() if bodies} == sent
+
+
+def test_a_flush_without_a_collector_stops_at_its_timeout(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenTelemetry tries a batch again for seconds; a stop must not wait for that."""
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    telemetry = Telemetry.init("no-collector")
+    collector.close()
+    for index in range(50):
+        logging.getLogger("t").info("line %d", index)
+        trace.get_tracer("t").start_span(f"span {index}").end()
+    started = time.monotonic()
+    assert telemetry.force_flush(timeout_millis=500) is False
+    assert time.monotonic() - started < 1.5
+    # A flush that still runs is the one that the next call waits for: no second thread.
+    for _ in range(4):
+        telemetry.force_flush(timeout_millis=100)
+    flushers = [t for t in threading.enumerate() if t.name == "infra2-telemetry-flush"]
+    assert len(flushers) <= 1
+
+
+def test_the_exit_of_a_process_with_no_collector_is_short(tmp_path: Path) -> None:
+    """OpenTelemetry waits 30 s at exit for a collector that does not answer."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    code = (
+        "import logging\n"
+        "from opentelemetry import trace\n"
+        "from infra2_sdk.telemetry import Telemetry\n"
+        "Telemetry.init('exit')\n"
+        "for i in range(200):\n"
+        "    trace.get_tracer('t').start_span(f'span {i}').end()\n"
+        "    logging.getLogger('t').info('line %d', i)\n"
+    )
+    env = {**os.environ, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{closed_port}"}
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-500:]
+    assert time.monotonic() - started < 8
+
+
+def test_the_exit_sends_the_rest_to_a_slow_collector(collector: Any) -> None:
+    """Each answer takes 1.4 s, and a batch waits for the answer to the batch before it.
+
+    The 4 span batches leave at 0, 1.4, 2.8 and 4.2 s, inside the 5 s of the exit. The
+    providers stop at the same time: one after another, the metrics and the logs would
+    start after 5.6 s and not leave.
+    """
+    collector.delay = 1.4
+    code = (
+        "import logging\n"
+        "from opentelemetry import trace\n"
+        "from infra2_sdk.telemetry import Telemetry\n"
+        "Telemetry.init('slow')\n"
+        "for i in range(1600):\n"
+        "    trace.get_tracer('t').start_span(f'span {i}').end()\n"
+        "for i in range(10):\n"
+        "    logging.getLogger('t').info('line %d', i)\n"
+    )
+    env = {**os.environ, "OTEL_EXPORTER_OTLP_ENDPOINT": collector.url}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-500:]
+    assert sum(collector.span_counts().values()) == 1600
+    assert sum(r.body.string_value.startswith("line ") for r in collector.logs()) == 10
+    assert "process.uptime" in collector.metric_names()
+
+
+def test_a_second_flush_waits_for_the_first_and_sends_what_came_after(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    telemetry = Telemetry.init("join", log_level=None)
+    collector.delay = 0.5
+    tracer = trace.get_tracer("t")
+    tracer.start_span("early").end()
+    first: list[bool] = []
+    flushing = threading.Thread(target=lambda: first.append(telemetry.force_flush(4000)))
+    flushing.start()
+    time.sleep(0.2)
+    tracer.start_span("late").end()
+    assert telemetry.force_flush(timeout_millis=4000) is True
+    assert {"early", "late"} <= set(collector.span_counts())
+    flushing.join()
+    assert first == [True]
+
+
+def test_the_rebuilt_span_keeps_its_fields_and_dropped_counts(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "4")
+    monkeypatch.setenv("OTEL_SPAN_EVENT_COUNT_LIMIT", "2")
+    monkeypatch.setenv("OTEL_SPAN_LINK_COUNT_LIMIT", "1")
+    monkeypatch.setenv("CUSTOM_TOKEN", SECRET)
+    with Telemetry.init("fields", log_level=None):
+        tracer = trace.get_tracer("scope-x")
+        other = tracer.start_span("other")
+        other.end()
+        links = [Link(other.get_span_context(), {"note": f"pw {SECRET}"}) for _ in range(3)]
+        with tracer.start_as_current_span(
+            f"query {SECRET}", kind=SpanKind.CLIENT, links=links
+        ) as span:
+            span.set_attributes({f"a{index}": index for index in range(10)})
+            for _ in range(5):
+                span.add_event(f"retry {SECRET}")
+    assert not any(SECRET.encode() in body for body in collector.bodies["traces"])
+    query = collector.spans()["query [REDACTED]"]
+    assert query.kind == 3  # SPAN_KIND_CLIENT
+    assert collector.span_scopes()["query [REDACTED]"] == "scope-x"
+    assert (query.dropped_attributes_count, len(query.attributes)) == (6, 4)
+    assert (query.dropped_events_count, [e.name for e in query.events]) == (
+        3,
+        ["retry [REDACTED]"] * 2,
+    )
+    assert (query.dropped_links_count, len(query.links)) == (2, 1)
+    assert _attributes(query.links[0]) == {"note": "pw [REDACTED]"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "name"),
+    [
+        (None, "local_dev"),
+        ("prod", "production"),
+        ("Production", "production"),
+        ("dev", "local_dev"),
+    ],
+)
+def test_the_environment_name_is_canonical(
+    raw: str | None, name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES", raising=False)
+    if raw is None:
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
+    else:
+        monkeypatch.setenv("ENVIRONMENT", raw)
+    Telemetry.init("env-name")
+    capsys.readouterr()
+    logging.getLogger("t").warning("which environment")
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert line["deployment.environment.name"] == name
+
+
+def test_wrong_variables_do_not_stop_the_process(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "staging")
+    with Telemetry.init("no-endpoint") as telemetry:
+        assert telemetry.enabled is False
+    line = json.loads(capsys.readouterr().out.splitlines()[0])
+    assert (line["level"], line["message"]) == (
+        "WARNING",
+        "OpenTelemetry export is off for no-endpoint",
     )
 
+    class _Broken:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            raise ValueError(f"bad setting {SECRET}")
 
-def _find_json_handler() -> logging.Handler:
-    for h in logging.getLogger().handlers:
-        fmt = getattr(h, "formatter", None)
-        if fmt is not None and type(fmt).__module__.startswith("infra2_sdk"):
-            return h
-    raise AssertionError("SDK JSON handler not attached to root logger")
-
-
-def test_standard_otel_api_noop_before_sdk_and_telemetry_init_gates() -> None:
-    tracer = otel_trace.get_tracer("unit-noop")
-    meter = otel_metrics.get_meter("unit-noop")
-    with tracer.start_as_current_span("noop") as span:
-        span.set_attribute("k", "v")
-    meter.create_counter("c").add(1)
+    monkeypatch.setenv("CUSTOM_TOKEN", SECRET)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+    monkeypatch.setattr(
+        "opentelemetry.exporter.otlp.proto.http.trace_exporter.OTLPSpanExporter", _Broken
+    )
+    assert Telemetry.init("broken").enabled is False
+    output = capsys.readouterr().out
+    assert "OpenTelemetry did not start: ValueError: bad setting [REDACTED]" in output
 
     with pytest.raises(ValueError, match="blank"):
-        Telemetry.init("   ", log_level=None)
-
-    local_t = Telemetry.init(
-        "w-local",
-        environ={"ENVIRONMENT": "local_dev"},
-        strict=True,
-        log_level=None,
-    )
-    assert local_t.enabled is False and local_t.tracer_provider is None
-    assert local_t.force_flush() is True
-    local_t.shutdown()
-
-    # Deployed tier requires all 5 issued coordinates (OTEL_SERVICE_NAME + 4 infra attributes).
-    with pytest.raises(ValueError, match="infra.service.id"):
-        Telemetry.init(
-            "w-missing-infra",
-            environ={
-                "ENVIRONMENT": "staging",
-                "OTEL_SERVICE_NAME": "w-missing-infra",
-                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318",
-                "OTEL_RESOURCE_ATTRIBUTES": (
-                    "deployment.environment.name=staging,service.version=1.0"
-                ),
-            },
-            strict=True,
-            log_level=None,
-        )
-
-    # Active OTLP endpoint without ENVIRONMENT or deployment.environment.name fails closed.
-    with pytest.raises(ValueError, match="ENVIRONMENT"):
-        Telemetry.init(
-            "w-missing-env",
-            environ={
-                "OTEL_SERVICE_NAME": "w-missing-env",
-                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318",
-            },
-            strict=True,
-            log_level=None,
-        )
-
-    # Preview slot overrides ENVIRONMENT=staging, while production overrides fail.
-    with pytest.raises(ValueError, match="deployment_environment"):
-        Telemetry.init(
-            "w-preview",
-            environ={
-                "ENVIRONMENT": "preview",
-                "OTEL_SERVICE_NAME": "w-preview",
-                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318",
-                "OTEL_RESOURCE_ATTRIBUTES": _issued_attrs("production"),
-            },
-            strict=True,
-            log_level=None,
-        )
-
-    # local_test does not require infra.service.id / infra.iac.ref even when endpoint is set.
-    local_ep = Telemetry.init(
-        "w-local-ep",
-        environ={
-            "ENVIRONMENT": "local_test",
-            "OTEL_SERVICE_NAME": "w-local-ep",
-            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9",
-            "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment.name=local_test",
-        },
-        strict=True,
-        log_level=None,
-    )
-    assert local_ep.enabled is True
-    local_ep.shutdown()
-
-    # Invalid OTLP scheme + strict=True triggers ValueError.
-    with pytest.raises(ValueError, match="OTLP endpoint"):
-        Telemetry.init(
-            "w-bad",
-            environ={
-                "ENVIRONMENT": "staging",
-                "OTEL_SERVICE_NAME": "w-bad",
-                "OTEL_EXPORTER_OTLP_ENDPOINT": "ftp://bad.internal",
-                "OTEL_RESOURCE_ATTRIBUTES": _issued_attrs("staging"),
-            },
-            strict=True,
-            log_level=None,
-        )
-
-    # Under strict=False, real tier (production) is preserved on logs even when sampler is invalid.
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        res = Telemetry.init(
-            "w-prod-lenient",
-            environ={
-                "ENVIRONMENT": "production",
-                "OTEL_SERVICE_NAME": "w-prod-lenient",
-                "OTEL_TRACES_SAMPLER": "bad_sampler",
-            },
-            strict=False,
-            log_level=logging.INFO,
-        )
-    assert res.enabled is False
-    assert any("OTEL_TRACES_SAMPLER" in str(w.message) for w in caught)
-    handler = _find_json_handler()
-    assert handler.formatter is not None
-    rec = logging.LogRecord("w-prod-lenient", logging.INFO, "", 0, "ok", (), None)
-    assert json.loads(handler.formatter.format(rec))["deployment.environment.name"] == "production"
-
-    # OTEL_SDK_DISABLED suppresses export cleanly even when endpoint is configured.
-    disabled_t = Telemetry.init(
-        "w-disabled",
-        environ={
-            "ENVIRONMENT": "staging",
-            "OTEL_SERVICE_NAME": "w-disabled",
-            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318",
-            "OTEL_SDK_DISABLED": "true",
-        },
-        log_level=None,
-    )
-    assert disabled_t.enabled is False
+        Telemetry.init("   ")
 
 
-def test_telemetry_preview_headers_signals_interval_structlog_and_redaction(
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_provider_of_the_application_stays(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _Ok200Handler.captured_headers.clear()
-    _Ok200Handler.captured_paths.clear()
+    spans = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    trace.set_tracer_provider(provider)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    with Telemetry.init("own-provider") as telemetry:
+        trace.get_tracer("t").start_span("mine").end()
+        Redis(url="redis://127.0.0.1:1/0", connect_timeout=0.2).probe()
+    assert telemetry.enabled is True and trace.get_tracer_provider() is provider
+    assert [span.name for span in spans.get_finished_spans()] == ["mine", "redis.probe"]
+    assert collector.bodies["traces"] == [] and collector.bodies["metrics"]
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Ok200Handler)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
-    manifest = EnvironmentManifest(
-        source="worker-manifest",
-        fields=(
-            EnvironmentField(
-                field="custom_tok", env="CUSTOM_WORKER_KEY", sensitive=True, empty_ok=True
-            ),
-        ),
+
+def test_spans_and_logs_leave_without_secrets(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    field = EnvironmentField(field="key", env="CUSTOM_WORKER_KEY", sensitive=True, empty_ok=True)
+    monkeypatch.setenv("CUSTOM_WORKER_KEY", SECRET)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    manifest = EnvironmentManifest(source="worker", fields=(field,))
+    tracer = trace.get_tracer("t")
+    with (
+        Telemetry.init("redacting", manifest=manifest),
+        tracer.start_as_current_span("parent"),
+        tracer.start_as_current_span("query") as span,
+    ):
+        span.set_attributes({"sql": f"pw {SECRET}", "api_key": "short", "rows": 3})
+        span.add_event("retry", {"detail": f"pw {SECRET}"})
+        span.set_status(Status(StatusCode.ERROR, f"failed {SECRET}"))
+        logging.getLogger("t").error("pw %s", SECRET, extra={"token": "abc", "detail": SECRET})
+    assert not any(
+        SECRET.encode() in body for bodies in collector.bodies.values() for body in bodies
     )
-    telemetry: Telemetry | None = None
-    try:
-        telemetry = Telemetry.init(
-            "demo-worker",
-            environ={
-                "ENVIRONMENT": "staging",
-                "OTEL_SERVICE_NAME": "demo-worker",
-                "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
-                "OTEL_EXPORTER_OTLP_HEADERS": (
-                    "Authorization=Bearer%20otlp-hdr-secret-88,X-Tenant=acme"
-                ),
-                "OTEL_RESOURCE_ATTRIBUTES": _issued_attrs("pr-12"),
-                "OTEL_TRACES_SAMPLER": "parentbased_traceidratio",
-                "OTEL_TRACES_SAMPLER_ARG": "0.25",
-                "OTEL_METRIC_EXPORT_INTERVAL": "15000",
-                "CUSTOM_WORKER_KEY": "worker-secret-alpha-991",
+    spans = collector.spans()
+    query = spans["query"]
+    assert _attributes(query) | {"rows": ""} == {
+        "sql": "pw [REDACTED]",
+        "api_key": "[REDACTED]",
+        "rows": "",
+    }
+    assert [a.value.int_value for a in query.attributes if a.key == "rows"] == [3]
+    assert [(e.name, _attributes(e)) for e in query.events] == [
+        ("retry", {"detail": "pw [REDACTED]"})
+    ]
+    assert query.status.message == "failed [REDACTED]" and query.status.code == 2
+    assert query.parent_span_id == spans["parent"].span_id
+    assert 0 < query.start_time_unix_nano <= query.end_time_unix_nano
+    (record,) = [item for item in collector.logs() if item.body.string_value.startswith("pw ")]
+    assert record.body.string_value == "pw [REDACTED]"
+    assert _attributes(record)["token"] == _attributes(record)["detail"] == "[REDACTED]"
+
+
+def test_json_logs_hold_the_identity_and_the_bound_context(
+    collector: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "named-by-the-platform")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=pr-12")
+    file_handler = logging.FileHandler(tmp_path / "app.log")
+    console = logging.StreamHandler(sys.stderr)
+    root = logging.getLogger()
+    root.handlers.clear()  # The capture handler of pytest raises on a wrong log call.
+    root.addHandler(file_handler)
+    root.addHandler(console)
+    Telemetry.init("fallback")
+    # A console handler would write each line twice. A file handler is another output.
+    assert file_handler in root.handlers and console not in root.handlers
+    # A file handler with the JSON format of the SDK stays too.
+    sdk_format = _formatters()[0]
+    json_file = logging.FileHandler(tmp_path / "app.jsonl")
+    json_file.setFormatter(sdk_format)
+    root.addHandler(json_file)
+    Telemetry.init("fallback")
+    assert json_file in root.handlers and file_handler in root.handlers
+    assert len(_json_handlers()) == 1
+    # The handler of the first call goes, also when stdout is another stream now.
+    with monkeypatch.context() as patched:
+        patched.setattr(sys, "stdout", io.StringIO())
+        Telemetry.init("fallback")
+        assert len(_json_handlers()) == 1
+    Telemetry.init("fallback")
+    assert len(_json_handlers()) == 1
+    file_handler.close()
+    json_file.close()
+    root.removeHandler(json_file)
+
+    fake_structlog = ModuleType("structlog.contextvars")
+    fake_structlog.get_contextvars = lambda: {  # type: ignore[attr-defined]
+        "structlog_key": "sl-val",
+        "token": "sl-secret-should-redact",
+        "request_id": "stale-sl-rid",
+    }
+    monkeypatch.setitem(sys.modules, "structlog.contextvars", fake_structlog)
+    point = namedtuple("point", ["x", "y"])
+
+    class _BrokenStr:
+        def __str__(self) -> str:
+            raise RuntimeError("boom-str")
+
+    logger = logging.getLogger("worker.blackbox")
+    context = {"job_id": "ambient-job", "api_key": "raw", "request_id": "req-bound-77"}
+    with bind_log_context(**context):
+        assert current_request_id() == "req-bound-77"
+        logger.info(
+            '{"email":"alice@example.com"} postgres://u:supersecret@/db?host=/var/run/postgresql',
+            extra={
+                "job_id": "per-call-job",
+                "pt": point(1, float("nan")),
+                "bad_dict": {1: "int-key-safe"},
+                "DATABASE_URL": "postgresql://u:pw@host/db",
             },
-            manifest=manifest,
-            strict=True,
-            log_level=logging.INFO,
         )
-        assert telemetry.enabled is True
-        assert telemetry.tracer_provider is not None
-        assert telemetry.meter_provider is not None
-        attrs = dict(telemetry.tracer_provider.resource.attributes)
-        assert attrs["service.name"] == "demo-worker"
-        assert attrs["deployment.environment.name"] == "pr-12"
-        assert attrs["infra.service.id"] == "platform/demo"
-        assert attrs["service.version"] == "4.15.1"
-        assert "0.25" in telemetry.tracer_provider.sampler.get_description()
-        readers = list(telemetry.meter_provider._metric_readers)
-        assert readers[0]._export_interval_millis == 15000
+    # A wrong log call does not fail its caller, also with the OTLP handler.
+    logger.info("bad placeholders %s %s", "only-one")
+    with bind_log_context(broken_obj=_BrokenStr()):
+        logger.info("a broken context object")
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    record = next(line for line in lines if line["message"].startswith('{"email"'))
+    assert record["service.name"] == "named-by-the-platform"
+    assert record["deployment.environment.name"] == "pr-12"
+    assert record["structlog_key"] == "sl-val" and record["request_id"] == "req-bound-77"
+    assert record["job_id"] == "per-call-job" and record["pt"] == [1, "nan"]
+    assert record["bad_dict"] == {"1": "int-key-safe"}
+    for key in ("token", "api_key", "DATABASE_URL"):
+        assert record[key] == "[REDACTED]"
+    assert '{"email":"[EMAIL]"}' in record["message"] and "supersecret" not in record["message"]
+    assert any("format error" in line["message"] for line in lines)
+    assert any(line["message"] == "a broken context object" for line in lines)
 
-        # Emit spans (40 tries so 0.25 ratio sampler reliably exports >= 1), metric, and log.
-        tracer = otel_trace.get_tracer("hdr-test")
-        for idx in range(40):
-            tracer.start_span(f"ping-{idx}").end()
-        otel_metrics.get_meter("hdr-test").create_counter("cnt").add(1)
-        logging.getLogger("hdr-test").info("Bearer tok-11 hello")
-        assert telemetry.force_flush() is True
-        assert {"/v1/traces", "/v1/metrics", "/v1/logs"} <= set(_Ok200Handler.captured_paths)
-        assert any(
-            h.get("authorization") == "Bearer otlp-hdr-secret-88" and h.get("x-tenant") == "acme"
-            for h in _Ok200Handler.captured_headers
-        )
+    # An unsafe request ID does not reach the headers of a request.
+    with (
+        bind_log_context(request_id="bad\r\ninjection"),
+        create_http_client(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, request=req))
+        ) as client,
+    ):
+        sent = client.get("https://example.test/ok").request.headers["x-request-id"]
+        assert sent == current_request_id() != "bad\r\ninjection"
+    assert current_request_id() == "stale-sl-rid"
+    monkeypatch.delitem(sys.modules, "structlog.contextvars")
+    assert current_request_id() is None
 
-        # Log context merges loaded structlog.contextvars and bind_log_context (incl. request_id).
-        fake_sl = ModuleType("structlog.contextvars")
-        fake_sl.get_contextvars = lambda: {  # type: ignore[attr-defined]
-            "structlog_key": "sl-val",
-            "token": "sl-secret-should-redact",
-            "request_id": "stale-sl-rid",
-        }
-        monkeypatch.setitem(sys.modules, "structlog.contextvars", fake_sl)
 
-        buf = io.StringIO()
-        handler = logging.StreamHandler(buf)
-        sdk_fmt = _find_json_handler().formatter
-        assert sdk_fmt is not None
-        handler.setFormatter(sdk_fmt)
-        logger = logging.getLogger("worker.blackbox")
-        logger.addHandler(handler)
-        logger.setLevel(logging.INFO)
-        logger.propagate = False
-        Point = namedtuple("Point", ["x", "y"])
-
-        class _BrokenStr:
-            def __str__(self) -> str:
-                raise RuntimeError("boom-str")
-
-        try:
-            with bind_log_context(
-                **{
-                    "infra.llm.call_site": "jobs.sync",
-                    "api_key": "raw-should-scrub",
-                    "job_id": "ambient-job",
-                    "request_id": "req-bound-77",
-                }
-            ):
-                assert current_request_id() == "req-bound-77"
-                logger.info(
-                    '{"email":"alice@example.com"} postgres://u:supersecret@/db?host=/var/run/postgresql',
-                    extra={
-                        "infra.llm.decoding_version": "v1",
-                        "job_id": "per-call-job",
-                        "pt": Point(1, float("nan")),
-                        "bad_dict": {1: "int-key-safe"},
-                        "DATABASE_URL": "postgresql://u:pw@host/db",
-                    },
-                )
-            # Active OTLP LoggingHandler never crashes caller on bad format args or broken __str__.
-            root_logger = logging.getLogger("otlp.resilience")
-            root_logger.info("bad placeholders %s %s", "only-one")
-            with bind_log_context(broken_obj=_BrokenStr()):
-                root_logger.info("safe despite broken ctx obj")
-
-            # Unsafe request_id injected via bind_log_context is sanitized before outbound httpx.
-            with bind_log_context(request_id="bad\r\ninjection"):
-                assert current_request_id() != "bad\r\ninjection"
-                with create_http_client(
-                    transport=httpx.MockTransport(lambda req: httpx.Response(200, request=req))
-                ) as hc:
-                    assert hc.get("https://example.test/ok").status_code == 200
-        finally:
-            logger.removeHandler(handler)
-
-        record = json.loads(buf.getvalue().splitlines()[0])
-        assert record["infra.llm.call_site"] == "jobs.sync"
-        assert record["infra.llm.decoding_version"] == "v1"
-        assert record["structlog_key"] == "sl-val"
-        assert record["token"] == "[REDACTED]"
-        assert record["request_id"] == "req-bound-77"
-        assert record["job_id"] == "per-call-job"
-        assert record["api_key"] == "[REDACTED]"
-        assert record["DATABASE_URL"] == "[REDACTED]"
-        assert record["pt"] == [1, "nan"]
-        assert record["bad_dict"] == {"1": "int-key-safe"}
-        assert '{"email":"[EMAIL]"}' in record["message"]
-        assert "supersecret" not in record["message"]
-
-        scrubbed = redact(
-            'leak otlp-hdr-secret-88 acme bearer tok-11 ops_12345678 client_secret="s1" '
-            "worker-secret-alpha-991",
-            extra_secrets=("extra-sec",),
-        )
-        assert "otlp-hdr-secret-88" not in scrubbed
-        assert "acme" in scrubbed
-        assert "tok-11" not in scrubbed
-        assert "ops_12345678" not in scrubbed
-        assert "s1" not in scrubbed
-        assert "worker-secret-alpha-991" not in scrubbed
-        assert "extra-sec" not in scrubbed
-        assert current_request_id() == "stale-sl-rid"
-        monkeypatch.delitem(sys.modules, "structlog.contextvars")
-        assert current_request_id() is None
-    finally:
-        if telemetry is not None:
-            telemetry.shutdown()
-        srv.shutdown()
-        srv.server_close()
+def test_redact_uses_the_variables_and_the_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20otlp-hdr-secret-88,X-Tenant=acme"
+    )
+    monkeypatch.setenv("CUSTOM_TOKEN", SECRET)
+    Telemetry.init("redact", log_level=None)
+    scrubbed = redact(
+        f'leak otlp-hdr-secret-88 acme bearer tok-11 ops_12345678 client_secret="s1" {SECRET} x9',
+        extra_secrets=("x9",),
+    )
+    for secret in ("otlp-hdr-secret-88", "tok-11", "ops_12345678", "s1", SECRET, "x9"):
+        assert secret not in scrubbed
+    assert "acme" in scrubbed
 
 
 def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:
@@ -375,81 +498,40 @@ def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:
     assert "sk-MyLlmSecret99" not in str(llm_err.value)
 
 
-def test_telemetry_context_manager_reinit_sequential_and_env_isolation() -> None:
-    _Ok200Handler.captured_headers.clear()
-    _Ok200Handler.captured_paths.clear()
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Ok200Handler)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
-    seen_sigterm: list[str] = []
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    endpoint = f"http://127.0.0.1:{srv.server_port}"
-    try:
-        env = {
-            "ENVIRONMENT": "staging",
-            "OTEL_SERVICE_NAME": "batch-worker",
-            "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
-            "OTEL_RESOURCE_ATTRIBUTES": _issued_attrs("staging"),
-        }
-        with Telemetry.init(
-            "batch-worker",
-            environ=env,
-            log_level=logging.INFO,
-            on_sigterm=lambda: seen_sigterm.append("sigterm"),
-        ) as tel:
-            assert tel.enabled is True
-            assert tel.tracer_provider is not None
-            attrs = dict(tel.tracer_provider.resource.attributes)
-            assert attrs["service.instance.id"]
-            # Second init() preserves OTLP LoggingHandler without mismatch warning.
-            with warnings.catch_warnings(record=True) as reinit_warns:
-                warnings.simplefilter("always")
-                tel2 = Telemetry.init("batch-worker", environ=env, log_level=logging.INFO)
-                assert tel2.enabled is True
-            assert not reinit_warns
-            handler_types = [type(h).__name__ for h in logging.getLogger().handlers]
-            assert any("LoggingHandler" in t for t in handler_types)
+def test_sigterm_calls_the_hook_once_and_restores_the_handler() -> None:
+    calls: list[str] = []
+    previous = signal.getsignal(signal.SIGTERM)
+    with Telemetry.init("batch", on_sigterm=lambda: calls.append("stop"), log_level=None):
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        with pytest.raises(SystemExit) as stopped:
+            handler(signal.SIGTERM, None)
+        assert stopped.value.code == 128 + signal.SIGTERM
+        handler(signal.SIGTERM, None)
+    assert calls == ["stop"] and signal.getsignal(signal.SIGTERM) == previous
 
-            sig_handler = signal.getsignal(signal.SIGTERM)
-            assert callable(sig_handler)
-            with pytest.raises(SystemExit) as exc_info:
-                sig_handler(signal.SIGTERM, None)
-            assert exc_info.value.code == 128 + signal.SIGTERM
-            sig_handler(signal.SIGTERM, None)
-            assert seen_sigterm == ["sigterm"]
-        assert signal.getsignal(signal.SIGTERM) == prev_sigterm
 
-        # Sequential Telemetry.init contexts in one process keep global providers live.
-        _Ok200Handler.captured_paths.clear()
-        with Telemetry.init("batch-worker-2", environ=env, log_level=logging.INFO) as tel3:
-            assert tel3.enabled is True
-            otel_trace.get_tracer("seq").start_span("second-cycle").end()
-            assert tel3.force_flush() is True
-        assert "/v1/traces" in _Ok200Handler.captured_paths
-
-        # Subprocess verifies explicit environ={} ignores host OTEL_* and headers.
-        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")}
-        clean_env["OTEL_RESOURCE_ATTRIBUTES"] = "leaked.host.attr=forbidden"
-        clean_env["OTEL_EXPORTER_OTLP_HEADERS"] = "X-Host-Leak=forbidden-hdr"
-        clean_env["AMBIENT_LEAK_TOKEN"] = "host-ambient-secret-123"
-        code = (
-            "from infra2_sdk.telemetry import Telemetry, redact\n"
-            f"t = Telemetry.init('iso-svc', environ={{'ENVIRONMENT': 'local_test', "
-            f"'OTEL_SERVICE_NAME': 'iso-svc', 'OTEL_EXPORTER_OTLP_ENDPOINT': '{endpoint}'}}, "
-            "log_level=None)\n"
-            "attrs = dict(t.tracer_provider.resource.attributes)\n"
-            "assert 'leaked.host.attr' not in attrs, attrs\n"
-            "assert 'host-ambient-secret-123' in redact('host-ambient-secret-123')\n"
-            "t.shutdown()\n"
-        )
-        sub = subprocess.run(
-            [sys.executable, "-c", code],
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert sub.returncode == 0, sub.stderr + sub.stdout
-    finally:
-        srv.shutdown()
-        srv.server_close()
+def test_sigterm_sends_the_telemetry_of_a_worker_process(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    code = (
+        "import time\n"
+        "from opentelemetry import trace\n"
+        "from infra2_sdk.telemetry import Telemetry\n"
+        "with Telemetry.init('worker', on_sigterm=lambda: print('hook', flush=True)):\n"
+        "    trace.get_tracer('t').start_span('before-stop').end()\n"
+        "    print('ready', flush=True)\n"
+        "    time.sleep(30)\n"
+    )
+    worker = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    assert worker.stdout is not None
+    while worker.stdout.readline().strip() != "ready":
+        assert worker.poll() is None
+    assert collector.bodies["traces"] == []
+    worker.send_signal(signal.SIGTERM)
+    output, errors = worker.communicate(timeout=20)
+    assert worker.returncode == 128 + signal.SIGTERM, errors
+    assert "hook" in output and "before-stop" in collector.spans()

@@ -106,12 +106,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_port = os.environ.get(RuntimeEnvKey.PORT, "").strip()
     port = int(raw_port) if raw_port else 8000
     health_url = args.health_url.strip() or f"http://127.0.0.1:{port}/health"
-    with Telemetry.init(
-        f"{cfg.canary_service_name}-worker",
-        environ=os.environ,
-        manifest=manifest,
-        strict=True,
-    ):
+    with Telemetry.init(f"{cfg.canary_service_name}-worker", manifest=manifest):
         worker_mode = "once" if args.once else "single"
         with bind_log_context(worker_mode=worker_mode):
             result = run_once(health_url=health_url)

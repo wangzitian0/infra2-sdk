@@ -1,4 +1,4 @@
-"""Internal OpenTelemetry OTLP pipeline, JSON logging, and bootstrap runtime."""
+"""The JSON logs and the OpenTelemetry pipeline of a process, from the standard variables only."""
 
 from __future__ import annotations
 
@@ -7,30 +7,23 @@ import json
 import logging
 import math
 import os
-import re
 import sys
 import threading
 import time
-import uuid
-from collections.abc import Collection, Mapping
-from contextlib import suppress
-from dataclasses import dataclass
-from dataclasses import field as dc_field
+import weakref
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
-from warnings import warn
+from urllib.parse import unquote, urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from opentelemetry import _logs, metrics, trace
 
 from infra2_sdk._core import (
     PROBE_PATHS,
-    ContractModel,
     EnvironmentTier,
     RuntimeEnvKey,
     canonicalize_preview_name,
     current_request_id,
-    is_preview_alias,
     is_sensitive_log_key,
     merged_log_context,
     read_runtime_env,
@@ -39,29 +32,9 @@ from infra2_sdk._core import (
     require_optional,
     resolve_tier,
     safe_request_id,
-    validate_http_url,
 )
 
-_REQUIRED_ISSUED_ATTRIBUTES: tuple[str, ...] = (
-    "deployment.environment.name",
-    "infra.service.id",
-    "service.version",
-    "infra.iac.ref",
-)
-_INTERVAL_MESSAGE = "export_interval_millis must be positive"
-_INVALID_PERCENT_RE = re.compile(r"%(?![0-9a-fA-F]{2})")
-_RATIO_SAMPLERS = frozenset({"traceidratio", "parentbased_traceidratio"})
-_TRACES_SAMPLER_NAMES = (
-    "always_on",
-    "always_off",
-    "traceidratio",
-    "parentbased_always_on",
-    "parentbased_always_off",
-    "parentbased_traceidratio",
-)
-_DEFAULT_SAMPLER = "parentbased_always_on"
 _DEFAULT_NOISY_LOGGERS: tuple[str, ...] = ("httpx", "httpx2", "httpcore", "botocore.credentials")
-
 _STD_LOG_ATTRS = frozenset(logging.makeLogRecord({}).__dict__) | {
     "message",
     "asctime",
@@ -70,43 +43,18 @@ _STD_LOG_ATTRS = frozenset(logging.makeLogRecord({}).__dict__) | {
     "otelTraceSampled",
     "otelServiceName",
 }
-
-_GLOBAL_LOCK = threading.RLock()
-_ACTIVE_GLOBAL: tuple[Any, OtelSettings] | None = None
-_PROCESS_INSTANCE_ID = str(uuid.uuid4())
-
-
-@dataclass(frozen=True, slots=True)
-class RuntimeEnvironment:
-    name: str
-    tier: EnvironmentTier
-
-
-def platform_owned_tiers() -> frozenset[EnvironmentTier]:
-    return frozenset({EnvironmentTier.PREVIEW, EnvironmentTier.STAGING, EnvironmentTier.PRODUCTION})
-
-
-def resolve_environment(
-    environ: Mapping[str, str] | None = None, *, required: bool = False
-) -> RuntimeEnvironment:
-    values = os.environ if environ is None else environ
-    raw = read_runtime_env(
-        RuntimeEnvKey.ENVIRONMENT,
-        values,
-        default="" if required else EnvironmentTier.LOCAL_DEV.value,
-        required=required,
-    )
-    github_actions = (
-        str(values.get(RuntimeEnvKey.GITHUB_ACTIONS.value, "")).strip().lower() == "true"
-    )
-    tier = resolve_tier(raw, github_actions=github_actions)
-    canonical_name = canonicalize_preview_name(raw.strip().lower())
-    name = (
-        canonical_name
-        if tier is EnvironmentTier.PREVIEW and canonical_name != "preview"
-        else tier.value
-    )
-    return RuntimeEnvironment(name=name, tier=tier)
+_LOGGER = logging.getLogger("infra2_sdk.telemetry")
+_LOCK = threading.Lock()
+_FLUSH_LOCK = threading.Lock()
+#: The running flush and the providers that it flushes.
+_flusher: tuple[threading.Thread, tuple[Any, ...]] | None = None
+#: The providers that this module made. The exit shuts down only these.
+_OWN: weakref.WeakSet[Any] = weakref.WeakSet()
+_exit_registered = False
+#: The longest wait for the shutdown at exit. The three providers stop at the same time.
+EXIT_SECONDS = 5.0
+#: The longest wait for the buffered telemetry at a stop. A container stop gives 10 s.
+FLUSH_SECONDS = 5.0
 
 
 def _json_safe(val: Any) -> Any:
@@ -140,7 +88,7 @@ def scrub_log_value(val: Any, key: str | None = None) -> Any:
         return f"<unformattable {type(val).__name__}: {type(exc).__name__}>"
 
 
-def _scrub_context_extras(extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def scrub_context_extras(extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
     ctx = merged_log_context()
     merged = ctx | dict(extra or {})
     out = {str(k): scrub_log_value(v, str(k)) for k, v in merged.items()}
@@ -175,7 +123,7 @@ class JsonLogFormatter(logging.Formatter):
         except Exception as exc:  # noqa: BLE001
             raw_msg = f"{record.msg!r} (format error: {type(exc).__name__})"
 
-        ctx = _scrub_context_extras(
+        ctx = scrub_context_extras(
             {k: v for k, v in record.__dict__.items() if k not in _STD_LOG_ATTRS}
         )
         out: dict[str, Any] = {
@@ -198,778 +146,372 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(_json_safe(out), separators=(",", ":"), allow_nan=False, default=str)
 
 
+def process_identity(name: str) -> dict[str, str]:
+    """The service, version and environment that the logs and the telemetry of a process state.
+
+    The standard OpenTelemetry variables come first, then ``SERVICE_VERSION`` and
+    ``ENVIRONMENT``, then ``name``. ``SERVICE_VERSION`` wins over ``service.version``.
+    """
+    found: dict[str, str] = {}
+    for item in read_runtime_env(RuntimeEnvKey.OTEL_RESOURCE_ATTRIBUTES).split(","):
+        key, _, value = item.partition("=")
+        if key.strip() and value.strip():
+            found[key.strip()] = unquote(value.strip())
+    environment = found.get("deployment.environment.name")
+    version = read_runtime_env(RuntimeEnvKey.SERVICE_VERSION) or found.get("service.version")
+    return {
+        "service.name": read_runtime_env(RuntimeEnvKey.OTEL_SERVICE_NAME)
+        or found.get("service.name")
+        or name,
+        "service.version": version or "unknown",
+        "deployment.environment.name": environment
+        or _environment_name(read_runtime_env(RuntimeEnvKey.ENVIRONMENT)),
+    }
+
+
+def _environment_name(raw: str) -> str:
+    """The canonical name of ``ENVIRONMENT``: ``prod`` is ``production``, unset is local."""
+    if not raw:
+        return EnvironmentTier.LOCAL_DEV.value
+    github_actions = read_runtime_env(RuntimeEnvKey.GITHUB_ACTIONS).lower() == "true"
+    try:
+        tier = resolve_tier(raw, github_actions=github_actions)
+    except ValueError:
+        return raw
+    if tier is EnvironmentTier.PREVIEW:
+        preview = canonicalize_preview_name(raw.strip().lower())
+        return preview if preview != "preview" else tier.value
+    return tier.value
+
+
+#: The mark of the stdout handler that ``configure_logging`` adds.
+_OWN_HANDLER = "_infra2_json_stdout"
+
+
+class _ProbeAccessFilter(logging.Filter):
+    """Drop the access-log lines of the health probes."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and len(record.args) >= 3:
+            return str(record.args[2]).split("?", 1)[0] not in PROBE_PATHS
+        return True
+
+
 def configure_logging(
-    *,
-    level: int | None = logging.INFO,
-    service_name: str = "",
-    environment: str = "local_dev",
-    service_version: str = "unknown",
-    probe_paths: Collection[str] = PROBE_PATHS,
-    suppress_probes: bool = True,
-    clear_root_handlers: bool = False,
+    identity: Mapping[str, str], *, level: int | None, suppress_probes: bool = False
 ) -> None:
+    """Write the root log as JSON lines to stdout, in place of the console handlers.
+
+    The handler that an earlier call added goes too. Each other handler stays, for example
+    one that writes a file, also with the JSON format of the SDK.
+    """
     if level is not None:
         root = logging.getLogger()
-        active_otlp_handler = (
-            _ACTIVE_GLOBAL[0].logging_handler if _ACTIVE_GLOBAL is not None else None
-        )
-        if clear_root_handlers:
-            for h in list(root.handlers):
-                if h is not active_otlp_handler:
-                    root.removeHandler(h)
-        ident = {
-            "service.name": service_name or "unknown_service",
-            "deployment.environment.name": environment,
-            "service.version": service_version,
-        }
-        existing = [h for h in root.handlers if isinstance(h.formatter, JsonLogFormatter)]
-        if existing:
-            for h in existing:
-                assert isinstance(h.formatter, JsonLogFormatter)
-                h.formatter._identity = dict(ident)
-        else:
-            for h in list(root.handlers):
-                if isinstance(h, logging.StreamHandler) and not isinstance(
-                    h.formatter, JsonLogFormatter
-                ):
-                    root.removeHandler(h)
-            handler = logging.StreamHandler(sys.stdout)
-            handler.setFormatter(JsonLogFormatter(ident))
-            root.addHandler(handler)
+        consoles = (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__)
+        for old in list(root.handlers):
+            if getattr(old, _OWN_HANDLER, False) or (
+                isinstance(old, logging.StreamHandler) and old.stream in consoles
+            ):
+                root.removeHandler(old)
+        handler = logging.StreamHandler(sys.stdout)
+        setattr(handler, _OWN_HANDLER, True)
+        handler.setFormatter(JsonLogFormatter(identity))
+        root.addHandler(handler)
         root.setLevel(level)
         for noisy in _DEFAULT_NOISY_LOGGERS:
             logging.getLogger(noisy).setLevel(max(level, logging.WARNING))
-    if suppress_probes:
-        access = logging.getLogger("uvicorn.access")
-        paths = frozenset(probe_paths)
-        existing_filter = next(
-            (f for f in access.filters if getattr(f, "_infra2_probe_filter", False)),
-            None,
-        )
-        if existing_filter is not None:
-            existing_filter._paths = paths  # type: ignore[attr-defined]
-        else:
-
-            class _AccessFilter(logging.Filter):
-                _infra2_probe_filter = True
-
-                def __init__(self, target_paths: frozenset[str]) -> None:
-                    super().__init__()
-                    self._paths = target_paths
-
-                def filter(self, record: logging.LogRecord) -> bool:
-                    if isinstance(record.args, tuple) and len(record.args) >= 3:
-                        raw_path = str(record.args[2]).split("?", 1)[0]
-                        if raw_path in self._paths:
-                            return False
-                    msg = record.getMessage()
-                    return not any(
-                        f" {p} " in msg or f" {p}?" in msg or f' "{p} ' in msg for p in self._paths
-                    )
-
-            access.addFilter(_AccessFilter(paths))
+    access = logging.getLogger("uvicorn.access")
+    if suppress_probes and not any(isinstance(f, _ProbeAccessFilter) for f in access.filters):
+        access.addFilter(_ProbeAccessFilter())
 
 
-def _parse_key_value_csv(value: str, *, env_name: str, allow_empty_value: bool) -> dict[str, str]:
-    if not value.strip():
-        return {}
-    parsed: dict[str, str] = {}
-    for item in value.split(","):
-        if "=" not in item:
-            raise ValueError(f"{env_name} entries must use key=value")
-        ek, raw = (part.strip() for part in item.split("=", 1))
-        if _INVALID_PERCENT_RE.search(ek) or _INVALID_PERCENT_RE.search(raw):
-            raise ValueError(f"{env_name} contains an invalid percent escape")
-        try:
-            from urllib.parse import unquote_to_bytes
-
-            key = unquote_to_bytes(ek).decode("utf-8")
-            decoded = unquote_to_bytes(raw).decode("utf-8")
-        except UnicodeDecodeError:
-            raise ValueError(f"{env_name} contains invalid UTF-8") from None
-        if not key or (not allow_empty_value and not decoded):
-            raise ValueError(f"{env_name} entries must be non-empty")
-        if key in parsed:
-            raise ValueError(f"{env_name} repeats {key!r}")
-        parsed[key] = decoded
-    return parsed
-
-
-def _parse_resource_attributes(value: str) -> dict[str, str]:
-    return _parse_key_value_csv(value, env_name="OTEL_RESOURCE_ATTRIBUTES", allow_empty_value=False)
+def _exports(signal: str) -> bool:
+    """True when the standard variables ask for the OTLP export of ``signal``."""
+    if os.environ.get(f"OTEL_{signal}_EXPORTER", "").strip().lower() == "none":
+        return False
+    endpoint = (
+        os.environ.get(f"OTEL_EXPORTER_OTLP_{signal}_ENDPOINT", "").strip()
+        or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
+    )
+    if not endpoint:
+        return False
+    parts = urlsplit(endpoint)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        _LOGGER.warning("%s: no export, the OTLP endpoint is not an http(s) URL", signal)
+        return False
+    protocol = (
+        os.environ.get(f"OTEL_EXPORTER_OTLP_{signal}_PROTOCOL", "").strip()
+        or os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL", "").strip()
+        or "http/protobuf"
+    )
+    if protocol != "http/protobuf":
+        _LOGGER.warning("%s: no export, the OTLP protocol is %s", signal, protocol)
+        return False
+    return True
 
 
-def _parse_otlp_headers(value: str) -> dict[str, str]:
-    return _parse_key_value_csv(
-        value, env_name="OTEL_EXPORTER_OTLP_HEADERS", allow_empty_value=True
+def _is_placeholder(provider: Any) -> bool:
+    """True for the provider of the API package: the application set none of its own."""
+    return type(provider).__module__.startswith(
+        ("opentelemetry.trace", "opentelemetry.metrics", "opentelemetry._logs")
     )
 
 
-def _parse_otel_boolean(value: str | None, *, default: bool = False) -> bool:
-    if value is None or not value.strip():
-        return default
-    norm = value.strip().lower()
-    if norm == "true":
-        return True
-    if norm == "false":
-        return False
-    raise ValueError("OpenTelemetry boolean environment variables must be true or false")
+def _scrubbed(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
+    return {str(k): scrub_log_value(v, str(k)) for k, v in (attributes or {}).items()}
 
 
-def _parse_traces_sampler(name: str | None, arg: str | None = None) -> tuple[str, float | None]:
-    norm = (name or "").strip().lower()
-    if not norm:
-        return _DEFAULT_SAMPLER, None
-    if norm not in _TRACES_SAMPLER_NAMES:
-        expected = ", ".join(_TRACES_SAMPLER_NAMES)
-        raise ValueError(f"unsupported OTEL_TRACES_SAMPLER {norm!r}; expected one of {expected}")
-    if norm not in _RATIO_SAMPLERS:
-        return norm, None
-    raw = (arg or "").strip()
-    if not raw:
-        return norm, 1.0
-    try:
-        ratio = float(raw)
-    except ValueError:
-        raise ValueError("OTEL_TRACES_SAMPLER_ARG must be a number between 0 and 1") from None
-    if not math.isfinite(ratio) or not 0.0 <= ratio <= 1.0:
-        raise ValueError("OTEL_TRACES_SAMPLER_ARG must be a number between 0 and 1")
-    return norm, ratio
+def _redacting_span_exporter(exporter: Any) -> Any:
+    from opentelemetry.attributes import BoundedAttributes
+    from opentelemetry.sdk.trace import Event, ReadableSpan
+    from opentelemetry.sdk.trace.export import SpanExporter
+    from opentelemetry.sdk.util import BoundedList
+    from opentelemetry.trace import Link, Status
 
-
-def _normalize_deployment_env(value: str, tier: Any) -> str:
-    resolved = resolve_tier(tier)
-    cleaned = value.strip().lower()
-    if not cleaned:
-        return resolved.value
-    if resolved is EnvironmentTier.PREVIEW:
-        if cleaned == EnvironmentTier.PREVIEW.value or is_preview_alias(cleaned):
-            return canonicalize_preview_name(cleaned)
-        raise ValueError("deployment_environment disagrees with environment tier")
-    if resolve_tier(cleaned) is not resolved:
-        raise ValueError("deployment_environment disagrees with environment tier")
-    return resolved.value
-
-
-def _strict_or_warn(fn: Any, *, fallback: Any, strict: bool, prefix: str) -> Any:
-    try:
-        return fn()
-    except ValueError as exc:
-        if strict:
-            raise ValueError(f"{prefix}: {exc}" if prefix else str(exc)) from exc
-        warn(f"{prefix}: {exc}" if prefix else str(exc), RuntimeWarning, stacklevel=3)
-        return fallback
-
-
-class OtelSettings(ContractModel):
-    """Explicit OpenTelemetry exporter, resource identity, and sampling configuration."""
-
-    service_name: str
-    endpoint: str | None = None
-    headers: dict[str, str] = Field(default_factory=dict, repr=False)
-    service_version: str = "unknown"
-    environment: str = "local_dev"
-    deployment_environment: str = ""
-    instance_id: str = ""
-    resource_attributes: dict[str, str] = Field(default_factory=dict)
-    enabled: bool = True
-    export_interval_millis: int = 60_000
-    traces_sampler: str = ""
-    traces_sampler_arg: str = ""
-    sdk_disabled: bool = False
-    suppress_probe_telemetry: bool = False
-
-    @field_validator("export_interval_millis")
-    @classmethod
-    def _positive_interval(cls, v: int) -> int:
-        if v <= 0:
-            raise ValueError(_INTERVAL_MESSAGE)
-        return v
-
-    @model_validator(mode="after")
-    def _normalize_settings(self) -> OtelSettings:
-        svc = self.service_name.strip()
-        if not svc:
-            raise ValueError("service_name is required")
-        object.__setattr__(self, "service_name", svc)
-        object.__setattr__(self, "service_version", self.service_version.strip() or "unknown")
-        object.__setattr__(self, "instance_id", self.instance_id.strip())
-        ep = (
-            self.endpoint.strip()
-            if isinstance(self.endpoint, str) and self.endpoint.strip()
-            else None
+    def attrs(item: Any) -> Any:
+        """The redacted attributes of a span, an event or a link, with its dropped count."""
+        safe = BoundedAttributes(
+            maxlen=None, attributes=_scrubbed(item.attributes), immutable=False
         )
-        object.__setattr__(self, "endpoint", ep)
-        if self.sdk_disabled:
-            object.__setattr__(self, "enabled", False)
-        tier = resolve_tier(self.environment)
-        object.__setattr__(self, "environment", tier.value)
-        dep_env = _normalize_deployment_env(self.deployment_environment, tier)
-        object.__setattr__(self, "deployment_environment", dep_env)
-        if self.enabled and not ep:
-            raise ValueError("enabled telemetry requires an OTLP HTTP endpoint")
-        if ep:
-            validate_http_url(ep, label="OTLP endpoint", allow_fragment=False)
-        sampler, _ = _parse_traces_sampler(self.traces_sampler, self.traces_sampler_arg)
-        object.__setattr__(self, "traces_sampler", sampler if self.traces_sampler.strip() else "")
-        object.__setattr__(self, "traces_sampler_arg", self.traces_sampler_arg.strip())
-        if any(
-            not str(k).strip() or not str(v).strip() for k, v in self.resource_attributes.items()
-        ):
-            raise ValueError("resource attributes must have non-empty string keys and values")
-        return self
+        safe.dropped = int(getattr(item, "dropped_attributes", 0) or 0)
+        return safe
 
-    def resolved_resource_attributes(self) -> dict[str, str]:
-        attrs = {
-            **self.resource_attributes,
-            "service.name": self.service_name,
-            "service.version": self.service_version,
-            "deployment.environment.name": self.deployment_environment,
-        }
-        if self.instance_id:
-            attrs["service.instance.id"] = self.instance_id
-        return attrs
+    def bounded(items: list[Any], dropped: int) -> Any:
+        out = BoundedList.from_seq(None, items)
+        out.dropped = dropped
+        return out
 
-    @classmethod
-    def from_env(
-        cls,
-        environ: Mapping[str, str] | None = None,
-        *,
-        default_service_name: str | None = None,
-        default_instance_id: str | None = None,
-        strict: bool = True,
-        suppress_probe_telemetry: bool = False,
-    ) -> OtelSettings:
-        values = os.environ if environ is None else environ
-        env_raw = read_runtime_env(RuntimeEnvKey.ENVIRONMENT, values)
-        github_actions = (
-            str(values.get(RuntimeEnvKey.GITHUB_ACTIONS.value, "")).strip().lower() == "true"
-        )
-        rt = resolve_environment(values, required=False)
-
-        raw_attrs = read_runtime_env(RuntimeEnvKey.OTEL_RESOURCE_ATTRIBUTES, values)
-        attrs = _strict_or_warn(
-            lambda: _parse_resource_attributes(raw_attrs),
-            fallback={},
-            strict=strict,
-            prefix="invalid OTEL_RESOURCE_ATTRIBUTES",
-        )
-        for k in ("service.name", "service.version", "service.instance.id"):
-            if k in attrs:
-                if attrs[k].strip():
-                    attrs[k] = attrs[k].strip()
-                else:
-                    del attrs[k]
-        dep_env = attrs.get("deployment.environment.name", "").strip() or None
-
-        if dep_env:
-            try:
-                inferred = resolve_tier(dep_env, github_actions=github_actions)
-            except ValueError as exc:
-                raise ValueError(
-                    f"invalid deployment.environment.name {dep_env!r}: {exc}"
-                ) from None
-            dep_env = _normalize_deployment_env(dep_env, inferred)
-            if (
-                env_raw
-                and rt.tier is not inferred
-                and not (rt.tier is EnvironmentTier.STAGING and inferred is EnvironmentTier.PREVIEW)
-            ):
-                raise ValueError("deployment_environment disagrees with environment tier")
-            rt = RuntimeEnvironment(name=dep_env, tier=inferred)
-
-        endpoint = read_runtime_env(RuntimeEnvKey.OTEL_EXPORTER_OTLP_ENDPOINT, values) or None
-        raw_headers = read_runtime_env(RuntimeEnvKey.OTEL_EXPORTER_OTLP_HEADERS, values)
-        headers = _strict_or_warn(
-            lambda: _parse_otlp_headers(raw_headers),
-            fallback={},
-            strict=strict,
-            prefix="invalid OTEL_EXPORTER_OTLP_HEADERS",
-        )
-        disabled = _strict_or_warn(
-            lambda: _parse_otel_boolean(values.get(RuntimeEnvKey.OTEL_SDK_DISABLED.value)),
-            fallback=False,
-            strict=strict,
-            prefix="invalid OTEL_SDK_DISABLED",
-        )
-        eff_ep = None if disabled else endpoint
-
-        if eff_ep and not env_raw and not dep_env:
-            _strict_or_warn(
-                lambda: (_ for _ in ()).throw(
-                    ValueError(
-                        "ENVIRONMENT or deployment.environment.name is required when "
-                        "OTEL_EXPORTER_OTLP_ENDPOINT is set"
-                    )
-                ),
-                fallback=None,
-                strict=strict,
-                prefix="",
-            )
-
-        enforce_identity = rt.tier in platform_owned_tiers()
-        if enforce_identity and eff_ep:
-            missing: list[str] = []
-            if not read_runtime_env(RuntimeEnvKey.OTEL_SERVICE_NAME, values):
-                missing.append(RuntimeEnvKey.OTEL_SERVICE_NAME.value)
-            for attr_key in _REQUIRED_ISSUED_ATTRIBUTES:
-                has_attr = bool(attrs.get(attr_key, "").strip())
-                if attr_key == "service.version":
-                    has_attr = has_attr or bool(
-                        read_runtime_env(RuntimeEnvKey.SERVICE_VERSION, values)
-                    )
-                if not has_attr:
-                    missing.append(attr_key)
-            if missing:
-                raise ValueError(
-                    "telemetry requires issued identity attributes when OTLP endpoint is set; "
-                    f"missing: {', '.join(missing)}"
-                )
-
-        service_name = (
-            read_runtime_env(RuntimeEnvKey.OTEL_SERVICE_NAME, values)
-            or attrs.get("service.name")
-            or default_service_name
-            or "unknown_service"
-        )
-        service_version = (
-            read_runtime_env(RuntimeEnvKey.SERVICE_VERSION, values)
-            or attrs.get("service.version")
-            or "unknown"
-        )
-        instance_id = attrs.get("service.instance.id", "") or (default_instance_id or "").strip()
-
-        s_name = str(values.get(RuntimeEnvKey.OTEL_TRACES_SAMPLER.value) or "").strip()
-        s_arg = str(values.get(RuntimeEnvKey.OTEL_TRACES_SAMPLER_ARG.value) or "").strip()
-        s_name, s_arg = _strict_or_warn(
-            lambda: (_parse_traces_sampler(s_name, s_arg), (s_name, s_arg))[1],
-            fallback=("", ""),
-            strict=strict,
-            prefix="invalid OTEL_TRACES_SAMPLER",
+    def redacted(span: Any) -> ReadableSpan:
+        # The rebuild keeps each field, and the counts of what the span limits dropped.
+        text = span.status.description
+        events = [Event(redact_value(e.name), attrs(e), e.timestamp) for e in span.events]
+        links = [Link(link.context, attrs(link)) for link in span.links]
+        return ReadableSpan(
+            name=redact_value(span.name),
+            context=span.context,
+            parent=span.parent,
+            resource=span.resource,
+            attributes=attrs(span),
+            events=bounded(events, span.dropped_events),
+            links=bounded(links, span.dropped_links),
+            kind=span.kind,
+            status=Status(span.status.status_code, redact_value(text) if text else None),
+            start_time=span.start_time,
+            end_time=span.end_time,
+            instrumentation_scope=span.instrumentation_scope,
         )
 
-        raw_interval = str(
-            values.get(RuntimeEnvKey.OTEL_METRIC_EXPORT_INTERVAL.value) or ""
-        ).strip()
-        interval = 60_000
-        if raw_interval:
+    class _RedactingSpanExporter(SpanExporter):
+        def export(self, spans: Sequence[Any]) -> Any:
+            return exporter.export([redacted(span) for span in spans])
 
-            def _parse_int() -> int:
-                val = int(raw_interval)
-                if val <= 0:
-                    raise ValueError(_INTERVAL_MESSAGE)
-                return val
+        def shutdown(self) -> None:
+            exporter.shutdown()
 
-            interval = _strict_or_warn(
-                _parse_int,
-                fallback=60_000,
-                strict=strict,
-                prefix="invalid OTEL_METRIC_EXPORT_INTERVAL",
-            )
+        def force_flush(self, timeout_millis: int = 30_000) -> bool:
+            return exporter.force_flush(timeout_millis)
 
-        return cls(
-            service_name=service_name,
-            endpoint=eff_ep,
-            headers=headers,
-            service_version=service_version,
-            environment=rt.tier.value,
-            deployment_environment=dep_env or rt.name,
-            instance_id=instance_id,
-            resource_attributes=attrs,
-            enabled=bool(eff_ep),
-            export_interval_millis=interval,
-            traces_sampler=s_name,
-            traces_sampler_arg=s_arg,
-            sdk_disabled=disabled,
-            suppress_probe_telemetry=suppress_probe_telemetry,
-        )
+    return _RedactingSpanExporter()
 
 
-@dataclass(slots=True)
-class TelemetryProviders:
-    """Active OpenTelemetry trace, metric, and log providers with lifecycle controls."""
+class _RedactingLogProcessor:
+    """Redact each log record, and add the bound context. Runs before the exporter."""
 
-    tracer_provider: Any | None = None
-    meter_provider: Any | None = None
-    logger_provider: Any | None = None
-    logging_instrumentor: Any | None = None
-    logging_handler: logging.Handler | None = None
-    _closed: bool = dc_field(default=False, init=False, repr=False)
-
-    def force_flush(self, timeout_millis: int = 30_000) -> bool:
-        """Flush buffered spans, metrics, and logs across all attached providers."""
-        ok = True
-        for provider in (self.tracer_provider, self.meter_provider, self.logger_provider):
-            flush = getattr(provider, "force_flush", None)
-            if callable(flush):
-                try:
-                    if flush(timeout_millis) is False:
-                        ok = False
-                except Exception:  # noqa: BLE001
-                    ok = False
-        return ok
-
-    def shutdown(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        with suppress(Exception):
-            atexit.unregister(self.shutdown)
-        clear_active_global(self)
-        if self.logging_handler is not None:
-            with suppress(Exception):
-                logging.getLogger().removeHandler(self.logging_handler)
-            self.logging_handler = None
-        if self.logging_instrumentor is not None:
-            with suppress(Exception):
-                self.logging_instrumentor.uninstrument()
-        for provider in (self.logger_provider, self.meter_provider, self.tracer_provider):
-            if provider is not None:
-                with suppress(Exception):
-                    provider.shutdown()
-        for mod_name, set_attr, val_attr, own in (
-            (
-                "opentelemetry.trace",
-                "_TRACER_PROVIDER_SET_ONCE",
-                "_TRACER_PROVIDER",
-                self.tracer_provider,
-            ),
-            (
-                "opentelemetry.metrics._internal",
-                "_METER_PROVIDER_SET_ONCE",
-                "_METER_PROVIDER",
-                self.meter_provider,
-            ),
-            (
-                "opentelemetry._logs._internal",
-                "_LOGGER_PROVIDER_SET_ONCE",
-                "_LOGGER_PROVIDER",
-                self.logger_provider,
-            ),
-        ):
-            if (
-                own is not None
-                and (mod := sys.modules.get(mod_name)) is not None
-                and getattr(mod, val_attr, None) is own
-                and (once := getattr(mod, set_attr, None)) is not None
-            ):
-                once._done = False
-                setattr(mod, val_attr, None)
-
-
-def clear_active_global(providers: Any) -> None:
-    global _ACTIVE_GLOBAL
-    with _GLOBAL_LOCK:
-        if _ACTIVE_GLOBAL is not None and _ACTIVE_GLOBAL[0] is providers:
-            _ACTIVE_GLOBAL = None
-
-
-class _RedactingLogRecordProcessor:
     def on_emit(self, record: Any) -> None:
-        try:
-            rec = getattr(record, "log_record", record)
-            if rec.body is not None:
-                rec.body = scrub_log_value(rec.body)
-            scrubbed_attrs = _scrub_context_extras(rec.attributes or {})
-            if scrubbed_attrs:
-                rec.attributes = scrubbed_attrs
-        except Exception:  # noqa: BLE001
-            return
+        log_record = record.log_record
+        if log_record.body is not None:
+            log_record.body = scrub_log_value(log_record.body)
+        log_record.attributes = scrub_context_extras(log_record.attributes or {})
 
     def enabled(self, *_: Any, **__: Any) -> bool:
         return True
 
     def shutdown(self) -> None:
-        pass
+        return None
 
-    def force_flush(self, _t: int = 30_000) -> bool:
+    def force_flush(self, _timeout_millis: int = 30_000) -> bool:
         return True
 
 
-def _ot(module: str) -> Any:
-    return require_optional(f"opentelemetry.{module}", extra="telemetry")
+def _start_traces(resource: Any) -> None:
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+    provider = TracerProvider(resource=resource, shutdown_on_exit=False)
+    _OWN.add(provider)
+    provider.add_span_processor(BatchSpanProcessor(_redacting_span_exporter(OTLPSpanExporter())))
+    trace.set_tracer_provider(provider)
 
 
-def signal_endpoint(base_endpoint: str | None, signal: str) -> str:
-    """Derive the OTLP/HTTP per-signal URL while preserving query parameters."""
-    if not isinstance(base_endpoint, str) or not base_endpoint.strip():
-        raise ValueError("OTLP endpoint is required")
-    validate_http_url(base_endpoint.strip(), label="OTLP endpoint", allow_fragment=False)
-    ep = urlsplit(base_endpoint.strip())
-    cleaned = ep.path.rstrip("/")
-    for known in ("traces", "metrics", "logs"):
-        if cleaned.endswith(suffix := f"/v1/{known}"):
-            cleaned = cleaned[: -len(suffix)]
-            break
-    return urlunsplit((ep.scheme, ep.netloc, f"{cleaned}/v1/{signal}", ep.query, ""))
+def _start_metrics(resource: Any) -> None:
+    from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 
-
-def _is_probe_span(name: str, attributes: Mapping[str, Any] | None) -> bool:
-    if any(name == p or name.endswith(f" {p}") or name.startswith(f"{p} ") for p in PROBE_PATHS):
-        return True
-    return bool(
-        attributes
-        and any(
-            isinstance(v := attributes.get(k), str) and v.split("?", 1)[0] in PROBE_PATHS
-            for k in ("url.path", "http.target", "http.route")
-        )
+    reader = PeriodicExportingMetricReader(OTLPMetricExporter())
+    meter_provider = MeterProvider(
+        resource=resource, metric_readers=[reader], shutdown_on_exit=False
     )
-
-
-def _build_sampler(sampling: Any, settings: OtelSettings) -> Any:
-    name, ratio = _parse_traces_sampler(settings.traces_sampler, settings.traces_sampler_arg)
-    root = {"always_on": sampling.ALWAYS_ON, "always_off": sampling.ALWAYS_OFF}.get(
-        name.removeprefix("parentbased_")
-    ) or sampling.TraceIdRatioBased(ratio)
-    delegate = sampling.ParentBased(root) if name.startswith("parentbased_") else root
-    if not settings.suppress_probe_telemetry:
-        return delegate
-
-    class _DropProbeSampler(sampling.Sampler):  # type: ignore[misc]
-        def should_sample(
-            self,
-            parent_context: Any,
-            trace_id: int,
-            span_name: str,
-            kind: Any = None,
-            attributes: Any = None,
-            links: Any = None,
-            trace_state: Any = None,
-        ) -> Any:
-            if _is_probe_span(span_name, attributes):
-                return sampling.SamplingResult(sampling.Decision.DROP, {}, trace_state)
-            return delegate.should_sample(
-                parent_context, trace_id, span_name, kind, attributes, links, trace_state
-            )
-
-        def get_description(self) -> str:
-            return f"DropProbeSampler({delegate.get_description()})"
-
-    return _DropProbeSampler()
-
-
-def _isolated_exporter(exporter: Any, explicit_headers: Mapping[str, str]) -> Any:
-    """Prevent OTel exporter env fallback when Telemetry runs with isolated settings."""
-    client = getattr(exporter, "_client", None)
-    hdrs = getattr(client, "_headers", None)
-    if isinstance(hdrs, dict):
-        allowed = {"content-type", "content-encoding"} | {k.lower() for k in explicit_headers}
-        client._headers = {k: v for k, v in hdrs.items() if k.lower() in allowed}
-    return exporter
-
-
-def _build_providers(
-    settings: OtelSettings, *, set_global: bool, capture_logs: bool
-) -> tuple[TelemetryProviders, list[str]]:
-    trace_api, metrics_api, logs_api = _ot("trace"), _ot("metrics"), _ot("_logs")
-    inst_mod = _ot("instrumentation.logging") if set_global else None
-    handler_cls = (
-        _ot("instrumentation.logging.handler").LoggingHandler
-        if (set_global and capture_logs)
-        else None
-    )
-    res = _ot("sdk.resources").Resource(settings.resolved_resource_attributes())
-    exporter_headers = dict(settings.headers) if settings.headers else None
-    tp = _ot("sdk.trace").TracerProvider(
-        resource=res, sampler=_build_sampler(_ot("sdk.trace.sampling"), settings)
-    )
-    tp.add_span_processor(
-        _ot("sdk.trace.export").BatchSpanProcessor(
-            _isolated_exporter(
-                _ot("exporter.otlp.proto.http.trace_exporter").OTLPSpanExporter(
-                    endpoint=signal_endpoint(settings.endpoint, "traces"),
-                    headers=exporter_headers,
-                ),
-                settings.headers,
-            )
-        )
-    )
-    mp = _ot("sdk.metrics").MeterProvider(
-        resource=res,
-        metric_readers=[
-            _ot("sdk.metrics.export").PeriodicExportingMetricReader(
-                _isolated_exporter(
-                    _ot("exporter.otlp.proto.http.metric_exporter").OTLPMetricExporter(
-                        endpoint=signal_endpoint(settings.endpoint, "metrics"),
-                        headers=exporter_headers,
-                    ),
-                    settings.headers,
-                ),
-                export_interval_millis=settings.export_interval_millis,
-            )
-        ],
-    )
+    _OWN.add(meter_provider)
+    metrics.set_meter_provider(meter_provider)
     started = time.monotonic()
-    mp.get_meter("infra2_sdk").create_observable_gauge(
+    # Alert rules read this heartbeat: no sample means that the process sends no telemetry.
+    metrics.get_meter("infra2_sdk").create_observable_gauge(
         "process.uptime",
-        callbacks=[lambda _: (metrics_api.Observation(time.monotonic() - started),)],
+        callbacks=[lambda _: (metrics.Observation(time.monotonic() - started),)],
         unit="s",
     )
-    lp = _ot("sdk._logs").LoggerProvider(resource=res)
-    lp.add_log_record_processor(_RedactingLogRecordProcessor())
-    lp.add_log_record_processor(
-        _ot("sdk._logs.export").BatchLogRecordProcessor(
-            _isolated_exporter(
-                _ot("exporter.otlp.proto.http._log_exporter").OTLPLogExporter(
-                    endpoint=signal_endpoint(settings.endpoint, "logs"),
-                    headers=exporter_headers,
-                ),
-                settings.headers,
-            )
-        )
-    )
-    providers = TelemetryProviders(tp, mp, lp)
-    if not set_global:
-        return providers, []
-    try:
-        trace_api.set_tracer_provider(tp)
-        metrics_api.set_meter_provider(mp)
-        logs_api.set_logger_provider(lp)
-        not_installed = [
-            sig
-            for sig, ok in (
-                ("tracer", trace_api.get_tracer_provider() is tp),
-                ("meter", metrics_api.get_meter_provider() is mp),
-                ("logger", logs_api.get_logger_provider() is lp),
-            )
-            if not ok
-        ]
-        assert inst_mod is not None
-        inst = inst_mod.LoggingInstrumentor()
-        inst.instrument(
-            tracer_provider=tp, inject_trace_context=True, enable_log_auto_instrumentation=False
-        )
-        providers.logging_instrumentor = inst
-        if handler_cls is not None:
-
-            class _SafeOtlpLoggingHandler(handler_cls):  # type: ignore[misc]
-                def emit(self, record: logging.LogRecord) -> None:
-                    try:
-                        super().emit(record)
-                    except Exception:  # noqa: BLE001
-                        self.handleError(record)
-
-            handler = _SafeOtlpLoggingHandler(level=logging.NOTSET, logger_provider=lp)
-            logging.getLogger().addHandler(handler)
-            providers.logging_handler = handler
-    except Exception:
-        providers.shutdown()
-        raise
-    return providers, not_installed
 
 
-def configure_telemetry(
-    settings: OtelSettings,
-    *,
-    set_global: bool = False,
-    capture_logs: bool = True,
-) -> TelemetryProviders:
-    """Create (and optionally install) OpenTelemetry trace, metric, and log providers."""
-    global _ACTIVE_GLOBAL
-    if not settings.enabled or settings.sdk_disabled:
-        return TelemetryProviders()
-    with _GLOBAL_LOCK:
-        if set_global and _ACTIVE_GLOBAL is not None:
-            active, active_settings = _ACTIVE_GLOBAL
-            if active_settings != settings:
-                warn(
-                    "telemetry is already configured globally; ignoring the new settings",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-            return active
-        providers, not_installed = _build_providers(
-            settings, set_global=set_global, capture_logs=capture_logs
-        )
-        if set_global:
-            _ACTIVE_GLOBAL = (providers, settings)
-    if not_installed:
-        warn(
-            f"the global {', '.join(not_installed)} provider was already set and stays in "
-            "place; this call's provider is not global",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-    return providers
+def _start_logs(resource: Any) -> None:
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.instrumentation.logging.handler import LoggingHandler
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+    class _SafeHandler(LoggingHandler):
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                super().emit(record)
+            except Exception:  # noqa: BLE001 - a log call never fails its caller
+                self.handleError(record)
+
+    provider = LoggerProvider(resource=resource, shutdown_on_exit=False)
+    _OWN.add(provider)
+    provider.add_log_record_processor(_RedactingLogProcessor())
+    provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
+    _logs.set_logger_provider(provider)
+    logging.getLogger().addHandler(_SafeHandler(logger_provider=provider))
 
 
-def bootstrap_telemetry(
+def _start_pipeline(identity: Mapping[str, str]) -> bool:
+    """Set the global providers that the standard variables ask for. True when one exports.
+
+    The OpenTelemetry classes read the endpoint, the headers, the sampler and the intervals
+    themselves. Only a signal with the placeholder provider of the API starts: a provider
+    that the application set stays, and a second call starts nothing. OpenTelemetry shuts
+    the providers down when the process exits. A problem is a warning: telemetry does not
+    stop a process.
+    """
+    with _LOCK:
+        if os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true":
+            return False
+        wanted = {signal for signal in ("TRACES", "METRICS", "LOGS") if _exports(signal)}
+        if not wanted:
+            return False
+        try:
+            resources = require_optional("opentelemetry.sdk.resources", extra="telemetry")
+            resource = resources.Resource.create(dict(identity))
+            if "TRACES" in wanted and _is_placeholder(trace.get_tracer_provider()):
+                _start_traces(resource)
+            if "METRICS" in wanted and _is_placeholder(metrics.get_meter_provider()):
+                _start_metrics(resource)
+            if "LOGS" in wanted and _is_placeholder(_logs.get_logger_provider()):
+                _start_logs(resource)
+            global _exit_registered
+            if not _exit_registered:
+                atexit.register(_shutdown_at_exit)
+                _exit_registered = True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("OpenTelemetry did not start: %s", redact_value(exc))
+            return False
+        return True
+
+
+def start_process(
     name: str,
     *,
-    environ: Mapping[str, str] | None = None,
-    strict_otel: bool = True,
-    suppress_probes: bool = False,
+    sensitive_keys: Collection[str] = (),
     log_level: int | None = logging.INFO,
-    clear_root_handlers: bool = False,
-    extra_sensitive_keys: Collection[str] = (),
-    logger: logging.Logger | None = None,
-    strict_hint: str = "",
-    default_instance_id: str | None = None,
-) -> tuple[OtelSettings | None, OtelSettings | None, str, dict[str, str]]:
-    """Build init redaction snapshot, parse OtelSettings, configure logging, return metadata."""
-    values = os.environ if environ is None else environ
-    refresh_redaction(values, extra_sensitive_keys=extra_sensitive_keys)
+    suppress_probes: bool = False,
+) -> bool:
+    """Start the redaction, the JSON logs and the OpenTelemetry pipeline of a process."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("name must not be blank")
+    refresh_redaction(extra_sensitive_keys=sensitive_keys)
+    identity = process_identity(name.strip())
+    configure_logging(identity, level=log_level, suppress_probes=suppress_probes)
+    exporting = _start_pipeline(identity)
+    if not exporting:
+        _LOGGER.log(
+            logging.WARNING if _is_deployed() else logging.DEBUG,
+            "OpenTelemetry export is off for %s",
+            identity["service.name"],
+        )
+    return exporting
 
-    parsed_settings: OtelSettings | None = None
-    active_settings: OtelSettings | None = None
+
+def _is_deployed() -> bool:
     try:
-        fallback_rt = resolve_environment(values, required=False)
+        tier = resolve_tier(read_runtime_env(RuntimeEnvKey.ENVIRONMENT))
     except ValueError:
-        fallback_rt = RuntimeEnvironment(
-            name=EnvironmentTier.LOCAL_DEV.value, tier=EnvironmentTier.LOCAL_DEV
-        )
-    tier = fallback_rt.tier.value
-    dep_env_fallback = fallback_rt.name
+        return False
+    return tier in {EnvironmentTier.PREVIEW, EnvironmentTier.STAGING, EnvironmentTier.PRODUCTION}
 
-    try:
-        parsed_settings = OtelSettings.from_env(
-            values,
-            strict=strict_otel,
-            default_service_name=name,
-            default_instance_id=default_instance_id,
-            suppress_probe_telemetry=suppress_probes,
-        )
-        tier = parsed_settings.environment
-        if parsed_settings.endpoint and not parsed_settings.sdk_disabled:
-            active_settings = parsed_settings
-        elif logger is not None:
-            deployed = EnvironmentTier(tier) in platform_owned_tiers()
-            logger.log(
-                logging.WARNING if deployed else logging.DEBUG,
-                "%s is not set or disabled; OpenTelemetry export is off",
-                RuntimeEnvKey.OTEL_EXPORTER_OTLP_ENDPOINT.value,
-            )
-    except Exception as exc:  # noqa: BLE001
-        if strict_otel:
-            if strict_hint and isinstance(exc, ValueError):
-                raise ValueError(f"{exc}; {strict_hint}") from exc
-            raise
-        if logger is not None:
-            logger.warning("Could not initialize OpenTelemetry: %s", exc)
-        else:
-            warn(str(exc), RuntimeWarning, stacklevel=2)
 
-    sha = read_runtime_env(RuntimeEnvKey.GIT_COMMIT_SHA, values) or "unknown"
-    otel_ver = (
-        parsed_settings.service_version
-        if parsed_settings is not None
-        else (read_runtime_env(RuntimeEnvKey.SERVICE_VERSION, values) or "unknown")
-    )
-    release_ver = otel_ver if otel_ver and otel_ver != "unknown" else sha
-    release_info: dict[str, str] = {"version": release_ver, "git_sha": sha}
-    for key, rkey in (
-        ("configuration_sha256", RuntimeEnvKey.CONFIGURATION_SHA256),
-        ("image_digest", RuntimeEnvKey.IMAGE_DIGEST),
-        ("release_id", RuntimeEnvKey.RELEASE_ID),
-    ):
-        if val := read_runtime_env(rkey, values):
-            release_info[key] = val
-    configure_logging(
-        level=log_level,
-        service_name=parsed_settings.service_name if parsed_settings else name,
-        environment=parsed_settings.deployment_environment if parsed_settings else dep_env_fallback,
-        service_version=otel_ver,
-        suppress_probes=suppress_probes,
-        clear_root_handlers=clear_root_handlers,
-    )
-    return parsed_settings, active_settings, tier, release_info
+def _global_providers() -> tuple[Any, Any, Any]:
+    return trace.get_tracer_provider(), metrics.get_meter_provider(), _logs.get_logger_provider()
+
+
+def _flush_all(providers: tuple[Any, ...], timeout_millis: int) -> bool:
+    ok = True
+    for provider in providers:
+        flush = getattr(provider, "force_flush", None)
+        if callable(flush):
+            try:
+                ok = flush(timeout_millis) is not False and ok
+            except Exception:  # noqa: BLE001
+                ok = False
+    return ok
+
+
+def _flush_into(result: list[bool], providers: tuple[Any, ...], timeout_millis: int) -> None:
+    result.append(_flush_all(providers, timeout_millis))
+
+
+def flush_pipeline(timeout_seconds: float = FLUSH_SECONDS) -> bool:
+    """Send the buffered spans, metrics and logs. False when they are not sent in time.
+
+    The batch processors of OpenTelemetry do not stop a flush at its timeout: with no
+    collector, each batch tries again for seconds. A daemon thread does the flush, so a
+    stop waits for ``timeout_seconds`` at most. While a flush of the same providers runs, a
+    second call waits for it and then flushes again, for the data that came after it.
+    """
+    global _flusher
+    deadline = time.monotonic() + timeout_seconds
+    providers = _global_providers()
+    while True:
+        with _FLUSH_LOCK:
+            running = _flusher
+            if running is None or not running[0].is_alive() or running[1] != providers:
+                result: list[bool] = []
+                worker = threading.Thread(
+                    target=_flush_into,
+                    args=(result, providers, max(1, int((deadline - time.monotonic()) * 1000))),
+                    name="infra2-telemetry-flush",
+                    daemon=True,
+                )
+                _flusher = (worker, providers)
+                worker.start()
+                break
+        running[0].join(max(0.0, deadline - time.monotonic()))
+        if running[0].is_alive():
+            return False
+    worker.join(max(0.0, deadline - time.monotonic()))
+    return bool(result) and result[0]
+
+
+def _shutdown_at_exit() -> None:
+    """Shut down the providers of this module, each in its own thread. A collector that
+    does not answer waits ``EXIT_SECONDS`` at most, not the 30 s of OpenTelemetry."""
+    deadline = time.monotonic() + EXIT_SECONDS
+    stoppers = [
+        threading.Thread(target=provider.shutdown, name="infra2-telemetry-exit", daemon=True)
+        for provider in _global_providers()
+        if provider in _OWN
+    ]
+    for stopper in stoppers:
+        stopper.start()
+    for stopper in stoppers:
+        stopper.join(max(0.0, deadline - time.monotonic()))

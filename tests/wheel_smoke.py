@@ -73,7 +73,7 @@ def _check_core() -> None:
 
 
 def _check_telemetry() -> None:
-    from opentelemetry import metrics, trace
+    from opentelemetry import _logs, metrics, trace
 
     from infra2_sdk.telemetry import Telemetry, bind_log_context, redact
 
@@ -84,33 +84,24 @@ def _check_telemetry() -> None:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Ok200Handler)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
-    tel = None
+    os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = f"http://127.0.0.1:{srv.server_port}"
     try:
-        tel = Telemetry.init(
-            "wheel-smoke-worker",
-            environ={
-                "ENVIRONMENT": "staging",
-                "OTEL_SERVICE_NAME": "wheel-smoke-worker",
-                "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
-                "OTEL_RESOURCE_ATTRIBUTES": (
-                    "deployment.environment.name=staging,"
-                    "infra.service.id=platform/wheel,"
-                    "service.version=wheel,"
-                    "infra.iac.ref=0123456789abcdef0123456789abcdef01234567"
-                ),
-            },
-            log_level=None,
-        )
-        assert tel.enabled is True
-        assert tel.tracer_provider is not None
-        assert tel.meter_provider is not None
-        assert tel.logger_provider is not None
-        with bind_log_context(smoke="ok"):
-            scrubbed = redact("Bearer sk-smoke-secret-123456")
-            assert "sk-smoke-secret" not in scrubbed
+        with Telemetry.init("wheel-smoke-worker", log_level=None) as tel:
+            assert tel.enabled is True
+            trace.get_tracer("wheel").start_span("smoke").end()
+            with bind_log_context(smoke="ok"):
+                scrubbed = redact("Bearer sk-smoke-secret-123456")
+                assert "sk-smoke-secret" not in scrubbed
+            assert tel.force_flush() is True
+        # The pipeline is global: stop all three exports before the receiver closes.
+        for provider in (
+            trace.get_tracer_provider(),
+            metrics.get_meter_provider(),
+            _logs.get_logger_provider(),
+        ):
+            provider.shutdown()
     finally:
-        if tel is not None:
-            tel.shutdown()
+        del os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"]
         srv.shutdown()
         srv.server_close()
 
