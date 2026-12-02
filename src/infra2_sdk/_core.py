@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import ssl
 import sys
 import threading
 import uuid
@@ -231,11 +232,20 @@ class ContractModel(BaseModel):
         hide_input_in_errors=True,
     )
 
-    def to_dict(self) -> dict[str, Any]:
-        return self.model_dump(mode="json")
+    def to_dict(self, *, reveal_secrets: bool = False) -> dict[str, Any]:
+        """The fields as JSON values. A field with ``repr=False`` holds a secret: it is
+        ``[REDACTED]`` unless ``reveal_secrets`` is True."""
+        data = self.model_dump(mode="json")
+        if not reveal_secrets:
+            for name, info in type(self).model_fields.items():
+                if not info.repr and data.get(name) is not None:
+                    data[name] = "[REDACTED]"
+        return data
 
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
+    def to_json(self, *, reveal_secrets: bool = False) -> str:
+        return (
+            json.dumps(self.to_dict(reveal_secrets=reveal_secrets), indent=2, sort_keys=True) + "\n"
+        )
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> Self:
@@ -402,19 +412,34 @@ def normalize_postgres_dsn(dsn: str) -> str:
 TRANSIENT_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
 
 
+def _causes(exc: BaseException) -> Iterator[BaseException]:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
 def is_transient_http_transport_error(exc: BaseException) -> bool:
-    """Return True when ``exc`` is a transient socket/httpx transport error."""
-    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+    """True for a timeout or a connection that failed or broke: a later attempt can pass.
+
+    A certificate that does not verify is not transient, also inside an httpx error. Each
+    other ``OSError`` (a missing file, a refused permission) and an httpx error for a bad
+    URL, a proxy or the protocol of the request are not transient.
+    """
+    if any(isinstance(cause, ssl.SSLCertVerificationError) for cause in _causes(exc)):
+        return False
+    if isinstance(exc, TimeoutError | ConnectionError):
         return True
-    mod = type(exc).__module__
-    if mod.startswith(("httpx", "httpcore")):
-        if type(exc).__name__.endswith(
-            ("TimeoutException", "ConnectError", "TransportError", "RemoteProtocolError")
-        ):
-            return True
-        httpx_mod = sys.modules.get("httpx")
-        transport_err = getattr(httpx_mod, "TransportError", None) if httpx_mod else None
-        if transport_err is not None and isinstance(exc, transport_err):
+    httpx_mod = sys.modules.get("httpx")
+    if httpx_mod is not None:
+        transient = (
+            httpx_mod.TimeoutException,
+            httpx_mod.NetworkError,
+            httpx_mod.RemoteProtocolError,
+        )
+        if isinstance(exc, transient):
             return True
     return False
 

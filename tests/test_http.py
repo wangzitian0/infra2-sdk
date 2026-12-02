@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ssl
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -252,3 +253,39 @@ async def test_http_client_proxy_with_retries_and_kwargs_passthrough(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _raised_from(error: Exception, cause: BaseException) -> Exception:
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "attempts"),
+    [
+        (httpx.ConnectTimeout("t"), 3),
+        (httpx.ConnectError("refused"), 3),
+        (httpx.ReadError("reset"), 3),
+        (httpx.RemoteProtocolError("closed"), 3),
+        (ConnectionResetError("reset"), 3),
+        (_raised_from(httpx.ConnectError("tls"), ssl.SSLCertVerificationError("bad cert")), 1),
+        (httpx.UnsupportedProtocol("ftp"), 1),
+        (httpx.ProxyError("proxy"), 1),
+        (PermissionError("denied"), 1),
+    ],
+)
+def test_only_a_transient_transport_error_is_tried_again(error: Exception, attempts: int) -> None:
+    calls: list[int] = []
+
+    def _fail(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        raise error
+
+    with (
+        create_http_client(
+            transport=httpx.MockTransport(_fail), max_attempts=3, backoff_base=0.0
+        ) as client,
+        pytest.raises(type(error)),
+    ):
+        client.get("https://api.example.test/x")
+    assert len(calls) == attempts
