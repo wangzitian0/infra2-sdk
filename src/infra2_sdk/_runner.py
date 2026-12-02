@@ -161,7 +161,10 @@ def run_step(
     finally:
         # The whole group goes, also after a normal exit: a check leaves no process behind.
         if keep_group is not None and not kind and proc.poll() is not None:
-            keep_group.append(proc.pid)
+            # Keep the id only while the group has a process: an empty id can go to another.
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, 0)
+                keep_group.append(proc.pid)
         else:
             _kill_group(proc.pid)
             if proc.poll() is None:
