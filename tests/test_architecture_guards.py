@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "infra2_sdk"
 
 EXPECTED_MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
-EXPECTED_PRIVATE_MODULES = {"_core", "_schema_gate", "_telemetry_runtime"}
+EXPECTED_PRIVATE_MODULES = {"_core", "_runner", "_schema_gate", "_telemetry_runtime"}
 
 EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
     "config": (
@@ -68,6 +68,7 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
 
 ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "_core": set(),
+    "_runner": {"_core"},
     "_schema_gate": {"_core"},
     "_telemetry_runtime": {"_core"},
     "config": {"_core"},
@@ -76,7 +77,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "service": {"_core", "_telemetry_runtime", "config", "telemetry"},
     "storage": {"_core"},
     "llm": {"_core", "telemetry"},
-    "delivery": {"_core", "_schema_gate"},
+    "delivery": {"_core", "_runner", "_schema_gate"},
 }
 
 EXPECTED_EXTRAS = frozenset(

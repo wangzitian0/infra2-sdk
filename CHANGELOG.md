@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **`delivery`**: `python -m infra2_sdk.delivery run <cell>` runs the checks of one cell of `stages.yaml` from the runtime hooks manifest of the repository: the default pipeline of an App (`run local.pre` in a Git hook, `run ci.pre` in CI, `run preview.post --app-url ...` against a running App). It runs the `hooks` check of the SDK, then the checks of the App in order, inside the budget of the cell, with a clean environment and redacted output. A cell with no check of the App fails. See `docs/delivery.md`. The private module `_runner` holds the runner.
+
 ### Breaking & Removed
 
 - **`config`**: `config.SHARED_ENV` is private. It had no user outside the SDK; `validate_offline()` and `assert_env` apply the `group` and `sensitive` flag of each shared variable, and `src/infra2_sdk/data/shared_env.yaml` lists them.

@@ -1,7 +1,8 @@
 # `infra2_sdk.delivery`
 
-An App declares the checks that infra2 runs at each stage, and checks its database schema before
-a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
+An App declares its checks for each stage, runs them with one command in its own repository
+(`run`), and checks its database schema before a deploy. infra2 runs the checks of the stages
+after a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
 
 **Not here:** the deploy itself (infra2), the health route that the checks call (`service`), the configuration check at start (`config`).
 
@@ -21,9 +22,45 @@ A check with `writes=True` cannot run in `prod`: the manifest raises `ValueError
 
 | Command | Exit |
 |---|---|
+| `python -m infra2_sdk.delivery run <cell> [--manifest runtime-hooks.manifest.json] [--cwd .] [--app-url <url>] [--json <path>]` | 0 each check passed; 1 a check failed, no check of the App is in the cell, or the cell is not one the App runs |
 | `python -m infra2_sdk.delivery check-hooks <manifest.json>` | 0 valid; 1 invalid |
 | `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--timeout-seconds 60] [--interval-seconds 2]` | 0 when the answer is HTTP 200 with `ok=true` or a healthy `status`, and the version matches; 1 at the timeout |
 | `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
+
+## `run`: the pipeline of an App
+
+The default pipeline of an App is one command for each cell that the App owns:
+
+| Where | Command |
+|---|---|
+| Git hook before a push | `python -m infra2_sdk.delivery run local.pre` (budget 30 s, stops at the first failure) |
+| CI of each pull request | `python -m infra2_sdk.delivery run ci.pre` (budget 240 s) |
+| Against a running App, for example a local stack in CI | `python -m infra2_sdk.delivery run preview.post --app-url http://127.0.0.1:8000` |
+
+What it does, in order:
+
+1. The check of the SDK, `hooks`: the manifest is valid for this SDK version.
+2. Each check of the manifest whose cells include the cell, in manifest order. A check that
+   needs only `code` goes to the `local` and `ci` cells; one that needs `running_service`
+   goes to the cells after a deploy, and `run` asks for `--app-url`.
+3. The `bootstrap` commands of the checks run once each, in `bootstrap_cap_seconds` (120 s).
+   The budget of the cell then starts: the sum of the check timeouts, at most the budget of
+   the cell. Each check gets its own timeout or the rest of the budget, whichever is shorter;
+   a timeout kills the process group of the check (exit 124), and so do 90 s with no output.
+4. A check gets `PATH`, `HOME`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `USER`, `VIRTUAL_ENV`,
+   `UV_CACHE_DIR` and `PLAYWRIGHT_BROWSERS_PATH`, the `required_env` and `optional_env` of the
+   manifest and the check, `PYTHONPATH=.`, `HOOK_CELL`, `HOOK_POLICY_VERSION`,
+   `HOOK_ARTIFACTS_DIR`, `ENVIRONMENT` (the ambient value, else the tier of the stage) and
+   `APP_URL`. A missing required variable fails the run. The output of a check is redacted.
+
+A cell with no check of the App fails: a green result always checked the App. `run` refuses a
+cell that the platform owns (`*.operation`, `preview.pre`, `staging.pre`, `prod.pre`).
+
+`--json` writes `{cell, service, passed, budget_seconds, seconds, checks: [{id, passed,
+exit_code, seconds, detail, stdout_tail, stderr_tail}]}`.
+
+The SDK had a runner until 4.14.4 (`run-cell`), removed because no App called it. The Canary
+Todo calls `run`; infra2 runs the stages after a deploy with its own copy.
 
 ## `check-schema`
 

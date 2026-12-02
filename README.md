@@ -115,7 +115,7 @@ Each module has one document: its public names, how it behaves, and its commands
 | Requests to the App, and its health | `service` | serve one health route, `/health`, and SSE streams from FastAPI | `fastapi` | [docs/service.md](docs/service.md) |
 | Data stores | `storage` | connect to PostgreSQL, Redis and S3, and check them | `postgres`, `redis`, `s3` | [docs/storage.md](docs/storage.md) |
 | LLM calls | `llm` | call an LLM through `pydantic_ai`, with safe errors and retries | `llm` | [docs/llm.md](docs/llm.md) |
-| Checks before and after a deploy | `delivery` | check its runtime hooks and its database schema before a deploy | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
+| Checks before and after a deploy | `delivery` | run the checks of each stage with one command, and check its database schema before a deploy | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
 
 ## More
 

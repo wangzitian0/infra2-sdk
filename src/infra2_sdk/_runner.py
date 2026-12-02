@@ -1,0 +1,237 @@
+"""Run the checks of one stage cell in a repository: the default pipeline of an App.
+
+``python -m infra2_sdk.delivery run <cell>`` selects the checks of the cell and its budget, and
+this module runs them (#324 Slice 9). The SDK had a runner until 4.14.4 (``run-cell``, removed
+with no caller); infra2 keeps its own copy for the stages after a deploy. The Canary Todo calls
+this one.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from infra2_sdk._core import redact_value
+
+# The process gets only these ambient variables, plus the variables that the manifest names.
+PASSTHROUGH_ENV = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "TMPDIR",
+        "USER",
+        "VIRTUAL_ENV",
+        "UV_CACHE_DIR",
+        "PLAYWRIGHT_BROWSERS_PATH",
+    }
+)
+_SECRET_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
+STALL_SECONDS = 90.0
+TIMEOUT_EXIT = 124
+NOT_FOUND_EXIT = 127
+_TAIL = 2000
+
+
+@dataclass(frozen=True)
+class Step:
+    """One check of the cell: its id, its argv and its own time limit."""
+
+    id: str
+    argv: tuple[str, ...]
+    timeout_seconds: int
+
+
+@dataclass(frozen=True)
+class StepResult:
+    id: str
+    passed: bool
+    exit_code: int
+    seconds: float
+    detail: str = ""
+    stdout_tail: str = ""
+    stderr_tail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "seconds": round(self.seconds, 3)}
+
+
+def hook_env(
+    ambient: Mapping[str, str],
+    *,
+    required: Sequence[str],
+    optional: Sequence[str],
+    extra: Mapping[str, str],
+) -> dict[str, str]:
+    """The environment of each check. A missing required variable raises ``ValueError``."""
+    if missing := [name for name in required if not ambient.get(name, "").strip()]:
+        raise ValueError(f"missing required hook env: {', '.join(missing)}")
+    env = {k: v for k, v in ambient.items() if k in PASSTHROUGH_ENV and v}
+    env["PYTHONPATH"] = "."
+    env.update({name: ambient[name] for name in required})
+    env.update({name: ambient[name] for name in optional if ambient.get(name, "").strip()})
+    env.update(extra)
+    return env
+
+
+def _tail(text: str, secrets: Sequence[str]) -> str:
+    return redact_value(text[-_TAIL:], extra_secrets=secrets) if text else ""
+
+
+def run_step(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    env: Mapping[str, str],
+    cwd: Path,
+    stall_seconds: float = STALL_SECONDS,
+) -> tuple[int, str, str, str]:
+    """Run ``argv``; return ``(exit_code, stdout, stderr, timeout_kind)``.
+
+    ``timeout_kind`` is ``""``, ``"overall"`` or ``"stall"`` (no output for ``stall_seconds``).
+    A timeout kills the process group of the check, so no child keeps running.
+    """
+    start = time.monotonic()
+    proc = subprocess.Popen(
+        list(argv),
+        env=dict(env),
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    chunks: dict[str, list[bytes]] = {"out": [], "err": []}
+    last = [start]
+    lock = threading.Lock()
+
+    def drain(stream: Any, key: str) -> None:
+        read = getattr(stream, "read1", stream.read)
+        try:
+            while chunk := read(4096):
+                chunks[key].append(chunk)
+                with lock:
+                    last[0] = time.monotonic()
+        except OSError:
+            pass
+        finally:
+            stream.close()
+
+    readers = [
+        threading.Thread(target=drain, args=(proc.stdout, "out"), daemon=True),
+        threading.Thread(target=drain, args=(proc.stderr, "err"), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    kind = ""
+    try:
+        while True:
+            now = time.monotonic()
+            if now - start >= timeout:
+                kind = "overall"
+                break
+            with lock:
+                idle = now - last[0]
+            if stall_seconds > 0 and idle >= stall_seconds:
+                kind = "stall"
+                break
+            try:
+                proc.wait(timeout=0.05)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.wait()
+    for reader in readers:
+        reader.join(timeout=2.0)
+    code = TIMEOUT_EXIT if kind else int(proc.returncode or 0)
+    return (
+        code,
+        b"".join(chunks["out"]).decode("utf-8", "replace"),
+        b"".join(chunks["err"]).decode("utf-8", "replace"),
+        kind,
+    )
+
+
+def run_checks(
+    steps: Sequence[Step],
+    *,
+    bootstrap: Sequence[str],
+    bootstrap_cap_seconds: float,
+    budget_seconds: int,
+    stop_on_fail: bool,
+    env: Mapping[str, str],
+    cwd: Path,
+) -> list[StepResult]:
+    """Run the bootstrap commands, then each check, in order, inside the budget of the cell.
+
+    The bootstrap commands share ``bootstrap_cap_seconds``; the budget starts after them. Each
+    check gets ``min(its timeout, the rest of the budget)``. With ``stop_on_fail``, the first
+    failure ends the run.
+    """
+    secrets = [v for k, v in env.items() if _SECRET_NAME.search(k)]
+    results: list[StepResult] = []
+    boot_end = time.monotonic() + bootstrap_cap_seconds
+    for command in dict.fromkeys(c.strip() for c in bootstrap if c.strip()):
+        t0 = time.monotonic()
+        try:
+            code, out, err, kind = run_step(
+                ["sh", "-lc", command],
+                timeout=max(boot_end - t0, 0.001),
+                env=env,
+                cwd=cwd,
+            )
+        except OSError as exc:
+            code, out, err, kind = NOT_FOUND_EXIT, "", str(exc), ""
+        if code != 0:
+            detail = (
+                f"bootstrap timed out ({kind}, cap {bootstrap_cap_seconds:g} s)"
+                if kind
+                else f"bootstrap exited with code {code}"
+            )
+            res = StepResult("bootstrap", False, code, time.monotonic() - t0, detail)
+            return [*results, StepResult(**{**asdict(res), "stderr_tail": _tail(err, secrets)})]
+    end = time.monotonic() + budget_seconds
+    for step in steps:
+        t0 = time.monotonic()
+        limit = min(float(step.timeout_seconds), max(end - t0, 0.001))
+        try:
+            code, out, err, kind = run_step(step.argv, timeout=limit, env=env, cwd=cwd)
+        except OSError as exc:
+            code, out, err, kind = NOT_FOUND_EXIT, "", str(exc), ""
+        seconds = time.monotonic() - t0
+        if kind == "stall":
+            detail = f"stalled with no output for {STALL_SECONDS:g} s"
+        elif kind:
+            detail = f"timed out after {limit:g} s"
+        else:
+            detail = "" if code == 0 else f"exited with code {code}"
+        results.append(
+            StepResult(
+                step.id,
+                code == 0,
+                code,
+                seconds,
+                detail,
+                _tail(out, secrets),
+                _tail(err, secrets),
+            )
+        )
+        if code != 0 and (stop_on_fail or time.monotonic() >= end):
+            break
+    return results
