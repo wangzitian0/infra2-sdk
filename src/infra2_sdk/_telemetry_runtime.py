@@ -184,6 +184,10 @@ def _environment_name(raw: str) -> str:
     return tier.value
 
 
+#: The mark of the stdout handler that ``configure_logging`` adds.
+_OWN_HANDLER = "_infra2_json_stdout"
+
+
 class _ProbeAccessFilter(logging.Filter):
     """Drop the access-log lines of the health probes."""
 
@@ -198,17 +202,19 @@ def configure_logging(
 ) -> None:
     """Write the root log as JSON lines to stdout, in place of the console handlers.
 
-    Each other handler stays, for example one that writes a file.
+    The handler that an earlier call added goes too. Each other handler stays, for example
+    one that writes a file, also with the JSON format of the SDK.
     """
     if level is not None:
         root = logging.getLogger()
         consoles = (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__)
         for old in list(root.handlers):
-            if isinstance(old.formatter, JsonLogFormatter) or (
+            if getattr(old, _OWN_HANDLER, False) or (
                 isinstance(old, logging.StreamHandler) and old.stream in consoles
             ):
                 root.removeHandler(old)
         handler = logging.StreamHandler(sys.stdout)
+        setattr(handler, _OWN_HANDLER, True)
         handler.setFormatter(JsonLogFormatter(identity))
         root.addHandler(handler)
         root.setLevel(level)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -38,11 +39,19 @@ def _attributes(item: Any) -> dict[str, str]:
     return {a.key: a.value.string_value for a in item.attributes}
 
 
+def _formatters() -> list[logging.Formatter]:
+    return [
+        h.formatter
+        for h in logging.getLogger().handlers
+        if h.formatter is not None and type(h.formatter).__module__.startswith("infra2_sdk")
+    ]
+
+
 def _json_handlers() -> list[logging.StreamHandler[Any]]:
     return [
         handler
         for handler in logging.getLogger().handlers
-        if isinstance(handler, logging.StreamHandler)
+        if type(handler) is logging.StreamHandler
         and type(handler.formatter).__module__.startswith("infra2_sdk")
     ]
 
@@ -369,7 +378,24 @@ def test_json_logs_hold_the_identity_and_the_bound_context(
     Telemetry.init("fallback")
     # A console handler would write each line twice. A file handler is another output.
     assert file_handler in root.handlers and console not in root.handlers
+    # A file handler with the JSON format of the SDK stays too.
+    sdk_format = _formatters()[0]
+    json_file = logging.FileHandler(tmp_path / "app.jsonl")
+    json_file.setFormatter(sdk_format)
+    root.addHandler(json_file)
+    Telemetry.init("fallback")
+    assert json_file in root.handlers and file_handler in root.handlers
+    assert len(_json_handlers()) == 1
+    # The handler of the first call goes, also when stdout is another stream now.
+    with monkeypatch.context() as patched:
+        patched.setattr(sys, "stdout", io.StringIO())
+        Telemetry.init("fallback")
+        assert len(_json_handlers()) == 1
+    Telemetry.init("fallback")
+    assert len(_json_handlers()) == 1
     file_handler.close()
+    json_file.close()
+    root.removeHandler(json_file)
 
     fake_structlog = ModuleType("structlog.contextvars")
     fake_structlog.get_contextvars = lambda: {  # type: ignore[attr-defined]
