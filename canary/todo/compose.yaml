@@ -192,14 +192,8 @@ services:
     restart: "no"
     environment:
       DATABASE_URL: postgresql://todo:local-test-postgres@postgres:5432/todo
-    command:
-      - python
-      - -c
-      - |
-        from infra2_sdk.storage import Postgres
-        from canary_schema import ENSURE_SCHEMA_SQL
-        with Postgres.from_env().connect(autocommit=True) as conn:
-            conn.execute(ENSURE_SCHEMA_SQL)
+    # One shot: the migrations of the app, the step that a deploy runs before the app.
+    command: ["alembic", "-c", "/app/alembic.ini", "upgrade", "head"]
 
   todo:
     image: infra2-canary-todo:local

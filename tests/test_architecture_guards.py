@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -280,8 +281,27 @@ def test_optional_extras_dev_and_ci_smoke_parity() -> None:
     non_all = sorted({dep for extra, deps in opt.items() if extra != "all" for dep in deps})
     assert sorted(opt["all"]) == non_all
 
-    dev_deps = set(pyproject["dependency-groups"]["dev"])
+    groups = pyproject["dependency-groups"]
+
+    def _expand(name: str) -> set[str]:
+        """The requirements of a group, with each `include-group` read too (PEP 735)."""
+        out: set[str] = set()
+        for item in groups[name]:
+            out |= _expand(item["include-group"]) if isinstance(item, dict) else {item}
+        return out
+
+    dev_deps = _expand("dev")
     assert set(opt["all"]) <= dev_deps
+    # The Canary group is not a dependency of the wheel, but the tests import it.
+    assert _expand("canary") <= dev_deps
+
+    def _names(requirements: Iterable[str]) -> set[str]:
+        return {re.split(r"[\s<>=!~;\[(]", req, maxsplit=1)[0].lower() for req in requirements}
+
+    wheel = list(pyproject["project"]["dependencies"]) + [
+        req for deps in opt.values() for req in deps
+    ]
+    assert not _names(_expand("canary")) & _names(wheel)
 
     ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     match = re.search(r"for\s+extra\s+in\s+([^;]+);", ci_text)

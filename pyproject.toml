@@ -64,7 +64,13 @@ all = [
 ]
 
 [dependency-groups]
+# The Canary Todo only: its schema and migrations. Not a dependency of the wheel.
+canary = [
+    "alembic>=1.13,<2",
+    "sqlalchemy>=2.0,<3",
+]
 dev = [
+    { include-group = "canary" },
     "boto3>=1.34,<2",
     "build>=1.2,<2,!=1.5.1",
     "fastapi>=0.162,<1",

@@ -150,8 +150,18 @@ assert any(
 PY
 echo "standalone Canary worker: verified"
 
-schema_out="$("${compose[@]}" exec -T todo python -m infra2_sdk.delivery check-schema --metadata canary_schema:METADATA --db-url postgresql://todo:local-test-postgres@postgres:5432/todo --label canary/todo)"
-echo "$schema_out" | grep -q "ROLLBACK_CLASS: A"
+# The migrations make what METADATA declares: a migration that differs fails here.
+"${compose[@]}" exec -T todo alembic -c /app/alembic.ini check
+echo "standalone Canary migrations match METADATA: verified"
+
+# Real SQLAlchemy metadata and real Alembic: the database is at head, so the gate passes.
+schema_out="$("${compose[@]}" exec -T todo python -m infra2_sdk.delivery check-schema --metadata canary_schema:METADATA --alembic-config /app/alembic.ini --db-url postgresql://todo:local-test-postgres@postgres:5432/todo --label canary/todo --json)"
+echo "$schema_out" | python3 -c '
+import json, sys
+report = json.loads(sys.stdin.read().splitlines()[-1])
+assert report["rollback_class"] == "A", report
+assert report["migrations_managed"] is True and report["migrations_pending"] is False, report
+'
 echo "standalone Canary check-schema: verified"
 
 otlp_ok="false"

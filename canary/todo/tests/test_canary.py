@@ -96,12 +96,19 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     assert client.get("/api/canary/status").status_code == 503
     assert client.get("/health").status_code == 503
 
+    # Before the migrations: 503 that names the step, and no table made by the app.
+    store.table_created = False
+    missing = client.get("/api/todos")
+    assert missing.status_code == 503 and "alembic" in missing.text
+    assert store.table_created is False
+    store.table_created = True  # what `alembic upgrade head` did
+
     # Full CRUD lifecycle on /api/todos + 400 validation + 404.
     assert client.post("/api/todos", json={"title": "   "}).status_code == 400
     created = client.post("/api/todos", json={"title": "verify sdk", "capability": "s3"})
     assert created.status_code == 201 and created.json()["capability"] == "s3"
     tid = created.json()["id"]
-    assert len(client.get("/api/todos").json()) == 1 and store.table_created is True
+    assert len(client.get("/api/todos").json()) == 1
     patched = client.patch(f"/api/todos/{tid}", json={"completed": True})
     assert patched.status_code == 200 and patched.json()["completed"] is True
     assert client.patch("/api/todos/9999", json={"completed": True}).status_code == 404
@@ -298,3 +305,82 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
     assert sse.headers["content-type"].startswith("text/event-stream")
     assert "event: meta" in sse.text and "event: delta" in sse.text and "event: done" in sse.text
     assert "open " in sse.text and "summary" in sse.text
+
+
+def test_the_postgres_check_fails_without_the_table_and_runs_no_ddl(monkeypatch) -> None:
+    todo_mod = load_todo_module("todo_app_no_table")
+    statements: list[str] = []
+
+    class _Rows:
+        def fetchone(self) -> tuple[None]:
+            return (None,)
+
+    class _Conn:
+        def __enter__(self) -> _Conn:
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+        def execute(self, sql: str, *_args: object) -> _Rows:
+            statements.append(sql)
+            return _Rows()
+
+    class _Postgres:
+        def __init__(self, **_kwargs: object) -> None:
+            return None
+
+        def probe(self, *, write: bool = False) -> ProbeResult:
+            return ProbeResult(name="postgres", ok=True, detail="ok")
+
+        def connect(self, **_kwargs: object) -> _Conn:
+            return _Conn()
+
+    monkeypatch.setattr(todo_mod, "Postgres", _Postgres)
+    outcome = todo_mod._check_postgres("postgresql://u:p@db:5432/todo")
+    assert outcome["status"] == "fail" and "alembic" in outcome["detail"]
+    assert statements == ["SELECT to_regclass('public.todos')"]
+
+
+def test_the_names_of_the_schema_load_no_sqlalchemy() -> None:
+    """The app needs only the names; SQLAlchemy costs about 16 MB in a 256 MB container."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, canary_schema\n"
+        "assert 'sqlalchemy' not in sys.modules\n"
+        "assert canary_schema.CANARY_CAPABILITY_ENUM_NAME == 'canary_todo_capability'\n"
+        "assert list(canary_schema.METADATA.tables) == ['todos']\n"
+        "assert 'sqlalchemy' in sys.modules\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=TODO_DIR, capture_output=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr.decode()[-400:]
+
+
+def test_the_schema_compiles_to_the_postgres_ddl_of_the_platform() -> None:
+    """A string server default is a quoted literal: the enum default is 'general'."""
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.schema import CreateTable
+
+    ddl = " ".join(
+        str(CreateTable(canary_schema.TODOS).compile(dialect=postgresql.dialect())).split()
+    )
+    assert "capability canary_todo_capability DEFAULT 'general' NOT NULL" in ddl
+    assert "completed BOOLEAN DEFAULT false NOT NULL" in ddl
+    assert "created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL" in ddl
+
+
+def test_the_migrations_refuse_a_database_url_that_is_not_postgres() -> None:
+    import os
+    import subprocess
+    import sys
+
+    alembic = [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "head"]
+    for url in ("not-a-url", "mysql://u:p@db/x"):
+        env = {**os.environ, "DATABASE_URL": url}
+        done = subprocess.run(alembic, cwd=TODO_DIR, env=env, capture_output=True, timeout=60)
+        assert done.returncode != 0
+        assert b"DATABASE_URL must be a postgresql:// URL" in done.stderr, done.stderr[-300:]
