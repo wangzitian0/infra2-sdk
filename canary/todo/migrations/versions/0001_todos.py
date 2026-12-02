@@ -44,5 +44,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_table("todos")
-    postgresql.ENUM(name=_ENUM).drop(op.get_bind(), checkfirst=True)
+    # This revision can adopt a table that a platform made, with its rows: no drop.
+    raise NotImplementedError("0001_todos has no downgrade: it can hold rows it did not make")

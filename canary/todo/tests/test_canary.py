@@ -340,3 +340,21 @@ def test_the_postgres_check_fails_without_the_table_and_runs_no_ddl(monkeypatch)
     outcome = todo_mod._check_postgres("postgresql://u:p@db:5432/todo")
     assert outcome["status"] == "fail" and "alembic" in outcome["detail"]
     assert statements == ["SELECT to_regclass('public.todos')"]
+
+
+def test_the_names_of_the_schema_load_no_sqlalchemy() -> None:
+    """The app needs only the names; SQLAlchemy costs about 16 MB in a 256 MB container."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, canary_schema\n"
+        "assert 'sqlalchemy' not in sys.modules\n"
+        "assert canary_schema.CANARY_CAPABILITY_ENUM_NAME == 'canary_todo_capability'\n"
+        "assert list(canary_schema.METADATA.tables) == ['todos']\n"
+        "assert 'sqlalchemy' in sys.modules\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=TODO_DIR, capture_output=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr.decode()[-400:]

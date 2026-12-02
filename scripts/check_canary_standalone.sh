@@ -150,6 +150,10 @@ assert any(
 PY
 echo "standalone Canary worker: verified"
 
+# The migrations make what METADATA declares: a migration that differs fails here.
+"${compose[@]}" exec -T todo alembic -c /app/alembic.ini check
+echo "standalone Canary migrations match METADATA: verified"
+
 # Real SQLAlchemy metadata and real Alembic: the database is at head, so the gate passes.
 schema_out="$("${compose[@]}" exec -T todo python -m infra2_sdk.delivery check-schema --metadata canary_schema:METADATA --alembic-config /app/alembic.ini --db-url postgresql://todo:local-test-postgres@postgres:5432/todo --label canary/todo --json)"
 echo "$schema_out" | python3 -c '

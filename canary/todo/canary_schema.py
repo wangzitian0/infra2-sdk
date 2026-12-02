@@ -1,8 +1,12 @@
-"""The schema of the Canary Todo: SQLAlchemy metadata, the one source for Alembic and the gate."""
+"""The schema of the Canary Todo: SQLAlchemy metadata, the one source for Alembic and the gate.
+
+The names are plain constants. ``METADATA``, ``TODOS`` and ``CAPABILITY`` import SQLAlchemy
+on first use, so the app, which needs only the names, does not load it (about 16 MB).
+"""
 
 from __future__ import annotations
 
-from sqlalchemy import Boolean, Column, DateTime, Enum, Integer, MetaData, Table, Text, func, text
+from typing import Any
 
 CANARY_CAPABILITY_ENUM_NAME = "canary_todo_capability"
 CANARY_CAPABILITY_LABELS: tuple[str, ...] = (
@@ -15,16 +19,42 @@ CANARY_CAPABILITY_LABELS: tuple[str, ...] = (
     "sso",
 )
 
-METADATA = MetaData()
+_SCHEMA: dict[str, Any] = {}
 
-CAPABILITY = Enum(*CANARY_CAPABILITY_LABELS, name=CANARY_CAPABILITY_ENUM_NAME, metadata=METADATA)
 
-TODOS = Table(
-    "todos",
-    METADATA,
-    Column("id", Integer, primary_key=True),
-    Column("title", Text, nullable=False),
-    Column("completed", Boolean, nullable=False, server_default=text("false")),
-    Column("capability", CAPABILITY, nullable=False, server_default="general"),
-    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
-)
+def _build() -> dict[str, Any]:
+    from sqlalchemy import (
+        Boolean,
+        Column,
+        DateTime,
+        Enum,
+        Integer,
+        MetaData,
+        Table,
+        Text,
+        func,
+        text,
+    )
+
+    metadata = MetaData()
+    capability = Enum(
+        *CANARY_CAPABILITY_LABELS, name=CANARY_CAPABILITY_ENUM_NAME, metadata=metadata
+    )
+    todos = Table(
+        "todos",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("title", Text, nullable=False),
+        Column("completed", Boolean, nullable=False, server_default=text("false")),
+        Column("capability", capability, nullable=False, server_default="general"),
+        Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+    return {"METADATA": metadata, "TODOS": todos, "CAPABILITY": capability}
+
+
+def __getattr__(name: str) -> Any:
+    if name in {"METADATA", "TODOS", "CAPABILITY"}:
+        if not _SCHEMA:
+            _SCHEMA.update(_build())
+        return _SCHEMA[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

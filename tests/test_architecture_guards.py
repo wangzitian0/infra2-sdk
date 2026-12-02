@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -293,7 +294,14 @@ def test_optional_extras_dev_and_ci_smoke_parity() -> None:
     assert set(opt["all"]) <= dev_deps
     # The Canary group is not a dependency of the wheel, but the tests import it.
     assert _expand("canary") <= dev_deps
-    assert not _expand("canary") & set(pyproject["project"]["dependencies"])
+
+    def _names(requirements: Iterable[str]) -> set[str]:
+        return {re.split(r"[\s<>=!~;\[(]", req, maxsplit=1)[0].lower() for req in requirements}
+
+    wheel = list(pyproject["project"]["dependencies"]) + [
+        req for deps in opt.values() for req in deps
+    ]
+    assert not _names(_expand("canary")) & _names(wheel)
 
     ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     match = re.search(r"for\s+extra\s+in\s+([^;]+);", ci_text)
