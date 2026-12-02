@@ -6,6 +6,7 @@ Versions follow the [README Compatibility](README.md#compatibility) rule. Releas
 
 ### Breaking & Removed
 
+- **`service`**: `init_service()` mounts one health route, `/health` (200 or 503); `/livez` is removed. The default `check_timeout_seconds` is 2 s (was 10 s). `PROBE_PATHS` is `/health` and `/api/health`. A container check that called `/livez` calls `/health`.
 - **`llm` (#331)**: remove `llm.LlmError`, which 4.15.2 exported. A failed model request raises the provider error class of `pydantic_ai` (`ModelAPIError` and its subclasses), with the provider text removed from the object: the message is the class name, the HTTP status and the provider code. Catch the `pydantic_ai` classes.
 - **`llm` (#331)**: each exception that is not a `ModelAPIError` passes unchanged, also through `stream_text()`. It can hold text of the model or of the provider: show its class name only.
 - **`llm` (#331)**: `create_llm_agent()` refuses a `FallbackModel`; use the `ModelFallback` capability. `LlmSettings` refuses an API key that is not printable ASCII.

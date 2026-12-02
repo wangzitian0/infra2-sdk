@@ -70,7 +70,7 @@ if enum_name != "canary_todo_capability":
 print(f"standalone Canary: ok, {checks}")
 PY
 
-for path in /livez /health /api/health; do
+for path in /health /api/health; do
   code="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' "http://127.0.0.1:8000${path}")"
   if [[ "$code" != "200" ]]; then
     echo "expected HTTP 200 on ${path}, got ${code}: $(cat "$body")" >&2
@@ -83,7 +83,7 @@ doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc.get("ok") is True and doc.get("status") == "healthy", doc
 assert doc.get("canary", {}).get("ok") is True, doc
 PY
-echo "standalone Canary /livez, /health, /api/health: verified"
+echo "standalone Canary /health, /api/health: verified"
 
 crud_out="$(python3 - <<'PY'
 import json, urllib.request

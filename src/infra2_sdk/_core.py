@@ -69,7 +69,7 @@ SECRET_LOG_KEY_RE = re.compile(
     re.I,
 )
 
-PROBE_PATHS: frozenset[str] = frozenset({"/livez", "/readyz", "/health", "/api/health"})
+PROBE_PATHS: frozenset[str] = frozenset({"/health", "/api/health"})
 _REQUEST_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 
 _EXPLICIT_SECRET_MIN_LEN = 4

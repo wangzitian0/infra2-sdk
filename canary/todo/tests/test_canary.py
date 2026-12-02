@@ -81,7 +81,7 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
         "schema_enum": "canary_todo_capability",
     }
 
-    assert client.get("/livez").status_code == 200
+    assert client.get("/livez").status_code == 404
     assert client.get("/readyz").status_code == 404
     assert client.get("/health").status_code == 200
     api_health = client.get("/api/health", headers={"X-Request-ID": "req-99"})
@@ -160,7 +160,6 @@ def test_canary_rate_limit_logging_settings_and_schema(monkeypatch) -> None:
     assert {
         "/",
         "/index.html",
-        "/livez",
         "/health",
         "/api/health",
         "/api/canary/status",

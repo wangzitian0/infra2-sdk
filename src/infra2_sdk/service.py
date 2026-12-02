@@ -214,12 +214,6 @@ async def _evaluate_health(
 
 
 #: The OpenAPI response models. ``create_model`` gives each one its public schema name.
-_ProbeResponse = create_model(
-    "ProbeResponse",
-    __config__=ConfigDict(frozen=True, extra="forbid"),
-    status=(str, ...),
-    service=(str, ...),
-)
 _CheckDetail = create_model(
     "CheckDetail",
     __config__=ConfigDict(frozen=True, extra="forbid"),
@@ -282,19 +276,21 @@ def init_service(
     checks: Mapping[str, _ProbeFn] | None = None,
     manifest: EnvironmentManifest | None = None,
     health_extra: Callable[[], Mapping[str, Any]] | None = None,
-    check_timeout_seconds: float = 10.0,
+    check_timeout_seconds: float = 2.0,
     cache_seconds: float = 5.0,
     log_level: int | None = logging.INFO,
 ) -> None:
-    """Mount /livez, /health and the request-ID middleware, and start logs and telemetry.
+    """Mount /health and the request-ID middleware, and start logs and telemetry.
 
     The standard OpenTelemetry variables configure the export, as for ``Telemetry.init``.
     The shutdown of the application sends the buffered telemetry.
 
-    ``/livez`` runs no check. ``/health`` runs each check and ``health_extra``, and keeps
-    the result for ``cache_seconds`` (0 keeps no result). Requests at the same time share
-    one evaluation. ``app.state.health_report`` gives the same status code and body to a
-    route of the application: ``code, body = await app.state.health_report()``.
+    ``/health`` is the one health route: 200 or 503. It runs each check, for
+    ``check_timeout_seconds`` at most, and ``health_extra``, and keeps the result for
+    ``cache_seconds`` (0 keeps no result). A container check accepts any HTTP answer from it as
+    alive. Requests at the same time share one evaluation. ``app.state.health_report`` gives
+    the same status code and body to a route of the application:
+    ``code, body = await app.state.health_report()``.
     """
     JSONResponse = require_optional("fastapi.responses", extra="fastapi").JSONResponse
     if hasattr(app.state, _INITIALIZED_ATTR):
@@ -399,10 +395,6 @@ def init_service(
 
     app.state.health_report = report
     tags = ["Observability"]
-
-    @app.get("/livez", tags=tags, response_model=_ProbeResponse)
-    async def livez():
-        return JSONResponse({"status": "alive", "service": name})
 
     @app.get(
         "/health",
