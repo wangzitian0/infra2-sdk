@@ -1,12 +1,53 @@
 # Canary Todo
 
-The Canary Todo service proves all seven `infra2_sdk` modules (`config`, `telemetry`, `http`, `service`, `storage`, `llm`, `delivery`) end-to-end across API, worker, schema, and delivery paths before downstream applications adopt a release.
+The reference App of the SDK. Each release of the SDK publishes its image,
+`ghcr.io/wangzitian0/infra2-canary-todo:vX.Y.Z`, which runs that SDK version. infra2 runs it on
+Staging, with a real LLM call, before an App moves to the release.
 
-- Code: `app.py`, `ui.py`, `worker.py`, `canary_settings.py`, `canary_schema.py`.
-- Schema: `canary_schema.py` holds the SQLAlchemy metadata (`METADATA`), the one source for the Alembic migrations in `migrations/` and for `delivery check-schema`. Run `alembic -c alembic.ini upgrade head` with `DATABASE_URL` before the app: the app makes no table, and a request without the table gets HTTP 503. The first revision adopts a `todos` table that a platform made before, with its rows. The dependency group `canary` of `pyproject.toml` holds SQLAlchemy and Alembic; they are not dependencies of the wheel.
-- Environment: `canary_settings.py` (`CanarySettings`) is the single process environment reader and generates `EnvironmentManifest` directly at startup without checked-in duplicate JSON/Markdown artifacts.
-- Hooks: `canary/todo/runtime-hooks.manifest.json` declares the standalone Schema v3 `smoke` (`worker.py --once`) and `health` (`delivery poll`) hooks; multi-stage `platform/todo` deployment hooks live in `infra2` (`platform/30.todo/`).
-- Standalone verification: `scripts/check_canary_standalone.sh` brings up `canary/todo/compose.yaml` (PostgreSQL, Redis, RustFS S3, OTLP stub, web service) and exercises `/api/canary/status`, `/health`, `/api/health`, Todo CRUD, `worker.py --once --validate-env`, `infra2_sdk.delivery check-schema` with the real metadata and Alembic configuration (rollback class A, no pending migration), fault injection (`503 -> 200`), and `infra2_sdk.delivery check-hooks` / `poll`.
-- Cross-origin requests: allowed only when `ENVIRONMENT` is a local tier (`local_dev`, `local_test`). A deployed slot serves its page and API from one origin, and platform probes call it server to server.
-- Image: `Dockerfile` installs `infra2-sdk` directly from this repository (`ghcr.io/wangzitian0/infra2-canary-todo:vX.Y.Z`).
-- Tests: `pytest canary/todo/tests`.
+Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/infra2-sdk/issues/338), updated by CI.
+
+## What each file shows
+
+| File | Shows |
+|---|---|
+| `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; Todo CRUD on PostgreSQL (`/api/todos`); an LLM summary with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); `/api/canary/status`; `/api/health` |
+| `worker.py` | A worker: `Telemetry.init`, a log context and one HTTP probe with `create_http_client` (`--once`, `--health-url`, `--validate-env`) |
+| `canary_settings.py` | `CanarySettings`, the one reader of the environment; the manifest comes from it at start |
+| `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
+| `runtime-hooks.manifest.json` | The `smoke` and `health` hooks of a standalone run |
+| `ui.py` | The page at `/` |
+
+## Rules it keeps
+
+- **Migrations before the app.** `alembic -c alembic.ini upgrade head` with `DATABASE_URL` makes
+  the schema. The app runs no DDL: a request without the `todos` table gets HTTP 503 that names
+  the command. The first revision adopts a table that a platform made, with its rows, and has no
+  downgrade.
+- **Three states for infra2.** `/api/canary/status` reports `pass`, `fail` or `unconfigured`
+  for each dependency, which infra2 reads. It keeps its result for `STATUS_CACHE_TTL_SECONDS`
+  (30 s by default), so `init_service` runs with `cache_seconds=0`: one cache, not two.
+- **An explicit environment reader.** `CanarySettings` marks `DATABASE_URL` required in the
+  manifest, and the app still starts without it to report it as `unconfigured`.
+- **CORS only for a local run.** It is on only when `ENVIRONMENT` is `local_dev` or
+  `local_test`; a deployed slot serves its page and API from one origin.
+- **SQLAlchemy and Alembic stay out of the wheel.** They are the dependency group `canary` of
+  `pyproject.toml`; the app needs only the names of `canary_schema.py` and does not load them.
+
+## Run it
+
+- Tests: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
+  are recorded (`tests/cassettes/`).
+- Standalone: `scripts/check_canary_standalone.sh` starts `compose.yaml` with `docker compose`
+  or `podman compose`: PostgreSQL 16, Redis 7, an S3 store (RustFS), an OTLP stub and an LLM
+  stub. It runs the migrations, `alembic check`, `delivery check-schema` with the metadata and
+  the Alembic configuration (class A, no pending migration), the health routes, Todo CRUD, the
+  worker, a stop of Redis (503, then 200 again), and `delivery check-hooks` and `poll`. CI runs
+  it as the job `canary-todo`.
+- Image: `Dockerfile` installs the SDK from this repository with the `canary` group.
+
+## Not covered here
+
+- The Python names of `delivery`: the Canary uses its commands only (#338).
+- A worker that gets SIGTERM: `tests/test_telemetry.py` of the SDK covers it; the standalone
+  check does not.
+- A real LLM: only infra2 Staging calls one.

@@ -1,0 +1,55 @@
+# `infra2_sdk.service`
+
+A FastAPI App gets one health route, request IDs, logs and telemetry with one call, and streams
+text as SSE. Install the `fastapi` extra.
+
+## Public names
+
+| Name | What it gives |
+|---|---|
+| `init_service(app, name, *, checks=None, manifest=None, health_extra=None, check_timeout_seconds=2.0, cache_seconds=5.0, log_level=INFO)` | See below; a second call on the same app raises `RuntimeError` |
+| `ProbeResult(name, ok, detail="", duration_ms=0.0)` | The result of one check |
+| `sse_response(text_stream, *, meta=None, done=None, on_error=None)` | An SSE response from an async iterator of text |
+| `serve(app, *, host="0.0.0.0", port=None, environ=None, log_level=None, **kwargs)` | uvicorn on `port`, else `PORT`, else 8000, with the logs of the SDK |
+
+## `init_service`
+
+- It starts the JSON logs and telemetry of the process, as `telemetry.Telemetry.init` does, and
+  registers the sensitive variables of `manifest` for redaction.
+- It adds a middleware: a safe incoming `X-Request-ID` stays, else a new one is made; the answer
+  carries it, and the logs and the request span name it.
+- FastAPI makes the request spans and metrics; requests to `/health` and `/api/health` make none
+  and write no access log.
+- The shutdown of the App sends the buffered telemetry, 5 s at most.
+- `app.state.service_release` holds `version`, `git_sha` and, when they are set,
+  `configuration_sha256`, `image_digest` and `release_id`.
+
+## `/health`
+
+`/health` is the one health route. It gives 200, or 503 when a check fails.
+
+- A check is a function that gives a `ProbeResult`, a bool, or `(ok, detail)`; `checks` maps a
+  name to it. A sync function runs in a thread; an async function runs in the event loop.
+  `Postgres.probe`, `Redis.probe` and `S3.probe` fit as they are.
+- The checks run at the same time, each for `check_timeout_seconds` at most; then
+  `health_extra` runs, for the same time at most. An answer can take twice
+  `check_timeout_seconds`. Give a probe a timeout of its own below that value: a probe that is
+  cut off keeps its thread, and the next evaluation reports it as still running.
+- The body has `status` (`healthy` or `unhealthy`), `checks` (each with `ok`, `detail`,
+  `duration_ms`), `reasons` (one line for each failed check), `service`, the release fields
+  above and the fields of `health_extra`.
+- The result stays for `cache_seconds`; requests at the same time share one evaluation.
+  `await app.state.health_report()` gives the same status code and body to a route of the App.
+- A container check that proves only that the process answers must accept a 503 too, for
+  example `curl -s -o /dev/null --max-time 5 http://127.0.0.1:8000/health`. With `curl -f`, a
+  failed dependency makes the container unhealthy, and a router can stop sending it traffic.
+
+## `sse_response`
+
+The stream sends the events `meta` (the `meta` mapping), `delta` (`{"text": ...}` for each text)
+and `done` (the `done` mapping, or what the `done` function gives at the end).
+
+- A stream that fails before its first text gives a JSON answer with HTTP 503, or the status,
+  title and detail that `on_error(exc)` gives.
+- A stream that fails later sends the event `error` (`{"error": <detail>}`) and ends.
+- The detail is redacted.

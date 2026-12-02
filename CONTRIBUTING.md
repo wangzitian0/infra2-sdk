@@ -1,16 +1,73 @@
 # Contributing
 
-[README.md](README.md) defines the 7-module public contract; [`pyproject.toml`](pyproject.toml) defines the package version and core dependencies (`pydantic`, `pyyaml`, `opentelemetry-api`).
+[README.md](README.md) tells an App how to use the SDK. This file is for a change to the SDK.
 
-## Architecture Rules
+## Layout
 
-- Keep public modules flat (`config`, `telemetry`, `http`, `service`, `storage`, `llm`, `delivery`) with `_core.py`, `_schema_gate.py`, and `_telemetry_runtime.py` as the internal helper modules.
-- Keep module imports lazy with zero filesystem, network, or global OTel provider mutation.
-- Prefix each module-internal helper and constant with `_`. `tests/test_architecture_guards.py` checks that each public name that a module binds at module level is in `__all__`. `__all__` and `__dir__` state the public surface, so an imported name can keep its plain name.
-- Maintain 1:1 test modules (`tests/test_<module>.py`) without legacy shims or tombstone tests.
+- Seven public modules, one file each: `config`, `telemetry`, `http`, `service`, `storage`,
+  `llm`, `delivery`. Three private modules: `_core`, `_schema_gate`, `_telemetry_runtime`.
+- The SDK has no deploy logic: Vault, Traefik, Compose files and the release train stay in
+  infra2.
+- A module imports only these modules of the SDK (`tests/test_architecture_guards.py`):
 
-## Local Pre-Flight & Releasing
+| Module | May import |
+|---|---|
+| `_core` | — |
+| `_schema_gate`, `_telemetry_runtime`, `config`, `storage` | `_core` |
+| `telemetry` | `_core`, `_telemetry_runtime`, `config` |
+| `http`, `llm` | `_core`, `telemetry` |
+| `service` | `_core`, `_telemetry_runtime`, `config`, `telemetry` |
+| `delivery` | `_core`, `_schema_gate` |
 
-- **Local pre-flight** (`local.pre` in `src/infra2_sdk/data/stages.yaml`): run lint, format check, and focused unit tests for changed modules in one process (`uv run --no-sync ruff check . && uv run --no-sync ruff format --check . && uv run --no-sync pytest tests/test_<mod>.py -x`). The full Python 3.11–3.13 matrix, `extras-smoke`, and `canary-todo` container stack run in CI on PR push.
-- **Version bumps**: default increments the **patch** number (`vX.Y.Z` -> `vX.Y.(Z+1)`), updating the active `vX-Y` Canary slot in-place. Increment minor (`vX.(Y+1).0`) only when intentionally provisioning a parallel Canary minor slot, and major (`v(X+1).0.0`) only on breaking contract cuts.
-- **Release**: after PR merge and green `main` CI, bump `version` in `pyproject.toml`, update [CHANGELOG.md](CHANGELOG.md), [README.md](README.md), and [`docs/app-integration-contract.md`](docs/app-integration-contract.md) (`tests/test_architecture_guards.py` and `tests/wheel_smoke.py` read the version from `pyproject.toml`), run `uv lock`, merge to `main`, wait for `ci.yml` to pass on that merge commit SHA, then push tag `vX.Y.Z`. `.github/workflows/release.yml` publishes immutable GitHub Release artifacts and `ghcr.io/wangzitian0/infra2-canary-todo:vX.Y.Z`.
+- The core needs `pydantic`, `pyyaml` and `opentelemetry-api` only. A module imports an optional
+  package (`httpx`, `fastapi`, `psycopg`, `redis`, `boto3`, `pydantic_ai`, the OpenTelemetry
+  SDK) when a function needs it, and an import reads no data file.
+- A contract or settings model subclasses `_core.ContractModel` (frozen, no extra fields).
+
+## Public names
+
+- A name in the `__all__` of a public module is public; prefix each other name with `_`. The
+  guard test lists the 30 public names.
+- A new public name needs a real caller. A removed one needs its callers changed in the same
+  change, or a release note that names the replacement. [#338](https://github.com/wangzitian0/infra2-sdk/issues/338)
+  shows which names the Canary uses.
+- Each public name is in the document of its module (`docs/<module>.md`); the guard test checks
+  it.
+
+## Tests
+
+- One test module for each public module (`tests/test_<module>.py`). Tests call public names
+  only, and read what a real receiver gets (a local HTTP server, an OTLP receiver) where they
+  can.
+- Before a pull request, run lint and the tests of the change in one process:
+  `uv run --no-sync ruff check . && uv run --no-sync ruff format --check . && uv run --no-sync pytest tests/test_<module>.py -x`.
+  CI runs the full matrix (Python 3.11–3.13), `extras-smoke`, the README examples and the
+  `canary-todo` stack.
+- A change of behavior shows mutation evidence in its pull request: one edit at a time, and the
+  test that fails for it.
+
+## Release checklist
+
+A release publishes an immutable wheel and image, so check each item before the tag. **Auto**
+items fail CI or the release workflow by themselves.
+
+1. **Version** — `version` in `pyproject.toml`, the `Release:` line and the wheel URL of
+   `README.md`, and `uv lock`. *Auto*: the guard test compares them.
+2. **Changes** — a `## X.Y.Z - <date>` section in `CHANGELOG.md` with each incompatible change
+   and what replaces it. For each removed name or parameter, a search of infra2,
+   finance_report and truealpha. *Manual*.
+3. **Compatibility** — the rule of README "Versions": a line that an App pins changes
+   incompatibly only with the approval of the repository owner and a new minor line. *Manual*.
+4. **Merged changes** — each pull request of the release passed CI and, for a change of
+   behavior, an independent review with no open high or middle finding. *Manual*.
+5. **Documents** — README and `docs/<module>.md` state only what the code does.
+   *Auto*: the public names and the links (guard test), the README examples
+   (`tests/test_readme_examples.py`). *Manual*: each other sentence.
+6. **Tag** — merge the release pull request, wait for `ci.yml` to pass on the merge commit,
+   then push `vX.Y.Z`. *Auto*: `release.yml` refuses a tag that is not `version`, not on
+   `main` or without a green CI, publishes the wheel and the Canary image, and checks that the
+   image runs that SDK version.
+7. **Staging** — infra2 opens the pull request that pins its Canary slot to the release; merge
+   it through the infra2 merge gate; after the Staging train,
+   `python -m tools.canary_verify --env staging --require-llm` must pass. infra2 holds the App
+   pins until then. A failure is fixed in a new patch release.

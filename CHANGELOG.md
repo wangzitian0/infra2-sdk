@@ -1,6 +1,13 @@
 # Changelog
 
-Versions follow the [README Compatibility](README.md#compatibility) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
+Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Unreleased
+
+### Documents
+
+- `README.md` is the one entry: install, quick start (two examples that CI runs, `tests/test_readme_examples.py`), a module index and the version rule. Each module has one document, `docs/<module>.md`, with its public names, behavior and commands. `docs/app-integration-contract.md` and `init.md` are removed; their rules are in the module documents and in `CONTRIBUTING.md`, which also holds the release checklist.
+- The guard test checks the README version and extras, a link to each module document, each public name in its module document, and each relative link. The live use of each public name by the Canary is #338, not a copied count.
 
 ## 4.15.3 - 2026-12-02
 
