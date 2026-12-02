@@ -22,7 +22,7 @@ A check with `writes=True` cannot run in `prod`: the manifest raises `ValueError
 
 | Command | Exit |
 |---|---|
-| `python -m infra2_sdk.delivery run <cell> [--manifest runtime-hooks.manifest.json] [--cwd .] [--app-url <url>] [--json <path>]` | 0 each check passed; 1 a check failed, no check of the App is in the cell, or the cell is not one the App runs |
+| `python -m infra2_sdk.delivery run <cell> [--cwd .] [--manifest runtime-hooks.manifest.json] [--app-url <url>] [--version-ref local] [--json <path>]` | 0 each check passed; 1 a check failed, no check of the App is in the cell, or the cell is not one the App runs |
 | `python -m infra2_sdk.delivery check-hooks <manifest.json>` | 0 valid; 1 invalid |
 | `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--timeout-seconds 60] [--interval-seconds 2]` | 0 when the answer is HTTP 200 with `ok=true` or a healthy `status`, and the version matches; 1 at the timeout |
 | `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
@@ -49,9 +49,13 @@ What it does, in order:
    a timeout kills the process group of the check (exit 124), and so do 90 s with no output.
 4. A check gets `PATH`, `HOME`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `USER`, `VIRTUAL_ENV`,
    `UV_CACHE_DIR` and `PLAYWRIGHT_BROWSERS_PATH`, the `required_env` and `optional_env` of the
-   manifest and the check, `PYTHONPATH=.`, `HOOK_CELL`, `HOOK_POLICY_VERSION`,
-   `HOOK_ARTIFACTS_DIR`, `ENVIRONMENT` (the ambient value, else the tier of the stage) and
-   `APP_URL`. A missing required variable fails the run. The output of a check is redacted.
+   manifest and the check, `PYTHONPATH=.`, `HOOK_CELL`, `HOOK_SLOT` (the cell),
+   `HOOK_POLICY_VERSION`, `HOOK_ARTIFACTS_DIR`, `ENVIRONMENT` (the tier of the stage, never
+   the value of the caller), `APP_VERSION_REF` (`--version-ref`) and `APP_URL`. A missing
+   required variable fails the run. The output of a check is redacted, then cut to its end.
+5. A check leaves no process: its process group goes when it ends. A check that does not run
+   (an earlier failure with `stop_on_fail`, or the end of the budget) is in the result as
+   `not run`. The manifest path is relative to `--cwd`.
 
 A cell with no check of the App fails: a green result always checked the App. `run` refuses a
 cell that the platform owns (`*.operation`, `preview.pre`, `staging.pre`, `prod.pre`).

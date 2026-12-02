@@ -299,7 +299,12 @@ def test_run_cli_stops_at_the_first_failure_only_when_the_cell_says_so(tmp_path:
     assert CELL_POLICIES["local.pre"].stop_on_fail and not CELL_POLICIES["ci.pre"].stop_on_fail
     code, out, local = _delivery(tmp_path, checks, "run", "local.pre")
     assert code == 1 and local["passed"] is False
-    assert [(c["id"], c["exit_code"]) for c in local["checks"]] == [("hooks", 0), ("first", 3)]  # type: ignore[index]
+    assert [(c["id"], c["exit_code"]) for c in local["checks"]] == [  # type: ignore[index]
+        ("hooks", 0),
+        ("first", 3),
+        ("second", -1),
+    ]
+    assert local["checks"][2]["detail"] == "not run: an earlier check failed"  # type: ignore[index]
     code, out, ci = _delivery(tmp_path, checks, "run", "ci.pre")
     assert code == 1
     assert [c["id"] for c in ci["checks"]] == ["hooks", "first", "second"]  # type: ignore[index]
@@ -360,6 +365,115 @@ def test_run_cli_gives_a_check_only_the_listed_environment(tmp_path: Path) -> No
         tmp_path, [_py("print(1)", "env", required_env=["NOT_SET_VAR"])], "run", "ci.pre"
     )
     assert code == 1 and "missing required hook env: NOT_SET_VAR" in out
+
+
+def test_run_cli_sets_the_stage_and_shows_why_a_check_failed(tmp_path: Path) -> None:
+    """ENVIRONMENT is the tier of the stage, never the shell of the caller; APP_VERSION_REF and
+    HOOK_SLOT are set as in infra2; a failed check shows its stdout (pytest writes there)."""
+    names = "('ENVIRONMENT', 'APP_VERSION_REF', 'HOOK_SLOT')"
+    show = f"import json, os; print(json.dumps({{k: os.environ.get(k) for k in {names}}}))"
+    code, out, res = _delivery(
+        tmp_path,
+        [_py(show, "env")],
+        "run",
+        "ci.pre",
+        "--version-ref",
+        "v1.2.3",
+        env={"ENVIRONMENT": "production"},
+    )
+    assert code == 0, out
+    seen = json.loads(res["checks"][1]["stdout_tail"])  # type: ignore[index]
+    assert seen == {"ENVIRONMENT": "github_ci", "APP_VERSION_REF": "v1.2.3", "HOOK_SLOT": "ci.pre"}
+    code, out, _ = _delivery(
+        tmp_path,
+        [_py("print('assert 1 == 2 in test_x'); raise SystemExit(1)", "unit")],
+        "run",
+        "ci.pre",
+    )
+    assert code == 1 and "assert 1 == 2 in test_x" in out
+
+
+def test_run_cli_redacts_before_it_cuts_and_keeps_short_values(tmp_path: Path) -> None:
+    secret = "tok-" + "s" * 30
+    # The secret ends 10 characters before the end of 2000 kept characters: a cut first would
+    # keep its last part.
+    code_text = (
+        "import os, sys; t = os.environ['APP_TOKEN']; "
+        "sys.stdout.write('x' * 3000 + t + 'y' * 1985 + ' max=' + os.environ['LLM_MAX_TOKENS'])"
+    )
+    code, out, res = _delivery(
+        tmp_path,
+        [_py(code_text, "leak", required_env=["APP_TOKEN", "LLM_MAX_TOKENS"])],
+        "run",
+        "ci.pre",
+        env={"APP_TOKEN": secret, "LLM_MAX_TOKENS": "1"},
+    )
+    assert code == 0, out
+    tail = res["checks"][1]["stdout_tail"]  # type: ignore[index]
+    assert "sssss" not in tail, "no part of the secret stays"
+    assert tail.endswith(" max=1"), "a short value is not a secret"
+
+
+def test_run_cli_leaves_no_process_and_reads_the_manifest_in_cwd(tmp_path: Path) -> None:
+    pid_file = tmp_path / "bg.pid"
+    check = {
+        "id": "bg",
+        "argv": [
+            "sh",
+            "-c",
+            f"(sleep 30 >/dev/null 2>&1 &) ; sleep 30 & echo $! > {pid_file}; exit 0",
+        ],
+        "timeout_seconds": 20,
+    }
+    code, out, _ = _delivery(tmp_path, [check], "run", "ci.pre")
+    assert code == 0, out
+    child = int(pid_file.read_text().strip())
+    time.sleep(0.3)
+    try:
+        os.kill(child, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        os.kill(child, 9)
+        raise AssertionError("a child of a check that passed still runs")
+
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "runtime-hooks.manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "in-app",
+                "checks": [_py("import os; print(os.getcwd())", "where")],
+            }
+        ),
+        encoding="utf-8",
+    )
+    done = subprocess.run(
+        [sys.executable, "-m", "infra2_sdk.delivery", "run", "ci.pre", "--cwd", str(app)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        cwd=tmp_path,
+    )
+    assert done.returncode == 0 and "in-app" in done.stdout, done.stdout + done.stderr
+    bad = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "infra2_sdk.delivery",
+            "run",
+            "ci.pre",
+            "--cwd",
+            str(tmp_path / "none"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert bad.returncode == 1 and "is not a directory" in bad.stderr
 
 
 def test_run_cli_refuses_an_empty_cell_and_a_cell_it_cannot_run(tmp_path: Path) -> None:

@@ -550,6 +550,7 @@ def _run_cell_cli(
     manifest_path: Path,
     cwd: Path,
     app_url: str | None,
+    version_ref: str,
     json_path: Path | None,
     environ: Mapping[str, str],
 ) -> int:
@@ -562,6 +563,9 @@ def _run_cell_cli(
         raise ValueError(f"cell {cell} belongs to the platform: infra2 runs it")
     if "running_service" in policy.capabilities and not (app_url or "").strip():
         raise ValueError(f"cell {cell} checks a running service: give --app-url")
+    if not cwd.is_dir():
+        raise ValueError(f"--cwd {cwd} is not a directory")
+    manifest_path = manifest_path if manifest_path.is_absolute() else cwd / manifest_path
     started = time.monotonic()
     manifest = RuntimeHooksManifest.from_file(manifest_path)
     rows = [c for c in manifest.checks if cell in c.resolve_cells()]
@@ -596,8 +600,10 @@ def _run_cell_cli(
             "HOOK_CELL": cell,
             "HOOK_POLICY_VERSION": str(_POLICY_VERSION),
             "HOOK_ARTIFACTS_DIR": manifest.artifacts_dir,
-            "ENVIRONMENT": environ.get("ENVIRONMENT", "").strip()
-            or _STAGE_TIER.get(policy.stage, policy.stage),
+            # The tier of the stage, as in infra2: never the ENVIRONMENT of the caller.
+            "ENVIRONMENT": _STAGE_TIER.get(policy.stage, policy.stage),
+            "APP_VERSION_REF": version_ref,
+            "HOOK_SLOT": cell,
             **({"APP_URL": app_url.strip()} if app_url else {}),
             **({"HOOK_SCALE": policy.scale} if any(r.accepts_scale for r in rows) else {}),
         }
@@ -620,8 +626,10 @@ def _run_cell_cli(
     for r in results:
         line = f"{'PASS' if r.passed else 'FAIL'} {r.id} {r.seconds:.1f}s"
         print(f"{line} {r.detail}".rstrip())
-        if not r.passed and r.stderr_tail:
-            print("  " + r.stderr_tail.strip().replace("\n", "\n  "))
+        if not r.passed:
+            for tail in (r.stdout_tail, r.stderr_tail):
+                if tail.strip():
+                    print("  " + tail.strip().replace("\n", "\n  "))
     print(
         f"{cell}: {'passed' if passed else 'failed'} ({len(rows)} checks of {manifest.service}, "
         f"{seconds:.1f} s of {policy.budget_seconds} s)"
@@ -668,9 +676,17 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     run_p = sub.add_parser("run", help="Run the checks of one stage cell (local.pre, ci.pre, ...).")
     run_p.add_argument("cell", help="a cell of stages.yaml that the App owns")
-    run_p.add_argument("--manifest", type=Path, default=Path("runtime-hooks.manifest.json"))
+    run_p.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path("runtime-hooks.manifest.json"),
+        help="relative to --cwd",
+    )
     run_p.add_argument("--cwd", type=Path, default=Path())
     run_p.add_argument("--app-url", help="the running App, for a cell that checks a service")
+    run_p.add_argument(
+        "--version-ref", default="local", help="APP_VERSION_REF of the checks (a tag or a commit)"
+    )
     run_p.add_argument("--json", type=Path, help="write the result as JSON")
 
     args = parser.parse_args(arg_list)
@@ -681,6 +697,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 manifest_path=args.manifest,
                 cwd=args.cwd,
                 app_url=args.app_url,
+                version_ref=args.version_ref,
                 json_path=args.json,
                 environ=os.environ,
             )

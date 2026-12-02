@@ -41,6 +41,7 @@ STALL_SECONDS = 90.0
 TIMEOUT_EXIT = 124
 NOT_FOUND_EXIT = 127
 _TAIL = 2000
+_MIN_SECRET = 8  # a shorter value (a count, a flag) is not a secret to redact
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,8 @@ def hook_env(
 
 
 def _tail(text: str, secrets: Sequence[str]) -> str:
-    return redact_value(text[-_TAIL:], extra_secrets=secrets) if text else ""
+    """Redact the whole text, then keep its end: a secret is never cut in two."""
+    return redact_value(text, extra_secrets=secrets)[-_TAIL:] if text else ""
 
 
 def run_step(
@@ -151,12 +153,13 @@ def run_step(
             except subprocess.TimeoutExpired:
                 continue
     finally:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
+        # The whole group goes, also after a normal exit: a check leaves no process behind.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            if proc.poll() is None:
                 proc.kill()
-            proc.wait()
+        proc.wait()
     for reader in readers:
         reader.join(timeout=2.0)
     code = TIMEOUT_EXIT if kind else int(proc.returncode or 0)
@@ -184,7 +187,7 @@ def run_checks(
     check gets ``min(its timeout, the rest of the budget)``. With ``stop_on_fail``, the first
     failure ends the run.
     """
-    secrets = [v for k, v in env.items() if _SECRET_NAME.search(k)]
+    secrets = [v for k, v in env.items() if _SECRET_NAME.search(k) and len(v) >= _MIN_SECRET]
     results: list[StepResult] = []
     boot_end = time.monotonic() + bootstrap_cap_seconds
     for command in dict.fromkeys(c.strip() for c in bootstrap if c.strip()):
@@ -204,8 +207,9 @@ def run_checks(
                 if kind
                 else f"bootstrap exited with code {code}"
             )
-            res = StepResult("bootstrap", False, code, time.monotonic() - t0, detail)
-            return [*results, StepResult(**{**asdict(res), "stderr_tail": _tail(err, secrets)})]
+            seconds = time.monotonic() - t0
+            tails = (_tail(out, secrets), _tail(err, secrets))
+            return [*results, StepResult("bootstrap", False, code, seconds, detail, *tails)]
     end = time.monotonic() + budget_seconds
     for step in steps:
         t0 = time.monotonic()
@@ -233,5 +237,10 @@ def run_checks(
             )
         )
         if code != 0 and (stop_on_fail or time.monotonic() >= end):
+            why = "an earlier check failed" if stop_on_fail else "the cell budget ended"
+            results += [
+                StepResult(rest.id, False, -1, 0.0, f"not run: {why}")
+                for rest in steps[steps.index(step) + 1 :]
+            ]
             break
     return results
