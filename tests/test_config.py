@@ -252,3 +252,19 @@ def test_config_cli_export_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyP
         )
         == 1
     )
+
+
+def test_from_model_refuses_a_field_with_two_environment_names() -> None:
+    from pydantic import AliasChoices
+
+    class _TwoNames(BaseModel):
+        token: str = Field(validation_alias=AliasChoices("NEW_TOKEN", "OLD_TOKEN"))
+
+    with pytest.raises(ValueError, match="'token' has 2 environment names"):
+        EnvironmentManifest.from_model(_TwoNames)
+
+    class _OneName(BaseModel):
+        token: str = Field(validation_alias=AliasChoices("ONLY_TOKEN"))
+
+    (field,) = EnvironmentManifest.from_model(_OneName).fields
+    assert field.env == "ONLY_TOKEN"

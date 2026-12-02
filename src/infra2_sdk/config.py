@@ -169,6 +169,12 @@ class EnvironmentManifest(ContractModel):
                 if isinstance(raw_alias, str)
                 else [str(c) for c in getattr(raw_alias, "choices", ()) if isinstance(c, str)]
             )
+            if len(val_aliases) > 1:
+                # A manifest names one variable for each field. A second name is not read.
+                raise ValueError(
+                    f"settings field {name!r} has {len(val_aliases)} environment names "
+                    f"{val_aliases}: give it one"
+                )
             canonical = (val_aliases[0] if val_aliases else f"{prefix}{name}").strip().upper()
             extra = info.json_schema_extra if isinstance(info.json_schema_extra, Mapping) else {}
             required = bool(info.is_required())
