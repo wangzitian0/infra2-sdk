@@ -17,7 +17,7 @@ Versions follow the [README Compatibility](README.md#compatibility) rule. Releas
 
 ### Security
 
-- **`ContractModel.to_dict()` and `to_json()`**: a field with `repr=False` (`Postgres.url`, `Redis.url`, `S3.access_key_id`, `S3.secret_access_key`, `LlmSettings.api_key`) is `[REDACTED]`. Pass `reveal_secrets=True` to get the value.
+- **`ContractModel.to_dict()` and `to_json()`**: a field with `repr=False` (`Postgres.url`, `Redis.url`, `S3.access_key_id`, `S3.secret_access_key`, `LlmSettings.api_key`) is `[REDACTED]`. Pass `reveal_secrets=True` to get the value, also for a round trip through `from_dict(to_dict())`: without it, `Postgres` and `Redis` refuse the masked URL, and `S3` and `LlmSettings` accept `[REDACTED]` as the credential. Only the top-level fields are masked; no SDK contract holds another contract with a secret.
 - **`http` retries**: only a timeout, a network error (`httpx.NetworkError`, `ConnectionError`) and `httpx.RemoteProtocolError` are tried again. A certificate that does not verify, another `OSError`, a bad URL and a proxy error are not.
 - **`EnvironmentManifest.from_model()`**: a settings field with 2 or more environment names (`AliasChoices`) raises `ValueError`. Before, the manifest named only the first one.
 
