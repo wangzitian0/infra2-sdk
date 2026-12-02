@@ -384,3 +384,24 @@ def test_the_migrations_refuse_a_database_url_that_is_not_postgres() -> None:
         done = subprocess.run(alembic, cwd=TODO_DIR, env=env, capture_output=True, timeout=60)
         assert done.returncode != 0
         assert b"DATABASE_URL must be a postgresql:// URL" in done.stderr, done.stderr[-300:]
+
+
+def test_cross_origin_requests_only_for_a_local_run(monkeypatch) -> None:
+    wire_fake_todo_pg(monkeypatch)
+    preflight = {
+        "Origin": "https://elsewhere.example",
+        "Access-Control-Request-Method": "POST",
+    }
+    for environment, allowed in (
+        ("local_dev", True),
+        ("local_test", True),
+        ("staging", False),
+        ("production", False),
+        ("", False),
+    ):
+        monkeypatch.setenv("ENVIRONMENT", environment)
+        todo_mod = load_todo_module(f"todo_app_cors_{environment or 'unset'}")
+        client = TestClient(todo_mod.fastapi_app)
+        answer = client.options("/api/todos", headers=preflight)
+        has_header = "access-control-allow-origin" in answer.headers
+        assert has_header is allowed, (environment, answer.status_code, dict(answer.headers))

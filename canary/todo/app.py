@@ -31,7 +31,13 @@ from pydantic import BaseModel, Field, StrictBool, StrictStr
 from pydantic_ai.exceptions import UserError
 
 from infra2_sdk import __version__ as _SDK_VERSION
-from infra2_sdk.config import EnvironmentManifest, RuntimeEnvKey, assert_env
+from infra2_sdk.config import (
+    EnvironmentManifest,
+    EnvironmentTier,
+    RuntimeEnvKey,
+    assert_env,
+    resolve_tier,
+)
 from infra2_sdk.http import RateLimitWindow, create_async_http_client
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
@@ -541,9 +547,22 @@ CANARY_ENV_MANIFEST = EnvironmentManifest.from_model(CanarySettings, source="can
 fastapi_app = FastAPI(
     title="Canary Todo", description="Canary Service", docs_url="/docs", redoc_url=None
 )
-fastapi_app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
-)
+
+
+def _local_only_cors() -> bool:
+    """Cross-origin requests only for a local run. A deployed slot serves its page and its
+    API from one origin, and the platform probes call it server to server."""
+    try:
+        tier = resolve_tier(os.environ.get(RuntimeEnvKey.ENVIRONMENT, ""))
+    except ValueError:
+        return False
+    return tier in {EnvironmentTier.LOCAL_DEV, EnvironmentTier.LOCAL_TEST}
+
+
+if _local_only_cors():
+    fastapi_app.add_middleware(
+        CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+    )
 init_service(
     fastapi_app,
     name=_BOOT_CFG.canary_service_name,
