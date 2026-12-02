@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -240,7 +241,17 @@ def _check_all() -> None:
 
     with TestClient(app) as client:
         resp = client.get("/sse")
-        assert resp.status_code == 200 and "stream-ok" in resp.text
+    assert resp.status_code == 200
+    events = [block.split("\n", 1) for block in resp.text.strip().split("\n\n")]
+    names = [name.removeprefix("event: ") for name, _data in events]
+    # Each delta is its own event.
+    deltas = [
+        json.loads(data.removeprefix("data: "))["text"]
+        for name, data in events
+        if name == "event: delta"
+    ]
+    assert names[0] == "meta" and names[-1] == "done" and len(deltas) > 1, names
+    assert "".join(deltas) == "stream-ok"
 
 
 def main(extra: str) -> None:

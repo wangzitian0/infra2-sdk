@@ -1,4 +1,4 @@
-"""Black-box tests for `infra2_sdk.llm` derivation, decoding, lifecycle, retries, and SSE."""
+"""Black-box tests for `infra2_sdk.llm`: settings, wire format, errors, telemetry, streams."""
 
 from __future__ import annotations
 
@@ -9,13 +9,11 @@ import pickle
 import sys
 import threading
 import traceback
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import ModuleType
 from typing import Any
 
-import httpx
-import openai
 import pytest
 from opentelemetry import metrics as otel_metrics
 from opentelemetry import trace as otel_trace
@@ -28,28 +26,128 @@ from pydantic_ai import UsageLimits, models
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import (
     ModelAPIError,
-    ModelConnectionError,
     ModelHTTPError,
-    ModelRateLimitError,
-    ModelTimeoutError,
-    UnexpectedModelBehavior,
+    ModelQuotaExceededError,
+    ModelRequestRejectedError,
+    ModelUnavailableError,
     UsageLimitExceeded,
 )
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
-from infra2_sdk.llm import (
-    DecodingSpec,
-    LlmError,
-    LlmSettings,
-    create_llm_agent,
-    stream_text,
-)
+from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.telemetry import bind_log_context
 
 models.ALLOW_MODEL_REQUESTS = False
+
+# Built at run time: a traceback prints source lines, and these lines must not hold them.
+BODY_SECRET = "-".join(("body", "secret", "1"))
+COOKIE_SECRET = "-".join(("cookie", "secret", "2"))
+
+
+class _ChatServer:
+    """A local chat endpoint. ``plan`` holds the status, or the status and the error code,
+    of the next answers; ``"sse-error"`` streams two deltas and then an error event."""
+
+    def __init__(self) -> None:
+        self.plan: list[Any] = []
+        self.requests: list[tuple[dict[str, str], dict[str, Any]]] = []
+        self.connections: set[Any] = set()
+        chat = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                chat.connections.add(self.client_address)
+                chat.requests.append(({k.lower(): v for k, v in self.headers.items()}, body))
+                answer = chat.plan.pop(0) if chat.plan else 200
+                if answer == "sse-error":
+                    self._stream(body)
+                    return
+                status, code = answer if isinstance(answer, tuple) else (answer, "code-1")
+                message = {"role": "assistant", "content": "wire-ok"}
+                payload: dict[str, Any] = {
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": f"{body['model']}-served",
+                    "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+                }
+                if status != 200:
+                    payload = {"error": {"message": f"upstream {BODY_SECRET}", "code": code}}
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Set-Cookie", f"sid={COOKIE_SECRET}")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _stream(self, body: dict[str, Any]) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for text in ("one", "two"):
+                    delta = {"role": "assistant", "content": text}
+                    chunk = {
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion.chunk",
+                        "created": 1700000000,
+                        "model": body["model"],
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                event = {"error": {"message": f"upstream {BODY_SECRET}", "code": "code-1"}}
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                self.close_connection = True
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self._server.server_port}/v4"
+
+    def settings(self, provider: str = "openai-compatible") -> LlmSettings:
+        return LlmSettings(
+            provider=provider, api_key="sk-local", base_url=self.base_url, small_model="model-s"
+        )
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+@pytest.fixture
+def chat() -> Iterator[_ChatServer]:
+    server = _ChatServer()
+    try:
+        with models.override_allow_model_requests(True):
+            yield server
+    finally:
+        server.close()
+
+
+@pytest.fixture
+def no_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retry of pydantic_ai sleeps with ``asyncio.sleep``."""
+
+    async def _no_sleep(_delay: float, *_a: Any) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+
+
+def _secrets_in(error: BaseException) -> list[str]:
+    text = "".join(traceback.format_exception(error)) + repr(error) + repr(vars(error))
+    return [secret for secret in (BODY_SECRET, COOKIE_SECRET) if secret in text]
 
 
 def test_llm_settings_from_env_and_decoding_spec_validation() -> None:
@@ -93,138 +191,167 @@ def test_llm_settings_from_env_and_decoding_spec_validation() -> None:
         DecodingSpec(timeout=float("inf"))
 
 
-async def test_create_llm_agent_wire_zai_override_providers_and_client_close(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_wire_format_providers_and_connections(chat: _ChatServer) -> None:
+    zai = create_llm_agent(
+        "unit.zai",
+        model="glm-4.7",
+        settings=chat.settings("zai"),
+        decoding=DecodingSpec(decoding_version="v2", thinking=False, max_tokens=256, timeout=15),
+    )
+    assert (await zai.run("first")).output == "wire-ok"
+    assert (await zai.run("second", model_settings={"max_tokens": 512})).output == "wire-ok"
+    # Z.AI gets `max_tokens` only, also for the setting of one run.
+    for (headers, body), limit in zip(chat.requests, (256, 512), strict=True):
+        assert (body["max_tokens"], "max_completion_tokens" in body) == (limit, False)
+        assert body["thinking"]["type"] == "disabled"
+        assert not {"traceparent", "x-request-id"} & set(headers)
+    assert zai.model.settings["timeout"] == 15
+
+    # The requests of one agent share one connection. `async with` closes the client.
+    chat.connections.clear()
+    agent = create_llm_agent("unit.compat", settings=chat.settings())
+    for _ in range(3):
+        await agent.run("ping")
+    assert len(chat.connections) == 1
+    assert agent.model.settings["timeout"] == 60.0
+    assert isinstance(agent.model.provider, OpenAICompatibleProvider)
+    async with agent:
+        await agent.run("ping")
+    assert agent.model.client.is_closed() is True
+    assert (await agent.run("after the close")).output == "wire-ok"
+
+    router = create_llm_agent(
+        "unit.router",
+        model="vendor/model-x",
+        settings=LlmSettings(provider="openrouter", api_key="sk-or"),
+    )
+    assert router.model.model_name == "vendor/model-x"
+    assert router.model.provider.base_url.rstrip("/") == "https://openrouter.ai/api/v1"
+
+    with pytest.raises(ValueError, match="timeout"):
+        create_llm_agent("unit.bad", model=TestModel(), model_settings={"timeout": True})
+    with pytest.raises(ValueError, match="call_site"):
+        create_llm_agent("Bad Site", model=TestModel())
+    for bad_attempts in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="max_attempts"):
+            create_llm_agent("unit.bad", model=TestModel(), max_attempts=bad_attempts)  # type: ignore[arg-type]
+
+
+async def test_provider_error_keeps_its_class_and_loses_the_provider_text(
+    chat: _ChatServer, no_wait: None
 ) -> None:
-    captured_requests: list[tuple[dict[str, str], dict[str, Any]]] = []
-    created_http_clients: list[httpx.AsyncClient] = []
+    agent = create_llm_agent("unit.errors", settings=chat.settings(), max_attempts=3)
 
-    class _SpyAsyncClient(httpx.AsyncClient):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            created_http_clients.append(self)
+    # (answers, error class, status, requests sent)
+    for plan, error_class, status, sent in (
+        ([503, 503, 503], ModelUnavailableError, 503, 3),
+        ([400], ModelRequestRejectedError, 400, 1),
+    ):
+        chat.plan, chat.requests = list(plan), []
+        with pytest.raises(error_class) as info:
+            await agent.run("hi")
+        error = info.value
+        assert isinstance(error, ModelHTTPError) and error.status_code == status
+        assert len(chat.requests) == sent
+        assert str(error) == f"{type(error).__name__} (http={status}, provider_code=code-1)"
+        assert error.model_name == "model-s" and error.provider_error_code == "code-1"
+        assert error.headers is not None and error.headers["set-cookie"] == "[REDACTED]"
+        assert error.__cause__ is None and error.__context__ is None
+        for item in (error, copy.copy(error), pickle.loads(pickle.dumps(error))):
+            assert type(item) is type(error) and _secrets_in(item) == []
 
-    monkeypatch.setattr(httpx, "AsyncClient", _SpyAsyncClient)
+    # The history of a run that recovered has no text of the failed attempt.
+    chat.plan = [503]
+    recovered = await agent.run("hi")
+    assert recovered.output == "wire-ok"
+    assert BODY_SECRET.encode() not in recovered.all_messages_json()
 
-    class _ChatHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(n).decode())
-            captured_requests.append(({k.lower(): v for k, v in self.headers.items()}, body))
-            payload = json.dumps(
-                {
-                    "id": "chatcmpl-loop",
-                    "object": "chat.completion",
-                    "created": 1700000000,
-                    "model": body["model"],
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {"role": "assistant", "content": "wire-ok"},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
-                }
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+    # pydantic_ai knows the codes of Z.AI: 1113 is a used-up quota, 1302 is a rate limit.
+    zai = create_llm_agent("unit.codes", settings=chat.settings("zai"), max_attempts=3)
+    chat.plan, chat.requests = [(429, "1113")], []
+    with pytest.raises(ModelQuotaExceededError):
+        await zai.run("hi")
+    assert len(chat.requests) == 1
+    chat.plan, chat.requests = [(429, "1302")], []
+    assert (await zai.run("hi")).output == "wire-ok"
+    assert len(chat.requests) == 2
 
-        def log_message(self, *_a: object) -> None:
-            return
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _ChatHandler)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
-    base_url = f"http://127.0.0.1:{srv.server_port}/v4"
-    try:
-        with models.override_allow_model_requests(True):
-            # 1. Z.AI sets extra_body.max_tokens and honors per-run overrides.
-            zai_cfg = LlmSettings(
-                provider="zai",
-                api_key="sk-zai-wire",
-                base_url=base_url,
-                small_model="glm-5.3-flash",
-            )
-            zai_agent = create_llm_agent(
-                "unit.zai",
-                role="small",
-                settings=zai_cfg,
-                decoding=DecodingSpec(
-                    decoding_version="v2", thinking=False, max_tokens=256, timeout=15.0
-                ),
-            )
-            async with zai_agent:
-                r1 = await zai_agent.run("first")
-                r2 = await zai_agent.run("second", model_settings={"max_tokens": 512})
-                assert r1.output == "wire-ok" and r2.output == "wire-ok"
-            # http_client closed cleanly when async with agent exits.
-            assert created_http_clients[-1].is_closed is True
-            assert captured_requests[0][1]["max_tokens"] == 256
-            thinking_payload = captured_requests[0][1]["thinking"]
-            assert (
-                thinking_payload == {"type": "disabled"}
-                or thinking_payload.get("clear_thinking") is False
-            )
-            assert captured_requests[1][1]["max_tokens"] == 512
-            assert captured_requests[0][0]["user-agent"]
-            assert "x-request-id" not in captured_requests[0][0]
-
-            # 2. Bare agent.run() closes http_client and reopens transparently on 2nd run.
-            bare_agent = create_llm_agent(
-                "unit.bare",
-                role="small",
-                settings=zai_cfg,
-                decoding=DecodingSpec(max_tokens=128),
-            )
-            assert (await bare_agent.run("call 1")).output == "wire-ok"
-            first_hc = created_http_clients[-1]
-            assert first_hc.is_closed is True
-            assert (await bare_agent.run("call 2")).output == "wire-ok"
-            second_hc = created_http_clients[-1]
-            assert second_hc is not first_hc and second_hc.is_closed is True
-
-            # 3. openai-compatible uses OpenAICompatibleProvider cleanly against custom base_url.
-            compat_cfg = LlmSettings(
-                provider="openai-compatible",
-                api_key="sk-compat",
-                base_url=base_url,
-                small_model="qwen-local",
-            )
-            compat_agent = create_llm_agent("unit.compat", role="small", settings=compat_cfg)
-            assert isinstance(compat_agent.model.wrapped.provider, OpenAICompatibleProvider)
-            async with compat_agent:
-                assert (await compat_agent.run("ping")).output == "wire-ok"
-            assert created_http_clients[-1].is_closed is True
-
-            # 4. openrouter default base_url wires cleanly.
-            or_cfg = LlmSettings(
-                provider="openrouter",
-                api_key="sk-or",
-                small_model="openai/gpt-4o-mini",
-            )
-            or_agent = create_llm_agent("unit.or", role="small", settings=or_cfg)
-            assert (
-                or_agent.model.wrapped.provider.base_url.rstrip("/")
-                == "https://openrouter.ai/api/v1"
-            )
-
-        with pytest.raises(ValueError, match="timeout"):
-            create_llm_agent(
-                "unit.bad_timeout",
-                model=TestModel(custom_output_text="ok"),
-                model_settings={"timeout": True},
-            )
-    finally:
-        srv.shutdown()
-        srv.server_close()
+    # The fallback capability selects the error by its class.
+    backup = FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("from-backup")]))
+    chat.plan = [503]
+    with_backup = create_llm_agent(
+        "unit.fallback",
+        settings=chat.settings(),
+        max_attempts=1,
+        capabilities=[ModelFallback(backup)],
+    )
+    assert (await with_backup.run("hi")).output == "from-backup"
 
 
-async def test_create_llm_agent_spans_metrics_model_override_retries_and_redaction(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_free_text_in_an_error_attribute_does_not_stay() -> None:
+    """A code or a note that holds text is not a code: it does not stay on the error."""
+
+    def _fail(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        error = ModelHTTPError(
+            status_code=500,
+            model_name="model-s",
+            body={"detail": BODY_SECRET},
+            headers={"Authorization": f"Bearer {BODY_SECRET}", "x-request-id": "req-1"},
+            provider_error_code=f"code {BODY_SECRET}",
+            hint=BODY_SECRET,
+            retry_after=2.5,
+        )
+        error.suggested_model_id = BODY_SECRET
+        error.add_note(BODY_SECRET)
+        raise error
+
+    with pytest.raises(ModelHTTPError) as info:
+        await create_llm_agent("unit.attrs", model=FunctionModel(_fail), max_attempts=1).run("hi")
+    error = info.value
+    assert _secrets_in(error) == [] and not hasattr(error, "__notes__")
+    assert str(error) == "ModelHTTPError (http=500, provider_code=redacted)"
+    assert (error.body, error.hint, error.retry_after) == (None, None, 2.5)
+    assert error.suggested_model_id is None
+    # pydantic_ai builds the text of a copy again, from the safe attributes.
+    copied = pickle.loads(pickle.dumps(error))
+    assert _secrets_in(copied) == [] and "Did you mean" not in str(copied)
+    assert error.headers == {"authorization": "[REDACTED]", "x-request-id": "req-1"}
+
+
+async def test_an_exception_that_is_not_of_the_provider_passes_unchanged() -> None:
+    cause = RuntimeError("the cause")
+    bug = ValueError("application detail")
+    bug.__cause__ = cause
+
+    def _bug(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        raise bug
+
+    failing = create_llm_agent("unit.bug", model=FunctionModel(_bug))
+    with pytest.raises(ValueError, match="^application detail$") as info:
+        await failing.run("hi")
+    assert info.value is bug and bug.__cause__ is cause
+
+    with pytest.raises(UsageLimitExceeded):
+        await create_llm_agent("unit.limit", model=TestModel()).run(
+            "hi", usage_limits=UsageLimits(request_limit=0)
+        )
+
+    # The same in a stream: an error of a tool is the error of the application.
+    async def _call_tool(_msgs: list[ModelMessage], _info: AgentInfo) -> Any:
+        yield {0: DeltaToolCall(name="lookup", json_args="{}", tool_call_id="call-1")}
+
+    streaming = create_llm_agent("unit.tool", model=FunctionModel(stream_function=_call_tool))
+
+    @streaming.tool_plain
+    def lookup() -> str:
+        raise KeyError("row 7")
+
+    with pytest.raises(KeyError, match="row 7"):
+        _ = [delta async for delta in stream_text(streaming, "hi")]
+
+
+async def test_spans_metrics_and_model_override(
+    chat: _ChatServer, no_wait: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     span_exporter = InMemorySpanExporter()
     tp = TracerProvider()
@@ -237,418 +364,144 @@ async def test_create_llm_agent_spans_metrics_model_override_retries_and_redacti
     otel_metrics._internal._METER_PROVIDER_SET_ONCE._done = False
     otel_metrics._internal._METER_PROVIDER = None
     otel_metrics.set_meter_provider(mp)
+    fake_structlog = ModuleType("structlog.contextvars")
+    fake_structlog.get_contextvars = lambda: {"infra.llm.batch_id": "batch-7"}  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "structlog.contextvars", fake_structlog)
 
-    async def _fast_sleep(_delay: float) -> None:
-        return None
-
-    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
-
+    prompt = "-".join(("prompt", "secret", "3"))
     try:
         agent = create_llm_agent(
             "unit.summary",
-            role="small",
-            model=TestModel(custom_output_text="ok-result"),
-            decoding=DecodingSpec(decoding_version="unit.v1", thinking=False),
+            settings=chat.settings(),
+            decoding=DecodingSpec(decoding_version="unit.v1"),
+            max_attempts=2,
         )
-        fake_sl = ModuleType("structlog.contextvars")
-        fake_sl.get_contextvars = lambda: {"infra.llm.batch_id": "batch-7"}  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "structlog.contextvars", fake_sl)
+        chat.plan = [503]
         with bind_log_context(**{"infra.llm.prompt_sha256": "abc123"}):
-            res = await agent.run(
-                "summarize secret payload SECRET_TEXT_99",
-                usage_limits=UsageLimits(request_limit=2),
-            )
-            # Per-run model= and agent.override(model=...) keep call_site telemetry & guards.
-            res_run_ovr = await agent.run(
-                "override per-run",
-                model=TestModel(model_name="ovr-run", custom_output_text="run-ovr-ok"),
-            )
-            with agent.override(
-                model=TestModel(model_name="ovr-ctx", custom_output_text="ctx-ovr-ok")
-            ):
-                res_ctx_ovr = await agent.run("override ctx")
-        assert res.output == "ok-result"
-        assert res_run_ovr.output == "run-ovr-ok"
-        assert res_ctx_ovr.output == "ctx-ovr-ok"
+            await agent.run(prompt)
+            # A model of one run and of `override` has the same call-site telemetry.
+            await agent.run(prompt, model=TestModel(model_name="run-model"))
+            with agent.override(model=TestModel(model_name="context-model")):
+                await agent.run(prompt)
 
         spans = span_exporter.get_finished_spans()
-        invoke_spans = [s for s in spans if s.name == "invoke_agent unit.summary"]
-        chat_spans = [s for s in spans if s.name.startswith("chat ")]
-        assert len(invoke_spans) >= 3 and len(chat_spans) >= 3
-        assert dict(invoke_spans[0].attributes or {})["infra.llm.prompt_sha256"] == "abc123"
-        assert dict(invoke_spans[0].attributes or {})["infra.llm.batch_id"] == "batch-7"
-        for cs in chat_spans:
-            attrs = dict(cs.attributes or {})
+        rendered = str(
+            [
+                (s.name, dict(s.attributes or {}), s.status.description)
+                + tuple(str(dict(event.attributes or {})) for event in s.events)
+                for s in spans
+            ]
+        )
+        assert prompt not in rendered
+        runs = [s for s in spans if s.name == "invoke_agent unit.summary"]
+        requests = [s for s in spans if s.name.startswith("chat ")]
+        assert (len(runs), len(requests)) == (3, 3)
+        for span in (*runs, *requests):
+            attrs = dict(span.attributes or {})
             assert attrs["infra.llm.call_site"] == "unit.summary"
             assert attrs["infra.llm.decoding_version"] == "unit.v1"
-        assert "SECRET_TEXT_99" not in str(spans)
+            assert attrs["infra.llm.prompt_sha256"] == "abc123"
+            assert attrs["infra.llm.batch_id"] == "batch-7"
 
-        # Metrics include gen_ai.operation.name=chat and infra.llm.* across overrides.
-        metric_attrs = [
-            dict(dp.attributes or {})
-            for rm in metric_reader.get_metrics_data().resource_metrics
-            for sm in rm.scope_metrics
-            for m in sm.metrics
-            if m.name == "gen_ai.client.operation.duration"
-            for dp in m.data.data_points
+        points = [
+            (
+                point.attributes["gen_ai.request.model"],
+                point.attributes["gen_ai.response.model"],
+                point.attributes.get("error.type"),
+            )
+            for resource in metric_reader.get_metrics_data().resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            if metric.name == "gen_ai.client.operation.duration"
+            for point in metric.data.data_points
+            if point.attributes["infra.llm.call_site"] == "unit.summary"
         ]
-        models_seen = {a.get("gen_ai.request.model") for a in metric_attrs}
-        assert models_seen >= {"test", "ovr-run", "ovr-ctx"}
-        assert sum(1 for a in metric_attrs if a.get("infra.llm.call_site") == "unit.summary") >= 3
-
-        # A transport timeout is tried again.
-        timeout_calls = {"n": 0}
-
-        def _timeout_then_ok(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            timeout_calls["n"] += 1
-            if timeout_calls["n"] == 1:
-                raise httpx.ConnectTimeout("connect timeout Bearer sk-secret-timeout-1")
-            return ModelResponse(parts=[TextPart("recovered-timeout")])
-
-        retrying_agent = create_llm_agent(
-            "unit.retry",
-            model=FunctionModel(_timeout_then_ok),
-            max_attempts=3,
-        )
-        assert (await retrying_agent.run("hi")).output == "recovered-timeout"
-        assert timeout_calls["n"] == 2
-
-        # A terminal provider code fails with no retry, on a status that is retried without
-        # the code. The error holds safe fields only.
-        terminal_calls = {"n": 0}
-        terminal_secret = "-".join(("sk", "leak", "999"))
-        terminal_param = "-".join(("leak", "param"))
-
-        def _terminal_fail(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            terminal_calls["n"] += 1
-            url = f"https://api.z.ai/api/coding/paas/v4?api_key={terminal_param}"
-            resp = httpx.Response(429, request=httpx.Request("POST", url), json={"code": "1113"})
-            message = f"Bearer {terminal_secret}"
-            raise openai.RateLimitError(message, response=resp, body={"code": "1113"})
-
-        fail_agent = create_llm_agent(
-            "unit.terminal",
-            model=FunctionModel(_terminal_fail),
-            max_attempts=3,
-        )
-        with pytest.raises(LlmError) as exc_info:
-            await fail_agent.run("hi")
-        terminal = exc_info.value
-        assert terminal_calls["n"] == 1
-        assert type(terminal) is LlmError
-        assert str(terminal) == "RateLimitError (http=429, provider_code=1113)"
-        assert (terminal.status_code, terminal.provider_code) == (429, "1113")
-        assert (terminal.retryable, terminal.retry_after) == (False, None)
-        assert terminal.model_name == "function:_terminal_fail:"
-        # The original exception is not the cause and not the context.
-        assert terminal.__cause__ is None and terminal.__context__ is None
-        # The traceback shows where the failure started.
-        assert "_terminal_fail" in [f.name for f in traceback.extract_tb(terminal.__traceback__)]
-        rendered = "".join(traceback.format_exception(terminal))
-        assert terminal_secret not in rendered and terminal_param not in rendered
-        # A pickle and a copy have the same class and the same fields.
-        for duplicate in (pickle.loads(pickle.dumps(terminal)), copy.copy(terminal)):
-            assert type(duplicate) is LlmError and str(duplicate) == str(terminal)
-            assert vars(duplicate) == vars(terminal)
-
-        # A provider error of pydantic_ai: the object is LlmError and that class also. The
-        # body and each credential of the headers do not leave.
-        body_secret = "-".join(("sk", "body", "leak", "1"))
-        header_secret = "-".join(("sk", "hdr", "leak", "2"))
-
-        def _http_err(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            raise ModelHTTPError(
-                status_code=500,
-                model_name="glm",
-                body=f"Bearer {body_secret}",
-                headers={"Authorization": f"Bearer {header_secret}", "x-request-id": "req-1"},
-            )
-
-        http_err_agent = create_llm_agent(
-            "unit.http_err",
-            model=FunctionModel(_http_err),
-            max_attempts=1,
-        )
-        with pytest.raises(LlmError) as http_exc:
-            await http_err_agent.run("hi")
-        http_error = http_exc.value
-        assert isinstance(http_error, ModelHTTPError) and type(http_error) is not ModelHTTPError
-        assert type(http_error).__name__ == "ModelHTTPError"
-        assert str(http_error) == "ModelHTTPError (http=500, provider_code=none)"
-        assert (http_error.status_code, http_error.retryable) == (500, True)
-        assert http_error.body == str(http_error) and http_error.message == str(http_error)
-        assert http_error.headers == {"authorization": "[REDACTED]", "x-request-id": "req-1"}
-        leaked = "".join(traceback.format_exception(http_error)) + repr(vars(http_error))
-        assert body_secret not in leaked and header_secret not in leaked
-        # A copy and a pickle keep the class and the safe attributes, and no state of the run.
-        for duplicate in (copy.copy(http_error), pickle.loads(pickle.dumps(http_error))):
-            assert type(duplicate) is type(http_error) and str(duplicate) == str(http_error)
-            assert vars(duplicate) == {
-                "model_name": "function:_http_err:",
-                "status_code": 500,
-                "provider_code": None,
-                "retryable": True,
-                "retry_after": None,
-                "headers": {"authorization": "[REDACTED]", "x-request-id": "req-1"},
-                "suggested_model_id": None,
-                "hint": None,
-                "body": str(http_error),
-                "provider_error_code": None,
-                "provider_error_type": None,
-                "in_stream": False,
-                "message": str(http_error),
-                "_safe_names": duplicate._safe_names,
-            }
-
-        # pydantic_ai names an HTTP error class after its category. The safe error keeps
-        # that name and that category class.
-        from pydantic_ai import exceptions as pa_exceptions
-
-        def _categorized(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            raise pa_exceptions._HTTPModelRateLimitError(  # noqa: SLF001
-                status_code=429, model_name="glm", body=None, retry_after=60.0
-            )
-
-        with pytest.raises(LlmError) as categorized_exc:
-            await create_llm_agent(
-                "unit.categorized", model=FunctionModel(_categorized), max_attempts=3
-            ).run("hi")
-        categorized = categorized_exc.value
-        assert type(categorized).__name__ == "ModelRateLimitError"
-        assert isinstance(categorized, ModelRateLimitError) and isinstance(
-            categorized, ModelHTTPError
-        )
-        assert str(categorized) == "ModelRateLimitError (http=429, provider_code=none)"
-        # pydantic_ai renames this class: a pickle finds it by its module attribute.
-        for duplicate in (copy.copy(categorized), pickle.loads(pickle.dumps(categorized))):
-            assert type(duplicate) is type(categorized)
-            assert (str(duplicate), duplicate.retry_after) == (str(categorized), 60.0)
-
-        # The retry capability of pydantic_ai reads the wait of the provider from the safe
-        # error: a short wait gets the next attempt, a wait that is too long gets none.
-        def _limited(retry_after: float) -> tuple[Any, dict[str, int]]:
-            calls = {"n": 0}
-
-            def _fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-                calls["n"] += 1
-                if calls["n"] == 1:
-                    raise ModelHTTPError(
-                        status_code=429, model_name="glm", body=None, retry_after=retry_after
-                    )
-                return ModelResponse(parts=[TextPart("after-limit")])
-
-            return create_llm_agent("unit.limit", model=FunctionModel(_fn), max_attempts=3), calls
-
-        limited_agent, limited_calls = _limited(0.01)
-        assert (await limited_agent.run("hi")).output == "after-limit"
-        assert limited_calls["n"] == 2
-
-        long_agent, long_calls = _limited(30.0)
-        with pytest.raises(LlmError) as long_exc:
-            await long_agent.run("hi")
-        assert long_calls["n"] == 1
-        assert (long_exc.value.status_code, long_exc.value.retry_after) == (429, 30.0)
-        assert long_exc.value.retryable is True and isinstance(long_exc.value, ModelAPIError)
-
-        # The provider says that a retry does not help: no other attempt.
-        hint_calls = {"n": 0}
-
-        def _no_retry_hint(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            hint_calls["n"] += 1
-            raise ModelHTTPError(
-                status_code=503, model_name="glm", body=None, headers={"x-should-retry": "false"}
-            )
-
-        with pytest.raises(LlmError) as hint_exc:
-            await create_llm_agent(
-                "unit.hint", model=FunctionModel(_no_retry_hint), max_attempts=3
-            ).run("hi")
-        assert (hint_calls["n"], hint_exc.value.retryable) == (1, False)
-
-        # Each attempt fails: the last error is raised after max_attempts.
-        always_calls = {"n": 0}
-
-        def _always_503(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            always_calls["n"] += 1
-            raise ModelHTTPError(status_code=503, model_name="glm", body=None, retry_after=0.01)
-
-        with pytest.raises(LlmError, match="http=503"):
-            await create_llm_agent(
-                "unit.always", model=FunctionModel(_always_503), max_attempts=3
-            ).run("hi")
-        assert always_calls["n"] == 3
-
-        for bad_attempts in (0, -1, True, 1.5):
-            with pytest.raises(ValueError, match="max_attempts"):
-                create_llm_agent("unit.bad", model=TestModel(), max_attempts=bad_attempts)  # type: ignore[arg-type]
-
-        # The fallback capability of pydantic_ai selects the safe error by its class.
-        backup_calls = {"n": 0}
-
-        def _backup(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            backup_calls["n"] += 1
-            return ModelResponse(parts=[TextPart("from-backup")])
-
-        fallback_agent = create_llm_agent(
-            "unit.fallback",
-            model=FunctionModel(_always_503),
-            max_attempts=1,
-            capabilities=[ModelFallback(FunctionModel(_backup))],
-        )
-        assert (await fallback_agent.run("hi")).output == "from-backup"
-        assert backup_calls["n"] == 1
-
-        # A transport failure is the timeout or the connection class of pydantic_ai also.
-        def _connect_timeout(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            raise httpx.ConnectTimeout("connect timeout")
-
-        def _connect_error(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            raise httpx.ConnectError("connection refused")
-
-        for failing, provider_class in (
-            (_connect_timeout, ModelTimeoutError),
-            (_connect_error, ModelConnectionError),
-        ):
-            backup_calls["n"] = 0
-            transport_agent = create_llm_agent(
-                "unit.transport",
-                model=FunctionModel(failing),
-                max_attempts=1,
-                capabilities=[ModelFallback(FunctionModel(_backup))],
-            )
-            assert (await transport_agent.run("hi")).output == "from-backup"
-            assert backup_calls["n"] == 1
-            with pytest.raises(LlmError) as transport_exc:
-                await create_llm_agent(
-                    "unit.transport", model=FunctionModel(failing), max_attempts=1
-                ).run("hi")
-            assert isinstance(transport_exc.value, provider_class)
-            assert transport_exc.value.retryable is True
-            assert str(transport_exc.value).endswith("(http=none, provider_code=none)")
-
-        # An exception of pydantic_ai that is not a provider error passes unchanged.
-        def _bad_output(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            raise UnexpectedModelBehavior("the model gave no usable output")
-
-        with pytest.raises(UnexpectedModelBehavior, match="no usable output"):
-            await create_llm_agent(
-                "unit.behavior", model=FunctionModel(_bad_output), max_attempts=3
-            ).run("hi")
-
-        # Other code in the model request: the class name stays, the message does not.
-        # The value is built at run time: the source line in a traceback does not hold it.
-        value_secret = "-".join(("sk", "value", "leak", "3"))
-
-        def _boom(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            raise ValueError(f"unexpected Bearer {value_secret}")
-
-        with pytest.raises(LlmError) as boom_exc:
-            await create_llm_agent("unit.boom", model=FunctionModel(_boom), max_attempts=3).run(
-                "hi"
-            )
-        assert str(boom_exc.value) == "ValueError (http=none, provider_code=none)"
-        assert boom_exc.value.retryable is False
-        assert value_secret not in "".join(traceback.format_exception(boom_exc.value))
-        assert "_boom" in [f.name for f in traceback.extract_tb(boom_exc.value.__traceback__)]
+        # One point for each attempt: the failed one has the class of its error.
+        assert sorted(points, key=str) == [
+            ("context-model", "context-model", None),
+            ("model-s", "model-s", "ModelUnavailableError"),
+            ("model-s", "model-s-served", None),
+            ("run-model", "run-model", None),
+        ]
     finally:
         tp.shutdown()
         mp.shutdown()
 
 
-async def test_stream_text_usage_redaction_and_limit_passthrough(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("LLM_API_KEY", "sk-sse-secret-999")
-    ok_agent = create_llm_agent(
-        "unit.stream_ok",
-        model=TestModel(custom_output_text="stream delta ok"),
-        max_attempts=1,
-    )
-    usage_out: dict[str, int] = {}
-    chunks = [chunk async for chunk in stream_text(ok_agent, "hello", usage_out=usage_out)]
-    assert "".join(chunks) == "stream delta ok"
-    assert usage_out["input_tokens"] >= 0 and usage_out["output_tokens"] > 0
+async def test_stream_text_gives_each_delta_usage_and_safe_errors(chat: _ChatServer) -> None:
+    async def _letters(_msgs: list[ModelMessage], _info: AgentInfo) -> Any:
+        for letter in "abc":
+            yield letter
+
+    letters = create_llm_agent("unit.stream", model=FunctionModel(stream_function=_letters))
+    usage: dict[str, int] = {}
+    assert [d async for d in stream_text(letters, "hi", usage_out=usage)] == ["a", "b", "c"]
+    assert usage["input_tokens"] > 0 and usage["output_tokens"] > 0
 
     with pytest.raises(UsageLimitExceeded):
-        _ = [
-            chunk
-            async for chunk in stream_text(
-                ok_agent, "hello", usage_limits=UsageLimits(request_limit=0)
-            )
-        ]
+        limits = UsageLimits(request_limit=0)
+        _ = [d async for d in stream_text(letters, "hi", usage_limits=limits)]
 
-    # A failure when the stream opens: the safe error, not the original one.
-    err_agent = create_llm_agent(
-        "unit.stream_err",
-        model=FunctionModel(
-            lambda _m, _i: (_ for _ in ()).throw(RuntimeError("upstream secret Bearer sk-sse-leak"))
-        ),
-        max_attempts=1,
-    )
-    with pytest.raises(LlmError) as exc_info:
-        _ = [chunk async for chunk in stream_text(err_agent, "hello")]
-    assert "sk-sse-leak" not in "".join(traceback.format_exception(exc_info.value))
+    # Another task can read one delta and close the stream.
+    stream = stream_text(letters, "hi")
+    assert await asyncio.create_task(anext(stream)) == "a"
+    await asyncio.create_task(stream.aclose())
 
-    # A transport failure when the stream opens gets the next attempt.
-    opens = {"n": 0}
+    # A provider error in the open stream: the deltas arrive, then the safe error.
+    agent = create_llm_agent("unit.stream_error", settings=chat.settings(), max_attempts=3)
+    chat.plan, seen = ["sse-error"], []
+    with pytest.raises(ModelAPIError) as info:
+        async for delta in stream_text(agent, "hi"):
+            seen.append(delta)
+    assert seen == ["one", "two"] and len(chat.requests) == 1
+    assert str(info.value) == f"{type(info.value).__name__} (http=none, provider_code=code-1)"
+    assert _secrets_in(info.value) == []
 
-    async def _two_chunks(_msgs: list[ModelMessage], _info: AgentInfo) -> Any:
-        yield "opened "
-        yield "again"
 
-    class _FlakyOpen(FunctionModel):
-        @asynccontextmanager
-        async def request_stream(self, *args: Any, **kwargs: Any) -> Any:
-            opens["n"] += 1
-            if opens["n"] == 1:
-                raise httpx.ConnectTimeout("connect timeout Bearer sk-open-leak")
-            async with super().request_stream(*args, **kwargs) as stream:
-                yield stream
+@pytest.mark.parametrize("bad", ["\u201ckey\u201d", "\ufeffkey", "key\n", "two words", "k\u00e9y"])
+def test_an_api_key_that_no_header_can_hold_is_refused_without_its_text(bad: str) -> None:
+    with pytest.raises(ValueError, match="printable ASCII") as refused:
+        LlmSettings(provider="openai", api_key=bad, small_model="m")
+    assert bad not in str(refused.value) and bad not in repr(refused.value)
 
-    async def _no_sleep(_delay: float) -> None:
-        return None
 
-    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
-    flaky_agent = create_llm_agent(
-        "unit.stream_flaky", model=_FlakyOpen(stream_function=_two_chunks), max_attempts=2
-    )
-    assert "".join([chunk async for chunk in stream_text(flaky_agent, "hello")]) == "opened again"
-    assert opens["n"] == 2
+async def test_a_fallback_model_is_refused_also_inside_a_wrapper_and_for_one_run() -> None:
+    def _fallback() -> FallbackModel:
+        return FallbackModel(TestModel(), TestModel())
 
-    # Other code fails after the stream opened: stream_text gives the safe error.
-    stream_secret = "-".join(("sk", "stream", "value"))
+    for model in (_fallback(), WrapperModel(_fallback())):
+        with pytest.raises(ValueError, match="ModelFallback"):
+            await create_llm_agent("unit.fallback", model=model).run("hi")
+    with pytest.raises(ValueError, match="ModelFallback"):
+        await create_llm_agent("unit.fallback", model=TestModel()).run("hi", model=_fallback())
 
-    async def _value_error_midstream(_msgs: list[ModelMessage], _info: AgentInfo) -> Any:
-        yield "partial "
-        raise ValueError(f"bad chunk {stream_secret}")
 
-    value_agent = create_llm_agent(
-        "unit.stream_value",
-        model=FunctionModel(stream_function=_value_error_midstream),
-        max_attempts=1,
-    )
-    with pytest.raises(LlmError) as value_exc:
-        _ = [chunk async for chunk in stream_text(value_agent, "hello")]
-    assert str(value_exc.value) == "ValueError (http=none, provider_code=none)"
-    assert value_exc.value.__cause__ is None and value_exc.value.__context__ is None
-    assert stream_secret not in "".join(traceback.format_exception(value_exc.value))
+async def test_count_tokens_raises_a_safe_provider_error() -> None:
+    class _Counting(TestModel):
+        async def count_tokens(self, *_a: Any, **_k: Any) -> Any:
+            raise ModelHTTPError(status_code=400, model_name="m", body={"error": BODY_SECRET})
 
-    # A provider failure after the stream opened: the safe error, and no other attempt.
-    mid_calls = {"n": 0}
-    mid_secret = "-".join(("sk", "mid", "leak"))
+    agent = create_llm_agent("unit.count", model=_Counting())
+    with pytest.raises(ModelHTTPError) as failed:
+        await agent.run("hi", usage_limits=UsageLimits(count_tokens_before_request=True))
+    error = failed.value
+    assert error.status_code == 400 and error.body is None
+    assert BODY_SECRET not in "".join(traceback.format_exception(error)) + repr(vars(error))
 
-    async def _fails_midstream(_msgs: list[ModelMessage], _info: AgentInfo) -> Any:
-        mid_calls["n"] += 1
-        yield "partial "
-        raise httpx.ReadError(f"read failed Bearer {mid_secret}")
 
-    mid_agent = create_llm_agent(
-        "unit.stream_mid", model=FunctionModel(stream_function=_fails_midstream), max_attempts=3
-    )
-    seen: list[str] = []
-    with pytest.raises(LlmError) as mid_exc:
-        async for chunk in stream_text(mid_agent, "hello"):
-            seen.append(chunk)
-    assert (mid_calls["n"], mid_exc.value.retryable) == (1, True)
-    assert str(mid_exc.value) == "ReadError (http=none, provider_code=none)"
-    assert mid_secret not in "".join(traceback.format_exception(mid_exc.value))
+async def test_closing_a_text_stream_stops_its_run() -> None:
+    stopped = asyncio.Event()
+
+    async def _endless(_messages: list[ModelMessage], _info: AgentInfo) -> Any:
+        try:
+            while True:
+                yield "x"
+                await asyncio.sleep(0)
+        finally:
+            stopped.set()
+
+    agent = create_llm_agent("unit.close", model=FunctionModel(stream_function=_endless))
+    stream = stream_text(agent, "hi")
+    assert await anext(stream) == "x"
+    await stream.aclose()
+    assert stopped.is_set()
