@@ -152,13 +152,22 @@ def _commands() -> set[str]:
 def _body_words(test: tuple[str, str]) -> set[str] | None:
     """The names, attributes and string words in the body of a test; ``None`` if it is gone.
 
-    The ``def`` line is not part of the body, so the name of the test proves nothing.
+    The ``def`` line and the docstring are not counted: a name of a test or a word of prose
+    proves nothing.
     """
     text = (ROOT / "tests" / f"{test[0]}.py").read_text(encoding="utf-8")
     for node in ast.parse(text).body:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == test[1]:
             words: set[str] = set()
-            for part in node.body:
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(getattr(body[0], "value", None), ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                body = body[1:]  # the docstring is prose, not a use
+            for part in body:
                 for sub in ast.walk(part):
                     if isinstance(sub, ast.Name):
                         words.add(sub.id)
