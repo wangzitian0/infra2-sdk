@@ -1,0 +1,147 @@
+"""The gate of the Canary Todo against a running slot: the checks that the App owns (#324).
+
+Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
+`scheduled_audit`) runs this script through `python -m infra2_sdk.delivery run <cell>`:
+
+    python3 gate.py <base_url> [--service platform/todo] [--expected-version vX.Y.Z]
+        [--sso] [--max-verdict-age 180]
+
+- `GET /api/health` answers 200 with `ok`, `status: healthy` and a canary verdict that is `ok`
+  and at most `--max-verdict-age` seconds old. Network errors get 3 tries, 3 s apart.
+- `--service`: the `service` of the answer equals it.
+- `--expected-version`: the `version` or the `git_sha` of the answer equals it. An empty value
+  checks no version. The release gates pass `APP_VERSION_REF`: on the App path of infra2 that is
+  the release tag of the slot (`vX.Y.Z`), which the Canary reports as `version`. `local`, the
+  default of `delivery run`, matches no slot, so a release gate needs `--version-ref vX.Y.Z`.
+- `--sso`: a `POST /api/todos/summary` without a login gets an SSO answer (301, 302, 303, 307,
+  308, 401 or 403), never 200: the LLM route is not open.
+
+The platform checks its own facts (the image digest, the SDK pin of a slot) in its own code.
+Exit 0 when each check passes, else 1 with one line for each failed check.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Sequence
+
+SSO_STATUSES = frozenset({301, 302, 303, 307, 308, 401, 403})
+TRIES = 3
+PAUSE_SECONDS = 3.0
+TIMEOUT_SECONDS = 10.0
+USER_AGENT = "canary-todo-gate/1.0"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+def _request(url: str, *, method: str = "GET", data: bytes | None = None) -> tuple[int, str]:
+    """One request with no redirect: ``(status, body)``. A network error raises ``OSError``."""
+    opener = urllib.request.build_opener(_NoRedirect())
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"User-Agent": USER_AGENT, "Content-Type": "application/json"},
+    )
+    try:
+        with opener.open(req, timeout=TIMEOUT_SECONDS) as resp:
+            return int(resp.status), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as err:
+        return int(err.code), (err.read().decode("utf-8", "replace") if err.fp else "")
+
+
+def _with_tries(url: str, **kwargs: object) -> tuple[int, str]:
+    for attempt in range(1, TRIES + 1):
+        try:
+            return _request(url, **kwargs)  # type: ignore[arg-type]
+        except OSError as exc:
+            if attempt == TRIES:
+                raise OSError(f"{url}: no HTTP answer after {TRIES} tries: {exc}") from exc
+            time.sleep(PAUSE_SECONDS)
+    raise AssertionError("unreachable")
+
+
+def _verdict_age(checked_at: object) -> float | None:
+    try:
+        stamp = calendar.timegm(time.strptime(str(checked_at), "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return None
+    return time.time() - stamp
+
+
+def check(
+    base_url: str,
+    *,
+    service: str = "",
+    expected_version: str = "",
+    sso: bool = False,
+    max_verdict_age: float = 180.0,
+) -> list[str]:
+    """The failed checks of the slot at ``base_url``; an empty list when each check passes."""
+    base = base_url.rstrip("/")
+    problems: list[str] = []
+    status, body = _with_tries(f"{base}/api/health")
+    if status != 200:
+        return [f"GET /api/health: HTTP {status}"]
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return ["GET /api/health: the body is not JSON"]
+    canary = doc.get("canary") or {}
+    if doc.get("ok") is not True or doc.get("status") != "healthy" or canary.get("ok") is not True:
+        problems.append(
+            f"GET /api/health: ok={doc.get('ok')!r} status={doc.get('status')!r} canary={canary!r}"
+        )
+    age = _verdict_age(canary.get("checked_at"))
+    if age is None or age > max_verdict_age:
+        problems.append(f"the canary verdict is {age!r} s old (at most {max_verdict_age:g} s)")
+    if service and doc.get("service") != service:
+        problems.append(f"service is {doc.get('service')!r}, not {service!r}")
+    if expected_version and expected_version not in (doc.get("version"), doc.get("git_sha")):
+        problems.append(
+            f"version {doc.get('version')!r} and git_sha {doc.get('git_sha')!r} "
+            f"are not {expected_version!r}"
+        )
+    if sso:
+        sso_status, _ = _with_tries(f"{base}/api/todos/summary", method="POST", data=b"{}")
+        if sso_status not in SSO_STATUSES:
+            problems.append(f"POST /api/todos/summary without a login: HTTP {sso_status}")
+    return problems
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("base_url")
+    parser.add_argument("--service", default="")
+    parser.add_argument("--expected-version", default="")
+    parser.add_argument("--sso", action="store_true")
+    parser.add_argument("--max-verdict-age", type=float, default=180.0)
+    args = parser.parse_args(argv)
+    try:
+        problems = check(
+            args.base_url,
+            service=args.service,
+            expected_version=args.expected_version,
+            sso=args.sso,
+            max_verdict_age=args.max_verdict_age,
+        )
+    except OSError as exc:
+        problems = [str(exc)]
+    for problem in problems:
+        print(f"gate: {problem}", file=sys.stderr)
+    if not problems:
+        print(f"gate: {args.base_url} passed")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

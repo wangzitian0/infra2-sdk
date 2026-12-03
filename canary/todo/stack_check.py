@@ -1,0 +1,318 @@
+"""The Canary Todo on its own stack: the integration check of the App (#324).
+
+`python -m infra2_sdk.delivery run ci.pre --manifest canary/todo/runtime-hooks.manifest.json`
+runs it as the check `stack` (and `run local.post` by hand). From the repository root:
+
+1. Start `canary/todo/compose.yaml` with `docker compose` or `podman compose`: PostgreSQL,
+   Redis, an S3 store, an OTLP stub, an LLM stub, the migrations (`db-init`) and the App. With
+   `SKIP_COMPOSE_BUILD=1` and a built `infra2-canary-todo:local` image, it does not build;
+   else it builds the wheel (`uv build --wheel`) and the image from it.
+2. Check the App: the status verdict, the health routes, Todo CRUD, the LLM summary and its
+   SSE stream, the worker, `alembic check`, `delivery check-schema`, the OTLP export.
+3. Run the gates of the App against the stack: `delivery run preview.post --app-url ...`.
+4. Stop Redis (503), start it again (200).
+The stack is removed at the end, also after a failure.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+
+APP = "http://127.0.0.1:8000"
+LLM_STUB = "http://127.0.0.1:8081"
+OTLP_STUB = "http://127.0.0.1:4318"
+IMAGE = "infra2-canary-todo:local"
+MANIFEST = "canary/todo/runtime-hooks.manifest.json"
+DB_URL = "postgresql://todo:local-test-postgres@postgres:5432/todo"
+
+
+def _runtime() -> tuple[str, list[str]]:
+    docker = shutil.which("docker")
+    if (
+        docker
+        and subprocess.run([docker, "info"], capture_output=True, check=False).returncode == 0
+    ):
+        return docker, [docker, "compose", "-f", "canary/todo/compose.yaml"]
+    podman = shutil.which("podman")
+    if podman:
+        return podman, [podman, "compose", "-f", "canary/todo/compose.yaml"]
+    raise SystemExit("stack: neither a running docker daemon nor podman is available")
+
+
+def _call(
+    method: str, path: str, payload: object = None, headers: dict | None = None
+) -> tuple[int, object]:
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(f"{APP}{path}", data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            text = resp.read().decode("utf-8")
+            return resp.status, (json.loads(text) if text.startswith(("{", "[")) else text)
+    except urllib.error.HTTPError as err:
+        return err.code, err.read().decode("utf-8", "replace")
+
+
+def _status(path: str) -> int:
+    try:
+        return _call("GET", path)[0]
+    except OSError:
+        return 0
+
+
+def _wait(what: str, ready: Callable[[], bool], tries: int, pause: float) -> None:
+    for _ in range(tries):
+        if ready():
+            return
+        time.sleep(pause)
+    raise SystemExit(f"stack: {what}")
+
+
+def _json_get(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=5) as resp:
+        return json.loads(resp.read().decode())
+
+
+def check_app(compose: list[str]) -> None:
+    status: dict = {}
+
+    def verdict_ready() -> bool:
+        try:
+            code, body = _call("GET", "/api/canary/status")
+        except OSError:
+            return False
+        if code == 200 and isinstance(body, dict):
+            status.update(body)
+            return True
+        return False
+
+    try:
+        _wait("the App did not answer /api/canary/status with HTTP 200", verdict_ready, 120, 0.5)
+    except SystemExit:
+        subprocess.run([*compose, "ps"], check=False)
+        subprocess.run(
+            [*compose, "logs", "--tail", "40", "todo", "s3-init", "otlp-stub"], check=False
+        )
+        raise
+    checks = {name: c["status"] for name, c in status["checks"].items()}
+    expected = {
+        "postgres": "pass",
+        "redis": "pass",
+        "s3": "pass",
+        "signoz": "unconfigured",
+        "openpanel": "unconfigured",
+        "authentik": "unconfigured",
+    }
+    assert status.get("ok") is True and checks == expected, (status.get("ok"), checks)
+    assert (status.get("capabilities") or {}).get("schema_enum") == "canary_todo_capability"
+    print(f"stack: status verdict ok, {checks}")
+
+    for path in ("/health", "/api/health"):
+        code, body = _call("GET", path)
+        assert code == 200, (path, code, body)
+    assert body["ok"] is True and body["status"] == "healthy" and body["canary"]["ok"] is True, body  # type: ignore[index]
+    print("stack: /health and /api/health ok")
+
+    code, created = _call("POST", "/api/todos", {"title": "stack-crud", "capability": "redis"})
+    assert code == 201 and created["capability"] == "redis", (code, created)  # type: ignore[index]
+    tid = created["id"]  # type: ignore[index]
+    code, listed = _call("GET", "/api/todos")
+    assert code == 200 and any(row["id"] == tid for row in listed), (code, listed)  # type: ignore[union-attr]
+    code, patched = _call("PATCH", f"/api/todos/{tid}", {"completed": True})
+    assert code == 200 and patched["completed"] is True, (code, patched)  # type: ignore[index]
+    code, deleted = _call("DELETE", f"/api/todos/{tid}")
+    assert code == 200 and deleted["deleted_id"] == tid, (code, deleted)  # type: ignore[index]
+    code, summary = _call("POST", "/api/todos/summary", {"limit": 5, "stream": False})
+    assert code == 200 and summary["status"] == "pass", (code, summary)  # type: ignore[index]
+    assert summary["decoding_version"] == "todo.summary.v1", summary  # type: ignore[index]
+    assert (summary.get("summary") or {}).get("headline") == "Stub summary ok", summary  # type: ignore[union-attr]
+    code, sse = _call("POST", "/api/todos/summary", {"limit": 5, "stream": True})
+    assert code == 200 and all(f"event: {e}" in str(sse) for e in ("meta", "delta", "done")), sse
+    stats = _json_get(f"{LLM_STUB}/stats")
+    assert stats.get("chat", 0) >= 1 and stats.get("stream", 0) >= 1, stats
+    code, me = _call(
+        "GET",
+        "/api/auth/me",
+        headers={"X-authentik-username": "canary", "X-authentik-groups": "ops"},
+    )
+    assert code == 200 and me["authenticated"] is True and me["username"] == "canary", (code, me)  # type: ignore[index]
+    print(f"stack: CRUD, LLM summary, SSE and auth ok (deleted id={tid})")
+
+    worker = subprocess.run(
+        [
+            *compose,
+            "exec",
+            "-T",
+            "-e",
+            "OTEL_SERVICE_NAME=platform-todo-worker",
+            "todo",
+            "python",
+            "/app/worker.py",
+            "--once",
+            "--validate-env",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    records = [json.loads(line) for line in worker.stdout.splitlines() if line.strip()]
+    result = records[-1]
+    assert result.get("ok") is True and result.get("status_code") == 200, result
+    assert result.get("service") == "platform-todo" and result.get("health_url", "").endswith(
+        "/health"
+    ), result
+    assert any(
+        r.get("logger") == "platform-todo-worker"
+        and r.get("service.name") == "platform-todo-worker"
+        for r in records[:-1]
+    ), records[:-1]
+    print("stack: worker ok")
+
+    # The migrations make what METADATA declares, and the database is at head: class A.
+    subprocess.run(
+        [*compose, "exec", "-T", "todo", "alembic", "-c", "/app/alembic.ini", "check"],
+        check=True,
+        timeout=60,
+    )
+    schema = subprocess.run(
+        [
+            *compose,
+            "exec",
+            "-T",
+            "todo",
+            "python",
+            "-m",
+            "infra2_sdk.delivery",
+            "check-schema",
+            "--metadata",
+            "canary_schema:METADATA",
+            "--alembic-config",
+            "/app/alembic.ini",
+            "--db-url",
+            DB_URL,
+            "--label",
+            "canary/todo",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    report = json.loads(schema.stdout.splitlines()[-1])
+    assert report["rollback_class"] == "A", report
+    assert report["migrations_managed"] is True and report["migrations_pending"] is False, report
+    print("stack: alembic check and delivery check-schema ok (class A)")
+
+    def otlp_ready() -> bool:
+        try:
+            s = _json_get(f"{OTLP_STUB}/stats")
+        except OSError:
+            return False
+        return s.get("traces", 0) > 0 and s.get("metrics", 0) > 0 and s.get("logs", 0) > 0
+
+    _wait("the OTLP stub did not receive traces, metrics and logs", otlp_ready, 60, 0.5)
+    print(f"stack: OTLP export ok {_json_get(f'{OTLP_STUB}/stats')}")
+
+
+def check_gates() -> None:
+    """The gates of the App run as in a preview, through the pipeline of the SDK."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "infra2_sdk.delivery",
+            "run",
+            "preview.post",
+            "--manifest",
+            MANIFEST,
+            "--app-url",
+            APP,
+        ],
+        check=True,
+        timeout=180,
+    )
+    print("stack: delivery run preview.post ok")
+
+
+def check_fault(compose: list[str]) -> None:
+    """Redis stops: the verdict and /health give 503 (past the 2 s cache); then 200 again."""
+    subprocess.run([*compose, "stop", "redis"], check=True, capture_output=True, timeout=60)
+    _wait(
+        "no 503 on /api/canary/status with Redis stopped",
+        lambda: _status("/api/canary/status") == 503,
+        30,
+        1.0,
+    )
+    assert _status("/health") == 503, "expected 503 on /health with Redis stopped"
+    subprocess.run([*compose, "start", "redis"], check=True, capture_output=True, timeout=60)
+    _wait(
+        "/health did not return to 200 after Redis started",
+        lambda: _status("/health") == 200,
+        30,
+        1.0,
+    )
+    # The SDK poll proves the recovery of /api/health too.
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "infra2_sdk.delivery",
+            "poll",
+            "--url",
+            f"{APP}/api/health",
+            "--timeout-seconds",
+            "15",
+            "--interval-seconds",
+            "1",
+        ],
+        check=True,
+        timeout=30,
+    )
+    print("stack: Redis stop gives 503, start gives 200 (/health and delivery poll)")
+
+
+def main() -> int:
+    runtime, compose = _runtime()
+    # A run that the pipeline killed at its timeout (SIGKILL) left its stack: remove it first,
+    # so the ports are free. The `finally` below covers each run that ends in Python.
+    subprocess.run([*compose, "down", "--volumes"], capture_output=True, check=False, timeout=300)
+    try:
+        built = subprocess.run(
+            [runtime, "image", "inspect", IMAGE], capture_output=True, check=False
+        )
+        if os.environ.get("SKIP_COMPOSE_BUILD") == "1" and built.returncode == 0:
+            subprocess.run([*compose, "up", "--no-build", "-d"], check=True, timeout=300)
+        else:
+            # The image installs the wheel in dist/: build it from this tree first.
+            shutil.rmtree("dist", ignore_errors=True)
+            subprocess.run(["uv", "build", "--wheel", "--out-dir", "dist"], check=True, timeout=300)
+            subprocess.run([*compose, "up", "--build", "-d"], check=True, timeout=900)
+        check_app(compose)
+        check_gates()
+        check_fault(compose)
+    finally:
+        subprocess.run(
+            [*compose, "down", "--volumes"], capture_output=True, check=False, timeout=300
+        )
+    print("stack: passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)  # progress lines survive a kill
+    if not Path(MANIFEST).is_file():
+        raise SystemExit("stack: run from the repository root")
+    sys.exit(main())

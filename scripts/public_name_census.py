@@ -26,8 +26,13 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
 START = "<!-- public-name-census:start -->"
 END = "<!-- public-name-census:end -->"
-_COMMAND_RE = re.compile(r"\binfra2_sdk\.(config|delivery)\s+([a-z][a-z-]+)")
-_COMMAND_FILES = ("scripts/check_canary_standalone.sh", "canary/todo/runtime-hooks.manifest.json")
+# "infra2_sdk.delivery run" in a shell line, or "infra2_sdk.delivery", "run" in a Python argv.
+_COMMAND_RE = re.compile(r"\binfra2_sdk\.(config|delivery)[\"']?[\s,]+[\"']?([a-z][a-z-]+)")
+_COMMAND_FILES = (
+    "canary/todo/stack_check.py",
+    "canary/todo/runtime-hooks.manifest.json",
+    ".github/workflows/ci.yml",
+)
 
 
 def public_names(root: Path = ROOT) -> dict[str, list[str]]:
@@ -56,7 +61,7 @@ def imported_names(files: list[Path]) -> set[tuple[str, str]]:
 
 
 def commands(root: Path = ROOT) -> list[str]:
-    """The SDK commands that the standalone check and the hooks manifest run."""
+    """The SDK commands that the Canary runs: its stack check, its hooks manifest and its CI."""
     found: set[str] = set()
     for name in _COMMAND_FILES:
         path = root / name
@@ -108,7 +113,7 @@ def section(data: dict[str, object], commit: str = "", when: str = "") -> str:
         listed = ", ".join(f"`{n}`" for n in names)
         lines.append(f"| {row} | {len(names)} | {listed or '—'} |")
     used = ", ".join(f"`{c}`" for c in data["commands"]) or "none"  # type: ignore[union-attr]
-    lines += ["", f"SDK commands in the standalone check and the hooks manifest: {used}.", END]
+    lines += ["", f"SDK commands that the Canary runs (stack check, manifest, CI): {used}.", END]
     return "\n".join(lines)
 
 

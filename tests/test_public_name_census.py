@@ -74,13 +74,17 @@ def test_the_rows_follow_the_imports_of_the_canary(tmp_path: Path) -> None:
     (canary / "tests" / "test_app.py").write_text(
         "from infra2_sdk.service import service_a, service_b\n"
     )
-    (tmp_path / "scripts").mkdir()
-    (tmp_path / "scripts" / "check_canary_standalone.sh").write_text(
-        "python -m infra2_sdk.delivery poll --url x\n"
+    # A Python argv in the stack check and a shell line in the CI workflow.
+    (canary / "stack_check.py").write_text(
+        'ARGV = ["python", "-m", "infra2_sdk.delivery", "poll", "--url", "x"]\n'
+    )
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    (tmp_path / ".github" / "workflows" / "ci.yml").write_text(
+        "run: uv run python -m infra2_sdk.delivery run ci.pre\n"
     )
     data = census.measure(tmp_path)
     assert data["rows"]["runtime code"] == ["service.service_a"]
     assert data["rows"]["tests only"] == ["service.service_b"]
     assert "service.service_c" in data["rows"]["not used"]
     assert len(data["rows"]["not used"]) == 3 * len(census.MODULES) - 2
-    assert data["commands"] == ["delivery poll"]
+    assert data["commands"] == ["delivery poll", "delivery run"]

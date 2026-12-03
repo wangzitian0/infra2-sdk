@@ -4,6 +4,8 @@
 #   rm -rf dist && uv build --wheel --out-dir dist   (the image installs this wheel)
 #   docker compose -f canary/todo/compose.yaml up --build --wait   (or `podman compose`)
 #   curl -f http://127.0.0.1:8000/api/canary/status
+# One project name, so a `down` of the Canary never touches another local project.
+name: infra2-canary-todo
 services:
   postgres:
     image: postgres:16-alpine
