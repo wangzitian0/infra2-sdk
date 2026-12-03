@@ -3,11 +3,13 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # release/X.Y: maintenance branch of an older minor line (#350). The release
+    # workflow needs a green push run on the tagged commit.
+    branches: [main, "release/*"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}
 
 permissions:
   contents: read

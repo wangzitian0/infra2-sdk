@@ -13,6 +13,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 - `stack_check.py` reads the SDK standard as an App does: `RuntimeHooksManifest` and the cells of each `CheckRow` give the gates of `preview.post`, and the time limit of that run is the one of `delivery run` (the sum of the gate timeouts, at most the `CellPolicy` budget of `CELL_POLICIES`), plus 30 s.
 - `gate.py` refuses a canary verdict more than 60 s in the future (clock skew slack). This makes the gate stricter.
 
+### Release
+
+- An older minor line gets patch releases from its branch `release/X.Y` (#350). `release.yml` accepts a tag `vX.Y.Z` on `main` or on `release/X.Y` of the same line (`scripts/check_release_branch.sh`), and refuses a tag on another branch, for example `v4.15.1` on `release/4.14`. Only a tag on `main` becomes the latest GitHub release. `ci.yml` runs on a push to `release/*` too, and a new push there does not cancel the run of an older commit. `CONTRIBUTING.md` states the steps.
+
 ### Documents and census
 
 - `docs/delivery.md` marks `STAGE_METADATA` (the infra2 runner reads it), `BOARD_METRICS` and `BoardMetric` (for the infra2 watchdog board): an App does not import them. The census of #338 shows such names in the row "for the platform", and fails when the Canary imports a name with that mark. A command is only a `-m infra2_sdk.<module> <command>` line, never an import line.

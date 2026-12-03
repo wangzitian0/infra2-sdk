@@ -69,9 +69,25 @@ is a new Canary image and an infra2 pin PR, so fewer releases mean fewer Staging
    (`tests/test_readme_examples.py`). *Manual*: each other sentence.
 6. **Tag** — merge the release pull request, wait for `ci.yml` to pass on the merge commit,
    then push `vX.Y.Z`. *Auto*: `release.yml` refuses a tag that is not `version`, not on
-   `main` or without a green CI, publishes the wheel and the Canary image, and checks that the
-   image runs that SDK version.
+   `main` or on `release/X.Y` of its line (`scripts/check_release_branch.sh`), or without a
+   green CI, publishes the wheel and the Canary image, and checks that the image runs that
+   SDK version.
 7. **Staging** — infra2 opens the pull request that pins its Canary slot to the release; merge
    it through the infra2 merge gate; after the Staging train,
    `python -m tools.canary_verify --env staging --require-llm` must pass. infra2 holds the App
    pins until then. A failure is fixed in a new patch release.
+
+## Maintenance lines
+
+An older minor line `X.Y` gets a patch release from its branch `release/X.Y` (#350). The
+branch takes security fixes and the files that the Canary App of the line needs, nothing more.
+
+1. **Fix on `main` first** — merge the fix to `main` through a pull request, as for each change.
+2. **Branch** — when `release/X.Y` does not exist, make it from the newest tag `vX.Y.Z` of
+   the line.
+3. **Cherry-pick** — open a pull request to `release/X.Y` with `git cherry-pick -x <sha>` of the
+   fix, and the patch increment of the release checklist (version, CHANGELOG section). CI runs
+   on the pull request and on the push to `release/X.Y`.
+4. **Tag** — tag the merge commit on `release/X.Y` as `vX.Y.Z+1`. The release checklist applies.
+   The release is not the latest GitHub release.
+
