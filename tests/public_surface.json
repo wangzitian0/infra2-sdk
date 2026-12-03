@@ -1,5 +1,5 @@
 {
-  "version": "4.15.4",
+  "version": "4.15.5",
   "names": [
     "config.EnvironmentField",
     "config.EnvironmentManifest",
@@ -7,6 +7,8 @@
     "config.RuntimeEnvKey",
     "config.assert_env",
     "config.resolve_tier",
+    "delivery.BOARD_METRICS",
+    "delivery.BoardMetric",
     "delivery.CELL_POLICIES",
     "delivery.CellPolicy",
     "delivery.CheckRow",
