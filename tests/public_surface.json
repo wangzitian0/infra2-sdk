@@ -1,11 +1,10 @@
 {
-  "version": "4.15.3",
+  "version": "4.15.4",
   "names": [
     "config.EnvironmentField",
     "config.EnvironmentManifest",
     "config.EnvironmentTier",
     "config.RuntimeEnvKey",
-    "config.SHARED_ENV",
     "config.assert_env",
     "config.resolve_tier",
     "delivery.CELL_POLICIES",
