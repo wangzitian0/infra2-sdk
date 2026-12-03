@@ -153,41 +153,51 @@ class BoardMetric(ContractModel):
     """One number of the delivery board from ``board.yaml``.
 
     infra2 computes the value; the SDK defines its level, unit, direction, goal, window and
-    formula. ``goal`` is ``None`` when the board reports the trend only.
+    formula. ``goal`` and ``goal_source`` are both ``None`` when the board reports the trend
+    only.
     """
 
     level: Literal["train", "app"]
     unit: Literal["ratio", "count", "minutes", "hours"]
     direction: Literal["at_least", "at_most"]
     goal: float | None
+    goal_source: str | None
     window_days: int | None = None
     window_runs: int | None = None
     formula: str
 
-    @field_validator("goal")
+    @field_validator("goal", mode="before")
     @classmethod
-    def _validate_goal(cls, value: float | None) -> float | None:
-        if value is not None and value < 0:
-            raise ValueError("goal must not be negative")
-        return value
+    def _validate_goal(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError("goal must be a number or null")
+        return validate_positive_float(value, label="goal", allow_zero=True)
 
-    @field_validator("window_days", "window_runs")
+    @field_validator("window_days", "window_runs", mode="before")
     @classmethod
-    def _validate_window(cls, value: int | None) -> int | None:
-        if value is not None and (isinstance(value, bool) or value <= 0):
+    def _validate_window(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError("a window must be a positive integer")
         return value
 
-    @field_validator("formula")
+    @field_validator("goal_source", "formula")
     @classmethod
-    def _validate_formula(cls, value: str) -> str:
+    def _validate_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         text = value.strip()
         if not text:
-            raise ValueError("formula must not be empty")
+            raise ValueError("goal_source and formula must not be blank")
         return text
 
     @model_validator(mode="after")
-    def _validate_one_window(self) -> BoardMetric:
+    def _validate_goal_and_window(self) -> BoardMetric:
+        if (self.goal is None) != (self.goal_source is None):
+            raise ValueError("set goal and goal_source together, or neither")
         if self.window_days is not None and self.window_runs is not None:
             raise ValueError("set window_days or window_runs, not both")
         return self

@@ -6,7 +6,7 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Added
 
-- **`delivery`**: `src/infra2_sdk/data/board.yaml` defines each number of the delivery board: its level (train or App), unit, direction, goal, window and formula. `delivery.BOARD_METRICS` loads it by id and `delivery.BoardMetric` is one number; `BoardMetric.meets()` compares a value with the goal. infra2 computes the numbers and its watchdog sends them each day and each week ([infra2#2234](https://github.com/wangzitian0/infra2/issues/2234)). The Staging pass rate goal is the newest 20 tag trains, at least 14 pass.
+- **`delivery`**: `src/infra2_sdk/data/board.yaml` defines each number of the delivery board: its level (train or App), unit, direction, goal and the source of the goal, window and formula. A number with no source for a goal has no goal: the board reports its trend. `delivery.BOARD_METRICS` loads it by id and `delivery.BoardMetric` is one number; `BoardMetric.meets()` compares a value with the goal. infra2 computes the numbers and its watchdog sends them each day and each week ([infra2#2234](https://github.com/wangzitian0/infra2/issues/2234)). The Staging pass rate goal is 14 green trains of the newest 20.
 
 ## 4.15.4 - 2026-12-03
 
