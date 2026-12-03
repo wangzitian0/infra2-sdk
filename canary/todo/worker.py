@@ -15,7 +15,7 @@ from typing import Any
 
 from opentelemetry import trace as otel_trace
 
-from infra2_sdk.config import EnvironmentManifest, RuntimeEnvKey, assert_env
+from infra2_sdk.config import EnvironmentManifest, assert_env
 from infra2_sdk.http import create_http_client
 from infra2_sdk.telemetry import Telemetry, bind_log_context, redact
 
@@ -94,7 +94,9 @@ def run_once(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Canary Todo background health worker")
     parser.add_argument("--once", action="store_true", help="Run one probe tick and exit.")
-    parser.add_argument("--health-url", default="", help="Target /health URL.")
+    parser.add_argument(
+        "--health-url", default="", help="Health URL; default /health of the App on PORT."
+    )
     parser.add_argument("--validate-env", action="store_true")
     args = parser.parse_args(argv)
 
@@ -103,9 +105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         assert_env(manifest, environ=os.environ)
 
     cfg = CanarySettings.from_environ(os.environ)
-    raw_port = os.environ.get(RuntimeEnvKey.PORT, "").strip()
-    port = int(raw_port) if raw_port else 8000
-    health_url = args.health_url.strip() or f"http://127.0.0.1:{port}/health"
+    health_url = args.health_url.strip() or f"http://127.0.0.1:{cfg.port}/health"
     with Telemetry.init(f"{cfg.canary_service_name}-worker", manifest=manifest):
         worker_mode = "once" if args.once else "single"
         with bind_log_context(worker_mode=worker_mode):

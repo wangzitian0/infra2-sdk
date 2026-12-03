@@ -10,14 +10,15 @@ Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
   and at most `--max-verdict-age` seconds old, and not more than 60 s in the future. Network
   errors get 3 tries, 3 s apart.
 - `--service`: the `service` of the answer equals it.
-- `--expected-version`: the `version` or the `git_sha` of the answer equals it. An empty value
-  checks no version. The release gates pass `APP_VERSION_REF`: on the App path of infra2 that is
-  the release tag of the slot (`vX.Y.Z`), which the Canary reports as `version`. `local`, the
-  default of `delivery run`, matches no slot, so a release gate needs `--version-ref vX.Y.Z`.
+- `--expected-version vX.Y.Z`: the infra2-sdk release of the slot. The `version` of the answer
+  equals `vX.Y.Z`, and its `sdk_version` (the installed infra2-sdk) equals `X.Y.Z`: the image
+  runs the release that the slot names. An empty value checks no version. Another value fails:
+  `local`, the default of `delivery run`, names no release, so a release gate needs
+  `--version-ref vX.Y.Z`. The release gates pass `APP_VERSION_REF`.
 - `--sso`: a `POST /api/todos/summary` without a login gets an SSO answer (301, 302, 303, 307,
   308, 401 or 403), never 200: the LLM route is not open.
 
-The platform checks its own facts (the image digest, the SDK pin of a slot) in its own code.
+The platform checks its own facts (the image digest, the infra2 commit of a deploy) in its own code.
 Exit 0 when each check passes, else 1 with one line for each failed check.
 """
 
@@ -26,12 +27,14 @@ from __future__ import annotations
 import argparse
 import calendar
 import json
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
 
+RELEASE_TAG = re.compile(r"v(\d+\.\d+\.\d+)")
 SSO_STATUSES = frozenset({301, 302, 303, 307, 308, 401, 403})
 TRIES = 3
 FUTURE_SLACK_SECONDS = 60.0  # clock skew between the slot and the caller
@@ -80,6 +83,19 @@ def _verdict_age(checked_at: object) -> float | None:
     return time.time() - stamp
 
 
+def _release_problems(doc: dict, expected_version: str) -> list[str]:
+    """The slot runs the infra2-sdk release ``expected_version`` (``vX.Y.Z``) and reports it."""
+    tag = RELEASE_TAG.fullmatch(expected_version)
+    if tag is None:
+        return [f"--expected-version {expected_version!r} is not a release tag vX.Y.Z"]
+    problems: list[str] = []
+    if doc.get("version") != expected_version:
+        problems.append(f"version is {doc.get('version')!r}, not {expected_version!r}")
+    if doc.get("sdk_version") != tag.group(1):
+        problems.append(f"sdk_version is {doc.get('sdk_version')!r}, not {tag.group(1)!r}")
+    return problems
+
+
 def check(
     base_url: str,
     *,
@@ -108,11 +124,8 @@ def check(
         problems.append(f"the canary verdict is {age!r} s old (at most {max_verdict_age:g} s)")
     if service and doc.get("service") != service:
         problems.append(f"service is {doc.get('service')!r}, not {service!r}")
-    if expected_version and expected_version not in (doc.get("version"), doc.get("git_sha")):
-        problems.append(
-            f"version {doc.get('version')!r} and git_sha {doc.get('git_sha')!r} "
-            f"are not {expected_version!r}"
-        )
+    if expected_version:
+        problems.extend(_release_problems(doc, expected_version))
     if sso:
         sso_status, _ = _with_tries(f"{base}/api/todos/summary", method="POST", data=b"{}")
         if sso_status not in SSO_STATUSES:
