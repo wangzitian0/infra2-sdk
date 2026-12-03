@@ -7,7 +7,8 @@ Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
         [--sso] [--max-verdict-age 180]
 
 - `GET /api/health` answers 200 with `ok`, `status: healthy` and a canary verdict that is `ok`
-  and at most `--max-verdict-age` seconds old. Network errors get 3 tries, 3 s apart.
+  and at most `--max-verdict-age` seconds old, not from the future. A network error or an answer
+  that is not 200 gets 3 tries, 3 s apart: a slot that just started can answer 503 once.
 - `--service`: the `service` of the answer equals it.
 - `--expected-version`: the `version` or the `git_sha` of the answer equals it. An empty value
   checks no version. The release gates pass `APP_VERSION_REF`: on the App path of infra2 that is
@@ -33,6 +34,7 @@ from collections.abc import Sequence
 
 SSO_STATUSES = frozenset({301, 302, 303, 307, 308, 401, 403})
 TRIES = 3
+FUTURE_SLACK_SECONDS = 60.0  # clock skew between the slot and the caller
 PAUSE_SECONDS = 3.0
 TIMEOUT_SECONDS = 10.0
 USER_AGENT = "canary-todo-gate/1.0"
@@ -89,7 +91,11 @@ def check(
     """The failed checks of the slot at ``base_url``; an empty list when each check passes."""
     base = base_url.rstrip("/")
     problems: list[str] = []
-    status, body = _with_tries(f"{base}/api/health")
+    for attempt in range(1, TRIES + 1):
+        status, body = _with_tries(f"{base}/api/health")
+        if status == 200 or attempt == TRIES:
+            break
+        time.sleep(PAUSE_SECONDS)
     if status != 200:
         return [f"GET /api/health: HTTP {status}"]
     try:
@@ -102,7 +108,7 @@ def check(
             f"GET /api/health: ok={doc.get('ok')!r} status={doc.get('status')!r} canary={canary!r}"
         )
     age = _verdict_age(canary.get("checked_at"))
-    if age is None or age > max_verdict_age:
+    if age is None or age > max_verdict_age or age < -FUTURE_SLACK_SECONDS:
         problems.append(f"the canary verdict is {age!r} s old (at most {max_verdict_age:g} s)")
     if service and doc.get("service") != service:
         problems.append(f"service is {doc.get('service')!r}, not {service!r}")

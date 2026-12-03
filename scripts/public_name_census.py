@@ -26,8 +26,11 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
 START = "<!-- public-name-census:start -->"
 END = "<!-- public-name-census:end -->"
-# "infra2_sdk.delivery run" in a shell line, or "infra2_sdk.delivery", "run" in a Python argv.
-_COMMAND_RE = re.compile(r"\binfra2_sdk\.(config|delivery)[\"']?[\s,]+[\"']?([a-z][a-z-]+)")
+# "infra2_sdk.delivery run" in a shell line, or "infra2_sdk.delivery", "run" in a Python argv;
+# never the Python statement "from infra2_sdk.delivery import ...".
+_COMMAND_RE = re.compile(
+    r"\binfra2_sdk\.(config|delivery)[\"']?[\s,]+[\"']?(?!import\b)([a-z][a-z-]+)"
+)
 _COMMAND_FILES = (
     "canary/todo/stack_check.py",
     "canary/todo/runtime-hooks.manifest.json",
@@ -70,6 +73,27 @@ def commands(root: Path = ROOT) -> list[str]:
     return sorted(found)
 
 
+PLATFORM_MARK = "An App does not import it."
+
+
+def platform_names(root: Path = ROOT) -> set[tuple[str, str]]:
+    """The names whose row in `docs/<module>.md` says that an App does not import them.
+
+    The platform (the infra2 watchdog) reads them; the Canary covers them by its runs, which
+    the platform measures, not by an import.
+    """
+    found: set[tuple[str, str]] = set()
+    for module in MODULES:
+        doc = root / "docs" / f"{module}.md"
+        if not doc.exists():
+            continue
+        for line in doc.read_text("utf-8").splitlines():
+            name = re.match(r"\| `([A-Za-z_][A-Za-z0-9_]*)", line)
+            if name and PLATFORM_MARK in line:
+                found.add((module, name.group(1)))
+    return found
+
+
 def measure(root: Path = ROOT) -> dict[str, object]:
     canary = root / "canary" / "todo"
     runtime = [p for p in canary.rglob("*.py") if "tests" not in p.relative_to(canary).parts]
@@ -77,7 +101,13 @@ def measure(root: Path = ROOT) -> dict[str, object]:
     names = public_names(root)
     in_runtime = imported_names(runtime)
     in_tests = imported_names(tests)
-    rows: dict[str, list[str]] = {"runtime code": [], "tests only": [], "not used": []}
+    platform = platform_names(root)
+    rows: dict[str, list[str]] = {
+        "runtime code": [],
+        "tests only": [],
+        "read by the platform": [],
+        "not used": [],
+    }
     for module, module_names in names.items():
         for name in module_names:
             key = (module, name)
@@ -86,6 +116,8 @@ def measure(root: Path = ROOT) -> dict[str, object]:
                 if key in in_runtime
                 else "tests only"
                 if key in in_tests
+                else "read by the platform"
+                if key in platform
                 else "not used"
             )
             rows[row].append(f"{module}.{name}")

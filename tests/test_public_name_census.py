@@ -76,15 +76,23 @@ def test_the_rows_follow_the_imports_of_the_canary(tmp_path: Path) -> None:
     )
     # A Python argv in the stack check and a shell line in the CI workflow.
     (canary / "stack_check.py").write_text(
+        "from infra2_sdk.delivery import CELL_POLICIES\n"
         'ARGV = ["python", "-m", "infra2_sdk.delivery", "poll", "--url", "x"]\n'
     )
     (tmp_path / ".github" / "workflows").mkdir(parents=True)
     (tmp_path / ".github" / "workflows" / "ci.yml").write_text(
         "run: uv run python -m infra2_sdk.delivery run ci.pre\n"
     )
+    # A document row that says so: read by the platform, not imported by an App.
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "service.md").write_text(
+        f"| `service_c` | A number of the board. {census.PLATFORM_MARK} |\n"
+        "| `service_b` | An App does import it. |\n"
+    )
     data = census.measure(tmp_path)
+    assert data["rows"]["read by the platform"] == ["service.service_c"]
     assert data["rows"]["runtime code"] == ["service.service_a"]
     assert data["rows"]["tests only"] == ["service.service_b"]
-    assert "service.service_c" in data["rows"]["not used"]
-    assert len(data["rows"]["not used"]) == 3 * len(census.MODULES) - 2
+    assert "service.service_c" not in data["rows"]["not used"]
+    assert len(data["rows"]["not used"]) == 3 * len(census.MODULES) - 3
     assert data["commands"] == ["delivery poll", "delivery run"]

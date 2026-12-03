@@ -27,6 +27,14 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
+from infra2_sdk.delivery import (
+    CELL_POLICIES,
+    STAGE_METADATA,
+    CellPolicy,
+    CheckRow,
+    RuntimeHooksManifest,
+)
+
 APP = "http://127.0.0.1:8000"
 LLM_STUB = "http://127.0.0.1:8081"
 OTLP_STUB = "http://127.0.0.1:4318"
@@ -228,7 +236,20 @@ def check_app(compose: list[str]) -> None:
 
 
 def check_gates() -> None:
-    """The gates of the App run as in a preview, through the pipeline of the SDK."""
+    """The gates of the App run as in a preview, through the pipeline of the SDK.
+
+    The App reads the standard of the SDK: its own manifest (`RuntimeHooksManifest`, the cells
+    of each `CheckRow`), the budget of the cell (`CELL_POLICIES`) and the stage policy that the
+    pipeline ran it under (`STAGE_METADATA`).
+    """
+    manifest = RuntimeHooksManifest.from_file(MANIFEST)
+    gates: list[CheckRow] = [c for c in manifest.checks if "preview.post" in c.resolve_cells()]
+    assert gates, f"{MANIFEST} has no gate for preview.post"
+    cell: CellPolicy = CELL_POLICIES["preview.post"]
+    ran_under = os.environ.get("HOOK_POLICY_VERSION")
+    if ran_under is not None:  # set when `delivery run` runs this check
+        policy = str(STAGE_METADATA["policy_version"])
+        assert ran_under == policy, f"run under stage policy {ran_under}, this SDK has {policy}"
     subprocess.run(
         [
             sys.executable,
@@ -242,9 +263,10 @@ def check_gates() -> None:
             APP,
         ],
         check=True,
-        timeout=180,
+        timeout=cell.budget_seconds + 30,
     )
-    print("stack: delivery run preview.post ok")
+    ids = ", ".join(g.id for g in gates)
+    print(f"stack: delivery run preview.post ok ({ids}; budget {cell.budget_seconds} s)")
 
 
 def check_fault(compose: list[str]) -> None:

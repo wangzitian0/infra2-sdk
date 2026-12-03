@@ -7,6 +7,20 @@
   ],
   "checks": [
     {
+      "id": "env",
+      "argv": [
+        "sh",
+        "-c",
+        "cd canary/todo && exec python3 -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo"
+      ],
+      "needs": [
+        "code"
+      ],
+      "writes": false,
+      "accepts_scale": false,
+      "timeout_seconds": 30
+    },
+    {
       "id": "unit",
       "argv": [
         "python3",

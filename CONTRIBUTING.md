@@ -51,6 +51,10 @@
 A release publishes an immutable wheel and image, so check each item before the tag. **Auto**
 items fail CI or the release workflow by themselves.
 
+Changes wait in the `## Unreleased` part of `CHANGELOG.md`, and one release holds a batch: a
+release is made at most once a day, except the fix of a release that is broken. Each release
+is a new Canary image and an infra2 pin PR, so fewer releases mean fewer Staging trains.
+
 1. **Version** — `version` in `pyproject.toml`, the `Release:` line and the wheel URL of
    `README.md`, and `uv lock`. *Auto*: the guard test compares them.
 2. **Changes** — a `## X.Y.Z - <date>` section in `CHANGELOG.md` with each incompatible change

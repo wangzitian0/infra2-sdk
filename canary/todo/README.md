@@ -13,8 +13,9 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
 | `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; Todo CRUD on PostgreSQL (`/api/todos`); an LLM summary with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); `/api/canary/status`; `/api/health` |
 | `worker.py` | A worker: `Telemetry.init`, a log context and one HTTP probe with `create_http_client` (`--once`, `--health-url`, `--validate-env`) |
 | `canary_settings.py` | `CanarySettings`, the one reader of the environment; the manifest comes from it at start |
+| `env.manifest.json` | The environment manifest that the App ships, from `python -m infra2_sdk.config export canary_settings:CanarySettings`; the hook `env` keeps it current |
 | `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
-| `runtime-hooks.manifest.json` | The one hooks manifest: `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and `smoke`, the three gates and `scheduled_audit` for the stages after a deploy |
+| `runtime-hooks.manifest.json` | The one hooks manifest: `env`, `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and `smoke`, the three gates and `scheduled_audit` for the stages after a deploy |
 | `gate.py` | The gate of a running slot: `/api/health` with a fresh verdict, the service, the version, and SSO on the LLM route |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
 | `ui.py` | The page at `/` |
@@ -41,9 +42,9 @@ The Canary runs the default pipeline of the SDK, from the repository root:
 
 | When | Command | Runs |
 |---|---|---|
-| Before a push (Git hook) | `python -m infra2_sdk.delivery run local.pre --manifest canary/todo/runtime-hooks.manifest.json` | `unit` |
-| By hand, the whole App | `... run local.post --manifest canary/todo/runtime-hooks.manifest.json` | `unit`, `stack` |
-| CI (job `canary-todo`) | `... run ci.pre --manifest canary/todo/runtime-hooks.manifest.json` | `unit`, `stack` |
+| Before a push (Git hook) | `python -m infra2_sdk.delivery run local.pre --manifest canary/todo/runtime-hooks.manifest.json` | `env`, `unit` |
+| By hand, the whole App | `... run local.post --manifest canary/todo/runtime-hooks.manifest.json` | `env`, `unit`, `stack` |
+| CI (job `canary-todo`) | `... run ci.pre --manifest canary/todo/runtime-hooks.manifest.json` | `env`, `unit`, `stack` |
 
 Run it with `uv run` (or an active virtual environment), so `python3` is the one with the SDK.
 The release gates check the version of the slot: against a deployed slot, give the release,
@@ -51,6 +52,8 @@ for example `run staging.post --app-url https://... --version-ref v4.15.4`.
 `ci.post` holds the same two checks for a run after a merge to `main`. CI keeps the JSON result
 of `ci.pre` as the artifact `canary-ci-pre`.
 
+- `env`: `python -m infra2_sdk.config check` fails when `env.manifest.json` is not the manifest of
+  `CanarySettings`. To update it, run the same command with `export` in `canary/todo`.
 - `unit`: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
   are recorded (`tests/cassettes/`).
 - `stack`: `stack_check.py` starts `compose.yaml` with `docker compose` or `podman compose`:
