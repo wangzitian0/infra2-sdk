@@ -14,13 +14,11 @@ from canary_settings import CanarySettings  # noqa: E402
 
 
 def test_the_shipped_manifest_is_the_manifest_of_the_settings() -> None:
-    """infra2 reads `env.manifest.json` at the release tag; the `env` hook keeps it current."""
-    shipped = EnvironmentManifest.from_dict(
-        json.loads((TODO_DIR / "env.manifest.json").read_text("utf-8"))
-    )
+    """The `env` hook and this test keep `env.manifest.json` equal to `CanarySettings`."""
+    text = (TODO_DIR / "env.manifest.json").read_text("utf-8")
     built = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
-    assert shipped.fingerprint() == built.fingerprint()
-    assert shipped.validate_offline() == []
+    assert text == built.to_json(), "run `python -m infra2_sdk.config export` in canary/todo"
+    assert EnvironmentManifest.from_dict(json.loads(text)).validate_offline() == []
 
 
 def test_each_secret_of_the_canary_is_sensitive_and_optional_where_it_reports() -> None:
