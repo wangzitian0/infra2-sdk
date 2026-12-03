@@ -86,13 +86,16 @@ request and the CI checks are required, and no force push or deletion is permitt
 
 1. **Fix on `main` first** — merge the fix to `main` through a pull request, as for each change.
 2. **Branch** — when `release/X.Y` does not exist, make it from the newest tag `vX.Y.Z` of
-   the line. GitHub reads the workflows of the pushed commit, and a tag before 4.15.6 has the
-   old ones. So the first pull request to the branch cherry-picks the release tooling of #350
-   (`scripts/check_release_branch.sh`, `.github/workflows/ci.yml`,
-   `.github/workflows/release.yml`).
+   the line. GitHub reads the workflows of the pushed commit, and a tag made before #350 has
+   the old ones. So the first pull request to the branch copies these files from `main`:
+   `scripts/check_release_branch.sh`, `tests/test_release_workflow.py`,
+   `.github/workflows/ci.yml` and `.github/workflows/release.yml`
+   (`git checkout main -- <file>`; a cherry-pick of the whole commit conflicts in the
+   documents).
 3. **Cherry-pick** — open a pull request to `release/X.Y` with `git cherry-pick -x <sha>` of the
    fix, and the patch increment of the release checklist (version, CHANGELOG section). CI runs
    on the pull request and on the push to `release/X.Y`.
-4. **Tag** — tag the merge commit on `release/X.Y` as `vX.Y.Z+1`. The release checklist applies.
-   The release is not the latest GitHub release.
+4. **Tag** — tag the merge commit on `release/X.Y` as `vX.Y.Z+1`. Steps 1 to 6 of the release
+   checklist apply. For step 7, the Canary of line `X.Y` in infra2 deploys the patch, not the
+   Canary of the newest line. The release is not the latest GitHub release.
 

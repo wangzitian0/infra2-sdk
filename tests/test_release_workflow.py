@@ -116,6 +116,7 @@ def test_a_tag_on_the_branch_of_its_line_passes(
         # An older line releases from its own branch only.
         ("v4.14.5", "on_main", "is not on release/4.14"),
         ("v4.13.9", "on_release", "is not on release/4.13"),
+        ("v3.9.0", "on_release", "is not on release/3.9"),  # an older major line
         ("v4.14.5", "stray", "is not on release/4.14"),
     ],
 )
@@ -139,6 +140,20 @@ def test_a_tag_that_is_not_vxyz_fails(repo: tuple[Path, dict[str, str]], tag: st
     assert "is not a release tag vX.Y.Z" in result.stderr
 
 
+def test_an_unreadable_version_on_main_refuses_each_tag(tmp_path: Path) -> None:
+    origin = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    _git(tmp_path, "clone", "-q", str(origin), str(work))
+    (work / "pyproject.toml").write_text('[project]\ndynamic = ["version"]\n', encoding="utf-8")
+    _git(work, "add", "pyproject.toml")
+    sha = _commit(work, "base")
+    _git(work, "push", "-q", "origin", "HEAD:refs/heads/main")
+    result = _check(work, "v4.15.6", sha)
+    assert result.returncode == 1
+    assert "cannot read the version of pyproject.toml on main" in result.stderr
+
+
 def _release_steps() -> list[dict]:
     workflow = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
     return workflow["jobs"]["release"]["steps"]
@@ -155,9 +170,9 @@ def _run_branch_step(work: Path, tmp_path: Path, tag: str, commit: str) -> tuple
         "GITHUB_SHA": commit,
         "GITHUB_OUTPUT": str(output),
     }
-    # The default shell of a GitHub Actions run step on Linux.
+    # A run step with no `shell:` runs as `bash -e {0}` on Linux.
     result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        ["bash", "-e", "-c", step["run"]],
         cwd=work,
         env=env,
         capture_output=True,
