@@ -1,0 +1,26 @@
+"""The environment manifest of the Canary (#324).
+
+The check `env_manifest` of `runtime-hooks.manifest.json` (`python -m infra2_sdk.config check`)
+keeps `env.manifest.json` equal to `CanarySettings`. This test checks the content.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from infra2_sdk.config import EnvironmentField, EnvironmentManifest
+
+TODO_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TODO_DIR))
+from canary_settings import CanarySettings  # noqa: E402
+
+
+def test_the_four_credentials_of_the_canary_are_sensitive() -> None:
+    manifest = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
+    fields: dict[str, EnvironmentField] = {f.env: f for f in manifest.fields}
+    for secret in ("DATABASE_URL", "REDIS_URL", "S3_ACCESS_KEY", "S3_SECRET_KEY"):
+        assert fields[secret].sensitive, secret
+    # The app starts without DATABASE_URL to report it unconfigured, but the manifest needs it.
+    assert fields["DATABASE_URL"].required
+    assert fields["S3_SECRET_KEY"].empty_ok and not fields["S3_SECRET_KEY"].required

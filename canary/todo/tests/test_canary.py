@@ -214,6 +214,10 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     assert by_id["smoke"] == {"preview.operation", "staging.operation", "prod.operation"}
     # One manifest for each stage: the pipeline of the repository and the gates after a deploy.
     assert {"local.pre", "ci.pre"} <= by_id["unit"]
+    assert {"local.pre", "ci.pre"} <= by_id["env_manifest"]
+    assert [c.id for c in hooks.checks][:2] == ["env_manifest", "unit"], (
+        "the cheapest check runs first"
+    )
     assert "ci.pre" in by_id["stack"] and "local.pre" not in by_id["stack"]
     assert by_id["preview_gate"] == {"preview.post"}
     assert by_id["staging_gate"] == {"staging.post"}

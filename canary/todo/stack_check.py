@@ -27,6 +27,8 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
+from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHooksManifest
+
 APP = "http://127.0.0.1:8000"
 LLM_STUB = "http://127.0.0.1:8081"
 OTLP_STUB = "http://127.0.0.1:4318"
@@ -228,7 +230,16 @@ def check_app(compose: list[str]) -> None:
 
 
 def check_gates() -> None:
-    """The gates of the App run as in a preview, through the pipeline of the SDK."""
+    """The gates of the App run as in a preview, through the pipeline of the SDK.
+
+    The time limit comes from the SDK standard, as `delivery run` computes it: the sum of the
+    timeouts of the gate rows (`CheckRow`), at most the budget of the cell (`CellPolicy`).
+    """
+    manifest = RuntimeHooksManifest.from_file(MANIFEST)
+    gates: list[CheckRow] = [c for c in manifest.checks if "preview.post" in c.resolve_cells()]
+    assert gates, f"{MANIFEST} has no gate for preview.post"
+    cell: CellPolicy = CELL_POLICIES["preview.post"]
+    budget = min(sum(g.timeout_seconds for g in gates), cell.budget_seconds)
     subprocess.run(
         [
             sys.executable,
@@ -242,9 +253,10 @@ def check_gates() -> None:
             APP,
         ],
         check=True,
-        timeout=180,
+        timeout=budget + 30,
     )
-    print("stack: delivery run preview.post ok")
+    ids = ", ".join(g.id for g in gates)
+    print(f"stack: delivery run preview.post ok ({ids}; budget {budget:g} s)")
 
 
 def check_fault(compose: list[str]) -> None:

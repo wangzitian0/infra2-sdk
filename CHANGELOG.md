@@ -2,6 +2,19 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Canary
+
+- `canary/todo/env.manifest.json` comes back: the manifest of the 22 fields of `CanarySettings`, from `python -m infra2_sdk.config export`. 4.11.0 deleted it because no check kept it current. Now the check `env_manifest` (`python -m infra2_sdk.config check`) fails on a stale file in each code cell, as each App checks its generated manifest. infra2 does not read this file yet: its copy also holds the platform variables (LLM, OTEL, version) that an App lists in its own settings.
+- `stack_check.py` reads the SDK standard as an App does: `RuntimeHooksManifest` and the cells of each `CheckRow` give the gates of `preview.post`, and the time limit of that run is the one of `delivery run` (the sum of the gate timeouts, at most the `CellPolicy` budget of `CELL_POLICIES`), plus 30 s.
+- `gate.py` refuses a canary verdict more than 60 s in the future (clock skew slack). This makes the gate stricter.
+
+### Documents and census
+
+- `docs/delivery.md` marks `STAGE_METADATA` (the infra2 runner reads it), `BOARD_METRICS` and `BoardMetric` (for the infra2 watchdog board): an App does not import them. The census of #338 shows such names in the row "for the platform", and fails when the Canary imports a name with that mark. A command is only a `-m infra2_sdk.<module> <command>` line, never an import line.
+- `CONTRIBUTING.md`: changes wait in Unreleased; at most one release a day, except the fix of a broken release.
+
 ## 4.15.5 - 2026-12-03
 
 Adds the delivery board definition; no name is removed.

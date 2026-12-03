@@ -26,8 +26,11 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
 START = "<!-- public-name-census:start -->"
 END = "<!-- public-name-census:end -->"
-# "infra2_sdk.delivery run" in a shell line, or "infra2_sdk.delivery", "run" in a Python argv.
-_COMMAND_RE = re.compile(r"\binfra2_sdk\.(config|delivery)[\"']?[\s,]+[\"']?([a-z][a-z-]+)")
+# An SDK command runs as "python -m infra2_sdk.delivery run" in a shell line, or as
+# "-m", "infra2_sdk.delivery", "run" in a Python argv. An import statement has no "-m".
+_COMMAND_RE = re.compile(
+    r"-m[\"']?[\s,]+[\"']?infra2_sdk\.(config|delivery)[\"']?[\s,]+[\"']?([a-z][a-z-]+)"
+)
 _COMMAND_FILES = (
     "canary/todo/stack_check.py",
     "canary/todo/runtime-hooks.manifest.json",
@@ -70,6 +73,26 @@ def commands(root: Path = ROOT) -> list[str]:
     return sorted(found)
 
 
+PLATFORM_MARK = "An App does not import it."
+
+
+def platform_names(root: Path = ROOT) -> set[tuple[str, str]]:
+    """The names whose row in `docs/<module>.md` says that an App does not import them.
+
+    They are for the platform (infra2), not for an App, so the Canary does not import them.
+    """
+    found: set[tuple[str, str]] = set()
+    for module in MODULES:
+        doc = root / "docs" / f"{module}.md"
+        if not doc.exists():
+            continue
+        for line in doc.read_text("utf-8").splitlines():
+            name = re.match(r"\| `([A-Za-z_][A-Za-z0-9_]*)", line)
+            if name and PLATFORM_MARK in line:
+                found.add((module, name.group(1)))
+    return found
+
+
 def measure(root: Path = ROOT) -> dict[str, object]:
     canary = root / "canary" / "todo"
     runtime = [p for p in canary.rglob("*.py") if "tests" not in p.relative_to(canary).parts]
@@ -77,7 +100,15 @@ def measure(root: Path = ROOT) -> dict[str, object]:
     names = public_names(root)
     in_runtime = imported_names(runtime)
     in_tests = imported_names(tests)
-    rows: dict[str, list[str]] = {"runtime code": [], "tests only": [], "not used": []}
+    platform = platform_names(root)
+    rows: dict[str, list[str]] = {
+        "runtime code": [],
+        "tests only": [],
+        "for the platform": [],
+        "not used": [],
+    }
+    if both := sorted(f"{m}.{n}" for m, n in platform & (in_runtime | in_tests)):
+        raise SystemExit(f"the docs say that an App does not import {both}; the Canary does")
     for module, module_names in names.items():
         for name in module_names:
             key = (module, name)
@@ -86,6 +117,8 @@ def measure(root: Path = ROOT) -> dict[str, object]:
                 if key in in_runtime
                 else "tests only"
                 if key in in_tests
+                else "for the platform"
+                if key in platform
                 else "not used"
             )
             rows[row].append(f"{module}.{name}")

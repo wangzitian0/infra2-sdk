@@ -14,9 +14,9 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
 | `CheckRow` | One check: `id`, `argv`, `needs`, `writes`, `accepts_scale`, `timeout_seconds`, `bootstrap`, `required_env`, `optional_env`, `checkout_lineage`, `cells`, `off`; `resolve_cells()` gives the cells where it runs |
 | `CELL_POLICIES` | The 16 cells of `stages.yaml`, read only: 5 stages (`local`, `ci`, `preview`, `staging`, `prod`) × 3 phases (`pre`, `operation`, `post`), and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
-| `STAGE_METADATA` | `policy_version`, `bootstrap_cap_seconds` and `stages` of `stages.yaml`, read only |
-| `BOARD_METRICS` | The numbers of the delivery board in `board.yaml`, read only, by id: the train level and the App level |
-| `BoardMetric` | One number: `level`, `unit`, `direction`, `goal`, `goal_source`, `window_days` or `window_runs`, `formula`; `meets(value)` compares a value with the goal |
+| `STAGE_METADATA` | `policy_version`, `bootstrap_cap_seconds` and `stages` of `stages.yaml`, read only. The infra2 runner reads it. An App does not import it. |
+| `BOARD_METRICS` | The numbers of the delivery board in `board.yaml`, read only, by id: the train level and the App level. It is for the daily and weekly board of the infra2 watchdog. An App does not import it. |
+| `BoardMetric` | One number: `level`, `unit`, `direction`, `goal`, `goal_source`, `window_days` or `window_runs`, `formula`; `meets(value)` compares a value with the goal. It is for the infra2 watchdog board. An App does not import it. |
 
 A check with `writes=True` cannot run in `prod`: the manifest raises `ValueError`.
 

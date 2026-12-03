@@ -87,6 +87,7 @@ def test_a_healthy_slot_passes_each_gate() -> None:
         ({"canary": {"ok": False, "checked_at": _now()}}, {}, "canary="),
         ({"canary": {"ok": True, "checked_at": "2020-01-01T00:00:00Z"}}, {}, "verdict is"),
         ({"canary": {"ok": True}}, {}, "verdict is None"),
+        ({"canary": {"ok": True, "checked_at": "2099-01-01T00:00:00Z"}}, {}, "verdict is -"),
         ({}, {"service": "platform/other"}, "service is 'platform/todo'"),
         ({}, {"expected_version": "v9.9.9"}, "are not 'v9.9.9'"),
     ],
