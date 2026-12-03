@@ -13,7 +13,7 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
 | `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; Todo CRUD on PostgreSQL (`/api/todos`); an LLM summary with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); `/api/canary/status`; `/api/health` |
 | `worker.py` | A worker: `Telemetry.init`, a log context and one HTTP probe with `create_http_client` (`--once`, `--health-url`, `--validate-env`) |
 | `canary_settings.py` | `CanarySettings`, the one reader of the environment; the manifest comes from it at start |
-| `env.manifest.json` | The environment manifest that the App ships, from `python -m infra2_sdk.config export canary_settings:CanarySettings`; the check `env_manifest` keeps it current |
+| `env.manifest.json` | The environment manifest of `CanarySettings`, from `python -m infra2_sdk.config export canary_settings:CanarySettings`; the check `env_manifest` keeps it current. The image does not hold it, and infra2 does not read it yet |
 | `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
 | `runtime-hooks.manifest.json` | The one hooks manifest: `env_manifest`, `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and `smoke`, the three gates and `scheduled_audit` for the stages after a deploy |
 | `gate.py` | The gate of a running slot: `/api/health` with a fresh verdict, the service, the version, and SSO on the LLM route |
