@@ -37,6 +37,7 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
         "bind_log_context",
         "current_request_id",
         "redact",
+        "track_event",
     ),
     "http": (
         "RateLimitWindow",

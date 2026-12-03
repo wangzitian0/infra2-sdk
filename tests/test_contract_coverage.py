@@ -60,6 +60,10 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
         "test_json_logs_hold_the_identity_and_the_bound_context",
     ),
     "telemetry.redact": ("test_telemetry", "test_redact_uses_the_variables_and_the_headers"),
+    "telemetry.track_event": (
+        "test_telemetry",
+        "test_track_event_sends_sanitized_payload_and_respects_config_gate",
+    ),
     "http.RateLimitWindow": ("test_http", "test_rate_limit_window"),
     "http.create_async_http_client": (
         "test_http",
