@@ -2,7 +2,9 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## 4.15.5 - 2026-12-03
+
+Adds the delivery board definition; no name is removed.
 
 ### Added
 
