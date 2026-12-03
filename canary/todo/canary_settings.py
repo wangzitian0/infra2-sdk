@@ -35,7 +35,7 @@ class CanarySettings(BaseModel):
     variables (`shared_env.yaml`): `LlmSettings.from_env` the LLM model and provider,
     `Telemetry` the OpenTelemetry variables, `init_service` the release identity."""
 
-    model_config = ConfigDict(validate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True)
 
     # Postgres: one login for the todo store and for the Postgres check.
     database_url: str = Field(

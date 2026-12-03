@@ -12,9 +12,10 @@ Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
 - `--service`: the `service` of the answer equals it.
 - `--expected-version vX.Y.Z`: the infra2-sdk release of the slot. The `version` of the answer
   equals `vX.Y.Z`, and its `sdk_version` (the installed infra2-sdk) equals `X.Y.Z`: the image
-  runs the release that the slot names. An empty value checks no version. Another value fails:
-  `local`, the default of `delivery run`, names no release, so a release gate needs
-  `--version-ref vX.Y.Z`. The release gates pass `APP_VERSION_REF`.
+  runs the release that the slot names. Without the option the gate checks no release. Another
+  value fails, also an empty one: `local`, the default of `delivery run`, names no release, so a
+  release gate needs `--version-ref vX.Y.Z`. The release gates pass `APP_VERSION_REF`, and their
+  shell stops when it is not set.
 - `--sso`: a `POST /api/todos/summary` without a login gets an SSO answer (301, 302, 303, 307,
   308, 401 or 403), never 200: the LLM route is not open.
 
@@ -100,7 +101,7 @@ def check(
     base_url: str,
     *,
     service: str = "",
-    expected_version: str = "",
+    expected_version: str | None = None,
     sso: bool = False,
     max_verdict_age: float = 180.0,
 ) -> list[str]:
@@ -124,7 +125,7 @@ def check(
         problems.append(f"the canary verdict is {age!r} s old (at most {max_verdict_age:g} s)")
     if service and doc.get("service") != service:
         problems.append(f"service is {doc.get('service')!r}, not {service!r}")
-    if expected_version:
+    if expected_version is not None:
         problems.extend(_release_problems(doc, expected_version))
     if sso:
         sso_status, _ = _with_tries(f"{base}/api/todos/summary", method="POST", data=b"{}")
@@ -137,7 +138,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("base_url")
     parser.add_argument("--service", default="")
-    parser.add_argument("--expected-version", default="")
+    parser.add_argument("--expected-version", default=None)
     parser.add_argument("--sso", action="store_true")
     parser.add_argument("--max-verdict-age", type=float, default=180.0)
     args = parser.parse_args(argv)

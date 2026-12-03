@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -13,8 +15,28 @@ from pathlib import Path
 
 import pytest
 
+from infra2_sdk.delivery import CheckRow, RuntimeHooksManifest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gate  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[3]
+ROWS: dict[str, CheckRow] = {
+    c.id: c
+    for c in RuntimeHooksManifest.from_file(REPO / "canary/todo/runtime-hooks.manifest.json").checks
+}
+
+
+def _run_row(row_id: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """One row of the hooks manifest as the platform runs it: its argv from the repository root."""
+    return subprocess.run(
+        list(ROWS[row_id].argv),
+        cwd=REPO,
+        env={"PATH": os.environ["PATH"], **env},
+        capture_output=True,
+        text=True,
+        timeout=ROWS[row_id].timeout_seconds,
+    )
 
 
 def _now() -> str:
@@ -81,6 +103,9 @@ def test_a_healthy_slot_passes_each_gate() -> None:
         assert gate.check(url, expected_version="abc1234") == [
             "--expected-version 'abc1234' is not a release tag vX.Y.Z"
         ], "a commit names no infra2-sdk release"
+        assert gate.check(url, expected_version="") == [
+            "--expected-version '' is not a release tag vX.Y.Z"
+        ], "an empty release is not a release"
         assert gate.main([url, "--service", "platform/todo", "--sso"]) == 0
 
 
@@ -126,3 +151,18 @@ def test_no_answer_is_tried_again_then_named(monkeypatch: pytest.MonkeyPatch) ->
         gate.check("http://127.0.0.1:9")
     assert len(tries) == gate.TRIES
     assert gate.main(["http://127.0.0.1:9"]) == 1
+
+
+@pytest.mark.parametrize("row_id", ["staging_gate", "prod_gate"])
+def test_a_release_gate_row_stops_without_app_version_ref(row_id: str) -> None:
+    proc = _run_row(row_id, {"APP_URL": "http://127.0.0.1:9"})
+    assert proc.returncode != 0
+    assert "APP_VERSION_REF is not set" in proc.stderr, proc.stderr
+
+
+def test_the_smoke_row_reads_api_health_also_after_a_slash() -> None:
+    with _slot() as url:
+        for target in (url, f"{url}/"):
+            proc = _run_row("smoke", {"TARGET_URL": target, "APP_URL": "http://127.0.0.1:9"})
+            assert proc.returncode == 0, (target, proc.stdout, proc.stderr)
+            assert json.loads(proc.stdout.splitlines()[-1])["health_url"] == f"{url}/api/health"
