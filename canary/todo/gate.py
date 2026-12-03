@@ -10,7 +10,9 @@ Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
   and at most `--max-verdict-age` seconds old. Network errors get 3 tries, 3 s apart.
 - `--service`: the `service` of the answer equals it.
 - `--expected-version`: the `version` or the `git_sha` of the answer equals it. An empty value
-  or `local` (the default `APP_VERSION_REF` of `delivery run`) checks no version.
+  checks no version. The release gates pass `APP_VERSION_REF`: on the App path of infra2 that is
+  the release tag of the slot (`vX.Y.Z`), which the Canary reports as `version`. `local`, the
+  default of `delivery run`, matches no slot, so a release gate needs `--version-ref vX.Y.Z`.
 - `--sso`: a `POST /api/todos/summary` without a login gets an SSO answer (301, 302, 303, 307,
   308, 401 or 403), never 200: the LLM route is not open.
 
@@ -104,8 +106,7 @@ def check(
         problems.append(f"the canary verdict is {age!r} s old (at most {max_verdict_age:g} s)")
     if service and doc.get("service") != service:
         problems.append(f"service is {doc.get('service')!r}, not {service!r}")
-    want = "" if expected_version in ("", "local") else expected_version
-    if want and want not in (doc.get("version"), doc.get("git_sha")):
+    if expected_version and expected_version not in (doc.get("version"), doc.get("git_sha")):
         problems.append(
             f"version {doc.get('version')!r} and git_sha {doc.get('git_sha')!r} "
             f"are not {expected_version!r}"

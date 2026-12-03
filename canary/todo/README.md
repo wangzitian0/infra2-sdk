@@ -46,6 +46,8 @@ The Canary runs the default pipeline of the SDK, from the repository root:
 | CI (job `canary-todo`) | `... run ci.pre --manifest canary/todo/runtime-hooks.manifest.json` | `unit`, `stack` |
 
 Run it with `uv run` (or an active virtual environment), so `python3` is the one with the SDK.
+The release gates check the version of the slot: against a deployed slot, give the release,
+for example `run staging.post --app-url https://... --version-ref v4.15.4`.
 `ci.post` holds the same two checks for a run after a merge to `main`. CI keeps the JSON result
 of `ci.pre` as the artifact `canary-ci-pre`.
 
