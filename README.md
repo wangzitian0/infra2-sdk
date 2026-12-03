@@ -127,6 +127,7 @@ Each module has one document: its public names, how it behaves, and its commands
 | How do I change the SDK or release it? | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Which variables does the SDK read? | [src/infra2_sdk/data/shared_env.yaml](src/infra2_sdk/data/shared_env.yaml) |
 | Which stages and budgets does delivery use? | [src/infra2_sdk/data/stages.yaml](src/infra2_sdk/data/stages.yaml) |
+| Which numbers does the delivery board report, and with which goals? | [src/infra2_sdk/data/board.yaml](src/infra2_sdk/data/board.yaml) |
 
 ## Versions
 

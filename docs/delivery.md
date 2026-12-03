@@ -15,8 +15,24 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
 | `CELL_POLICIES` | The 16 cells of `stages.yaml`, read only: 5 stages (`local`, `ci`, `preview`, `staging`, `prod`) × 3 phases (`pre`, `operation`, `post`), and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
 | `STAGE_METADATA` | `policy_version`, `bootstrap_cap_seconds` and `stages` of `stages.yaml`, read only |
+| `BOARD_METRICS` | The numbers of the delivery board in `board.yaml`, read only, by id: the train level and the App level |
+| `BoardMetric` | One number: `level`, `unit`, `direction`, `goal`, `goal_source`, `window_days` or `window_runs`, `formula`; `meets(value)` compares a value with the goal |
 
 A check with `writes=True` cannot run in `prod`: the manifest raises `ValueError`.
+
+## The delivery board
+
+`board.yaml` defines each number of the delivery board; it computes nothing. infra2 computes each
+number from the GitHub API and the stage records, and its watchdog sends the daily card and the
+weekly digest. A `train` number has one value for the release train; an `app` number has one value
+for each App on this SDK line. `goal_source` names the measured reason or the external criterion
+of each goal. `goal` and `goal_source` are both `null` when nothing sets a goal yet: the board
+reports the trend only, and `meets()` gives `None`. A value equal to the goal meets it; `meets()`
+raises `ValueError` for a bool or a value that is not finite. The head of `board.yaml` defines the words of
+the formulas (window, finished run, train, production promotion, train job, pin file, test file,
+p90). The last word of an id names its unit
+(`_hours`, `_minutes`, `_prs`, `_rate`, `_ratio`, `_share`). The goal of `pr_ci_p90_minutes` is the
+budget of `ci.pre` plus `ci.operation` in `stages.yaml`; a test checks it.
 
 ## Commands
 

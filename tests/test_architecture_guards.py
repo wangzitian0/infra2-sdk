@@ -57,6 +57,8 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
         "stream_text",
     ),
     "delivery": (
+        "BOARD_METRICS",
+        "BoardMetric",
         "CELL_POLICIES",
         "CellPolicy",
         "CheckRow",

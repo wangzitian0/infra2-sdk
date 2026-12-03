@@ -86,6 +86,8 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
     "llm.LlmSettings": ("test_llm", "test_llm_settings_from_env_and_decoding_spec_validation"),
     "llm.create_llm_agent": ("test_llm", "test_wire_format_providers_and_connections"),
     "llm.stream_text": ("test_llm", "test_stream_text_gives_each_delta_usage_and_safe_errors"),
+    "delivery.BOARD_METRICS": ("test_delivery", "test_board_metrics_are_the_board_table"),
+    "delivery.BoardMetric": ("test_delivery", "test_board_metrics_are_the_board_table"),
     "delivery.CELL_POLICIES": ("test_delivery", "test_cell_policies_are_the_stage_table"),
     "delivery.CellPolicy": ("test_delivery", "test_cell_policies_are_the_stage_table"),
     "delivery.CheckRow": (

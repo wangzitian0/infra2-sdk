@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -19,8 +20,10 @@ import psycopg
 import pytest
 
 from infra2_sdk.delivery import (
+    BOARD_METRICS,
     CELL_POLICIES,
     STAGE_METADATA,
+    BoardMetric,
     CellPolicy,
     CheckRow,
     RuntimeHooksManifest,
@@ -222,6 +225,83 @@ def test_cell_policies_are_the_stage_table() -> None:
         CELL_POLICIES["local.pre"] = CELL_POLICIES["ci.pre"]  # type: ignore[index]
     with pytest.raises(ValueError):
         CellPolicy(**{**CELL_POLICIES["local.pre"].model_dump(), "owner": "nobody"})
+
+
+#: The last word of a metric id names its unit.
+_BOARD_ID_UNITS = {
+    "hours": "hours",
+    "minutes": "minutes",
+    "prs": "count",
+    "rate": "ratio",
+    "ratio": "ratio",
+    "share": "ratio",
+}
+
+
+def test_board_metrics_are_the_board_table() -> None:
+    """`BOARD_METRICS` holds one read-only `BoardMetric` for each metric of `board.yaml`, with
+    the train and the App levels. Each goal names its source. `meets()` compares a value with
+    the goal in the direction of the metric, and gives `None` with no value or no goal."""
+    import importlib.resources
+
+    import yaml
+
+    text = importlib.resources.files("infra2_sdk").joinpath("data/board.yaml").read_text("utf-8")
+    table = yaml.safe_load(text)
+    assert table["board_version"] == 1
+    # A YAML mapping keeps the last of two equal keys: count the id lines of the file.
+    id_lines = re.findall(r"^  ([a-z0-9_]+):$", text, flags=re.M)
+    assert sorted(id_lines) == sorted(set(id_lines)) == sorted(BOARD_METRICS)
+    for metric_id, raw in table["metrics"].items():
+        metric = BOARD_METRICS[metric_id]
+        assert isinstance(metric, BoardMetric)
+        expected = {"window_days": None, "window_runs": None, **raw}
+        assert metric.model_dump() == expected, metric_id
+        suffix = metric_id.rsplit("_", 1)[1]
+        assert _BOARD_ID_UNITS[suffix] == metric.unit, metric_id
+        if metric.goal is not None and suffix in {"rate", "share"}:
+            assert 0 <= metric.goal <= 1, metric_id
+        if metric.goal is not None and metric.unit == "count":
+            assert metric.goal == int(metric.goal), metric_id
+    assert {metric.level for metric in BOARD_METRICS.values()} == {"train", "app"}
+
+    # The newest 20 trains, at least 14 green (infra2#2184).
+    staging = BOARD_METRICS["staging_pass_rate"]
+    assert (staging.window_runs, staging.window_days, staging.goal) == (20, None, 0.70)
+    assert (staging.meets(14 / 20), staging.meets(13 / 20)) == (True, False)
+    lead = BOARD_METRICS["merge_to_production_p90_hours"]
+    assert (lead.meets(24.0), lead.meets(24.5), lead.meets(None)) == (True, False, None)
+    assert BOARD_METRICS["revert_prs"].meets(3) is None
+    budget = BOARD_METRICS["train_job_over_budget_share"]
+    assert (budget.goal, budget.meets(0.0), budget.meets(0.01)) == (0.0, True, False)
+    for bad_value in (True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            lead.meets(bad_value)
+    # stages.yaml is the one source of the budgets: the PR CI goal is the two CI cells.
+    ci_seconds = sum(CELL_POLICIES[cell].budget_seconds for cell in ("ci.pre", "ci.operation"))
+    assert BOARD_METRICS["pr_ci_p90_minutes"].goal == ci_seconds / 60
+
+    with pytest.raises(TypeError):
+        BOARD_METRICS["staging_pass_rate"] = lead  # type: ignore[index]
+    for bad in (
+        {"window_days": 7},
+        {"window_runs": 0},
+        {"window_runs": True},
+        {"direction": "up"},
+        {"goal": -1},
+        {"goal": True},
+        {"goal": "0.7"},
+        {"goal": float("nan")},
+        {"goal": float("inf")},
+        {"goal": None},
+        {"goal_source": None},
+        {"goal_source": " "},
+        {"formula": " "},
+    ):
+        with pytest.raises(ValueError):
+            BoardMetric(**{**staging.model_dump(), **bad})
+    trend = BoardMetric(**{**staging.model_dump(), "goal": None, "goal_source": None})
+    assert trend.meets(1) is None
 
 
 def _delivery(
