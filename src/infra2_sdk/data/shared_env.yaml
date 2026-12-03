@@ -35,6 +35,12 @@ groups:
       sensitive: false
     - name: OTEL_METRIC_EXPORT_INTERVAL
       sensitive: false
+    - name: OPENPANEL_CLIENT_ID
+      sensitive: false
+    - name: OPENPANEL_API_URL
+      sensitive: false
+    - name: OPENPANEL_ENVIRONMENT
+      sensitive: false
   storage:
     - name: DATABASE_URL
       sensitive: true

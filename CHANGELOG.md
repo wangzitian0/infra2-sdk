@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **`telemetry`**: `telemetry.track_event` sends non-blocking, PII-safe OpenPanel `/track` events configured via `OPENPANEL_CLIENT_ID`, `OPENPANEL_API_URL`, and `OPENPANEL_ENVIRONMENT` (added to `shared_env.yaml` and `config.RuntimeEnvKey`; [#352](https://github.com/wangzitian0/infra2-sdk/issues/352)).
+
 ### Canary
 
 - `canary/todo/env.manifest.json` comes back: the manifest of the 26 fields of `CanarySettings`, from `python -m infra2_sdk.config export`. 4.11.0 deleted it because no check kept it current. Now the check `env_manifest` (`python -m infra2_sdk.config check`) fails on a stale file in each code cell, as each App checks its generated manifest. infra2 does not read this file yet ([infra2#2239](https://github.com/wangzitian0/infra2/issues/2239), slice 4).
