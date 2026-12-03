@@ -7,7 +7,7 @@
   ],
   "checks": [
     {
-      "id": "env",
+      "id": "env_manifest",
       "argv": [
         "sh",
         "-c",

@@ -10,6 +10,7 @@ on:
       - "canary/todo/**"
       - ".github/workflows/ci.yml"
       - "scripts/public_name_census.py"
+      - "docs/*.md"
       - ".github/workflows/public-name-census.yml"
   schedule:
     - cron: "17 2 * * *"

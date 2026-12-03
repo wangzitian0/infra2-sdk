@@ -26,10 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
 START = "<!-- public-name-census:start -->"
 END = "<!-- public-name-census:end -->"
-# "infra2_sdk.delivery run" in a shell line, or "infra2_sdk.delivery", "run" in a Python argv;
-# never the Python statement "from infra2_sdk.delivery import ...".
+# An SDK command runs as "python -m infra2_sdk.delivery run" in a shell line, or as
+# "-m", "infra2_sdk.delivery", "run" in a Python argv. An import statement has no "-m".
 _COMMAND_RE = re.compile(
-    r"\binfra2_sdk\.(config|delivery)[\"']?[\s,]+[\"']?(?!import\b)([a-z][a-z-]+)"
+    r"-m[\"']?[\s,]+[\"']?infra2_sdk\.(config|delivery)[\"']?[\s,]+[\"']?([a-z][a-z-]+)"
 )
 _COMMAND_FILES = (
     "canary/todo/stack_check.py",
@@ -79,8 +79,7 @@ PLATFORM_MARK = "An App does not import it."
 def platform_names(root: Path = ROOT) -> set[tuple[str, str]]:
     """The names whose row in `docs/<module>.md` says that an App does not import them.
 
-    The platform (the infra2 watchdog) reads them; the Canary covers them by its runs, which
-    the platform measures, not by an import.
+    They are for the platform (infra2), not for an App, so the Canary does not import them.
     """
     found: set[tuple[str, str]] = set()
     for module in MODULES:
@@ -105,9 +104,11 @@ def measure(root: Path = ROOT) -> dict[str, object]:
     rows: dict[str, list[str]] = {
         "runtime code": [],
         "tests only": [],
-        "read by the platform": [],
+        "for the platform": [],
         "not used": [],
     }
+    if both := sorted(f"{m}.{n}" for m, n in platform & (in_runtime | in_tests)):
+        raise SystemExit(f"the docs say that an App does not import {both}; the Canary does")
     for module, module_names in names.items():
         for name in module_names:
             key = (module, name)
@@ -116,7 +117,7 @@ def measure(root: Path = ROOT) -> dict[str, object]:
                 if key in in_runtime
                 else "tests only"
                 if key in in_tests
-                else "read by the platform"
+                else "for the platform"
                 if key in platform
                 else "not used"
             )

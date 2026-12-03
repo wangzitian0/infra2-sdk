@@ -75,24 +75,47 @@ def test_the_rows_follow_the_imports_of_the_canary(tmp_path: Path) -> None:
         "from infra2_sdk.service import service_a, service_b\n"
     )
     # A Python argv in the stack check and a shell line in the CI workflow.
+    # The import lines are not commands: only a "-m" line is.
     (canary / "stack_check.py").write_text(
         "from infra2_sdk.delivery import CELL_POLICIES\n"
+        "import infra2_sdk.delivery as d\n"
+        "import infra2_sdk.config\n"
+        "from os import path\n"
         'ARGV = ["python", "-m", "infra2_sdk.delivery", "poll", "--url", "x"]\n'
     )
     (tmp_path / ".github" / "workflows").mkdir(parents=True)
     (tmp_path / ".github" / "workflows" / "ci.yml").write_text(
         "run: uv run python -m infra2_sdk.delivery run ci.pre\n"
     )
-    # A document row that says so: read by the platform, not imported by an App.
+    # A document row that says so: for the platform, not imported by an App.
     (tmp_path / "docs").mkdir()
     (tmp_path / "docs" / "service.md").write_text(
         f"| `service_c` | A number of the board. {census.PLATFORM_MARK} |\n"
         "| `service_b` | An App does import it. |\n"
     )
     data = census.measure(tmp_path)
-    assert data["rows"]["read by the platform"] == ["service.service_c"]
+    assert data["rows"]["for the platform"] == ["service.service_c"]
     assert data["rows"]["runtime code"] == ["service.service_a"]
     assert data["rows"]["tests only"] == ["service.service_b"]
     assert "service.service_c" not in data["rows"]["not used"]
     assert len(data["rows"]["not used"]) == 3 * len(census.MODULES) - 3
     assert data["commands"] == ["delivery poll", "delivery run"]
+
+
+def test_a_platform_name_that_the_canary_imports_fails(tmp_path: Path) -> None:
+    """The doc mark and the imports of the Canary must agree."""
+    census = _census()
+    src = tmp_path / "src" / "infra2_sdk"
+    src.mkdir(parents=True)
+    for module in census.MODULES:
+        (src / f"{module}.py").write_text(f"__all__ = ('{module}_a',)\n")
+    (tmp_path / "canary" / "todo" / "tests").mkdir(parents=True)
+    (tmp_path / "canary" / "todo" / "app.py").write_text(
+        "from infra2_sdk.service import service_a\n"
+    )
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "service.md").write_text(f"| `service_a` | x. {census.PLATFORM_MARK} |\n")
+    with pytest.raises(
+        SystemExit, match=r"does not import \['service.service_a'\]; the Canary does"
+    ):
+        census.measure(tmp_path)

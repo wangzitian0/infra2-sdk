@@ -98,31 +98,13 @@ def test_each_failed_check_is_named(health: dict, kwargs: dict, problem: str) ->
     assert any(problem in p for p in problems), problems
 
 
-def test_an_open_llm_route_or_a_failed_health_route_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.0)
+def test_an_open_llm_route_or_a_failed_health_route_fails() -> None:
     with _slot(summary_status=200) as url:
         assert gate.check(url, sso=True) == ["POST /api/todos/summary without a login: HTTP 200"]
         assert gate.check(url) == [], "without --sso the route is not checked (a local stack)"
     with _slot(health_status=503) as url:
         assert gate.check(url) == ["GET /api/health: HTTP 503"]
         assert gate.main([url]) == 1
-
-
-def test_a_503_after_a_start_is_tried_again(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.0)
-    answers = iter(
-        [
-            (503, "{}"),
-            (
-                200,
-                json.dumps(
-                    {"ok": True, "status": "healthy", "canary": {"ok": True, "checked_at": _now()}}
-                ),
-            ),
-        ]
-    )
-    monkeypatch.setattr(gate, "_with_tries", lambda url, **_: next(answers))
-    assert gate.check("http://slot") == []
 
 
 def test_no_answer_is_tried_again_then_named(monkeypatch: pytest.MonkeyPatch) -> None:

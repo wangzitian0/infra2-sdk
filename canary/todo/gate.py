@@ -7,8 +7,8 @@ Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
         [--sso] [--max-verdict-age 180]
 
 - `GET /api/health` answers 200 with `ok`, `status: healthy` and a canary verdict that is `ok`
-  and at most `--max-verdict-age` seconds old, not from the future. A network error or an answer
-  that is not 200 gets 3 tries, 3 s apart: a slot that just started can answer 503 once.
+  and at most `--max-verdict-age` seconds old, and not more than 60 s in the future. Network
+  errors get 3 tries, 3 s apart.
 - `--service`: the `service` of the answer equals it.
 - `--expected-version`: the `version` or the `git_sha` of the answer equals it. An empty value
   checks no version. The release gates pass `APP_VERSION_REF`: on the App path of infra2 that is
@@ -91,11 +91,7 @@ def check(
     """The failed checks of the slot at ``base_url``; an empty list when each check passes."""
     base = base_url.rstrip("/")
     problems: list[str] = []
-    for attempt in range(1, TRIES + 1):
-        status, body = _with_tries(f"{base}/api/health")
-        if status == 200 or attempt == TRIES:
-            break
-        time.sleep(PAUSE_SECONDS)
+    status, body = _with_tries(f"{base}/api/health")
     if status != 200:
         return [f"GET /api/health: HTTP {status}"]
     try:
