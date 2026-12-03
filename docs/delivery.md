@@ -27,8 +27,10 @@ number from the GitHub API and the stage records, and its watchdog sends the dai
 weekly digest. A `train` number has one value for the release train; an `app` number has one value
 for each App on this SDK line. `goal_source` names the measured reason or the external criterion
 of each goal. `goal` and `goal_source` are both `null` when nothing sets a goal yet: the board
-reports the trend only, and `meets()` gives `None`. The head of `board.yaml` defines the words of
-the formulas (window, finished run, train, pin file, p90). The last word of an id names its unit
+reports the trend only, and `meets()` gives `None`. A value equal to the goal meets it; `meets()`
+raises `ValueError` for a bool or a value that is not finite. The head of `board.yaml` defines the words of
+the formulas (window, finished run, train, production promotion, train job, pin file, test file,
+p90). The last word of an id names its unit
 (`_hours`, `_minutes`, `_prs`, `_rate`, `_ratio`, `_share`). The goal of `pr_ci_p90_minutes` is the
 budget of `ci.pre` plus `ci.operation` in `stages.yaml`; a test checks it.
 

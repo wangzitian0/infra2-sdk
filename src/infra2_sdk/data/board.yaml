@@ -7,21 +7,33 @@
 # direction: at_least (a larger value is better) or at_most (a smaller value is better).
 # goal and goal_source: both set, or both null. goal_source names the measured reason or the
 #   external criterion. With no goal, the board reports the trend only.
-# window_runs or window_days: the data that one value reads. Neither: the value at the time
-#   of the report.
+# window_runs: the newest N finished items. window_days: the items of the last N days.
+#   Neither: the value at the time of the report.
+# A value equal to the goal meets it.
 #
 # Words of the formulas:
+# - repository: PR, main, release tag, train and production promotion are those of the
+#   infra2 repository. An App release is a release tag of the App (level app).
 # - window: an item is in the window of its first event (the merge of a PR, the start of a
 #   run, the tag of a release, the failure of a promotion).
 # - finished run: a run that ends green or red. A cancelled or skipped run is not finished
 #   and does not count. A re-run of a run is the same run; its newest attempt counts.
-# - train: the run of the train workflow for one release tag.
+# - train: a run of the train workflow for the push of one release tag. A scheduled run, or
+#   a replay or a promotion that a person dispatches, is not a train.
 # - a release tag holds a PR when the tag commit is the merge commit of the PR or a later
 #   commit of main.
-# - production promotion: a run of the train workflow that promotes one release tag to
-#   production. It reached the operation phase when its operation job started.
+# - production promotion: a dispatched run of the train workflow that promotes one release
+#   tag to production. It reached the operation phase when its operation job started. It
+#   failed when it reached the operation phase and then ended red or was cancelled.
+# - train job: the job of a train for one phase (pre, operation or post). Its cell is
+#   staging.<phase>. Its time is from the start to the end of the job; queue time does not
+#   count.
 # - task: one check of the runtime hooks manifest of an App, in one cell.
 # - pin file: pyproject.toml, uv.lock, harness/repos.yaml, or a path under repos/.
+# - test file: a Python file under a test or tests directory, a test_*.py file, a
+#   conftest.py file, or a file under e2e_regressions/.
+# - timed run: a recorded onboarding of a new App. Its first commit is the first commit of
+#   the App repository.
 # - p90: the nearest-rank 90th percentile.
 # - an item that has not finished yet (a PR that no train holds, a failure with no green
 #   promotion after it) counts with the time of the report.
@@ -66,7 +78,7 @@ metrics:
     goal: 0.20
     goal_source: "DORA: the high change fail rate is about 20 %."
     window_days: 30
-    formula: Production promotions that reached the operation phase and failed, divided by production promotions that reached the operation phase.
+    formula: Failed production promotions divided by production promotions that reached the operation phase.
   production_recovery_hours:
     level: train
     unit: hours
@@ -98,7 +110,7 @@ metrics:
     goal: 0.0
     goal_source: "infra2 rules: a cell over its budget_seconds in stages.yaml is a pipeline defect."
     window_days: 7
-    formula: Train jobs of a platform cell of stages.yaml that take more than budget_seconds of the cell, divided by train jobs of a platform cell.
+    formula: Train jobs of a cell with owner platform in stages.yaml that take more than budget_seconds of that cell, divided by train jobs of such a cell.
   pr_ci_p90_minutes:
     level: train
     unit: minutes
@@ -114,7 +126,7 @@ metrics:
     goal: null
     goal_source: null
     window_days: 7
-    formula: For each merged PR, the merge time minus the end of the last check run of its head commit. The p90.
+    formula: For each merged PR, the merge time minus the end of the last check run of its head commit that ended before the merge. The p90.
   revert_prs:
     level: train
     unit: count
@@ -122,7 +134,7 @@ metrics:
     goal: null
     goal_source: null
     window_days: 7
-    formula: Merged PRs whose title holds the text revert, in upper or lower case.
+    formula: Merged PRs whose title holds the text revert, in any mix of upper and lower case.
   version_only_share:
     level: train
     unit: ratio
@@ -137,14 +149,14 @@ metrics:
     direction: at_most
     goal: 0.6
     goal_source: "infra2#1644: at most 0.6 test lines for each code line."
-    formula: Lines of the tracked Python test files of main, divided by lines of its other tracked Python files, outside repos/.
+    formula: Lines of the tracked Python test files of main, divided by lines of its other tracked Python files. Files under repos/ do not count.
   new_app_hours:
     level: train
     unit: hours
     direction: at_most
     goal: 4
     goal_source: "infra2#1644: a new App reaches a green Staging in 4 hours."
-    formula: In the newest timed run of a new App, the end of its first green staging.post run minus its first commit.
+    formula: In the newest timed run, the end of the first green staging.post run of the App minus its first commit.
   # ---- app ----
   task_pass_rate:
     level: app

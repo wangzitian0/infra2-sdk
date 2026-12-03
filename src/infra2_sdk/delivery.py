@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import math
 import os
 import re
 import sys
@@ -203,10 +204,14 @@ class BoardMetric(ContractModel):
         return self
 
     def meets(self, value: float | None) -> bool | None:
-        """``True`` when ``value`` meets the goal in its direction; ``None`` with no value or
-        no goal."""
+        """``True`` when ``value`` meets the goal in its direction, a value equal to the goal
+        included; ``None`` with no value or no goal. A bool or a value that is not finite
+        raises ``ValueError``."""
         if value is None or self.goal is None:
             return None
+        number = isinstance(value, int | float) and not isinstance(value, bool)
+        if not number or not math.isfinite(value):
+            raise ValueError("a board value must be a finite number")
         return value >= self.goal if self.direction == "at_least" else value <= self.goal
 
 
