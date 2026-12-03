@@ -68,10 +68,10 @@ is a new Canary image and an infra2 pin PR, so fewer releases mean fewer Staging
    *Auto*: the public names and the links (guard test), the README examples
    (`tests/test_readme_examples.py`). *Manual*: each other sentence.
 6. **Tag** — merge the release pull request, wait for `ci.yml` to pass on the merge commit,
-   then push `vX.Y.Z`. *Auto*: `release.yml` refuses a tag that is not `version`, not on
-   `main` or on `release/X.Y` of its line (`scripts/check_release_branch.sh`), or without a
-   green CI, publishes the wheel and the Canary image, and checks that the image runs that
-   SDK version.
+   then push `vX.Y.Z`. *Auto*: `release.yml` refuses a tag that is not `version`, not on the
+   branch of its line (`scripts/check_release_branch.sh`: `main`, or `release/X.Y` for an
+   older line), or without a green CI, publishes the wheel and the Canary image, and checks
+   that the image runs that SDK version.
 7. **Staging** — infra2 opens the pull request that pins its Canary slot to the release; merge
    it through the infra2 merge gate; after the Staging train,
    `python -m tools.canary_verify --env staging --require-llm` must pass. infra2 holds the App
@@ -79,12 +79,17 @@ is a new Canary image and an infra2 pin PR, so fewer releases mean fewer Staging
 
 ## Maintenance lines
 
-An older minor line `X.Y` gets a patch release from its branch `release/X.Y` (#350). The
-branch takes security fixes and the files that the Canary App of the line needs, nothing more.
+An older minor line `X.Y` gets a patch release from its branch `release/X.Y` (#350), and only
+from it. The branch takes security fixes and the files that the Canary App of the line needs,
+nothing more. The ruleset `release lines` protects each `release/X.Y` as `main`: a pull
+request and the CI checks are required, and no force push or deletion is permitted.
 
 1. **Fix on `main` first** — merge the fix to `main` through a pull request, as for each change.
 2. **Branch** — when `release/X.Y` does not exist, make it from the newest tag `vX.Y.Z` of
-   the line.
+   the line. GitHub reads the workflows of the pushed commit, and a tag before 4.15.6 has the
+   old ones. So the first pull request to the branch cherry-picks the release tooling of #350
+   (`scripts/check_release_branch.sh`, `.github/workflows/ci.yml`,
+   `.github/workflows/release.yml`).
 3. **Cherry-pick** — open a pull request to `release/X.Y` with `git cherry-pick -x <sha>` of the
    fix, and the patch increment of the release checklist (version, CHANGELOG section). CI runs
    on the pull request and on the push to `release/X.Y`.

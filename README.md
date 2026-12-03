@@ -131,9 +131,11 @@ Each module has one document: its public names, how it behaves, and its commands
 
 ## Versions
 
-- A release tag `vX.Y.Z` equals `version` in `pyproject.toml`, and points to a commit that
-  passed CI on `main` or on `release/X.Y`, the maintenance branch of line `X.Y`. The release
-  workflow refuses another tag. Only a tag on `main` becomes the latest GitHub release.
+- A release tag `vX.Y.Z` equals `version` in `pyproject.toml`, and points to a commit with a
+  green CI push run. A tag of the line of `main` (or of a newer line) points to a commit on
+  `main`. A tag of an older line `X.Y` points to a commit on its maintenance branch
+  `release/X.Y`. The release workflow refuses another tag. Only a tag on `main` becomes the
+  latest GitHub release.
 - An older line gets security fixes from its branch `release/X.Y`: the steps are in
   [CONTRIBUTING.md](CONTRIBUTING.md#maintenance-lines).
 - A release increments the patch number.

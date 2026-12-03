@@ -15,7 +15,7 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Release
 
-- An older minor line gets patch releases from its branch `release/X.Y` (#350). `release.yml` accepts a tag `vX.Y.Z` on `main` or on `release/X.Y` of the same line (`scripts/check_release_branch.sh`), and refuses a tag on another branch, for example `v4.15.1` on `release/4.14`. Only a tag on `main` becomes the latest GitHub release. `ci.yml` runs on a push to `release/*` too, and a new push there does not cancel the run of an older commit. `CONTRIBUTING.md` states the steps.
+- An older minor line gets patch releases from its branch `release/X.Y` (#350). `scripts/check_release_branch.sh` gives the branch of each tag: `main` for the line of `main` and newer lines, `release/X.Y` for an older line `X.Y`. `release.yml` refuses a tag on another commit, for example `v4.15.6` on `release/4.14` or on `release/4.15`, and a number with a leading zero. Only a tag on `main` becomes the latest GitHub release. `ci.yml` runs on a push to `release/X.Y` too, and each push run has the group of its commit, so a newer push does not cancel or replace it. `CONTRIBUTING.md` states the steps.
 
 ### Documents and census
 

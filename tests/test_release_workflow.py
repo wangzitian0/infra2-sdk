@@ -42,22 +42,33 @@ def _commit(cwd: Path, name: str) -> str:
     return _git(cwd, "rev-parse", "HEAD")
 
 
+def _set_version(cwd: Path, version: str) -> None:
+    (cwd / "pyproject.toml").write_text(f'[project]\nversion = "{version}"\n', encoding="utf-8")
+    _git(cwd, "add", "pyproject.toml")
+
+
 @pytest.fixture(scope="module")
 def repo(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, str]]:
-    """An origin with main (line 4.15) and release/4.14, and a clone of it.
+    """An origin with main (line 4.15), release/4.14 and release/4.15, and a clone of it.
 
-    Commits: base (on both branches), on_main, on_release, and stray (on no branch of origin).
+    Commits: base (version 4.14.4, on main and on release/4.14), on_main (version 4.15.5),
+    on_release (on release/4.14 only), on_release_15 (on release/4.15 only) and stray (on no
+    branch of origin).
     """
     root = tmp_path_factory.mktemp("release")
     origin = root / "origin.git"
     work = root / "work"
     _git(root, "init", "-q", "--bare", "-b", "main", str(origin))
     _git(root, "clone", "-q", str(origin), str(work))
+    _set_version(work, "4.14.4")
     shas = {"base": _commit(work, "base")}
     _git(work, "push", "-q", "origin", "HEAD:refs/heads/main")
     _git(work, "push", "-q", "origin", "HEAD:refs/heads/release/4.14")
+    _set_version(work, "4.15.5")
     shas["on_main"] = _commit(work, "on_main")
     _git(work, "push", "-q", "origin", "HEAD:refs/heads/main")
+    shas["on_release_15"] = _commit(work, "on_release_15")
+    _git(work, "push", "-q", "origin", "HEAD:refs/heads/release/4.15")
     _git(work, "checkout", "-q", "-b", "maint", shas["base"])
     shas["on_release"] = _commit(work, "on_release")
     _git(work, "push", "-q", "origin", "HEAD:refs/heads/release/4.14")
@@ -81,12 +92,13 @@ def _check(work: Path, tag: str, commit: str) -> subprocess.CompletedProcess[str
 @pytest.mark.parametrize(
     ("tag", "commit", "branch"),
     [
-        ("v4.15.6", "on_main", "main"),
-        ("v4.14.5", "on_release", "release/4.14"),
-        ("v4.14.5", "base", "main"),
+        ("v4.15.6", "on_main", "main"),  # the line of main
+        ("v4.16.0", "on_main", "main"),  # a newer line
+        ("v4.14.5", "on_release", "release/4.14"),  # an older line, on its branch
+        ("v4.14.5", "base", "release/4.14"),  # on both branches: the older line wins
     ],
 )
-def test_a_tag_on_main_or_on_the_branch_of_its_line_passes(
+def test_a_tag_on_the_branch_of_its_line_passes(
     repo: tuple[Path, dict[str, str]], tag: str, commit: str, branch: str
 ) -> None:
     work, shas = repo
@@ -96,23 +108,30 @@ def test_a_tag_on_main_or_on_the_branch_of_its_line_passes(
 
 
 @pytest.mark.parametrize(
-    ("tag", "commit"),
+    ("tag", "commit", "message"),
     [
-        ("v4.15.6", "on_release"),  # a release/4.14 commit with a tag of line 4.15
-        ("v4.13.9", "on_release"),  # a release/4.14 commit with a tag of line 4.13
-        ("v4.14.5", "stray"),  # a commit on no branch of origin
+        # The line of main releases from main only, also when release/4.15 exists.
+        ("v4.15.6", "on_release", "is not on main"),
+        ("v4.15.6", "on_release_15", "is not on main"),
+        # An older line releases from its own branch only.
+        ("v4.14.5", "on_main", "is not on release/4.14"),
+        ("v4.13.9", "on_release", "is not on release/4.13"),
+        ("v4.14.5", "stray", "is not on release/4.14"),
     ],
 )
-def test_a_tag_outside_main_and_the_branch_of_its_line_fails(
-    repo: tuple[Path, dict[str, str]], tag: str, commit: str
+def test_a_tag_outside_the_branch_of_its_line_fails(
+    repo: tuple[Path, dict[str, str]], tag: str, commit: str, message: str
 ) -> None:
     work, shas = repo
     result = _check(work, tag, shas[commit])
     assert result.returncode == 1
-    assert "is on neither main nor release/" in result.stderr
+    assert message in result.stderr
 
 
-@pytest.mark.parametrize("tag", ["v4.14", "4.14.5", "v4.14.5rc1", "release/4.14"])
+@pytest.mark.parametrize(
+    "tag",
+    ["v4.14", "4.14.5", "v4.14.5rc1", "release/4.14", "v04.14.5", "v4.014.5", "v4.14.05"],
+)
 def test_a_tag_that_is_not_vxyz_fails(repo: tuple[Path, dict[str, str]], tag: str) -> None:
     work, shas = repo
     result = _check(work, tag, shas["on_release"])
@@ -175,10 +194,13 @@ def test_only_a_tag_on_main_becomes_the_latest_release() -> None:
 
 def test_ci_runs_on_a_push_to_main_and_to_each_release_branch() -> None:
     ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
-    # PyYAML reads the key `on` as True.
-    assert ci[True]["push"]["branches"] == ["main", "release/*"]
-    # A new push to main or to a release branch never cancels the run of an older commit:
-    # the release of that commit needs its green push run.
-    assert ci["concurrency"]["cancel-in-progress"] == (
-        "${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}"
-    )
+    # PyYAML reads the key `on` as True. The pattern does not match the release pull
+    # request branches release/vX.Y.Z.
+    assert ci[True]["push"]["branches"] == ["main", "release/[0-9]+.[0-9]+"]
+    # A push run has the group of its commit: a newer push never cancels or replaces it.
+    assert ci["concurrency"] == {
+        "group": (
+            "${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}"
+        ),
+        "cancel-in-progress": "${{ github.event_name != 'push' }}",
+    }
