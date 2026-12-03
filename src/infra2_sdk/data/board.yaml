@@ -1,0 +1,158 @@
+# The delivery board: each number, its level, unit, direction, goal, window and formula.
+# infra2 computes each number from the GitHub API and the stage records. The watchdog sends
+# the numbers in the daily card and the weekly digest. This file computes nothing.
+#
+# level: train (one value for the release train) or app (one value for each App on this
+#   SDK line).
+# direction: at_least (a larger value is better) or at_most (a smaller value is better).
+# goal: null when no measured reason sets a goal yet. The board then reports the trend only.
+# window_runs or window_days: the data that one value reads. Neither: the value at the time
+#   of the report.
+# A comment above a goal names its source.
+board_version: 1
+metrics:
+  # ---- train ----
+  # The newest 20 tag trains, at least 14 pass (infra2#2184).
+  staging_pass_rate:
+    level: train
+    unit: ratio
+    direction: at_least
+    goal: 0.70
+    window_runs: 20
+    formula: Green tag trains divided by finished tag trains.
+  # infra2#2184: 90 % of merged changes reach a green Staging in 1 hour.
+  merge_to_staging_p90_minutes:
+    level: train
+    unit: minutes
+    direction: at_most
+    goal: 60
+    window_days: 7
+    formula: For each merged PR, the end of the first green tag train that holds it minus the merge time. The p90.
+  # DORA elite lead time: under 1 day.
+  merge_to_production_p90_hours:
+    level: train
+    unit: hours
+    direction: at_most
+    goal: 24
+    window_days: 7
+    formula: For each merged PR, the end of the first green production promotion that holds it minus the merge time. The p90.
+  production_queue_prs:
+    level: train
+    unit: count
+    direction: at_most
+    goal: null
+    formula: Merged PRs on main that no production promotion holds.
+  # DORA high change fail rate: about 20 %.
+  production_change_fail_rate:
+    level: train
+    unit: ratio
+    direction: at_most
+    goal: 0.20
+    window_days: 30
+    formula: Failed production promotions divided by production promotions that reached the operation phase.
+  # DORA high recovery time: under 1 day.
+  production_recovery_hours:
+    level: train
+    unit: hours
+    direction: at_most
+    goal: 24
+    window_days: 30
+    formula: For each failed production promotion, the end of the next green production promotion minus the end of the failed one. The maximum.
+  staging_soak_min_hours:
+    level: train
+    unit: hours
+    direction: at_least
+    goal: null
+    window_days: 7
+    formula: For each production promotion, its start minus the end of the green tag train of the same tag. The minimum.
+  # infra2#2188: tags with at most one merged PR are at most 25 % of the tags.
+  single_pr_tag_share:
+    level: train
+    unit: ratio
+    direction: at_most
+    goal: 0.25
+    window_days: 7
+    formula: Tag trains whose tag holds at most one merged PR after the tag before it, divided by tag trains.
+  # A cell over its budget_seconds in stages.yaml is a pipeline defect.
+  train_job_over_budget_share:
+    level: train
+    unit: ratio
+    direction: at_most
+    goal: 0.0
+    window_days: 7
+    formula: Train jobs of a cell whose time exceeds budget_seconds of that cell, divided by train jobs of a cell.
+  # Continuous delivery commit stage: at most 10 minutes.
+  pr_ci_p90_minutes:
+    level: train
+    unit: minutes
+    direction: at_most
+    goal: 10
+    window_days: 7
+    formula: For each finished CI run of a PR, its end minus its start. The p90.
+  green_pr_wait_p90_minutes:
+    level: train
+    unit: minutes
+    direction: at_most
+    goal: null
+    window_days: 7
+    formula: For each merged PR, the merge time minus the end of the last check of its head commit. The p90.
+  revert_prs:
+    level: train
+    unit: count
+    direction: at_most
+    goal: null
+    window_days: 7
+    formula: Merged PRs whose title starts with Revert.
+  # infra2#1644: pin-only PRs are at most 10 % of the merged PRs.
+  version_only_share:
+    level: train
+    unit: ratio
+    direction: at_most
+    goal: 0.10
+    window_days: 7
+    formula: Merged PRs whose each changed path is a pin file, divided by merged PRs.
+  # infra2#1644: at most 0.6 test lines for each code line.
+  test_code_ratio:
+    level: train
+    unit: ratio
+    direction: at_most
+    goal: 0.6
+    formula: Lines of the tracked Python test files of main divided by lines of its other tracked Python files.
+  # infra2#1644: a new App reaches a green Staging in 4 hours.
+  new_app_hours:
+    level: train
+    unit: hours
+    direction: at_most
+    goal: 4
+    formula: In the newest timed run, the first green Staging gate of a new App minus its first commit.
+  # ---- app ----
+  task_pass_rate:
+    level: app
+    unit: ratio
+    direction: at_least
+    goal: 0.95
+    window_days: 7
+    formula: For each cell and task of the App, passed runs divided by passed and failed runs.
+  # A cell over its budget_seconds in stages.yaml is a pipeline defect.
+  app_cell_over_budget_share:
+    level: app
+    unit: ratio
+    direction: at_most
+    goal: 0.0
+    window_days: 7
+    formula: Runs of a cell of the App whose time exceeds budget_seconds of that cell, divided by runs of a cell of the App.
+  release_to_staging_hours:
+    level: app
+    unit: hours
+    direction: at_most
+    goal: 4
+    window_days: 7
+    formula: For each release of the App, the end of the first green staging.post run of that version minus the release time. The maximum.
+  # DORA elite lead time: under 1 day.
+  release_to_production_hours:
+    level: app
+    unit: hours
+    direction: at_most
+    goal: 24
+    window_days: 7
+    formula: For each release of the App, the end of the first green production promotion that serves it minus the release time. The maximum.

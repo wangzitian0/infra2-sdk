@@ -19,8 +19,10 @@ import psycopg
 import pytest
 
 from infra2_sdk.delivery import (
+    BOARD_METRICS,
     CELL_POLICIES,
     STAGE_METADATA,
+    BoardMetric,
     CellPolicy,
     CheckRow,
     RuntimeHooksManifest,
@@ -222,6 +224,56 @@ def test_cell_policies_are_the_stage_table() -> None:
         CELL_POLICIES["local.pre"] = CELL_POLICIES["ci.pre"]  # type: ignore[index]
     with pytest.raises(ValueError):
         CellPolicy(**{**CELL_POLICIES["local.pre"].model_dump(), "owner": "nobody"})
+
+
+#: The last word of a metric id names its unit.
+_BOARD_ID_UNITS = {
+    "hours": "hours",
+    "minutes": "minutes",
+    "prs": "count",
+    "rate": "ratio",
+    "ratio": "ratio",
+    "share": "ratio",
+}
+
+
+def test_board_metrics_are_the_board_table() -> None:
+    """`BOARD_METRICS` holds one read-only `BoardMetric` for each metric of `board.yaml`, with
+    the train and the App levels. `meets()` compares a value with the goal in the direction of
+    the metric, and gives `None` with no value or no goal."""
+    import importlib.resources
+
+    import yaml
+
+    table = yaml.safe_load(
+        importlib.resources.files("infra2_sdk").joinpath("data/board.yaml").read_text("utf-8")
+    )
+    assert set(BOARD_METRICS) == set(table["metrics"])
+    for metric_id, raw in table["metrics"].items():
+        metric = BOARD_METRICS[metric_id]
+        assert isinstance(metric, BoardMetric)
+        assert (metric.level, metric.unit, metric.direction, metric.goal) == (
+            raw["level"],
+            raw["unit"],
+            raw["direction"],
+            raw["goal"],
+        )
+        assert _BOARD_ID_UNITS[metric_id.rsplit("_", 1)[1]] == metric.unit, metric_id
+    assert {metric.level for metric in BOARD_METRICS.values()} == {"train", "app"}
+
+    # The newest 20 tag trains, at least 14 pass (infra2#2184).
+    staging = BOARD_METRICS["staging_pass_rate"]
+    assert (staging.window_runs, staging.window_days, staging.goal) == (20, None, 0.70)
+    assert (staging.meets(14 / 20), staging.meets(13 / 20)) == (True, False)
+    lead = BOARD_METRICS["merge_to_production_p90_hours"]
+    assert (lead.meets(24.0), lead.meets(24.5), lead.meets(None)) == (True, False, None)
+    assert BOARD_METRICS["revert_prs"].meets(3) is None
+
+    with pytest.raises(TypeError):
+        BOARD_METRICS["staging_pass_rate"] = lead  # type: ignore[index]
+    for bad in ({"window_days": 7}, {"direction": "up"}, {"goal": -1}, {"formula": " "}):
+        with pytest.raises(ValueError):
+            BoardMetric(**{**staging.model_dump(), **bad})
 
 
 def _delivery(

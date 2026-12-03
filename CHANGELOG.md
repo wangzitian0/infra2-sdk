@@ -2,6 +2,12 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Added
+
+- **`delivery`**: `src/infra2_sdk/data/board.yaml` defines each number of the delivery board: its level (train or App), unit, direction, goal, window and formula. `delivery.BOARD_METRICS` loads it by id and `delivery.BoardMetric` is one number; `BoardMetric.meets()` compares a value with the goal. infra2 computes the numbers and its watchdog sends them each day and each week ([infra2#2234](https://github.com/wangzitian0/infra2/issues/2234)). The Staging pass rate goal is the newest 20 tag trains, at least 14 pass.
+
 ## 4.15.4 - 2026-12-03
 
 No App pins 4.15 (finance_report and truealpha pin 4.14.4); the removal of `config.SHARED_ENV` changes the 4.15 line in place. The four parts of #324 in this release: the SDK defined one module for each need (MECE), a contract test for each public name and command, the default pipeline of an App (`delivery run`), and the Canary Todo on that pipeline with an image from the wheel.

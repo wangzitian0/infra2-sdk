@@ -15,8 +15,19 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
 | `CELL_POLICIES` | The 16 cells of `stages.yaml`, read only: 5 stages (`local`, `ci`, `preview`, `staging`, `prod`) × 3 phases (`pre`, `operation`, `post`), and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
 | `STAGE_METADATA` | `policy_version`, `bootstrap_cap_seconds` and `stages` of `stages.yaml`, read only |
+| `BOARD_METRICS` | The numbers of the delivery board in `board.yaml`, read only, by id: the train level and the App level |
+| `BoardMetric` | One number: `level`, `unit`, `direction`, `goal`, `window_days` or `window_runs`, `formula`; `meets(value)` compares a value with the goal |
 
 A check with `writes=True` cannot run in `prod`: the manifest raises `ValueError`.
+
+## The delivery board
+
+`board.yaml` defines each number of the delivery board; it computes nothing. infra2 computes each
+number from the GitHub API and the stage records, and its watchdog sends the daily card and the
+weekly digest. A `train` number has one value for the release train; an `app` number has one value
+for each App on this SDK line. `goal` is `null` when no measured reason sets a goal yet: the board
+reports the trend only, and `meets()` gives `None`. The last word of an id names its unit
+(`_hours`, `_minutes`, `_prs`, `_rate`, `_ratio`, `_share`).
 
 ## Commands
 

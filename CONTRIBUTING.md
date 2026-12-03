@@ -26,8 +26,8 @@
 
 ## Public names
 
-- A name in the `__all__` of a public module is public; prefix each other name with `_`. The
-  guard test lists the 30 public names.
+- A name in the `__all__` of a public module is public; prefix each other name with `_`.
+  `tests/public_surface.json` lists the public names of the newest release.
 - A new public name needs a real caller. A removed one needs its callers changed in the same
   change, or a release note that names the replacement. [#338](https://github.com/wangzitian0/infra2-sdk/issues/338)
   shows which names the Canary uses.

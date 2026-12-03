@@ -1,4 +1,5 @@
-"""Delivery stage cell policies, runtime hooks manifest validation, and health polling."""
+"""Delivery stage cell policies, the delivery board, runtime hooks manifest validation, and
+health polling."""
 
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ from infra2_sdk._core import (
 )
 
 _POLICY_VERSION = 1
+_BOARD_VERSION = 1
 _HOOKS_SCHEMA_VERSION = 3
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
@@ -147,7 +149,76 @@ def _load_stages_cached() -> tuple[Mapping[str, Any], Mapping[str, CellPolicy]]:
     return payload, frozen_cells
 
 
+class BoardMetric(ContractModel):
+    """One number of the delivery board from ``board.yaml``.
+
+    infra2 computes the value; the SDK defines its level, unit, direction, goal, window and
+    formula. ``goal`` is ``None`` when the board reports the trend only.
+    """
+
+    level: Literal["train", "app"]
+    unit: Literal["ratio", "count", "minutes", "hours"]
+    direction: Literal["at_least", "at_most"]
+    goal: float | None
+    window_days: int | None = None
+    window_runs: int | None = None
+    formula: str
+
+    @field_validator("goal")
+    @classmethod
+    def _validate_goal(cls, value: float | None) -> float | None:
+        if value is not None and value < 0:
+            raise ValueError("goal must not be negative")
+        return value
+
+    @field_validator("window_days", "window_runs")
+    @classmethod
+    def _validate_window(cls, value: int | None) -> int | None:
+        if value is not None and (isinstance(value, bool) or value <= 0):
+            raise ValueError("a window must be a positive integer")
+        return value
+
+    @field_validator("formula")
+    @classmethod
+    def _validate_formula(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("formula must not be empty")
+        return text
+
+    @model_validator(mode="after")
+    def _validate_one_window(self) -> BoardMetric:
+        if self.window_days is not None and self.window_runs is not None:
+            raise ValueError("set window_days or window_runs, not both")
+        return self
+
+    def meets(self, value: float | None) -> bool | None:
+        """``True`` when ``value`` meets the goal in its direction; ``None`` with no value or
+        no goal."""
+        if value is None or self.goal is None:
+            return None
+        return value >= self.goal if self.direction == "at_least" else value <= self.goal
+
+
+@functools.cache
+def _load_board_cached() -> Mapping[str, BoardMetric]:
+    import yaml
+
+    raw_text = resources.files("infra2_sdk.data").joinpath("board.yaml").read_text(encoding="utf-8")
+    doc = yaml.safe_load(raw_text)
+    if not isinstance(doc, dict):
+        raise ValueError("board.yaml root must be a mapping")
+    require_contract_version(doc.get("board_version"), _BOARD_VERSION, label="board.yaml")
+    raw_metrics = doc.get("metrics")
+    if not isinstance(raw_metrics, dict) or not raw_metrics:
+        raise ValueError("board.yaml must define metrics")
+    return MappingProxyType(
+        {str(name): BoardMetric.model_validate(spec) for name, spec in raw_metrics.items()}
+    )
+
+
 if TYPE_CHECKING:
+    BOARD_METRICS: Mapping[str, BoardMetric]
     CELL_POLICIES: Mapping[str, CellPolicy]
     STAGE_METADATA: Mapping[str, Any]
 
@@ -157,6 +228,8 @@ def _cell_policies() -> Mapping[str, CellPolicy]:
 
 
 def __getattr__(name: str) -> Any:
+    if name == "BOARD_METRICS":
+        return _load_board_cached()
     if name == "CELL_POLICIES":
         return _cell_policies()
     if name == "STAGE_METADATA":
@@ -325,7 +398,14 @@ class RuntimeHooksManifest(ContractModel):
 
 
 _DELIVERY_NS = dict(globals())
-for _model_cls in (CellPolicy, _OverrideReason, _CellOverrides, CheckRow, RuntimeHooksManifest):
+for _model_cls in (
+    BoardMetric,
+    CellPolicy,
+    _OverrideReason,
+    _CellOverrides,
+    CheckRow,
+    RuntimeHooksManifest,
+):
     _model_cls.model_rebuild(_types_namespace=_DELIVERY_NS)
 
 
@@ -728,6 +808,8 @@ def __dir__() -> list[str]:
 
 
 __all__ = (
+    "BOARD_METRICS",
+    "BoardMetric",
     "CELL_POLICIES",
     "CellPolicy",
     "CheckRow",
