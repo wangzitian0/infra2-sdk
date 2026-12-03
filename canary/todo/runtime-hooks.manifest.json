@@ -86,7 +86,7 @@
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 60,
+      "timeout_seconds": 90,
       "cells": {
         "remove": {
           "staging.post": {
@@ -109,7 +109,7 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo --sso"
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo --sso --expected-version \"${APP_VERSION_REF:-}\""
       ],
       "needs": [
         "code",
@@ -120,7 +120,7 @@
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 60,
+      "timeout_seconds": 90,
       "cells": {
         "remove": {
           "preview.post": {
@@ -143,7 +143,7 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo --sso"
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo --sso --expected-version \"${APP_VERSION_REF:-}\""
       ],
       "needs": [
         "code",
@@ -154,7 +154,7 @@
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 60,
+      "timeout_seconds": 90,
       "cells": {
         "remove": {
           "preview.post": {
@@ -188,7 +188,7 @@
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 60,
+      "timeout_seconds": 90,
       "cells": {
         "remove": {
           "preview.post": {

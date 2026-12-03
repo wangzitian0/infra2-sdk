@@ -45,6 +45,10 @@ The Canary runs the default pipeline of the SDK, from the repository root:
 | By hand, the whole App | `... run local.post --manifest canary/todo/runtime-hooks.manifest.json` | `unit`, `stack` |
 | CI (job `canary-todo`) | `... run ci.pre --manifest canary/todo/runtime-hooks.manifest.json` | `unit`, `stack` |
 
+Run it with `uv run` (or an active virtual environment), so `python3` is the one with the SDK.
+`ci.post` holds the same two checks for a run after a merge to `main`. CI keeps the JSON result
+of `ci.pre` as the artifact `canary-ci-pre`.
+
 - `unit`: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
   are recorded (`tests/cassettes/`).
 - `stack`: `stack_check.py` starts `compose.yaml` with `docker compose` or `podman compose`:

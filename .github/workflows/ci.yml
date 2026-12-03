@@ -133,3 +133,10 @@ jobs:
         env:
           SKIP_COMPOSE_BUILD: "1"
         run: uv run --no-sync python -m infra2_sdk.delivery run ci.pre --manifest canary/todo/runtime-hooks.manifest.json --json ci-pre.json
+      - name: Keep the result of the Canary pipeline
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-ci-pre
+          path: ci-pre.json
+          if-no-files-found: warn

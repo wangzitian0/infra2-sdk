@@ -75,6 +75,7 @@ def test_a_healthy_slot_passes_each_gate() -> None:
         assert gate.check(url, service="platform/todo") == []
         assert gate.check(url, service="platform/todo", sso=True, expected_version="v4.15.4") == []
         assert gate.check(url, expected_version="abc1234") == []
+        assert gate.check(url, expected_version="local") == [], "local checks no version"
         assert gate.main([url, "--service", "platform/todo", "--sso"]) == 0
 
 

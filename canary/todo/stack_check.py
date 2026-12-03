@@ -173,7 +173,11 @@ def check_app(compose: list[str]) -> None:
     assert result.get("service") == "platform-todo" and result.get("health_url", "").endswith(
         "/health"
     ), result
-    assert any(r.get("service.name") == "platform-todo-worker" for r in records[:-1]), records[:-1]
+    assert any(
+        r.get("logger") == "platform-todo-worker"
+        and r.get("service.name") == "platform-todo-worker"
+        for r in records[:-1]
+    ), records[:-1]
     print("stack: worker ok")
 
     # The migrations make what METADATA declares, and the database is at head: class A.
@@ -240,23 +244,7 @@ def check_gates() -> None:
         check=True,
         timeout=180,
     )
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "infra2_sdk.delivery",
-            "poll",
-            "--url",
-            f"{APP}/api/health",
-            "--timeout-seconds",
-            "15",
-            "--interval-seconds",
-            "1",
-        ],
-        check=True,
-        timeout=30,
-    )
-    print("stack: delivery run preview.post and delivery poll ok")
+    print("stack: delivery run preview.post ok")
 
 
 def check_fault(compose: list[str]) -> None:
@@ -276,11 +264,31 @@ def check_fault(compose: list[str]) -> None:
         30,
         1.0,
     )
-    print("stack: Redis stop gives 503, start gives 200")
+    # The SDK poll proves the recovery of /api/health too.
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "infra2_sdk.delivery",
+            "poll",
+            "--url",
+            f"{APP}/api/health",
+            "--timeout-seconds",
+            "15",
+            "--interval-seconds",
+            "1",
+        ],
+        check=True,
+        timeout=30,
+    )
+    print("stack: Redis stop gives 503, start gives 200 (/health and delivery poll)")
 
 
 def main() -> int:
     runtime, compose = _runtime()
+    # A run that the pipeline killed at its timeout (SIGKILL) left its stack: remove it first,
+    # so the ports are free. The `finally` below covers each run that ends in Python.
+    subprocess.run([*compose, "down", "--volumes"], capture_output=True, check=False, timeout=300)
     try:
         built = subprocess.run(
             [runtime, "image", "inspect", IMAGE], capture_output=True, check=False
@@ -304,6 +312,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)  # progress lines survive a kill
     if not Path(MANIFEST).is_file():
         raise SystemExit("stack: run from the repository root")
     sys.exit(main())
