@@ -3,11 +3,17 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # release/X.Y: maintenance branch of an older minor line (#350). The release
+    # workflow needs a green push run on the tagged commit. The release pull request
+    # branches release/vX.Y.Z do not match.
+    branches: [main, "release/[0-9]+.[0-9]+"]
 
+# A push run has a group of its own commit, so a newer push never cancels it: the
+# release of that commit needs its green push run. A pull request run is cancelled by
+# a newer push to the same pull request.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read

@@ -24,11 +24,12 @@ jobs:
         with:
           python-version: "3.11"
           enable-cache: true
-      - name: Verify tagged commit is on main
+      - name: Verify tagged commit is on main or on release/X.Y of its line
+        id: branch
+        # The assignment keeps the exit code of the check; `echo "...$(check)"` would hide it.
         run: |
-          git fetch origin main
-          git update-ref refs/remotes/origin/main FETCH_HEAD
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          branch="$(scripts/check_release_branch.sh "$GITHUB_REF_NAME" "$GITHUB_SHA")"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
       - name: Verify tag matches package version
         run: |
           package_version="$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
@@ -43,7 +44,9 @@ jobs:
       - name: Publish immutable GitHub release artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 || gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes --verify-tag
+          # A patch of an older line is never the latest release of the repository.
+          LATEST: ${{ steps.branch.outputs.branch == 'main' }}
+        run: gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 || gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes --verify-tag "--latest=${LATEST}"
 
   canary-todo-image:
     needs: release
