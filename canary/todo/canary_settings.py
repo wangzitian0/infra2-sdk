@@ -1,6 +1,7 @@
 """The environment contract of the Canary Todo: one class, read by app, worker, and config CLI.
 
-`CanarySettings.from_environ()` is the one reader of the process environment in `app.py`.
+`CanarySettings.from_environ()` reads each Canary variable for `app.py` and `worker.py`. The SDK
+components get `os.environ` and read their own shared variables.
 No default names a host of one platform. A deployment gives each address; a local run gives
 them in `compose.yaml`. An address that is not set makes its check `unconfigured`.
 """
@@ -10,15 +11,31 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from infra2_sdk.config import RuntimeEnvKey
 
 
 def _field(default: Any, description: str, **extra: Any) -> Any:
     return Field(default=default, description=description, json_schema_extra=extra or None)
 
 
+def _shared(key: RuntimeEnvKey, default: Any, description: str, **extra: Any) -> Any:
+    """A shared variable of the SDK (`shared_env.yaml`) that the Canary code reads itself."""
+    return Field(
+        default=default,
+        description=description,
+        validation_alias=key.value,
+        json_schema_extra=extra or None,
+    )
+
+
 class CanarySettings(BaseModel):
-    """App-owned settings; SDK runtime/telemetry/LLM/PORT vars come from `shared_env.yaml`."""
+    """Each variable that the Canary code reads. The SDK components read their own shared
+    variables (`shared_env.yaml`): `LlmSettings.from_env` the LLM model and provider,
+    `Telemetry` the OpenTelemetry variables, `init_service` the release identity."""
+
+    model_config = ConfigDict(populate_by_name=True)
 
     # Postgres: one login for the todo store and for the Postgres check.
     database_url: str = Field(
@@ -106,11 +123,42 @@ class CanarySettings(BaseModel):
         group="canary",
     )
 
+    # Shared variables that the Canary code reads: their names come from `RuntimeEnvKey`.
+    port: int = _shared(
+        RuntimeEnvKey.PORT,
+        8000,
+        "TCP port of the App. The worker probes it.",
+        group="runtime_identity",
+    )
+    environment: str = _shared(
+        RuntimeEnvKey.ENVIRONMENT,
+        "",
+        "Deployment environment. A local tier allows cross-origin requests.",
+        empty_ok=True,
+        group="runtime_identity",
+    )
+    configuration_sha256: str = _shared(
+        RuntimeEnvKey.CONFIGURATION_SHA256,
+        "",
+        "SHA-256 of the deployed configuration. `/api/health` reports it.",
+        empty_ok=True,
+        group="runtime_identity",
+    )
+    llm_api_key: str = _shared(
+        RuntimeEnvKey.LLM_API_KEY,
+        "",
+        "LLM API key. Without it the summary route answers `unconfigured`.",
+        sensitive=True,
+        empty_ok=True,
+        group="llm",
+    )
+
     @classmethod
     def env_name(cls, field: str) -> str:
         if field not in cls.model_fields:
             raise KeyError(field)
-        return field.upper()
+        alias = cls.model_fields[field].validation_alias
+        return alias if isinstance(alias, str) else field.upper()
 
     @classmethod
     def read(cls, environ: Mapping[str, str], field: str) -> str:

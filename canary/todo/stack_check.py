@@ -9,7 +9,9 @@ runs it as the check `stack` (and `run local.post` by hand). From the repository
    else it builds the wheel (`uv build --wheel`) and the image from it.
 2. Check the App: the status verdict, the health routes, Todo CRUD, the LLM summary and its
    SSE stream, the worker, `alembic check`, `delivery check-schema`, the OTLP export.
-3. Run the gates of the App against the stack: `delivery run preview.post --app-url ...`.
+3. Run the checks after a deploy against the stack, as in a preview: the command line of
+   `smoke` (the platform runs it; `delivery run` refuses an operation cell) and
+   `delivery run preview.post --app-url ...` (`preview_gate`).
 4. Stop Redis (503), start it again (200).
 The stack is removed at the end, also after a failure.
 """
@@ -229,6 +231,17 @@ def check_app(compose: list[str]) -> None:
     print(f"stack: OTLP export ok {_json_get(f'{OTLP_STUB}/stats')}")
 
 
+def check_smoke() -> None:
+    """The `smoke` row as the platform runs it in each `*.operation` cell: its command line
+    from the repository root, with `APP_URL`. `delivery run` refuses these cells."""
+    manifest = RuntimeHooksManifest.from_file(MANIFEST)
+    smoke: CheckRow = next(c for c in manifest.checks if c.id == "smoke")
+    assert "preview.operation" in smoke.resolve_cells(), smoke.resolve_cells()
+    env = {k: v for k, v in os.environ.items() if k != "TARGET_URL"} | {"APP_URL": APP}
+    subprocess.run(list(smoke.argv), check=True, timeout=smoke.timeout_seconds, env=env)
+    print(f"stack: smoke ok (budget {smoke.timeout_seconds:g} s)")
+
+
 def check_gates() -> None:
     """The gates of the App run as in a preview, through the pipeline of the SDK.
 
@@ -313,6 +326,7 @@ def main() -> int:
             subprocess.run(["uv", "build", "--wheel", "--out-dir", "dist"], check=True, timeout=300)
             subprocess.run([*compose, "up", "--build", "-d"], check=True, timeout=900)
         check_app(compose)
+        check_smoke()
         check_gates()
         check_fault(compose)
     finally:

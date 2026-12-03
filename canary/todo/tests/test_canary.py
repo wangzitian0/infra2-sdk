@@ -230,7 +230,7 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     assert "--sso" not in argv["preview_gate"]
     # The release gates check that the slot serves the release (APP_VERSION_REF).
     assert all(
-        '--expected-version "${APP_VERSION_REF:-}"' in argv[g]
+        '--expected-version "${APP_VERSION_REF:?APP_VERSION_REF is not set}"' in argv[g]
         for g in ("staging_gate", "prod_gate")
     )
     assert "--expected-version" not in argv["preview_gate"] + argv["scheduled_audit"]

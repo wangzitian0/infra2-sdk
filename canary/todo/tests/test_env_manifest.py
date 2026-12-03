@@ -9,18 +9,39 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from infra2_sdk.config import EnvironmentField, EnvironmentManifest
+from infra2_sdk.config import EnvironmentField, EnvironmentManifest, RuntimeEnvKey
 
 TODO_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TODO_DIR))
 from canary_settings import CanarySettings  # noqa: E402
 
 
-def test_the_four_credentials_of_the_canary_are_sensitive() -> None:
+def test_the_five_credentials_of_the_canary_are_sensitive() -> None:
     manifest = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
     fields: dict[str, EnvironmentField] = {f.env: f for f in manifest.fields}
-    for secret in ("DATABASE_URL", "REDIS_URL", "S3_ACCESS_KEY", "S3_SECRET_KEY"):
+    for secret in ("DATABASE_URL", "REDIS_URL", "S3_ACCESS_KEY", "S3_SECRET_KEY", "LLM_API_KEY"):
         assert fields[secret].sensitive, secret
     # The app starts without DATABASE_URL to report it unconfigured, but the manifest needs it.
     assert fields["DATABASE_URL"].required
     assert fields["S3_SECRET_KEY"].empty_ok and not fields["S3_SECRET_KEY"].required
+
+
+def test_the_canary_reads_each_shared_variable_by_its_sdk_name() -> None:
+    shared = {"port", "environment", "configuration_sha256", "llm_api_key"}
+    for field in shared:
+        assert CanarySettings.env_name(field) in set(RuntimeEnvKey), field
+    cfg = CanarySettings.from_environ(
+        {
+            "PORT": "9001",
+            "ENVIRONMENT": " staging ",
+            "CONFIGURATION_SHA256": "ab",
+            "LLM_API_KEY": "k",
+        }
+    )
+    assert (cfg.port, cfg.environment, cfg.configuration_sha256, cfg.llm_api_key) == (
+        9001,
+        "staging",
+        "ab",
+        "k",
+    )
+    assert CanarySettings.from_environ({}).port == 8000

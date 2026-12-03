@@ -34,7 +34,6 @@ from infra2_sdk import __version__ as _SDK_VERSION
 from infra2_sdk.config import (
     EnvironmentManifest,
     EnvironmentTier,
-    RuntimeEnvKey,
     assert_env,
     resolve_tier,
 )
@@ -471,7 +470,7 @@ def run_all_checks() -> dict[str, Any]:
             "browser_otel_configured": bool(cfg.next_public_otel_exporter_otlp_endpoint),
             "browser_deployment_environment": cfg.next_public_deployment_environment or None,
             "browser_git_sha": cfg.next_public_git_sha or None,
-            "llm_configured": bool(os.environ.get(RuntimeEnvKey.LLM_API_KEY, "").strip()),
+            "llm_configured": bool(cfg.llm_api_key),
             "s3_public_endpoint_set": bool(cfg.s3_public_endpoint),
             "schema_enum": CANARY_CAPABILITY_ENUM_NAME,
         },
@@ -511,10 +510,8 @@ def _todo_health_extra(verdict: Mapping[str, Any] | None = None) -> dict[str, An
         "ok": canary_ok,
         "request_id": current_request_id(),
         "domain": cfg.canary_domain,
-        "environment": os.environ.get(RuntimeEnvKey.ENVIRONMENT, "").strip() or "unknown",
-        "configuration_sha256": (
-            os.environ.get(RuntimeEnvKey.CONFIGURATION_SHA256, "").strip() or "unknown"
-        ),
+        "environment": cfg.environment or "unknown",
+        "configuration_sha256": cfg.configuration_sha256 or "unknown",
         "sdk_version": _SDK_VERSION,
         "canary": {"ok": canary_ok, "checked_at": doc.get("timestamp")},
         "uptime_seconds": round(time.time() - SERVER_START_TIME, 1),
@@ -553,7 +550,7 @@ def _local_only_cors() -> bool:
     """Cross-origin requests only for a local run. A deployed slot serves its page and its
     API from one origin, and the platform probes call it server to server."""
     try:
-        tier = resolve_tier(os.environ.get(RuntimeEnvKey.ENVIRONMENT, ""))
+        tier = resolve_tier(_settings().environment)
     except ValueError:
         return False
     return tier in {EnvironmentTier.LOCAL_DEV, EnvironmentTier.LOCAL_TEST}
@@ -761,11 +758,10 @@ def _prepare_todo_summary(
     structured: bool = True,
 ) -> tuple[list[dict[str, Any]], str, str, str, Any, Any] | None:
     """The input of one summary run. The last two items are the agent and its usage limit."""
-    environ = os.environ
-    if not (environ.get("LLM_API_KEY") or "").strip():
+    if not _settings().llm_api_key:
         return None
     try:
-        settings = LlmSettings.from_env(environ)
+        settings = LlmSettings.from_env(os.environ)
         model_label = settings.role_model("small")
         agent = _summary_agent(settings, structured=structured, max_attempts=max_attempts)
     except (ValueError, UserError) as exc:
