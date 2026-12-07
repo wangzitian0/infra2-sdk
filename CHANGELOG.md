@@ -2,7 +2,9 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## 4.15.6 - 2026-12-07
+
+Adds `telemetry.track_event` for non-blocking OpenPanel event tracking, wires OpenPanel end-to-end into Canary Todo, and fixes OpenTelemetry SDK 1.46+ compatibility; no name is removed.
 
 ### Added
 
