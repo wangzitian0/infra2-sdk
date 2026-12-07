@@ -65,7 +65,13 @@ class CanarySettings(BaseModel):
     signoz_otel_collector: str = _field(
         "", "Health URL of the SigNoz collector.", empty_ok=True, group="liveness"
     )
-    openpanel_api_url: str = _field("", "Health URL of OpenPanel.", empty_ok=True, group="liveness")
+    openpanel_api_url: str = _shared(
+        RuntimeEnvKey.OPENPANEL_API_URL,
+        "",
+        "OpenPanel API URL for liveness checks and event tracking.",
+        empty_ok=True,
+        group="liveness",
+    )
     openpanel_health_url: str = _field(
         "", "Internal OpenPanel health URL for liveness checks.", empty_ok=True, group="liveness"
     )
@@ -74,9 +80,17 @@ class CanarySettings(BaseModel):
     )
 
     # Capabilities injected by x-capabilities (openpanel, browser_otel) in App-peer stacks.
-    openpanel_client_id: str = _field(
+    openpanel_client_id: str = _shared(
+        RuntimeEnvKey.OPENPANEL_CLIENT_ID,
         "",
         "OpenPanel client ID from x-capabilities openpanel.",
+        empty_ok=True,
+        group="frontend_telemetry",
+    )
+    openpanel_environment: str = _shared(
+        RuntimeEnvKey.OPENPANEL_ENVIRONMENT,
+        "",
+        "Canonical OpenPanel environment label from x-capabilities openpanel.",
         empty_ok=True,
         group="frontend_telemetry",
     )

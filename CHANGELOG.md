@@ -7,6 +7,7 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 ### Added
 
 - **`telemetry`**: `telemetry.track_event` sends non-blocking, PII-safe OpenPanel `/track` events configured via `OPENPANEL_CLIENT_ID`, `OPENPANEL_API_URL`, and `OPENPANEL_ENVIRONMENT` (added to `shared_env.yaml` and `config.RuntimeEnvKey`; [#352](https://github.com/wangzitian0/infra2-sdk/issues/352)).
+- **Canary Todo**: emits `canary_probe_completed` and `canary_todo_created` via `telemetry.track_event`, embeds the OpenPanel browser init script in `ui.py` when `OPENPANEL_CLIENT_ID` and `OPENPANEL_API_URL` are set, and proves both in `canary/todo/stack_check.py`.
 
 ### Canary
 

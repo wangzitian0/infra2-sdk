@@ -577,19 +577,36 @@ def test_track_event_sends_sanitized_payload_and_respects_config_gate(
         assert track_event("login_succeeded", {"role": "admin"}, background=False) is False
         assert received == []
 
-        # Non-HTTP scheme is rejected without sending.
-        assert (
-            track_event(
-                "login_succeeded",
-                client_id="cid-1",
-                api_url="ftp://openpanel.invalid",
-                background=False,
+        # Malformed/unsafe URLs and invalid timeouts are rejected without raising.
+        for bad_url in (
+            "ftp://openpanel.invalid",
+            "http://[::1",
+            "https://openpanel.zitian.party#frag",
+            "https://user:secret@openpanel.zitian.party",
+        ):
+            assert (
+                track_event(
+                    "login_succeeded",
+                    client_id="cid-1",
+                    api_url=bad_url,
+                    background=False,
+                )
+                is False
             )
-            is False
-        )
+        for bad_timeout in (0, -1.0):
+            assert (
+                track_event(
+                    "login_succeeded",
+                    client_id="cid-1",
+                    api_url=base_url,
+                    timeout_seconds=bad_timeout,
+                    background=False,
+                )
+                is False
+            )
         assert received == []
 
-        # Configured via env vars, PII & registered secrets stripped/redacted.
+        # Configured via env vars, PII (both key-based and value-based) & secrets stripped/redacted.
         monkeypatch.setenv("CUSTOM_TOKEN", SECRET)
         Telemetry.init("openpanel-test", log_level=None)
         monkeypatch.setenv("OPENPANEL_CLIENT_ID", "cid-staging")
@@ -603,11 +620,12 @@ def test_track_event_sends_sanitized_payload_and_respects_config_gate(
                 "valid": True,
                 "email": "user@example.com",
                 "password": "pw",
+                "passwd": "pw2",
                 "token": "tok",
                 "amount": 100.5,
                 "account_number": "12345678",
-                "raw_email": "alice@example.com",
-                "acct_str": "1234-5678-9012",
+                "contact": " alice@example.com ",
+                "reference": "1234-5678-9012",
                 "note": f"ok {SECRET}",
                 "bad_float": float("nan"),
                 "nested": {"a": 1},
@@ -631,6 +649,18 @@ def test_track_event_sends_sanitized_payload_and_respects_config_gate(
             "valid": True,
             "note": "ok [REDACTED]",
         }
+
+        # ENVIRONMENT fallback canonicalizes "prod" -> "production"; empty env omits the field.
+        monkeypatch.delenv("OPENPANEL_ENVIRONMENT", raising=False)
+        monkeypatch.setenv("ENVIRONMENT", "prod")
+        assert track_event("env_fallback", background=False) is True
+        assert received[-1][2]["payload"]["properties"] == {
+            "source": "backend",
+            "deployment_environment": "production",
+        }
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
+        assert track_event("env_empty", background=False) is True
+        assert received[-1][2]["payload"]["properties"] == {"source": "backend"}
 
         # profile_id included only when non-empty; background=True delivers asynchronously.
         done.clear()

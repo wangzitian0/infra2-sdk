@@ -13,7 +13,6 @@ import urllib.request
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, Self
-from urllib.parse import urlsplit
 
 from infra2_sdk import _core, _telemetry_runtime
 from infra2_sdk.config import EnvironmentManifest
@@ -21,7 +20,8 @@ from infra2_sdk.config import EnvironmentManifest
 _LOGGER = logging.getLogger(__name__)
 _OPENPANEL_PII_KEY_RE = re.compile(
     r"(?:e[-_]?mail|amount|balance|account[-_]?number|acct|iban|card[-_]?number|"
-    r"ssn|phone|password|secret|token|api[-_]?key|authorization|cookie)",
+    r"ssn|phone|password|passwd|secret|token|api[-_]?key|access[-_]?key|"
+    r"credential|authorization|cookie|database_url|redis_url)",
     re.I,
 )
 _OPENPANEL_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
@@ -117,9 +117,10 @@ def redact(value: str | BaseException, *, extra_secrets: Collection[str] = ()) -
 
 
 def _is_pii_value(value: str) -> bool:
-    if _OPENPANEL_EMAIL_RE.match(value):
+    stripped = value.strip()
+    if _OPENPANEL_EMAIL_RE.match(stripped):
         return True
-    compact = value.replace(" ", "").replace("-", "")
+    compact = stripped.replace(" ", "").replace("-", "")
     return bool(_OPENPANEL_ACCOUNT_DIGITS_RE.match(compact))
 
 
@@ -204,22 +205,32 @@ def track_event(
     if not cleaned_name or not resolved_client_id or not resolved_api_url:
         return False
 
-    parsed = urlsplit(resolved_api_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    try:
+        _core.validate_http_url(resolved_api_url, label="api_url", allow_fragment=False)
+    except ValueError as exc:
         _LOGGER.warning(
             "OpenPanel track_event ignored invalid api_url: %s",
-            _core.redact_value(resolved_api_url),
+            _core.redact_value(exc),
         )
         return False
 
-    resolved_env = (
-        environment
-        if environment is not None
-        else (
-            os.environ.get(_core.RuntimeEnvKey.OPENPANEL_ENVIRONMENT.value, "").strip()
-            or os.environ.get(_core.RuntimeEnvKey.ENVIRONMENT.value, "").strip()
-        )
-    ).strip()
+    try:
+        validated_timeout = _core.validate_positive_float(timeout_seconds, label="timeout_seconds")
+    except (TypeError, ValueError) as exc:
+        _LOGGER.warning("OpenPanel track_event ignored invalid timeout_seconds: %s", exc)
+        return False
+
+    if environment is not None:
+        resolved_env = environment.strip()
+    elif op_env := os.environ.get(_core.RuntimeEnvKey.OPENPANEL_ENVIRONMENT.value, "").strip():
+        resolved_env = op_env
+    elif raw_env := os.environ.get(_core.RuntimeEnvKey.ENVIRONMENT.value, "").strip():
+        try:
+            resolved_env = _core.resolve_tier(raw_env).value
+        except ValueError:
+            resolved_env = raw_env
+    else:
+        resolved_env = ""
 
     inner: dict[str, Any] = {
         "name": cleaned_name,
@@ -233,12 +244,12 @@ def track_event(
     if background:
         threading.Thread(
             target=_post_openpanel_event,
-            args=(endpoint, resolved_client_id, body, timeout_seconds),
+            args=(endpoint, resolved_client_id, body, validated_timeout),
             name="infra2-openpanel-track",
             daemon=True,
         ).start()
         return True
-    return _post_openpanel_event(endpoint, resolved_client_id, body, timeout_seconds)
+    return _post_openpanel_event(endpoint, resolved_client_id, body, validated_timeout)
 
 
 def __dir__() -> list[str]:
