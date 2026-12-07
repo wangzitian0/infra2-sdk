@@ -462,7 +462,7 @@ def run_all_checks() -> dict[str, Any]:
         "ok": all_pass,
         "unconfigured": unconfigured,
         "failed": failed,
-        "service": cfg.canary_service_id,
+        "service": cfg.infra_service_id,
         "domain": cfg.canary_domain,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "gating": list(GATING_CHECKS),
@@ -607,7 +607,7 @@ def fastapi_api_health() -> Response:
         content={
             **extra,
             "status": "healthy" if canary_ok else "unhealthy",
-            "service": _settings().canary_service_id,
+            "service": _settings().infra_service_id,
             "version": rel.get("version", "unknown"),
             "git_sha": rel.get("git_sha", "unknown"),
         },

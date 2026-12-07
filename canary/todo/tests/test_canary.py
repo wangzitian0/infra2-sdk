@@ -11,7 +11,7 @@ import canary_schema
 import httpx
 import worker
 from canary_settings import CanarySettings
-from conftest import TODO_DIR, load_todo_module, wire_fake_todo_pg
+from conftest import SERVICE_KEY, TODO_DIR, load_todo_module, wire_fake_todo_pg
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -74,6 +74,7 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     assert b'"ok":true' in status_resp.content[:128] or b'"ok": true' in status_resp.content[:128]
     body = status_resp.json()
     assert body["ok"] is True
+    assert body["service"] == SERVICE_KEY, "the status reports INFRA_SERVICE_ID"
     assert "http://platform-openpanel-api:3000/healthcheck" in seen_urls
     assert "https://openpanel.zitian.party/api" not in seen_urls
     assert "https://auth.zitian.party/-/health/ready/" in seen_urls
@@ -95,6 +96,7 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     api_health = client.get("/api/health", headers={"X-Request-ID": "req-99"})
     assert api_health.status_code == 200 and api_health.headers["X-Request-ID"] == "req-99"
     assert api_health.json()["canary"]["ok"] is True
+    assert api_health.json()["service"] == SERVICE_KEY, "the health reports INFRA_SERVICE_ID"
 
     # Fail closed to 503 when Redis is unconfigured or failing.
     todo_mod._STATUS_CACHE = None
@@ -228,7 +230,7 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
 
     hooks = RuntimeHooksManifest.from_file(Path(TODO_DIR) / "runtime-hooks.manifest.json")
     by_id = {c.id: set(c.resolve_cells()) for c in hooks.checks}
-    assert hooks.service == "platform/todo" and not hooks.required_env
+    assert hooks.service == "todo/app" and not hooks.required_env
     assert by_id["smoke"] == {"preview.operation", "staging.operation", "prod.operation"}
     # One manifest for each stage: the pipeline of the repository and the gates after a deploy.
     assert {"local.pre", "ci.pre"} <= by_id["unit"]
@@ -252,7 +254,12 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
         for g in ("staging_gate", "prod_gate")
     )
     assert "--expected-version" not in argv["preview_gate"] + argv["scheduled_audit"]
-    assert all("--service platform/todo" in argv[g] for g in argv if "gate" in g)
+    # The gates check the service key that the platform sets in the hook, not a literal.
+    gates = [g for g in argv if "gate" in g] + ["scheduled_audit"]
+    assert len(gates) == 4
+    assert all(
+        '--service "${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}"' in argv[g] for g in gates
+    )
     import subprocess
     import sys
 
@@ -273,7 +280,7 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
 
 
 def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
-    monkeypatch.setenv("CANARY_SERVICE_ID", "platform/todo-slot-a")
+    monkeypatch.setenv("INFRA_SERVICE_ID", "todo_v4_14/app")
     monkeypatch.setenv("CANARY_SERVICE_NAME", "platform-todo-slot-a")
     monkeypatch.setenv("CANARY_DOMAIN", "todo-slot-a.zitian.party")
     monkeypatch.setenv("REDIS_KEY_PREFIX", "canary:slot-a:probe:")
@@ -318,7 +325,8 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
 
     client = TestClient(todo_mod.fastapi_app)
     status_body = client.get("/api/canary/status").json()
-    assert status_body["service"] == "platform/todo-slot-a"
+    assert status_body["service"] == "todo_v4_14/app"
+    assert client.get("/api/health").json()["service"] == "todo_v4_14/app"
     assert status_body["domain"] == "todo-slot-a.zitian.party"
     assert "canary:slot-a:probe:" in seen_prefixes and "canary/slot-a/" in seen_prefixes
     assert "todo-slot-a.zitian.party" in client.get("/").text

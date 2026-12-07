@@ -239,12 +239,15 @@ services:
     environment:
       <<: *s3
       ENVIRONMENT: staging
+      # The service key, as infra2 sets it in each App container. stack_check.py sets it
+      # from the `service` of runtime-hooks.manifest.json.
+      INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:?set INFRA_SERVICE_ID, for example todo/app}"
       SERVICE_VERSION: local-standalone
       DATABASE_URL: postgresql://todo:local-test-postgres@postgres:5432/todo
       REDIS_URL: redis://:local-test-redis@redis:6379/0
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp-stub:4318
       OTEL_SERVICE_NAME: platform-todo
-      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=staging,infra.service.id=platform/todo,service.version=local-standalone,infra.iac.ref=0000000000000000000000000000000000000000
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=staging,infra.service.id=${INFRA_SERVICE_ID},service.version=local-standalone,infra.iac.ref=0000000000000000000000000000000000000000
       OTEL_METRIC_EXPORT_INTERVAL: "1000"
       OPENPANEL_CLIENT_ID: local-canary-client
       OPENPANEL_API_URL: http://otlp-stub:4318/openpanel

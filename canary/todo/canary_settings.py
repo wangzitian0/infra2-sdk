@@ -4,6 +4,8 @@
 components get `os.environ` and read their own shared variables.
 No default names a host of one platform. A deployment gives each address; a local run gives
 them in `compose.yaml`. An address that is not set makes its check `unconfigured`.
+The service key comes only from `INFRA_SERVICE_ID`, which the platform sets in each container.
+The image holds no service key, so one image runs as each service of its SDK line.
 """
 
 from __future__ import annotations
@@ -119,10 +121,17 @@ class CanarySettings(BaseModel):
         group="frontend_telemetry",
     )
 
-    # Parameterized service identity and storage prefixes for multi-slot canary deployments.
-    canary_service_id: str = _field(
-        "platform/todo", "Logical service identifier returned by health endpoints.", group="canary"
+    # The service key that the platform gives each App container. No default: without it the
+    # Canary does not start.
+    infra_service_id: str = Field(
+        description=(
+            "Service key of the App, for example `todo_v4_15/app`. The platform sets it. "
+            "The status and health routes report it."
+        ),
+        json_schema_extra={"group": "runtime_identity"},
     )
+
+    # Telemetry name and storage prefixes for each Canary instance.
     canary_service_name: str = _field(
         "platform-todo", "Telemetry service name and logger identifier.", group="canary"
     )
@@ -188,9 +197,19 @@ class CanarySettings(BaseModel):
     @classmethod
     def from_environ(cls, environ: Mapping[str, str]) -> CanarySettings:
         """Read each declared variable. An unset `DATABASE_URL` reads as an empty string:
-        startup validation refuses it, and each caller reports it at run time."""
+        startup validation refuses it, and each caller reports it at run time. Each other
+        required variable (`INFRA_SERVICE_ID`) that is not set raises `ValueError` with its
+        name, and the message holds no value."""
         values: dict[str, str] = {"database_url": ""}
         for field in cls.model_fields:
             if raw := cls.read(environ, field):
                 values[field] = raw
+        if missing := [
+            cls.env_name(name)
+            for name, info in cls.model_fields.items()
+            if info.is_required() and name not in values
+        ]:
+            raise ValueError(
+                f"canary/todo: missing {len(missing)} variable(s): {', '.join(missing)}"
+            )
         return cls(**values)

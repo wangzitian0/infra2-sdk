@@ -3,13 +3,15 @@
 Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
 `scheduled_audit`) runs this script through `python -m infra2_sdk.delivery run <cell>`:
 
-    python3 gate.py <base_url> [--service platform/todo] [--expected-version vX.Y.Z]
+    python3 gate.py <base_url> --service <key> [--expected-version vX.Y.Z]
         [--sso] [--max-verdict-age 180]
 
 - `GET /api/health` answers 200 with `ok`, `status: healthy` and a canary verdict that is `ok`
   and at most `--max-verdict-age` seconds old, and not more than 60 s in the future. Network
   errors get 3 tries, 3 s apart.
-- `--service`: the `service` of the answer equals it.
+- `--service`: the `service` of the answer equals it. It is required. The gate rows pass
+  `INFRA_SERVICE_ID`, the key that the platform sets in the App and in the hook, and their shell
+  stops when it is not set.
 - `--expected-version vX.Y.Z`: the infra2-sdk release of the slot. The `version` of the answer
   equals `vX.Y.Z`, and its `sdk_version` (the installed infra2-sdk) equals `X.Y.Z`: the image
   runs the release that the slot names. Without the option the gate checks no release. Another
@@ -100,7 +102,7 @@ def _release_problems(doc: dict, expected_version: str) -> list[str]:
 def check(
     base_url: str,
     *,
-    service: str = "",
+    service: str,
     expected_version: str | None = None,
     sso: bool = False,
     max_verdict_age: float = 180.0,
@@ -123,7 +125,7 @@ def check(
     age = _verdict_age(canary.get("checked_at"))
     if age is None or age > max_verdict_age or age < -FUTURE_SLACK_SECONDS:
         problems.append(f"the canary verdict is {age!r} s old (at most {max_verdict_age:g} s)")
-    if service and doc.get("service") != service:
+    if doc.get("service") != service:
         problems.append(f"service is {doc.get('service')!r}, not {service!r}")
     if expected_version is not None:
         problems.extend(_release_problems(doc, expected_version))
@@ -137,7 +139,7 @@ def check(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("base_url")
-    parser.add_argument("--service", default="")
+    parser.add_argument("--service", required=True)
     parser.add_argument("--expected-version", default=None)
     parser.add_argument("--sso", action="store_true")
     parser.add_argument("--max-verdict-age", type=float, default=180.0)
