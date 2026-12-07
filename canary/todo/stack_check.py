@@ -115,12 +115,26 @@ def check_app(compose: list[str]) -> None:
         "redis": "pass",
         "s3": "pass",
         "signoz": "unconfigured",
-        "openpanel": "unconfigured",
+        "openpanel": "pass",
         "authentik": "unconfigured",
     }
     assert status.get("ok") is True and checks == expected, (status.get("ok"), checks)
-    assert (status.get("capabilities") or {}).get("schema_enum") == "canary_todo_capability"
+    caps = status.get("capabilities") or {}
+    assert caps.get("schema_enum") == "canary_todo_capability"
+    assert caps.get("openpanel_configured") is True, caps
+    assert caps.get("openpanel_api_url_set") is True, caps
+    assert caps.get("openpanel_script_url_set") is True, caps
     print(f"stack: status verdict ok, {checks}")
+
+    ui_code, ui_html = _call("GET", "/")
+    assert (
+        ui_code == 200
+        and "local-canary-client" in str(ui_html)
+        and "/openpanel/op1.js" in str(ui_html)
+    ), (
+        ui_code,
+        str(ui_html)[:300],
+    )
 
     for path in ("/health", "/api/health"):
         code, body = _call("GET", path)
@@ -225,10 +239,21 @@ def check_app(compose: list[str]) -> None:
             s = _json_get(f"{OTLP_STUB}/stats")
         except OSError:
             return False
-        return s.get("traces", 0) > 0 and s.get("metrics", 0) > 0 and s.get("logs", 0) > 0
+        return (
+            s.get("traces", 0) > 0
+            and s.get("metrics", 0) > 0
+            and s.get("logs", 0) > 0
+            and s.get("openpanel_events", 0) >= 1
+            and "canary_todo_created" in (s.get("openpanel_names") or [])
+        )
 
-    _wait("the OTLP stub did not receive traces, metrics and logs", otlp_ready, 60, 0.5)
-    print(f"stack: OTLP export ok {_json_get(f'{OTLP_STUB}/stats')}")
+    _wait(
+        "the OTLP/OpenPanel stub did not receive traces, metrics, logs and OpenPanel events",
+        otlp_ready,
+        60,
+        0.5,
+    )
+    print(f"stack: OTLP & OpenPanel export ok {_json_get(f'{OTLP_STUB}/stats')}")
 
 
 def check_smoke() -> None:

@@ -41,7 +41,7 @@ from infra2_sdk.http import RateLimitWindow, create_async_http_client
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
 from infra2_sdk.storage import S3, Postgres, Redis
-from infra2_sdk.telemetry import bind_log_context, current_request_id, redact
+from infra2_sdk.telemetry import bind_log_context, current_request_id, redact, track_event
 
 try:
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME
@@ -453,6 +453,11 @@ def run_all_checks() -> dict[str, Any]:
                 ",".join(unconfigured) or "-",
             )
 
+    track_event(
+        "canary_probe_completed",
+        {"service": cfg.canary_service_name, "ok": all_pass},
+    )
+
     return {
         "ok": all_pass,
         "unconfigured": unconfigured,
@@ -654,7 +659,12 @@ def fastapi_create_todo(payload: TodoCreateRequest) -> Response:
                 raise _TodoStoreUnavailable("INSERT into todos returned no row")
             return _row_to_todo(row)
 
-        return JSONResponse(status_code=201, content=_with_todo_conn(_insert))
+        created = _with_todo_conn(_insert)
+        track_event(
+            "canary_todo_created",
+            {"capability": created["capability"], "service": _settings().canary_service_name},
+        )
+        return JSONResponse(status_code=201, content=created)
 
     return _run_todo_db(_do)
 
@@ -972,11 +982,39 @@ def fastapi_auth_me(request: Request) -> Response:
     )
 
 
+def _openpanel_init_script(cfg: CanarySettings) -> str:
+    client_id = cfg.openpanel_client_id.strip()
+    api_url = cfg.openpanel_api_url.strip()
+    if not client_id or not api_url:
+        return ""
+    script_url = cfg.openpanel_script_url.strip() or f"{api_url.rstrip('/')}/op1.js"
+    env_label = cfg.openpanel_environment.strip() or cfg.environment.strip()
+    global_props: dict[str, str] = {"service": cfg.canary_service_name}
+    if env_label:
+        global_props["environment"] = env_label
+    init_cfg = json.dumps(
+        {
+            "clientId": client_id,
+            "apiUrl": api_url,
+            "trackScreenViews": True,
+            "globalProperties": global_props,
+        }
+    ).replace("<", "\\u003c")
+    return (
+        "<script>"
+        "window.op=window.op||function(){(window.op.q=window.op.q||[]).push(arguments);};"
+        f"window.op('init',{init_cfg});"
+        "</script>"
+        f'<script async defer src="{html.escape(script_url, quote=True)}"></script>'
+    )
+
+
 @fastapi_app.get("/", tags=["UI"], response_class=HTMLResponse)
 @fastapi_app.head("/", include_in_schema=False)
 @fastapi_app.get("/index.html", include_in_schema=False, response_class=HTMLResponse)
 @fastapi_app.head("/index.html", include_in_schema=False)
 def fastapi_ui_index(request: Request) -> HTMLResponse:
+    cfg = _settings()
     username = request.headers.get("X-authentik-username", "")
     user_display = request.headers.get("X-authentik-name", "") or username
     badge = f"SSO: {html.escape(user_display)}" if username else "Direct mode"
@@ -985,7 +1023,8 @@ def fastapi_ui_index(request: Request) -> HTMLResponse:
     return HTMLResponse(
         content=HTML_TEMPLATE.replace("${GIT_COMMIT_SHA}", sha)
         .replace("${AUTH_BADGE}", badge)
-        .replace("${CANARY_DOMAIN}", _settings().canary_domain),
+        .replace("${CANARY_DOMAIN}", cfg.canary_domain)
+        .replace("${OPENPANEL_INIT_SCRIPT}", _openpanel_init_script(cfg)),
         status_code=200,
     )
 

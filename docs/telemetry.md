@@ -14,6 +14,7 @@ Install the `telemetry` extra for the export; without it, the process writes JSO
 | `bind_log_context(**fields)` | A context manager: the fields go on each log line and OTLP log record of the block |
 | `current_request_id()` | The request ID of the current request or job, or None |
 | `redact(value, *, extra_secrets=())` | The text of a value or an exception, with credentials, tokens, emails and registered secrets replaced |
+| `track_event(name, properties=None, *, profile_id=None, client_id=None, api_url=None, environment=None, timeout_seconds=5.0, background=True)` | Sends one OpenPanel `/track` product event without blocking or leaking PII; returns `False` when unconfigured |
 
 ## Configuration: the standard OpenTelemetry variables
 
@@ -51,3 +52,16 @@ no resource attribute.
   main thread, SIGTERM calls `on_sigterm` once, ends the block and exits with code 143.
 - At exit the SDK stops the three providers together and waits 5 s at most. A collector that
   does not answer loses the data that was not sent.
+
+## Product analytics: OpenPanel events
+
+`track_event` sends one event to `<OPENPANEL_API_URL>/track` with header
+`openpanel-client-id: <OPENPANEL_CLIENT_ID>`.
+
+- `OPENPANEL_CLIENT_ID` and `OPENPANEL_API_URL` (`http` or `https` URL) turn it on; when either
+  is empty or invalid, `track_event` returns `False` and sends nothing.
+- `OPENPANEL_ENVIRONMENT` (or `ENVIRONMENT` fallback) tags `properties.deployment_environment`
+  alongside `properties.source = "backend"`.
+- Sensitive keys (`email`, `password`, `token`, `secret`, `amount`, `account_number`, etc.),
+  email/account-number strings, and `redact`-registered secrets are dropped or replaced before
+  sending; `profileId` is omitted unless provided. Network and HTTP failures never raise.

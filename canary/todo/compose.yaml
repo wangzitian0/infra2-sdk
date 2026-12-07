@@ -86,7 +86,7 @@ services:
       - -c
       - |
         import http.server, json
-        counts = {"traces": 0, "metrics": 0, "logs": 0}
+        counts = {"traces": 0, "metrics": 0, "logs": 0, "openpanel_events": 0, "openpanel_names": []}
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a): return
             def do_GET(self):
@@ -97,11 +97,33 @@ services:
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
+                elif self.path == "/openpanel/healthcheck":
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/openpanel/op1.js":
+                    body = b"/* openpanel stub */"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                 else:
                     self.send_response(404); self.end_headers()
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
-                if n: self.rfile.read(n)
+                raw = self.rfile.read(n) if n else b""
+                if self.path == "/openpanel/track":
+                    if not (self.headers.get("openpanel-client-id") or "").strip():
+                        self.send_response(401); self.end_headers(); return
+                    data = json.loads(raw.decode() or "{}")
+                    name = (data.get("payload") or {}).get("name")
+                    if data.get("type") == "track" and name:
+                        counts["openpanel_events"] += 1
+                        counts["openpanel_names"].append(name)
                 for k, p in (("traces", "/v1/traces"), ("metrics", "/v1/metrics"), ("logs", "/v1/logs")):
                     if self.path.startswith(p): counts[k] += 1
                 self.send_response(200)
@@ -224,6 +246,11 @@ services:
       OTEL_SERVICE_NAME: platform-todo
       OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=staging,infra.service.id=platform/todo,service.version=local-standalone,infra.iac.ref=0000000000000000000000000000000000000000
       OTEL_METRIC_EXPORT_INTERVAL: "1000"
+      OPENPANEL_CLIENT_ID: local-canary-client
+      OPENPANEL_API_URL: http://otlp-stub:4318/openpanel
+      OPENPANEL_HEALTH_URL: http://otlp-stub:4318/openpanel/healthcheck
+      OPENPANEL_SCRIPT_URL: http://otlp-stub:4318/openpanel/op1.js
+      OPENPANEL_ENVIRONMENT: staging
       STATUS_CACHE_TTL_SECONDS: "2"
       LLM_PROVIDER: zai
       LLM_BASE_URL: http://llm-stub:8081/v1

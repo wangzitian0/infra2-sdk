@@ -6,6 +6,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Canary Todo — ${CANARY_DOMAIN}</title>
+  ${OPENPANEL_INIT_SCRIPT}
   <style>
     body { font-family: system-ui, sans-serif; background: #0b0f19; color: #e2e8f0; margin: 2rem auto; max-width: 780px; padding: 0 1rem; }
     .card { background: #111827; border: 1px solid #1f2937; border-radius: 10px; padding: 1rem; margin-bottom: 1rem; }
@@ -46,11 +47,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         `<div class="row"><label><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTodo(${t.id},${!t.completed})"> ${esc(t.title)} [${esc(t.capability)}]</label><button onclick="deleteTodo(${t.id})">Delete</button></div>`
       ).join('');
     }
-    async function addTodo(e) { e.preventDefault(); const i = document.getElementById('todoInput'); await fetch('/api/todos', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:i.value,capability:'postgres'})}); i.value=''; loadTodos(); }
+    async function addTodo(e) { e.preventDefault(); const i = document.getElementById('todoInput'); const res = await fetch('/api/todos', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:i.value,capability:'postgres'})}); if (res.ok) window.op?.('track', 'canary_todo_created_ui', { capability: 'postgres' }); i.value=''; loadTodos(); }
     async function toggleTodo(id, completed) { await fetch('/api/todos/'+id, {method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({completed})}); loadTodos(); }
     async function deleteTodo(id) { await fetch('/api/todos/'+id, {method:'DELETE'}); loadTodos(); }
     async function runInfraProbe() {
       const res = await fetch('/api/canary/status'); const data = await res.json();
+      window.op?.('track', 'canary_probe_clicked');
       document.getElementById('radarGrid').innerHTML = Object.entries(data.checks || {}).map(([k, v]) =>
         `<div class="row"><span>${esc(k)}</span><span class="badge ${esc(v.status)}">${esc(v.status.toUpperCase())} (${v.latency_ms ?? 0}ms)</span></div>`
       ).join('');
