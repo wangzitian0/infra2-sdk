@@ -3,12 +3,15 @@
 `python -m infra2_sdk.delivery run ci.pre --manifest canary/todo/runtime-hooks.manifest.json`
 runs it as the check `stack` (and `run local.post` by hand). From the repository root:
 
-1. Start `canary/todo/compose.yaml` with `docker compose` or `podman compose`: PostgreSQL,
+1. Set `INFRA_SERVICE_ID` to the `service` of the hooks manifest, as infra2 sets the service
+   key in each App container and hook environment. The App and the gates read it.
+   Start `canary/todo/compose.yaml` with `docker compose` or `podman compose`: PostgreSQL,
    Redis, an S3 store, an OTLP stub, an LLM stub, the migrations (`db-init`) and the App. With
    `SKIP_COMPOSE_BUILD=1` and a built `infra2-canary-todo:local` image, it does not build;
    else it builds the wheel (`uv build --wheel`) and the image from it.
-2. Check the App: the status verdict, the health routes, Todo CRUD, the LLM summary and its
-   SSE stream, the worker, `alembic check`, `delivery check-schema`, the OTLP export.
+2. Check the App: the status verdict and the health routes with the service key, Todo CRUD,
+   the LLM summary and its SSE stream, the worker, `alembic check`, `delivery check-schema`,
+   the OTLP export.
 3. Run the checks after a deploy against the stack, as in a preview: the command line of
    `smoke` (the platform runs it; `delivery run` refuses an operation cell) and
    `delivery run preview.post --app-url ...` (`preview_gate`).
@@ -119,6 +122,8 @@ def check_app(compose: list[str]) -> None:
         "authentik": "unconfigured",
     }
     assert status.get("ok") is True and checks == expected, (status.get("ok"), checks)
+    service = os.environ["INFRA_SERVICE_ID"]
+    assert status.get("service") == service, (status.get("service"), service)
     assert (status.get("capabilities") or {}).get("schema_enum") == "canary_todo_capability"
     print(f"stack: status verdict ok, {checks}")
 
@@ -126,7 +131,8 @@ def check_app(compose: list[str]) -> None:
         code, body = _call("GET", path)
         assert code == 200, (path, code, body)
     assert body["ok"] is True and body["status"] == "healthy" and body["canary"]["ok"] is True, body  # type: ignore[index]
-    print("stack: /health and /api/health ok")
+    assert body["service"] == service, body  # type: ignore[index]
+    print(f"stack: /health and /api/health ok (service {service})")
 
     code, created = _call("POST", "/api/todos", {"title": "stack-crud", "capability": "redis"})
     assert code == 201 and created["capability"] == "redis", (code, created)  # type: ignore[index]
@@ -310,6 +316,9 @@ def check_fault(compose: list[str]) -> None:
 
 
 def main() -> int:
+    # The stack plays the platform: compose gives the key to the App container, and
+    # `delivery run preview.post` gives it to the gate rows.
+    os.environ["INFRA_SERVICE_ID"] = RuntimeHooksManifest.from_file(MANIFEST).service
     runtime, compose = _runtime()
     # A run that the pipeline killed at its timeout (SIGKILL) left its stack: remove it first,
     # so the ports are free. The `finally` below covers each run that ends in Python.

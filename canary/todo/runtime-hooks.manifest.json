@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "service": "platform/todo",
+  "service": "todo/app",
   "required_env": [],
   "optional_env": [
     "TARGET_URL"
@@ -78,7 +78,8 @@
         "running_service"
       ],
       "required_env": [
-        "APP_URL"
+        "APP_URL",
+        "INFRA_SERVICE_ID"
       ],
       "writes": false,
       "accepts_scale": false,
@@ -89,14 +90,15 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo"
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\""
       ],
       "needs": [
         "code",
         "running_service"
       ],
       "required_env": [
-        "APP_URL"
+        "APP_URL",
+        "INFRA_SERVICE_ID"
       ],
       "writes": false,
       "accepts_scale": false,
@@ -123,14 +125,15 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo --sso --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\""
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --sso --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\""
       ],
       "needs": [
         "code",
         "running_service"
       ],
       "required_env": [
-        "APP_URL"
+        "APP_URL",
+        "INFRA_SERVICE_ID"
       ],
       "writes": false,
       "accepts_scale": false,
@@ -157,14 +160,15 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo --sso --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\""
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --sso --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\""
       ],
       "needs": [
         "code",
         "running_service"
       ],
       "required_env": [
-        "APP_URL"
+        "APP_URL",
+        "INFRA_SERVICE_ID"
       ],
       "writes": false,
       "accepts_scale": false,
@@ -191,14 +195,15 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service platform/todo --sso"
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --sso"
       ],
       "needs": [
         "code",
         "running_service"
       ],
       "required_env": [
-        "APP_URL"
+        "APP_URL",
+        "INFRA_SERVICE_ID"
       ],
       "writes": false,
       "accepts_scale": false,

@@ -36,6 +36,7 @@ def test_the_canary_reads_each_shared_variable_by_its_sdk_name() -> None:
             "ENVIRONMENT": " staging ",
             "CONFIGURATION_SHA256": "ab",
             "LLM_API_KEY": "k",
+            "INFRA_SERVICE_ID": "todo/app",
         }
     )
     assert (cfg.port, cfg.environment, cfg.configuration_sha256, cfg.llm_api_key) == (
@@ -44,4 +45,4 @@ def test_the_canary_reads_each_shared_variable_by_its_sdk_name() -> None:
         "ab",
         "k",
     )
-    assert CanarySettings.from_environ({}).port == 8000
+    assert CanarySettings.from_environ({"INFRA_SERVICE_ID": "todo/app"}).port == 8000

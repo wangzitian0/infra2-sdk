@@ -16,7 +16,7 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
 | `env.manifest.json` | The environment manifest of `CanarySettings`, from `python -m infra2_sdk.config export canary_settings:CanarySettings`; the check `env_manifest` keeps it current. The image does not hold it, and infra2 does not read it yet |
 | `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
 | `runtime-hooks.manifest.json` | The one hooks manifest: `env_manifest`, `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and `smoke`, the three gates and `scheduled_audit` for the stages after a deploy |
-| `gate.py` | The gate of a running slot: `/api/health` with a fresh verdict, the service, the release (`version` and the installed `sdk_version`), and SSO on the LLM route |
+| `gate.py` | The gate of a running slot: `/api/health` with a fresh verdict, the service key (`--service`, required), the release (`version` and the installed `sdk_version`), and SSO on the LLM route |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
 | `ui.py` | The page at `/` |
 
@@ -31,6 +31,12 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
   (30 s by default), so `init_service` runs with `cache_seconds=0`: one cache, not two.
 - **An explicit environment reader.** `CanarySettings` marks `DATABASE_URL` required in the
   manifest, and the app still starts without it to report it as `unconfigured`.
+- **The service key comes from the platform.** The app, the worker and the gates read it only
+  from `INFRA_SERVICE_ID`, which infra2 sets in each App container and hook environment.
+  Without it the app and the worker do not start, and each row of a running service (`smoke`
+  and the gates) stops. `/api/canary/status` and `/api/health` report it as `service`. The image
+  holds no key, so one image runs as each service of its SDK line, for example `todo_v4_15/app`.
+  The manifest `service` is `todo/app`. The local stack sets the key to that value.
 - **CORS only for a local run.** It is on only when `ENVIRONMENT` is `local_dev` or
   `local_test`; a deployed slot serves its page and API from one origin.
 - **SQLAlchemy and Alembic stay out of the wheel.** They are the dependency group `canary` of
@@ -56,7 +62,8 @@ of `ci.pre` as the artifact `canary-ci-pre`.
   `CanarySettings`. To update it, run the same command with `export` in `canary/todo`.
 - `unit`: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
   are recorded (`tests/cassettes/`).
-- `stack`: `stack_check.py` starts `compose.yaml` with `docker compose` or `podman compose`:
+- `stack`: `stack_check.py` sets `INFRA_SERVICE_ID` to the manifest `service` (`todo/app`) and
+  starts `compose.yaml` with `docker compose` or `podman compose`:
   PostgreSQL 16, Redis 7, an S3 store (RustFS), an OTLP stub and an LLM stub. It checks the
   migrations (`alembic check`), `delivery check-schema` (class A, no pending migration), the
   health routes, Todo CRUD, the LLM summary and its SSE stream, the worker and the OTLP export.

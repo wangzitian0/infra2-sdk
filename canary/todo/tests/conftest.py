@@ -44,10 +44,16 @@ DEPLOYMENT_ADDRESSES = {
 }
 
 
+# The service key that the platform sets in each App container. It differs from the `service`
+# of the hooks manifest (`todo/app`): the App reports the key of the environment.
+SERVICE_KEY = "todo_v4_15/app"
+
+
 @pytest.fixture(autouse=True)
 def _deployment_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in DEPLOYMENT_ADDRESSES.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setenv("INFRA_SERVICE_ID", SERVICE_KEY)
 
 
 def load_todo_module(name: str) -> ModuleType:
