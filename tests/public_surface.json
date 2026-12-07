@@ -1,5 +1,5 @@
 {
-  "version": "4.15.5",
+  "version": "4.15.6",
   "names": [
     "config.EnvironmentField",
     "config.EnvironmentManifest",
@@ -31,6 +31,7 @@
     "telemetry.Telemetry",
     "telemetry.bind_log_context",
     "telemetry.current_request_id",
-    "telemetry.redact"
+    "telemetry.redact",
+    "telemetry.track_event"
   ]
 }
