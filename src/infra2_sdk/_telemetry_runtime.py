@@ -253,7 +253,12 @@ def _exports(signal: str) -> bool:
 def _is_placeholder(provider: Any) -> bool:
     """True for the provider of the API package: the application set none of its own."""
     return type(provider).__module__.startswith(
-        ("opentelemetry.trace", "opentelemetry.metrics", "opentelemetry._logs")
+        (
+            "opentelemetry.trace",
+            "opentelemetry.metrics",
+            "opentelemetry._logs",
+            "opentelemetry.logs",
+        )
     )
 
 
