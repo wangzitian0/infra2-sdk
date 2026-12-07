@@ -2,6 +2,13 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Canary
+
+- The Canary reads its service key only from `INFRA_SERVICE_ID`, which infra2 sets in each App container and hook environment (#350, [infra2#2239](https://github.com/wangzitian0/infra2/issues/2239) slice 2). So one image of a line runs as the slot `platform/todo` and as the App `todo_v4_15/app`. `CanarySettings.infra_service_id` is required and has no default: `CanarySettings.from_environ`, `app.py` and `worker.py` stop without it, and the message names the variable and no value. `/api/canary/status` and `/api/health` report it as `service`. The hooks manifest `service` is `todo/app`. The rows `smoke`, `preview_gate`, `staging_gate`, `prod_gate` and `scheduled_audit` require `INFRA_SERVICE_ID`, and the gates pass `--service "${INFRA_SERVICE_ID:?...}"`. `gate.py --service` is required, so a gate always checks the key. This makes the gates stricter. `stack_check.py` sets the key to the manifest `service`. A test fails when the image, a manifest or `compose.yaml` holds `platform/todo` or `CANARY_SERVICE_ID`.
+  - Removed: `CANARY_SERVICE_ID` and its default `platform/todo`, with no alias. Replacement: `INFRA_SERVICE_ID`. infra2 sets `CANARY_SERVICE_ID` in `platform/30.todo` today, and must set `INFRA_SERVICE_ID` before it pins this release; finance_report and truealpha do not use the Canary. The wheel does not change.
+
 ## 4.15.6 - 2026-12-07
 
 Adds `telemetry.track_event` for non-blocking OpenPanel event tracking, wires OpenPanel end-to-end into Canary Todo, and fixes OpenTelemetry SDK 1.46+ compatibility; no name is removed.
@@ -19,8 +26,6 @@ Adds `telemetry.track_event` for non-blocking OpenPanel event tracking, wires Op
 - The `smoke` row reads `/api/health`, also when the URL ends in `/`: it is the one public route of a deployed slot: behind the platform router `/health` gets an SSO redirect, and the worker does not follow redirects. `stack_check.py` runs the command line of `smoke` against the local stack too, as the platform runs it (`delivery run` refuses an operation cell).
 - `stack_check.py` reads the SDK standard as an App does: `RuntimeHooksManifest` and the cells of each `CheckRow` give the gates of `preview.post`, and the time limit of that run is the one of `delivery run` (the sum of the gate timeouts, at most the `CellPolicy` budget of `CELL_POLICIES`), plus 30 s.
 - `gate.py` refuses a canary verdict more than 60 s in the future (clock skew slack). This makes the gate stricter.
-- The Canary reads its service key only from `INFRA_SERVICE_ID`, which infra2 sets in each App container and hook environment (#350, [infra2#2239](https://github.com/wangzitian0/infra2/issues/2239) slice 2). So one image of a line runs as the slot `platform/todo` and as the App `todo_v4_15/app`. `CanarySettings.infra_service_id` is required and has no default: `CanarySettings.from_environ`, `app.py` and `worker.py` stop without it, and the message names the variable and no value. `/api/canary/status` and `/api/health` report it as `service`. The hooks manifest `service` is `todo/app`. The rows `smoke`, `preview_gate`, `staging_gate`, `prod_gate` and `scheduled_audit` require `INFRA_SERVICE_ID`, and the gates pass `--service "${INFRA_SERVICE_ID:?...}"`. `gate.py --service` is required, so a gate always checks the key. This makes the gates stricter. `stack_check.py` sets the key to the manifest `service`. A test fails when the image, a manifest or `compose.yaml` holds `platform/todo` or `CANARY_SERVICE_ID`.
-  - Removed: `CANARY_SERVICE_ID` and its default `platform/todo`, with no alias. Replacement: `INFRA_SERVICE_ID`. infra2 sets `CANARY_SERVICE_ID` in `platform/30.todo` today, and must set `INFRA_SERVICE_ID` before it pins this release; finance_report and truealpha do not use the Canary. The wheel does not change.
 
 ### Release
 
