@@ -141,12 +141,15 @@ def check_app(compose: list[str]) -> None:
         str(ui_html)[:300],
     )
 
-    for path in ("/health", "/api/health"):
-        code, body = _call("GET", path)
-        assert code == 200, (path, code, body)
+    # `/health` of the SDK reports the telemetry name (`init_service`); `/api/health` of the
+    # App reports the service key.
+    code, sdk_health = _call("GET", "/health")
+    assert code == 200 and sdk_health["status"] == "healthy", (code, sdk_health)  # type: ignore[index]
+    code, body = _call("GET", "/api/health")
+    assert code == 200, (code, body)
     assert body["ok"] is True and body["status"] == "healthy" and body["canary"]["ok"] is True, body  # type: ignore[index]
     assert body["service"] == service, body  # type: ignore[index]
-    print(f"stack: /health and /api/health ok (service {service})")
+    print(f"stack: /health ok; /api/health ok with service {service}")
 
     code, created = _call("POST", "/api/todos", {"title": "stack-crud", "capability": "redis"})
     assert code == 201 and created["capability"] == "redis", (code, created)  # type: ignore[index]

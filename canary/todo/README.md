@@ -34,7 +34,9 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
 - **The service key comes from the platform.** The app, the worker and the gates read it only
   from `INFRA_SERVICE_ID`, which infra2 sets in each App container and hook environment.
   Without it the app and the worker do not start, and each row of a running service (`smoke`
-  and the gates) stops. `/api/canary/status` and `/api/health` report it as `service`. The image
+  and the gates) stops. `/api/canary/status` and `/api/health` report it as `service`; `/health`
+  of the SDK reports the telemetry name (`CANARY_SERVICE_NAME`), which the platform also sets
+  for each instance. The image
   holds no key, so one image runs as each service of its SDK line, for example `todo_v4_15/app`.
   The manifest `service` is `todo/app`. The local stack sets the key to that value.
 - **CORS only for a local run.** It is on only when `ENVIRONMENT` is `local_dev` or
