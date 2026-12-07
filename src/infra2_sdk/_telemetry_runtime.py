@@ -323,7 +323,7 @@ class _RedactingLogProcessor:
     """Redact each log record, and add the bound context. Runs before the exporter."""
 
     def on_emit(self, record: Any) -> None:
-        log_record = record.log_record
+        log_record = getattr(record, "log_record", record)
         if log_record.body is not None:
             log_record.body = scrub_log_value(log_record.body)
         log_record.attributes = scrub_context_extras(log_record.attributes or {})
@@ -331,10 +331,11 @@ class _RedactingLogProcessor:
     def enabled(self, *_: Any, **__: Any) -> bool:
         return True
 
-    def shutdown(self) -> None:
+    def shutdown(self, *_args: Any, **_kwargs: Any) -> None:
         return None
 
-    def force_flush(self, _timeout_millis: int = 30_000) -> bool:
+    def force_flush(self, timeout_millis: int = 30_000) -> bool:
+        del timeout_millis
         return True
 
 
