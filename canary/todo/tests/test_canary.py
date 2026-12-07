@@ -41,6 +41,7 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
         todo_mod, "_check_s3", lambda _c: {"status": "pass", "latency_ms": 1.0, "detail": "ok"}
     )
     seen_urls: list[str] = []
+    tracked_events: list[tuple[str, dict[str, Any]]] = []
 
     def _fake_async_client(**_k: Any) -> httpx.AsyncClient:
         def _handler(request: httpx.Request) -> httpx.Response:
@@ -50,6 +51,13 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
         return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
 
     monkeypatch.setattr(todo_mod, "create_async_http_client", _fake_async_client)
+    monkeypatch.setattr(
+        todo_mod,
+        "track_event",
+        lambda name, properties=None, **_k: (
+            tracked_events.append((name, dict(properties or {}))) or True
+        ),
+    )
     monkeypatch.setenv("AUTHENTIK_ENDPOINT", "https://auth.zitian.party/-/health/ready/")
     monkeypatch.setenv("OPENPANEL_API_URL", "https://openpanel.zitian.party/api")
     monkeypatch.setenv("OPENPANEL_HEALTH_URL", "http://platform-openpanel-api:3000/healthcheck")
@@ -131,6 +139,16 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     }
     ui = client.get("/", headers={"X-authentik-username": "alice", "X-authentik-name": "<Alice>"})
     assert ui.status_code == 200 and "localhost" in ui.text and "&lt;Alice&gt;" in ui.text
+    assert "cid-1" in ui.text and "https://openpanel.zitian.party/op1.js" in ui.text
+    assert ("canary_probe_completed", {"service": "platform-todo", "ok": True}) in tracked_events
+    assert (
+        "canary_todo_created",
+        {"capability": "s3", "service": "platform-todo"},
+    ) in tracked_events
+
+    monkeypatch.delenv("OPENPANEL_CLIENT_ID", raising=False)
+    ui_off = client.get("/")
+    assert ui_off.status_code == 200 and "window.op('init'" not in ui_off.text
 
 
 def test_canary_rate_limit_logging_settings_and_schema(monkeypatch) -> None:

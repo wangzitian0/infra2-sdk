@@ -30,7 +30,13 @@ from infra2_sdk.config import EnvironmentField, EnvironmentManifest
 from infra2_sdk.http import create_http_client
 from infra2_sdk.llm import LlmSettings
 from infra2_sdk.storage import Postgres, Redis
-from infra2_sdk.telemetry import Telemetry, bind_log_context, current_request_id, redact
+from infra2_sdk.telemetry import (
+    Telemetry,
+    bind_log_context,
+    current_request_id,
+    redact,
+    track_event,
+)
 
 SECRET = "worker-secret-alpha-991"
 
@@ -535,3 +541,156 @@ def test_sigterm_sends_the_telemetry_of_a_worker_process(
     output, errors = worker.communicate(timeout=20)
     assert worker.returncode == 128 + signal.SIGTERM, errors
     assert "hook" in output and "before-stop" in collector.spans()
+
+
+def test_track_event_sends_sanitized_payload_and_respects_config_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+    done = threading.Event()
+    status_code = 200
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            received.append((self.path, hdrs, json.loads(raw)))
+            self.send_response(status_code)
+            self.end_headers()
+            done.set()
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}/api"
+    try:
+        # Config gate: missing client id or api url is a clean no-op.
+        monkeypatch.delenv("OPENPANEL_CLIENT_ID", raising=False)
+        monkeypatch.delenv("OPENPANEL_API_URL", raising=False)
+        monkeypatch.delenv("OPENPANEL_ENVIRONMENT", raising=False)
+        assert track_event("login_succeeded", {"role": "admin"}, background=False) is False
+        assert received == []
+
+        # Malformed/unsafe URLs and invalid timeouts are rejected without raising.
+        for bad_url in (
+            "ftp://openpanel.invalid",
+            "http://[::1",
+            "https://openpanel.zitian.party#frag",
+            "https://user:secret@openpanel.zitian.party",
+        ):
+            assert (
+                track_event(
+                    "login_succeeded",
+                    client_id="cid-1",
+                    api_url=bad_url,
+                    background=False,
+                )
+                is False
+            )
+        for bad_timeout in (0, -1.0):
+            assert (
+                track_event(
+                    "login_succeeded",
+                    client_id="cid-1",
+                    api_url=base_url,
+                    timeout_seconds=bad_timeout,
+                    background=False,
+                )
+                is False
+            )
+        assert received == []
+
+        # Configured via env vars, PII (both key-based and value-based) & secrets stripped/redacted.
+        monkeypatch.setenv("CUSTOM_TOKEN", SECRET)
+        Telemetry.init("openpanel-test", log_level=None)
+        monkeypatch.setenv("OPENPANEL_CLIENT_ID", "cid-staging")
+        monkeypatch.setenv("OPENPANEL_API_URL", base_url)
+        monkeypatch.setenv("OPENPANEL_ENVIRONMENT", "staging")
+        ok = track_event(
+            "login_succeeded",
+            {
+                "principal_kind": "admin",
+                "count": 2,
+                "valid": True,
+                "email": "user@example.com",
+                "password": "pw",
+                "passwd": "pw2",
+                "token": "tok",
+                "amount": 100.5,
+                "account_number": "12345678",
+                "contact": " alice@example.com ",
+                "reference": "1234-5678-9012",
+                "note": f"ok {SECRET}",
+                "bad_float": float("nan"),
+                "nested": {"a": 1},
+                "ignored": None,
+            },
+            background=False,
+        )
+        assert ok is True
+        assert len(received) == 1
+        path, hdrs, body = received[0]
+        assert path == "/api/track"
+        assert hdrs["openpanel-client-id"] == "cid-staging"
+        assert body["type"] == "track"
+        assert body["payload"]["name"] == "login_succeeded"
+        assert "profileId" not in body["payload"]
+        assert body["payload"]["properties"] == {
+            "source": "backend",
+            "deployment_environment": "staging",
+            "principal_kind": "admin",
+            "count": 2,
+            "valid": True,
+            "note": "ok [REDACTED]",
+        }
+
+        # ENVIRONMENT fallback canonicalizes "prod" -> "production"; empty env omits the field.
+        monkeypatch.delenv("OPENPANEL_ENVIRONMENT", raising=False)
+        monkeypatch.setenv("ENVIRONMENT", "prod")
+        assert track_event("env_fallback", background=False) is True
+        assert received[-1][2]["payload"]["properties"] == {
+            "source": "backend",
+            "deployment_environment": "production",
+        }
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
+        assert track_event("env_empty", background=False) is True
+        assert received[-1][2]["payload"]["properties"] == {"source": "backend"}
+
+        # profile_id included only when non-empty; background=True delivers asynchronously.
+        done.clear()
+        assert (
+            track_event(
+                "entity_viewed",
+                {"ticker": "MU"},
+                profile_id="user-42",
+                background=True,
+            )
+            is True
+        )
+        assert done.wait(timeout=5.0)
+        assert received[-1][2]["payload"]["profileId"] == "user-42"
+
+        # Server 500 returns False synchronously without raising.
+        status_code = 500
+        assert track_event("failing_event", background=False) is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Unreachable endpoint returns False without raising.
+    assert (
+        track_event(
+            "unreachable_event",
+            client_id="cid-1",
+            api_url=base_url,
+            timeout_seconds=0.5,
+            background=False,
+        )
+        is False
+    )

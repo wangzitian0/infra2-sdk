@@ -4,9 +4,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **`telemetry`**: `telemetry.track_event` sends non-blocking, PII-safe OpenPanel `/track` events configured via `OPENPANEL_CLIENT_ID`, `OPENPANEL_API_URL`, and `OPENPANEL_ENVIRONMENT` (added to `shared_env.yaml` and `config.RuntimeEnvKey`; [#352](https://github.com/wangzitian0/infra2-sdk/issues/352)).
+- **Canary Todo**: emits `canary_probe_completed` and `canary_todo_created` via `telemetry.track_event`, embeds the OpenPanel browser init script in `ui.py` when `OPENPANEL_CLIENT_ID` and `OPENPANEL_API_URL` are set, and proves both in `canary/todo/stack_check.py`.
+
 ### Canary
 
-- `canary/todo/env.manifest.json` comes back: the manifest of the 26 fields of `CanarySettings`, from `python -m infra2_sdk.config export`. 4.11.0 deleted it because no check kept it current. Now the check `env_manifest` (`python -m infra2_sdk.config check`) fails on a stale file in each code cell, as each App checks its generated manifest. infra2 does not read this file yet ([infra2#2239](https://github.com/wangzitian0/infra2/issues/2239), slice 4).
+- `canary/todo/env.manifest.json` comes back: the manifest of the 27 fields of `CanarySettings`, from `python -m infra2_sdk.config export`. 4.11.0 deleted it because no check kept it current. Now the check `env_manifest` (`python -m infra2_sdk.config check`) fails on a stale file in each code cell, as each App checks its generated manifest. infra2 does not read this file yet ([infra2#2239](https://github.com/wangzitian0/infra2/issues/2239), slice 4).
 - `CanarySettings` declares the 4 shared variables that the Canary code reads: `PORT`, `ENVIRONMENT`, `CONFIGURATION_SHA256` and `LLM_API_KEY` (sensitive). Each takes its name from `validation_alias=RuntimeEnvKey.<name>`, as the settings of truealpha do. `app.py` and `worker.py` read them through `CanarySettings` only. The SDK components read their own shared variables: `LlmSettings.from_env` the LLM provider and models, `Telemetry` the OpenTelemetry variables, `init_service` the release identity.
 - `gate.py --expected-version vX.Y.Z` names the infra2-sdk release of the slot: the `version` of `/api/health` equals `vX.Y.Z` and its `sdk_version` (the installed infra2-sdk) equals `X.Y.Z`. A commit, an empty value or `local` fails, and the rows `staging_gate` and `prod_gate` stop when `APP_VERSION_REF` is not set. This makes the gate stricter: it no longer accepts a `git_sha`. It holds the SDK check of the infra2 `probe_health.py --gate` (#247). infra2#2239 slice 3 compares the two gates on the same answers before infra2 deletes its copy.
 - The `smoke` row reads `/api/health`, also when the URL ends in `/`: it is the one public route of a deployed slot: behind the platform router `/health` gets an SSO redirect, and the worker does not follow redirects. `stack_check.py` runs the command line of `smoke` against the local stack too, as the platform runs it (`delivery run` refuses an operation cell).
