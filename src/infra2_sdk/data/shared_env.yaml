@@ -16,6 +16,8 @@ groups:
       sensitive: false
     - name: RELEASE_ID
       sensitive: false
+    - name: INFRA_SERVICE_ID
+      sensitive: false
     - name: GITHUB_ACTIONS
       sensitive: false
   telemetry:
@@ -40,6 +42,14 @@ groups:
     - name: OPENPANEL_API_URL
       sensitive: false
     - name: OPENPANEL_ENVIRONMENT
+      sensitive: false
+    - name: OPENPANEL_SCRIPT_URL
+      sensitive: false
+    - name: NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT
+      sensitive: false
+    - name: NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT
+      sensitive: false
+    - name: NEXT_PUBLIC_GIT_SHA
       sensitive: false
   storage:
     - name: DATABASE_URL

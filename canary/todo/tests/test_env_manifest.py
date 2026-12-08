@@ -27,7 +27,25 @@ def test_the_five_credentials_of_the_canary_are_sensitive() -> None:
 
 
 def test_the_canary_reads_each_shared_variable_by_its_sdk_name() -> None:
-    shared = {"port", "environment", "configuration_sha256", "llm_api_key"}
+    shared = {
+        "port",
+        "environment",
+        "configuration_sha256",
+        "llm_api_key",
+        "infra_service_id",
+        "openpanel_script_url",
+        "next_public_otel_exporter_otlp_endpoint",
+        "next_public_deployment_environment",
+        "next_public_git_sha",
+        "git_commit_sha",
+        "service_version",
+        "otel_service_name",
+        "otel_exporter_otlp_endpoint",
+        "otel_resource_attributes",
+        "llm_provider",
+        "llm_base_url",
+        "llm_small_model",
+    }
     for field in shared:
         assert CanarySettings.env_name(field) in set(RuntimeEnvKey), field
     cfg = CanarySettings.from_environ(

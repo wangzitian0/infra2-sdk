@@ -365,6 +365,7 @@ def classify_rollback(
     *,
     extra: Sequence[str] = (),
     extra_breaks_code: Sequence[str] = (),
+    missing_tables: Sequence[str] = (),
     missing_columns: Sequence[str] = (),
     missing_enums: Sequence[str] = (),
     migrations_pending: bool = False,
@@ -375,15 +376,15 @@ def classify_rollback(
     ``extra`` names each table, column, enum type and enum label that the database has
     and the code does not know. ``extra_breaks_code`` is the part of ``extra`` that fails
     the code with no migration: a column that needs a value, an enum type, an enum label.
-    ``missing_columns`` and ``missing_enums`` name what the code needs and the database
-    lacks.
+    ``missing_tables``, ``missing_columns`` and ``missing_enums`` name what the code needs
+    and the database lacks.
 
     - No Alembic configuration: the gate does not know if the release migrates.
       ``extra`` blocks with class C. ``missing_enums`` blocks.
     - A pending migration: ``extra`` blocks with class C. The migration adds the rest.
     - No pending migration: nothing is removed, so a table or an optional column in
-      ``extra`` is a report only. ``extra_breaks_code``, ``missing_columns`` and
-      ``missing_enums`` block.
+      ``extra`` is a report only. ``extra_breaks_code``, ``missing_tables``,
+      ``missing_columns`` and ``missing_enums`` block.
     """
     if not migrations_managed:
         if extra:
@@ -395,7 +396,7 @@ def classify_rollback(
         if extra:
             return ROLLBACK_CLASS_C, f"a pending migration can remove {_name_list(extra)}"
         return ROLLBACK_CLASS_A, ""
-    drift = [*missing_enums, *missing_columns, *extra_breaks_code]
+    drift = [*missing_tables, *missing_enums, *missing_columns, *extra_breaks_code]
     if drift:
         return (
             ROLLBACK_CLASS_A,
@@ -534,6 +535,7 @@ def check_schema(
     rollback_class, blocking_reason = classify_rollback(
         extra=extra,
         extra_breaks_code=extra_breaks_code,
+        missing_tables=[f"{schema}.{table}" for schema, table in new_tables],
         missing_columns=[column_name(col) for col in additive_cols],
         missing_enums=missing_enums,
         migrations_pending=pending,

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import html
@@ -11,10 +12,12 @@ import json
 import logging
 import math
 import os
+import secrets
 import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -43,6 +46,7 @@ from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
 from infra2_sdk.storage import S3, Postgres, Redis
 from infra2_sdk.telemetry import (
     bind_log_context,
+    browser_otel_script_snippet,
     current_request_id,
     openpanel_script_snippet,
     redact,
@@ -336,25 +340,47 @@ def _check_s3(cfg: CanarySettings) -> dict[str, Any]:
             res = s3.probe(write=True, key_prefix=cfg.s3_key_prefix)
             if not res.ok:
                 return _to_outcome(res)
-            signed_url = s3.presign_get(
-                f"{cfg.s3_key_prefix}presign-check",
-                expires_in=60,
-                public=bool(cfg.s3_public_endpoint),
+            probe_key = f"{cfg.s3_key_prefix}presign-check-{secrets.token_hex(6)}.txt"
+            payload = secrets.token_hex(8).encode("utf-8")
+            client = s3.client()
+            client.put_object(
+                Bucket=s3.bucket,
+                Key=probe_key,
+                Body=payload,
+                ContentType="text/plain",
             )
-            redacted = redact(signed_url)
-            sig_vals = urllib.parse.parse_qs(urllib.parse.urlsplit(signed_url).query).get(
-                "X-Amz-Signature", []
-            )
-            if not signed_url.startswith(("http://", "https://")) or any(
-                s and s in redacted for s in sig_vals
-            ):
-                return _outcome(
-                    FAIL,
-                    "S3 presign or URL redaction invariant failed",
-                    latency_ms=_elapsed_ms(started),
-                )
+            try:
+                for public_flag in (False, True) if cfg.s3_public_endpoint else (False,):
+                    signed_url = s3.presign_get(
+                        probe_key,
+                        expires_in=60,
+                        public=public_flag,
+                    )
+                    redacted = redact(signed_url)
+                    sig_vals = urllib.parse.parse_qs(urllib.parse.urlsplit(signed_url).query).get(
+                        "X-Amz-Signature", []
+                    )
+                    if not signed_url.startswith(("http://", "https://")) or any(
+                        s and s in redacted for s in sig_vals
+                    ):
+                        return _outcome(
+                            FAIL,
+                            "S3 presign or URL redaction invariant failed",
+                            latency_ms=_elapsed_ms(started),
+                        )
+                    if not public_flag:
+                        with urllib.request.urlopen(signed_url, timeout=3.0) as resp:
+                            if resp.status != 200 or resp.read() != payload:
+                                return _outcome(
+                                    FAIL,
+                                    f"S3 presign HTTP GET mismatch ({resp.status})",
+                                    latency_ms=_elapsed_ms(started),
+                                )
+            finally:
+                with contextlib.suppress(Exception):
+                    client.delete_object(Bucket=s3.bucket, Key=probe_key)
             return _outcome(
-                PASS, "ok (round-trip + presign verified)", latency_ms=_elapsed_ms(started)
+                PASS, "ok (round-trip + presign GET verified)", latency_ms=_elapsed_ms(started)
             )
     except Exception as exc:  # noqa: BLE001
         return _outcome(FAIL, redact(exc), latency_ms=_elapsed_ms(started))
@@ -993,6 +1019,15 @@ def _openpanel_init_script(cfg: CanarySettings) -> str:
     )
 
 
+def _browser_otel_init_script(cfg: CanarySettings, resolved_sha: str) -> str:
+    return browser_otel_script_snippet(
+        endpoint=cfg.next_public_otel_exporter_otlp_endpoint,
+        service=cfg.canary_service_name,
+        environment=cfg.next_public_deployment_environment.strip() or cfg.environment.strip(),
+        git_sha=cfg.next_public_git_sha.strip() or resolved_sha,
+    )
+
+
 @fastapi_app.get("/", tags=["UI"], response_class=HTMLResponse)
 @fastapi_app.head("/", include_in_schema=False)
 @fastapi_app.get("/index.html", include_in_schema=False, response_class=HTMLResponse)
@@ -1008,7 +1043,8 @@ def fastapi_ui_index(request: Request) -> HTMLResponse:
         content=HTML_TEMPLATE.replace("${GIT_COMMIT_SHA}", sha)
         .replace("${AUTH_BADGE}", badge)
         .replace("${CANARY_DOMAIN}", cfg.canary_domain)
-        .replace("${OPENPANEL_INIT_SCRIPT}", _openpanel_init_script(cfg)),
+        .replace("${OPENPANEL_INIT_SCRIPT}", _openpanel_init_script(cfg))
+        .replace("${BROWSER_OTEL_INIT_SCRIPT}", _browser_otel_init_script(cfg, sha)),
         status_code=200,
     )
 

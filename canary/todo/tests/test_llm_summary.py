@@ -16,6 +16,7 @@ from unittest import mock
 
 import pytest
 from conftest import (
+    SERVICE_KEY,
     FakeTodoPgStore,
     clear_telemetry_env,
     load_todo_module,
@@ -73,6 +74,7 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "DATABASE_URL",
         "postgresql://todo_app:test_todo_pg_pass_1234@platform-postgres:5432/postgres",
     )
+    monkeypatch.setenv("INFRA_SERVICE_ID", SERVICE_KEY)
 
 
 @pytest.fixture(scope="module")

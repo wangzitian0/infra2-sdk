@@ -254,6 +254,9 @@ services:
       OPENPANEL_HEALTH_URL: http://otlp-stub:4318/openpanel/healthcheck
       OPENPANEL_SCRIPT_URL: http://otlp-stub:4318/openpanel/op1.js
       OPENPANEL_ENVIRONMENT: staging
+      NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp-stub:4318
+      NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT: staging
+      NEXT_PUBLIC_GIT_SHA: local-standalone
       STATUS_CACHE_TTL_SECONDS: "2"
       LLM_PROVIDER: zai
       LLM_BASE_URL: http://llm-stub:8081/v1

@@ -7,6 +7,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Canary Todo — ${CANARY_DOMAIN}</title>
   ${OPENPANEL_INIT_SCRIPT}
+  ${BROWSER_OTEL_INIT_SCRIPT}
   <style>
     body { font-family: system-ui, sans-serif; background: #0b0f19; color: #e2e8f0; margin: 2rem auto; max-width: 780px; padding: 0 1rem; }
     .card { background: #111827; border: 1px solid #1f2937; border-radius: 10px; padding: 1rem; margin-bottom: 1rem; }
