@@ -2,6 +2,24 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## 4.15.9 - 2026-12-08
+
+Adds `telemetry.browser_otel_script_snippet` and shared env keys (`INFRA_SERVICE_ID`, `OPENPANEL_SCRIPT_URL`, `NEXT_PUBLIC_*`), fails closed on missing tables in `_schema_gate`, and closes Canary Todo S3 presign GET, worker `SIGTERM`, cold-start gate polling, and `env.manifest.json` gaps (#362); no public SDK name is removed.
+
+### Added
+
+- **`telemetry`**: `telemetry.browser_otel_script_snippet` emits a zero-dependency browser page-load OTLP/HTTP trace span script configured from `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT`.
+- **`config`**: Added `INFRA_SERVICE_ID`, `OPENPANEL_SCRIPT_URL`, `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT`, `NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT`, and `NEXT_PUBLIC_GIT_SHA` to `shared_env.yaml` and `config.RuntimeEnvKey`.
+
+### Fixed
+
+- **`delivery`**: `check_schema` / `classify_rollback` now fail closed (`ROLLBACK_CLASS_A`, exit 1) when declared tables are absent under managed migrations with no pending migration.
+
+### Canary
+
+- `canary/todo/canary_settings.py` and `canary/todo/env.manifest.json` now declare all shared runtime, OTel, OpenPanel, and LLM variables (`GIT_COMMIT_SHA`, `SERVICE_VERSION`, `OTEL_*`, `LLM_*`, `INFRA_SERVICE_ID`, `NEXT_PUBLIC_*`).
+- `canary/todo/app.py` executes a real HTTP GET on the presigned S3 object with cleanup; `ui.py` wires `browser_otel_script_snippet`; `worker.py` adds `--interval` loop with clean `SIGTERM` telemetry flush; `gate.py` adds `--cold-start-seconds` polling on startup.
+
 ## 4.15.8 - 2026-12-08
 
 Fixes `telemetry.openpanel_script_snippet` queue stub (`[].slice.call(arguments)`) so OpenPanel `op1.js` v1.1.0 executes `setGlobalProperties` without `s.slice is not a function`; no public SDK name is added or removed.
