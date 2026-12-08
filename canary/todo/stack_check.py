@@ -136,6 +136,8 @@ def check_app(compose: list[str]) -> None:
         ui_code == 200
         and "local-canary-client" in str(ui_html)
         and "/openpanel/op1.js" in str(ui_html)
+        and "setGlobalProperties" in str(ui_html)
+        and '"globalProperties"' not in str(ui_html)
     ), (
         ui_code,
         str(ui_html)[:300],
@@ -254,6 +256,7 @@ def check_app(compose: list[str]) -> None:
             and s.get("logs", 0) > 0
             and s.get("openpanel_events", 0) >= 1
             and "canary_todo_created" in (s.get("openpanel_names") or [])
+            and "canary_probe_completed" not in (s.get("openpanel_names") or [])
         )
 
     _wait(

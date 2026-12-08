@@ -41,7 +41,13 @@ from infra2_sdk.http import RateLimitWindow, create_async_http_client
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
 from infra2_sdk.storage import S3, Postgres, Redis
-from infra2_sdk.telemetry import bind_log_context, current_request_id, redact, track_event
+from infra2_sdk.telemetry import (
+    bind_log_context,
+    current_request_id,
+    openpanel_script_snippet,
+    redact,
+    track_event,
+)
 
 try:
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME
@@ -452,11 +458,6 @@ def run_all_checks() -> dict[str, Any]:
                 ",".join(failed) or "-",
                 ",".join(unconfigured) or "-",
             )
-
-    track_event(
-        "canary_probe_completed",
-        {"service": cfg.canary_service_name, "ok": all_pass},
-    )
 
     return {
         "ok": all_pass,
@@ -983,29 +984,12 @@ def fastapi_auth_me(request: Request) -> Response:
 
 
 def _openpanel_init_script(cfg: CanarySettings) -> str:
-    client_id = cfg.openpanel_client_id.strip()
-    api_url = cfg.openpanel_api_url.strip()
-    if not client_id or not api_url:
-        return ""
-    script_url = cfg.openpanel_script_url.strip() or f"{api_url.rstrip('/')}/op1.js"
-    env_label = cfg.openpanel_environment.strip() or cfg.environment.strip()
-    global_props: dict[str, str] = {"service": cfg.canary_service_name}
-    if env_label:
-        global_props["environment"] = env_label
-    init_cfg = json.dumps(
-        {
-            "clientId": client_id,
-            "apiUrl": api_url,
-            "trackScreenViews": True,
-            "globalProperties": global_props,
-        }
-    ).replace("<", "\\u003c")
-    return (
-        "<script>"
-        "window.op=window.op||function(){(window.op.q=window.op.q||[]).push(arguments);};"
-        f"window.op('init',{init_cfg});"
-        "</script>"
-        f'<script async defer src="{html.escape(script_url, quote=True)}"></script>'
+    return openpanel_script_snippet(
+        client_id=cfg.openpanel_client_id,
+        api_url=cfg.openpanel_api_url,
+        script_url=cfg.openpanel_script_url,
+        environment=cfg.openpanel_environment.strip() or cfg.environment.strip(),
+        service=cfg.canary_service_name,
     )
 
 

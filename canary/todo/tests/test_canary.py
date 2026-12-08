@@ -140,7 +140,12 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     ui = client.get("/", headers={"X-authentik-username": "alice", "X-authentik-name": "<Alice>"})
     assert ui.status_code == 200 and "localhost" in ui.text and "&lt;Alice&gt;" in ui.text
     assert "cid-1" in ui.text and "https://openpanel.zitian.party/op1.js" in ui.text
-    assert ("canary_probe_completed", {"service": "platform-todo", "ok": True}) in tracked_events
+    assert "window.op('setGlobalProperties'" in ui.text
+    assert '"globalProperties"' not in ui.text
+    assert '"service": "platform-todo"' in ui.text
+    assert '"deployment_environment": "staging"' in ui.text
+    assert '"source": "frontend"' in ui.text
+    assert all(name != "canary_probe_completed" for name, _props in tracked_events)
     assert (
         "canary_todo_created",
         {"capability": "s3", "service": "platform-todo"},

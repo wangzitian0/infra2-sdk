@@ -36,6 +36,7 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
         "Telemetry",
         "bind_log_context",
         "current_request_id",
+        "openpanel_script_snippet",
         "redact",
         "track_event",
     ),

@@ -4,8 +4,13 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **`telemetry`**: `telemetry.openpanel_script_snippet` builds the HTML `<script>` bootstrap for OpenPanel browser `op1.js` using `window.op('init', ...)` and `window.op('setGlobalProperties', ...)` so `service`, `deployment_environment`, and `source` are not dropped by `op1.js` v1.x.
+
 ### Canary
 
+- Removed the periodic `canary_probe_completed` event from `canary/todo` `/api/canary/status` to avoid high-frequency noise in OpenPanel (`infra2` `openpanel-roundtrip` owns ingest round-trip checks).
 - The Canary reads its service key only from `INFRA_SERVICE_ID`, which infra2 sets in each App container and hook environment (#350, [infra2#2239](https://github.com/wangzitian0/infra2/issues/2239) slice 2). So one image of a line runs as the slot `platform/todo` and as the App `todo_v4_15/app`. `CanarySettings.infra_service_id` is required and has no default: `CanarySettings.from_environ`, `app.py` and `worker.py` stop without it, and the message names the variable and no value. `/api/canary/status` and `/api/health` report it as `service`. The hooks manifest `service` is `todo/app`. The rows `smoke`, `preview_gate`, `staging_gate`, `prod_gate` and `scheduled_audit` require `INFRA_SERVICE_ID`, and the gates pass `--service "${INFRA_SERVICE_ID:?...}"`. `gate.py --service` is required, so a gate always checks the key. This makes the gates stricter. `stack_check.py` sets the key to the manifest `service`. A test fails when the image, a manifest or `compose.yaml` holds `platform/todo` or `CANARY_SERVICE_ID`.
   - Removed: `CANARY_SERVICE_ID` and its default `platform/todo`, with no alias. Replacement: `INFRA_SERVICE_ID`. infra2 sets `CANARY_SERVICE_ID` in `platform/30.todo` today, and must set `INFRA_SERVICE_ID` before it pins this release; finance_report and truealpha do not use the Canary. The wheel does not change.
 
