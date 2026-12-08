@@ -2,6 +2,12 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Fixed
+
+- **`telemetry`**: `telemetry.openpanel_script_snippet` now pushes real arrays (`[].slice.call(arguments)`) into `window.op.q` so `op1.js` v1.1.0 `s.slice(1)` queue replay executes `setGlobalProperties` and initializes `window.op` without throwing `TypeError: s.slice is not a function`.
+
 ## 4.15.7 - 2026-12-08
 
 Adds `telemetry.openpanel_script_snippet` for OpenPanel `op1.js` `setGlobalProperties` support, switches Canary Todo to `INFRA_SERVICE_ID`, and removes periodic `canary_probe_completed` heartbeat noise; no public SDK name is removed.

@@ -324,7 +324,7 @@ def openpanel_script_snippet(
     props_json = json.dumps(merged_props).replace("<", "\\u003c")
     return (
         "<script>"
-        "window.op=window.op||function(){(window.op.q=window.op.q||[]).push(arguments);};"
+        "window.op=window.op||function(){(window.op.q=window.op.q||[]).push([].slice.call(arguments));};"
         f"window.op('init',{init_json});"
         f"window.op('setGlobalProperties',{props_json});"
         "</script>"
