@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import math
@@ -124,10 +125,52 @@ def _is_pii_value(value: str) -> bool:
     return bool(_OPENPANEL_ACCOUNT_DIGITS_RE.match(compact))
 
 
+def _resolve_openpanel_target(
+    client_id: str | None,
+    api_url: str | None,
+    *,
+    caller: str,
+) -> tuple[str, str] | None:
+    resolved_client_id = (
+        client_id
+        if client_id is not None
+        else os.environ.get(_core.RuntimeEnvKey.OPENPANEL_CLIENT_ID.value, "")
+    ).strip()
+    resolved_api_url = (
+        api_url
+        if api_url is not None
+        else os.environ.get(_core.RuntimeEnvKey.OPENPANEL_API_URL.value, "")
+    ).strip()
+    if not resolved_client_id or not resolved_api_url:
+        return None
+    try:
+        _core.validate_http_url(resolved_api_url, label="api_url", allow_fragment=False)
+    except ValueError as exc:
+        _LOGGER.warning("OpenPanel %s ignored invalid api_url: %s", caller, _core.redact_value(exc))
+        return None
+    return resolved_client_id, resolved_api_url
+
+
+def _resolve_openpanel_environment(environment: str | None) -> str:
+    if environment is not None:
+        return environment.strip()
+    if op_env := os.environ.get(_core.RuntimeEnvKey.OPENPANEL_ENVIRONMENT.value, "").strip():
+        return op_env
+    if raw_env := os.environ.get(_core.RuntimeEnvKey.ENVIRONMENT.value, "").strip():
+        try:
+            return _core.resolve_tier(raw_env).value
+        except ValueError:
+            return raw_env
+    return ""
+
+
 def _sanitize_event_properties(
-    properties: Mapping[str, Any] | None, *, environment: str
+    properties: Mapping[str, Any] | None,
+    *,
+    environment: str,
+    default_source: str = "backend",
 ) -> dict[str, str | int | float | bool]:
-    safe: dict[str, str | int | float | bool] = {"source": "backend"}
+    safe: dict[str, str | int | float | bool] = {"source": default_source}
     if environment:
         safe["deployment_environment"] = environment
     if not properties:
@@ -192,27 +235,10 @@ def track_event(
     ``False`` as a no-op when unconfigured or when ``api_url`` is not ``http``/``https``.
     """
     cleaned_name = str(name or "").strip()
-    resolved_client_id = (
-        client_id
-        if client_id is not None
-        else os.environ.get(_core.RuntimeEnvKey.OPENPANEL_CLIENT_ID.value, "")
-    ).strip()
-    resolved_api_url = (
-        api_url
-        if api_url is not None
-        else os.environ.get(_core.RuntimeEnvKey.OPENPANEL_API_URL.value, "")
-    ).strip()
-    if not cleaned_name or not resolved_client_id or not resolved_api_url:
+    target = _resolve_openpanel_target(client_id, api_url, caller="track_event")
+    if not cleaned_name or target is None:
         return False
-
-    try:
-        _core.validate_http_url(resolved_api_url, label="api_url", allow_fragment=False)
-    except ValueError as exc:
-        _LOGGER.warning(
-            "OpenPanel track_event ignored invalid api_url: %s",
-            _core.redact_value(exc),
-        )
-        return False
+    resolved_client_id, resolved_api_url = target
 
     try:
         validated_timeout = _core.validate_positive_float(timeout_seconds, label="timeout_seconds")
@@ -220,17 +246,7 @@ def track_event(
         _LOGGER.warning("OpenPanel track_event ignored invalid timeout_seconds: %s", exc)
         return False
 
-    if environment is not None:
-        resolved_env = environment.strip()
-    elif op_env := os.environ.get(_core.RuntimeEnvKey.OPENPANEL_ENVIRONMENT.value, "").strip():
-        resolved_env = op_env
-    elif raw_env := os.environ.get(_core.RuntimeEnvKey.ENVIRONMENT.value, "").strip():
-        try:
-            resolved_env = _core.resolve_tier(raw_env).value
-        except ValueError:
-            resolved_env = raw_env
-    else:
-        resolved_env = ""
+    resolved_env = _resolve_openpanel_environment(environment)
 
     inner: dict[str, Any] = {
         "name": cleaned_name,
@@ -252,6 +268,70 @@ def track_event(
     return _post_openpanel_event(endpoint, resolved_client_id, body, validated_timeout)
 
 
+def openpanel_script_snippet(
+    *,
+    client_id: str | None = None,
+    api_url: str | None = None,
+    script_url: str | None = None,
+    environment: str | None = None,
+    service: str | None = None,
+    global_properties: Mapping[str, Any] | None = None,
+    track_screen_views: bool = True,
+) -> str:
+    """Build the HTML `<script>` snippet that initializes browser OpenPanel `op1.js`.
+
+    Reads `OPENPANEL_CLIENT_ID`, `OPENPANEL_API_URL`, `OPENPANEL_SCRIPT_URL`
+    (default `<api_url>/op1.js`), and `OPENPANEL_ENVIRONMENT` (with `ENVIRONMENT`
+    fallback) when omitted. Emits `window.op('setGlobalProperties', ...)` separately from
+    `window.op('init', ...)` because `op1.js` v1.x ignores `globalProperties` in `init`.
+    Returns `""` when unconfigured or when `api_url`/`script_url` is invalid.
+    """
+    target = _resolve_openpanel_target(client_id, api_url, caller="snippet")
+    if target is None:
+        return ""
+    resolved_client_id, resolved_api_url = target
+
+    resolved_script_url = (
+        script_url if script_url is not None else os.environ.get("OPENPANEL_SCRIPT_URL", "")
+    ).strip() or f"{resolved_api_url.rstrip('/')}/op1.js"
+
+    try:
+        _core.validate_http_url(resolved_script_url, label="script_url", allow_fragment=False)
+    except ValueError as exc:
+        _LOGGER.warning(
+            "OpenPanel snippet ignored invalid script_url: %s",
+            _core.redact_value(exc),
+        )
+        return ""
+
+    resolved_env = _resolve_openpanel_environment(environment)
+    props_in = dict(global_properties or {})
+    if service is not None and service.strip():
+        props_in["service"] = service.strip()
+    merged_props = _sanitize_event_properties(
+        props_in,
+        environment=resolved_env,
+        default_source="frontend",
+    )
+
+    init_json = json.dumps(
+        {
+            "clientId": resolved_client_id,
+            "apiUrl": resolved_api_url,
+            "trackScreenViews": bool(track_screen_views),
+        }
+    ).replace("<", "\\u003c")
+    props_json = json.dumps(merged_props).replace("<", "\\u003c")
+    return (
+        "<script>"
+        "window.op=window.op||function(){(window.op.q=window.op.q||[]).push(arguments);};"
+        f"window.op('init',{init_json});"
+        f"window.op('setGlobalProperties',{props_json});"
+        "</script>"
+        f'<script async defer src="{html.escape(resolved_script_url, quote=True)}"></script>'
+    )
+
+
 def __dir__() -> list[str]:
     return sorted(__all__)
 
@@ -260,6 +340,7 @@ __all__ = (
     "Telemetry",
     "bind_log_context",
     "current_request_id",
+    "openpanel_script_snippet",
     "redact",
     "track_event",
 )

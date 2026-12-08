@@ -694,3 +694,55 @@ def test_track_event_sends_sanitized_payload_and_respects_config_gate(
         )
         is False
     )
+
+
+def test_openpanel_script_snippet_uses_set_global_properties_and_sanitizes(monkeypatch) -> None:
+    from infra2_sdk.telemetry import Telemetry, openpanel_script_snippet
+
+    monkeypatch.delenv("OPENPANEL_CLIENT_ID", raising=False)
+    monkeypatch.delenv("OPENPANEL_API_URL", raising=False)
+    monkeypatch.delenv("OPENPANEL_SCRIPT_URL", raising=False)
+    monkeypatch.delenv("OPENPANEL_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    assert openpanel_script_snippet() == ""
+
+    for bad_url in (
+        "ftp://openpanel.invalid",
+        "https://openpanel.zitian.party#frag",
+        "https://user:secret@openpanel.zitian.party",
+    ):
+        assert openpanel_script_snippet(client_id="cid-1", api_url=bad_url) == ""
+        assert (
+            openpanel_script_snippet(
+                client_id="cid-1",
+                api_url="https://openpanel.zitian.party/api",
+                script_url=bad_url,
+            )
+            == ""
+        )
+
+    monkeypatch.setenv("CUSTOM_SNIPPET_SECRET", "s3cr3t-snip")
+    Telemetry.init("openpanel-snippet-test", log_level=None)
+    snippet = openpanel_script_snippet(
+        client_id="cid-staging",
+        api_url="https://openpanel.zitian.party/api",
+        environment="staging",
+        service="platform-todo-v4-15",
+        global_properties={
+            "email": "user@example.com",
+            "note": "</script>s3cr3t-snip",
+            "region": "sg",
+        },
+    )
+    assert "window.op('init'," in snippet
+    assert "window.op('setGlobalProperties'," in snippet
+    assert '"globalProperties"' not in snippet
+    assert "https://openpanel.zitian.party/api/op1.js" in snippet
+    assert '"service": "platform-todo-v4-15"' in snippet
+    assert '"deployment_environment": "staging"' in snippet
+    assert '"source": "frontend"' in snippet
+    assert '"region": "sg"' in snippet
+    assert "user@example.com" not in snippet
+    assert "s3cr3t-snip" not in snippet
+    assert "</script>" in snippet  # only our real closing script tag; injected value is escaped
+    assert "\\u003c/script>" in snippet

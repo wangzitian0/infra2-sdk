@@ -15,6 +15,7 @@ Install the `telemetry` extra for the export; without it, the process writes JSO
 | `current_request_id()` | The request ID of the current request or job, or None |
 | `redact(value, *, extra_secrets=())` | The text of a value or an exception, with credentials, tokens, emails and registered secrets replaced |
 | `track_event(name, properties=None, *, profile_id=None, client_id=None, api_url=None, environment=None, timeout_seconds=5.0, background=True)` | Sends one OpenPanel `/track` product event without blocking or leaking PII; returns `False` when unconfigured |
+| `openpanel_script_snippet(*, client_id=None, api_url=None, script_url=None, environment=None, service=None, global_properties=None, track_screen_views=True)` | Builds the HTML `<script>` tag for `op1.js` using `init` + `setGlobalProperties`; returns `""` when unconfigured |
 
 ## Configuration: the standard OpenTelemetry variables
 
@@ -55,13 +56,21 @@ no resource attribute.
 
 ## Product analytics: OpenPanel events
 
-`track_event` sends one event to `<OPENPANEL_API_URL>/track` with header
-`openpanel-client-id: <OPENPANEL_CLIENT_ID>`.
+`track_event` sends one backend event to `<OPENPANEL_API_URL>/track` with header
+`openpanel-client-id: <OPENPANEL_CLIENT_ID>`. `openpanel_script_snippet` renders the browser
+bootstrap `<script>` tags (`window.op('init', ...)` + `window.op('setGlobalProperties', ...)` +
+`<script async defer src="...">`).
 
-- `OPENPANEL_CLIENT_ID` and `OPENPANEL_API_URL` (`http` or `https` URL) turn it on; when either
-  is empty or invalid, `track_event` returns `False` and sends nothing.
-- `OPENPANEL_ENVIRONMENT` (or `ENVIRONMENT` fallback) tags `properties.deployment_environment`
-  alongside `properties.source = "backend"`.
+- `OPENPANEL_CLIENT_ID` and `OPENPANEL_API_URL` (`http` or `https` URL) turn OpenPanel on; when
+  either is empty or invalid, `track_event` returns `False` and `openpanel_script_snippet` returns `""`.
+  `OPENPANEL_SCRIPT_URL` optionally overrides the `<OPENPANEL_API_URL>/op1.js` script URL.
+- `OPENPANEL_ENVIRONMENT` (or `ENVIRONMENT` fallback) tags `deployment_environment` alongside
+  `source` (`"backend"` for `track_event`, `"frontend"` for `openpanel_script_snippet`) and optional
+  `service`.
+- Browser `op1.js` v1.x ignores `globalProperties` passed to `init`, so global tags are always emitted
+  via `window.op('setGlobalProperties', ...)`.
+- Track user interactions in browser code and important domain/server facts on the backend; do not
+  send periodic probe heartbeats to OpenPanel (`infra2` owns platform ingest round-trip monitoring).
 - Sensitive keys (`email`, `password`, `token`, `secret`, `amount`, `account_number`, etc.),
   email/account-number strings, and `redact`-registered secrets are dropped or replaced before
   sending; `profileId` is omitted unless provided. Network and HTTP failures never raise.

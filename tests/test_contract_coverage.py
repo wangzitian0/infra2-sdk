@@ -64,6 +64,10 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
         "test_telemetry",
         "test_track_event_sends_sanitized_payload_and_respects_config_gate",
     ),
+    "telemetry.openpanel_script_snippet": (
+        "test_telemetry",
+        "test_openpanel_script_snippet_uses_set_global_properties_and_sanitizes",
+    ),
     "http.RateLimitWindow": ("test_http", "test_rate_limit_window"),
     "http.create_async_http_client": (
         "test_http",
