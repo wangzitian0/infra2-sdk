@@ -736,6 +736,8 @@ def test_openpanel_script_snippet_uses_set_global_properties_and_sanitizes(monke
     )
     assert "window.op('init'," in snippet
     assert "window.op('setGlobalProperties'," in snippet
+    assert "push([].slice.call(arguments))" in snippet
+    assert "push(arguments)" not in snippet
     assert '"globalProperties"' not in snippet
     assert "https://openpanel.zitian.party/api/op1.js" in snippet
     assert '"service": "platform-todo-v4-15"' in snippet
