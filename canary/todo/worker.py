@@ -8,7 +8,9 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -95,10 +97,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Canary Todo background health worker")
     parser.add_argument("--once", action="store_true", help="Run one probe tick and exit.")
     parser.add_argument(
+        "--interval",
+        type=float,
+        default=0.0,
+        help="Repeat probe ticks every N seconds until SIGTERM/SIGINT (0 = single run).",
+    )
+    parser.add_argument(
         "--health-url", default="", help="Health URL; default /health of the App on PORT."
     )
     parser.add_argument("--validate-env", action="store_true")
     args = parser.parse_args(argv)
+    if args.interval < 0:
+        parser.error("--interval must be non-negative")
 
     manifest = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
     if args.validate_env:
@@ -106,12 +116,36 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cfg = CanarySettings.from_environ(os.environ)
     health_url = args.health_url.strip() or f"http://127.0.0.1:{cfg.port}/health"
+    interval = 0.0 if args.once else float(args.interval)
+    stop_event = threading.Event()
+    prev_handlers: dict[signal.Signals, Any] = {}
+
+    def _handle_stop(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
     with Telemetry.init(f"{cfg.canary_service_name}-worker", manifest=manifest):
-        worker_mode = "once" if args.once else "single"
-        with bind_log_context(worker_mode=worker_mode):
-            result = run_once(health_url=health_url)
-        print(json.dumps(result))
-        return 0 if result["ok"] else 1
+        if interval == 0.0:
+            worker_mode = "once" if args.once else "single"
+            with bind_log_context(worker_mode=worker_mode):
+                result = run_once(health_url=health_url)
+            print(json.dumps(result), flush=True)
+            return 0 if result["ok"] else 1
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(ValueError):
+                prev_handlers[sig] = signal.signal(sig, _handle_stop)
+        try:
+            with bind_log_context(worker_mode="interval"):
+                while not stop_event.is_set():
+                    result = run_once(health_url=health_url)
+                    print(json.dumps(result), flush=True)
+                    if stop_event.wait(interval):
+                        break
+        finally:
+            for sig, handler in prev_handlers.items():
+                with contextlib.suppress(ValueError):
+                    signal.signal(sig, handler)
+        return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

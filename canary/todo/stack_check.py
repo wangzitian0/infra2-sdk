@@ -138,6 +138,8 @@ def check_app(compose: list[str]) -> None:
         and "/openpanel/op1.js" in str(ui_html)
         and "setGlobalProperties" in str(ui_html)
         and '"globalProperties"' not in str(ui_html)
+        and "browser.page_load" in str(ui_html)
+        and "http://otlp-stub:4318/v1/traces" in str(ui_html)
     ), (
         ui_code,
         str(ui_html)[:300],
@@ -208,6 +210,28 @@ def check_app(compose: list[str]) -> None:
         for r in records[:-1]
     ), records[:-1]
     print("stack: worker ok")
+
+    # Resident worker loop handles SIGTERM cleanly inside the container and exits 0.
+    resident = subprocess.run(
+        [
+            *compose,
+            "exec",
+            "-T",
+            "-e",
+            "OTEL_SERVICE_NAME=platform-todo-worker",
+            "todo",
+            "sh",
+            "-c",
+            'python /app/worker.py --interval 1 & pid=$!; sleep 2; kill -TERM "$pid"; wait "$pid"',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    resident_records = [json.loads(line) for line in resident.stdout.splitlines() if line.strip()]
+    assert any(r.get("ok") is True for r in resident_records), resident.stdout
+    print("stack: resident worker SIGTERM ok")
 
     # The migrations make what METADATA declares, and the database is at head: class A.
     subprocess.run(

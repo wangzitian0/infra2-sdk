@@ -1101,7 +1101,7 @@ _GATE_CASES: list[tuple[str, dict[str, Any], tuple, tuple, tuple]] = [
         _PASS,
         (1, "A", "public.todos.title"),
     ),
-    ("missing table", _MISSING_TABLE, _PASS, _PASS, _PASS),
+    ("missing table", _MISSING_TABLE, _PASS, _PASS, (1, "A", "public.todos")),
     (
         "missing enum label",
         _MISSING_LABEL,

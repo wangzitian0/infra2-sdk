@@ -748,3 +748,40 @@ def test_openpanel_script_snippet_uses_set_global_properties_and_sanitizes(monke
     assert "s3cr3t-snip" not in snippet
     assert "</script>" in snippet  # only our real closing script tag; injected value is escaped
     assert "\\u003c/script>" in snippet
+
+
+def test_browser_otel_script_snippet_validates_and_builds_otlp_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from infra2_sdk.telemetry import browser_otel_script_snippet
+
+    monkeypatch.delenv("NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    monkeypatch.delenv("NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("NEXT_PUBLIC_GIT_SHA", raising=False)
+    assert browser_otel_script_snippet() == ""
+
+    for bad_url in (
+        "ftp://otel.invalid",
+        "https://otel.zitian.party#frag",
+        "https://user:secret@otel.zitian.party",
+    ):
+        assert browser_otel_script_snippet(endpoint=bad_url) == ""
+
+    snippet = browser_otel_script_snippet(
+        endpoint="https://otel.zitian.party",
+        service="todo-v4-15-app",
+        environment="staging",
+        git_sha="deadbeef</script>",
+    )
+    assert "https://otel.zitian.party/v1/traces" in snippet
+    assert '"service.name"' in snippet and '"todo-v4-15-app"' in snippet
+    assert '"deployment.environment.name"' in snippet and '"staging"' in snippet
+    assert '"git.commit.sha"' in snippet
+    assert "browser.page_load" in snippet
+    assert "</script>" in snippet
+    assert "\\u003c/script>" in snippet
+
+    # Preserve already-suffixed /v1/traces path without doubling it.
+    with_path = browser_otel_script_snippet(endpoint="https://otel.zitian.party/v1/traces")
+    assert "https://otel.zitian.party/v1/traces" in with_path
+    assert "/v1/traces/v1/traces" not in with_path

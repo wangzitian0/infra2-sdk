@@ -90,7 +90,7 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\""
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --cold-start-seconds 60"
       ],
       "needs": [
         "code",
@@ -125,7 +125,7 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --sso --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\""
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --sso --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\" --cold-start-seconds 60"
       ],
       "needs": [
         "code",
@@ -160,7 +160,7 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --sso --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\""
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --sso --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\" --cold-start-seconds 60"
       ],
       "needs": [
         "code",

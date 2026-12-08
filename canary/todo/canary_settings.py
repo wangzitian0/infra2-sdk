@@ -96,25 +96,29 @@ class CanarySettings(BaseModel):
         empty_ok=True,
         group="frontend_telemetry",
     )
-    openpanel_script_url: str = _field(
+    openpanel_script_url: str = _shared(
+        RuntimeEnvKey.OPENPANEL_SCRIPT_URL,
         "",
         "OpenPanel script URL from x-capabilities openpanel.",
         empty_ok=True,
         group="frontend_telemetry",
     )
-    next_public_otel_exporter_otlp_endpoint: str = _field(
+    next_public_otel_exporter_otlp_endpoint: str = _shared(
+        RuntimeEnvKey.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT,
         "",
         "Browser OTLP endpoint from x-capabilities browser_otel.",
         empty_ok=True,
         group="frontend_telemetry",
     )
-    next_public_deployment_environment: str = _field(
+    next_public_deployment_environment: str = _shared(
+        RuntimeEnvKey.NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT,
         "",
         "Browser deployment environment from x-capabilities browser_otel.",
         empty_ok=True,
         group="frontend_telemetry",
     )
-    next_public_git_sha: str = _field(
+    next_public_git_sha: str = _shared(
+        RuntimeEnvKey.NEXT_PUBLIC_GIT_SHA,
         "",
         "Browser Git SHA from x-capabilities browser_otel.",
         empty_ok=True,
@@ -128,6 +132,7 @@ class CanarySettings(BaseModel):
             "Service key of the App, for example `todo_v4_15/app`. The platform sets it. "
             "The status and health routes report it."
         ),
+        validation_alias=RuntimeEnvKey.INFRA_SERVICE_ID.value,
         json_schema_extra={"group": "runtime_identity"},
     )
 
@@ -172,6 +177,62 @@ class CanarySettings(BaseModel):
         "",
         "LLM API key. Without it the summary route answers `unconfigured`.",
         sensitive=True,
+        empty_ok=True,
+        group="llm",
+    )
+    git_commit_sha: str = _shared(
+        RuntimeEnvKey.GIT_COMMIT_SHA,
+        "",
+        "Git commit SHA injected for the deployed revision.",
+        empty_ok=True,
+        group="runtime_identity",
+    )
+    service_version: str = _shared(
+        RuntimeEnvKey.SERVICE_VERSION,
+        "",
+        "Service version tag injected from INFRA_SERVICE_VERSION.",
+        empty_ok=True,
+        group="runtime_identity",
+    )
+    otel_service_name: str = _shared(
+        RuntimeEnvKey.OTEL_SERVICE_NAME,
+        "",
+        "OpenTelemetry service.name injected by x-capabilities otel.",
+        empty_ok=True,
+        group="telemetry",
+    )
+    otel_exporter_otlp_endpoint: str = _shared(
+        RuntimeEnvKey.OTEL_EXPORTER_OTLP_ENDPOINT,
+        "",
+        "OpenTelemetry OTLP collector endpoint injected by x-capabilities otel.",
+        empty_ok=True,
+        group="telemetry",
+    )
+    otel_resource_attributes: str = _shared(
+        RuntimeEnvKey.OTEL_RESOURCE_ATTRIBUTES,
+        "",
+        "OpenTelemetry resource attributes injected by the platform.",
+        empty_ok=True,
+        group="telemetry",
+    )
+    llm_provider: str = _shared(
+        RuntimeEnvKey.LLM_PROVIDER,
+        "",
+        "Configured LLM provider identifier.",
+        empty_ok=True,
+        group="llm",
+    )
+    llm_base_url: str = _shared(
+        RuntimeEnvKey.LLM_BASE_URL,
+        "",
+        "Optional OpenAI-compatible LLM base URL.",
+        empty_ok=True,
+        group="llm",
+    )
+    llm_small_model: str = _shared(
+        RuntimeEnvKey.LLM_SMALL_MODEL,
+        "",
+        "Configured small/fast LLM model identifier.",
         empty_ok=True,
         group="llm",
     )

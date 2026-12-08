@@ -292,7 +292,9 @@ def openpanel_script_snippet(
     resolved_client_id, resolved_api_url = target
 
     resolved_script_url = (
-        script_url if script_url is not None else os.environ.get("OPENPANEL_SCRIPT_URL", "")
+        script_url
+        if script_url is not None
+        else os.environ.get(_core.RuntimeEnvKey.OPENPANEL_SCRIPT_URL.value, "")
     ).strip() or f"{resolved_api_url.rstrip('/')}/op1.js"
 
     try:
@@ -332,6 +334,90 @@ def openpanel_script_snippet(
     )
 
 
+def browser_otel_script_snippet(
+    *,
+    endpoint: str | None = None,
+    service: str | None = None,
+    environment: str | None = None,
+    git_sha: str | None = None,
+) -> str:
+    """Build the HTML `<script>` snippet that emits a browser page-load OTLP/HTTP trace span.
+
+    Reads ``NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT``, ``NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT``
+    (fallback ``ENVIRONMENT``), ``OTEL_SERVICE_NAME``, and ``NEXT_PUBLIC_GIT_SHA`` (fallback
+    ``GIT_COMMIT_SHA``) when omitted. Returns ``""`` when unconfigured or invalid.
+    """
+    raw_endpoint = (
+        endpoint
+        if endpoint is not None
+        else os.environ.get(_core.RuntimeEnvKey.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT.value, "")
+    ).strip()
+    if not raw_endpoint:
+        return ""
+    try:
+        _core.validate_http_url(raw_endpoint, label="browser_otel_endpoint", allow_fragment=False)
+    except ValueError as exc:
+        _LOGGER.warning(
+            "Browser OTel snippet ignored invalid endpoint: %s",
+            _core.redact_value(exc),
+        )
+        return ""
+
+    clean_endpoint = raw_endpoint.rstrip("/")
+    traces_url = (
+        clean_endpoint if clean_endpoint.endswith("/v1/traces") else f"{clean_endpoint}/v1/traces"
+    )
+    resolved_service = (
+        service
+        if service is not None
+        else os.environ.get(_core.RuntimeEnvKey.OTEL_SERVICE_NAME.value, "")
+    ).strip() or "browser-app"
+    resolved_env = (
+        environment
+        if environment is not None
+        else os.environ.get(_core.RuntimeEnvKey.NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT.value, "")
+    ).strip() or _resolve_openpanel_environment(None)
+    resolved_sha = (
+        git_sha
+        if git_sha is not None
+        else os.environ.get(_core.RuntimeEnvKey.NEXT_PUBLIC_GIT_SHA.value, "")
+        or os.environ.get(_core.RuntimeEnvKey.GIT_COMMIT_SHA.value, "")
+    ).strip()
+
+    attrs = [
+        {"key": "service.name", "value": {"stringValue": resolved_service}},
+        {"key": "deployment.environment.name", "value": {"stringValue": resolved_env}},
+        {"key": "telemetry.sdk.name", "value": {"stringValue": "infra2-browser-otel"}},
+    ]
+    if resolved_sha and resolved_sha.lower() != "unknown":
+        attrs.append({"key": "git.commit.sha", "value": {"stringValue": resolved_sha}})
+
+    url_json = json.dumps(traces_url).replace("<", "\\u003c")
+    attrs_json = json.dumps(attrs).replace("<", "\\u003c")
+    return (
+        "<script>"
+        "(function(){"
+        "function hex(n){"
+        "var b=new Uint8Array(n/2);"
+        "if(window.crypto&&window.crypto.getRandomValues){window.crypto.getRandomValues(b);}"
+        "else{for(var i=0;i<b.length;i++)b[i]=Math.floor(Math.random()*256);}"
+        "return Array.prototype.map.call(b,function(x){"
+        "return ('0'+x.toString(16)).slice(-2);}).join('');"
+        "}"
+        "var now=String(Date.now()*1000000);"
+        "var body=JSON.stringify({resourceSpans:[{resource:{attributes:"
+        f"{attrs_json}"
+        "},scopeSpans:[{scope:{name:'infra2.browser'},spans:[{traceId:hex(32),spanId:hex(16),"
+        "name:'browser.page_load',kind:1,startTimeUnixNano:now,endTimeUnixNano:now,"
+        "attributes:[{key:'url.path',value:{stringValue:"
+        "String(window.location&&window.location.pathname||'/')}}]}]}]}]});"
+        f"fetch({url_json},{{method:'POST',headers:{{'Content-Type':'application/json'}},"
+        "body:body,keepalive:true}).catch(function(){});"
+        "})();"
+        "</script>"
+    )
+
+
 def __dir__() -> list[str]:
     return sorted(__all__)
 
@@ -339,6 +425,7 @@ def __dir__() -> list[str]:
 __all__ = (
     "Telemetry",
     "bind_log_context",
+    "browser_otel_script_snippet",
     "current_request_id",
     "openpanel_script_snippet",
     "redact",

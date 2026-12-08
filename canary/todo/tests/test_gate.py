@@ -205,3 +205,39 @@ def test_the_smoke_row_reads_api_health_also_after_a_slash() -> None:
             proc = _run_row("smoke", env)
             assert proc.returncode == 0, (target, proc.stdout, proc.stderr)
             assert json.loads(proc.stdout.splitlines()[-1])["health_url"] == f"{url}/api/health"
+
+
+def test_cold_start_polling_waits_until_checked_at_populates() -> None:
+    calls = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            nonlocal calls
+            calls += 1
+            body = {
+                "ok": True,
+                "status": "healthy",
+                "service": KEY,
+                "canary": {"ok": True, **({"checked_at": _now()} if calls >= 2 else {})},
+            }
+            payload = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        problems = gate.check(
+            f"http://127.0.0.1:{server.server_address[1]}",
+            service=KEY,
+            cold_start_seconds=3.0,
+        )
+    finally:
+        server.shutdown()
+    assert problems == []
+    assert calls >= 2

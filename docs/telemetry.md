@@ -16,6 +16,7 @@ Install the `telemetry` extra for the export; without it, the process writes JSO
 | `redact(value, *, extra_secrets=())` | The text of a value or an exception, with credentials, tokens, emails and registered secrets replaced |
 | `track_event(name, properties=None, *, profile_id=None, client_id=None, api_url=None, environment=None, timeout_seconds=5.0, background=True)` | Sends one OpenPanel `/track` product event without blocking or leaking PII; returns `False` when unconfigured |
 | `openpanel_script_snippet(*, client_id=None, api_url=None, script_url=None, environment=None, service=None, global_properties=None, track_screen_views=True)` | Builds the HTML `<script>` tag for `op1.js` using `init` + `setGlobalProperties`; returns `""` when unconfigured |
+| `browser_otel_script_snippet(*, endpoint=None, service=None, environment=None, git_sha=None)` | Builds the HTML `<script>` tag that sends a browser `browser.page_load` OTLP/HTTP trace span; returns `""` when unconfigured |
 
 ## Configuration: the standard OpenTelemetry variables
 

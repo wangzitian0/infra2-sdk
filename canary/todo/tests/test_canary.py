@@ -145,6 +145,8 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     assert '"service": "platform-todo"' in ui.text
     assert '"deployment_environment": "staging"' in ui.text
     assert '"source": "frontend"' in ui.text
+    assert "https://otel.zitian.party/v1/traces" in ui.text
+    assert "browser.page_load" in ui.text
     assert all(name != "canary_probe_completed" for name, _props in tracked_events)
     assert (
         "canary_todo_created",
@@ -456,3 +458,104 @@ def test_cross_origin_requests_only_for_a_local_run(monkeypatch) -> None:
         answer = client.options("/api/todos", headers=preflight)
         has_header = "access-control-allow-origin" in answer.headers
         assert has_header is allowed, (environment, answer.status_code, dict(answer.headers))
+
+
+def test_check_s3_executes_real_http_get_on_presigned_url_and_cleans_up(
+    monkeypatch,
+) -> None:
+    """_check_s3 puts a real object, GETs its presigned URL over HTTP, and deletes it."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    todo_mod = load_todo_module("todo_app_s3_presign_get")
+    objects: dict[str, bytes] = {}
+    deleted: list[str] = []
+    http_gets: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_a: object) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            key = self.path.lstrip("/").split("?", 1)[0]
+            http_gets.append(key)
+            data = objects.get(key)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    class FakeClient:
+        def put_object(self, *, Bucket: str, Key: str, Body: bytes, **_k: Any) -> None:
+            objects[f"{Bucket}/{Key}"] = Body
+
+        def delete_object(self, *, Bucket: str, Key: str) -> None:
+            deleted.append(Key)
+            objects.pop(f"{Bucket}/{Key}", None)
+
+    class FakeS3:
+        bucket = "canary"
+
+        @classmethod
+        def from_env(cls, *_a: Any, **_k: Any) -> FakeS3:
+            return cls()
+
+        def __enter__(self) -> FakeS3:
+            return self
+
+        def __exit__(self, *_a: object) -> bool:
+            return False
+
+        def probe(self, **_k: Any) -> ProbeResult:
+            return ProbeResult(name="s3", ok=True, detail="ok")
+
+        def client(self, **_k: Any) -> FakeClient:
+            return FakeClient()
+
+        def presign_get(self, key: str, **_k: Any) -> str:
+            return f"{base}/canary/{key}?X-Amz-Signature=deadbeef"
+
+    try:
+        monkeypatch.setattr(todo_mod, "S3", FakeS3)
+        monkeypatch.setenv("S3_ENDPOINT", base)
+        monkeypatch.setenv("S3_BUCKET", "canary")
+        monkeypatch.setenv("S3_ACCESS_KEY", "ak")
+        monkeypatch.setenv("S3_SECRET_KEY", "sk")
+        outcome = todo_mod._check_s3(
+            CanarySettings.from_environ({"INFRA_SERVICE_ID": SERVICE_KEY, **todo_mod.os.environ})
+        )
+    finally:
+        server.shutdown()
+
+    assert outcome["status"] == "pass", outcome
+    assert len(http_gets) == 1
+    assert len(deleted) == 1
+    assert objects == {}
+
+
+def test_worker_interval_stops_cleanly_on_sigterm(monkeypatch) -> None:
+    """worker.py --interval runs ticks and exits 0 cleanly on SIGTERM."""
+    import os
+    import signal
+    import threading
+
+    calls = 0
+
+    def _tick(*, health_url: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            threading.Timer(0.02, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+        return {"ok": True, "health_url": health_url}
+
+    monkeypatch.setattr(worker, "run_once", _tick)
+    assert worker.main(["--interval", "1.0", "--health-url", "http://127.0.0.1:8000/health"]) == 0
+    assert calls >= 1

@@ -50,7 +50,7 @@ SERVICE_KEY = "todo_v4_15/app"
 
 
 @pytest.fixture(autouse=True)
-def _deployment_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
+def _deployment_addresses(_no_ambient_telemetry_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in DEPLOYMENT_ADDRESSES.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("INFRA_SERVICE_ID", SERVICE_KEY)

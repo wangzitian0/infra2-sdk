@@ -106,18 +106,24 @@ def check(
     expected_version: str | None = None,
     sso: bool = False,
     max_verdict_age: float = 180.0,
+    cold_start_seconds: float = 0.0,
 ) -> list[str]:
     """The failed checks of the slot at ``base_url``; an empty list when each check passes."""
     base = base_url.rstrip("/")
     problems: list[str] = []
-    status, body = _with_tries(f"{base}/api/health")
-    if status != 200:
-        return [f"GET /api/health: HTTP {status}"]
-    try:
-        doc = json.loads(body)
-    except ValueError:
-        return ["GET /api/health: the body is not JSON"]
-    canary = doc.get("canary") or {}
+    deadline = time.monotonic() + max(0.0, float(cold_start_seconds))
+    while True:
+        status, body = _with_tries(f"{base}/api/health")
+        if status != 200:
+            return [f"GET /api/health: HTTP {status}"]
+        try:
+            doc = json.loads(body)
+        except ValueError:
+            return ["GET /api/health: the body is not JSON"]
+        canary = doc.get("canary") or {}
+        if canary.get("checked_at") or time.monotonic() >= deadline:
+            break
+        time.sleep(min(PAUSE_SECONDS, max(0.05, deadline - time.monotonic())))
     if doc.get("ok") is not True or doc.get("status") != "healthy" or canary.get("ok") is not True:
         problems.append(
             f"GET /api/health: ok={doc.get('ok')!r} status={doc.get('status')!r} canary={canary!r}"
@@ -143,6 +149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--expected-version", default=None)
     parser.add_argument("--sso", action="store_true")
     parser.add_argument("--max-verdict-age", type=float, default=180.0)
+    parser.add_argument("--cold-start-seconds", type=float, default=0.0)
     args = parser.parse_args(argv)
     try:
         problems = check(
@@ -151,6 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_version=args.expected_version,
             sso=args.sso,
             max_verdict_age=args.max_verdict_age,
+            cold_start_seconds=args.cold_start_seconds,
         )
     except OSError as exc:
         problems = [str(exc)]
