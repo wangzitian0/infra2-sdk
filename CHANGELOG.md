@@ -2,7 +2,9 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## 4.15.8 - 2026-12-08
+
+Fixes `telemetry.openpanel_script_snippet` queue stub (`[].slice.call(arguments)`) so OpenPanel `op1.js` v1.1.0 executes `setGlobalProperties` without `s.slice is not a function`; no public SDK name is added or removed.
 
 ### Fixed
 
