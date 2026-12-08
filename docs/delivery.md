@@ -49,8 +49,8 @@ The default pipeline of an App is one command for each cell that the App owns:
 
 | Where | Command |
 |---|---|
-| Git hook before a push | `python -m infra2_sdk.delivery run local.pre` (budget 30 s, stops at the first failure) |
-| CI of each pull request | `python -m infra2_sdk.delivery run ci.pre` (budget 240 s) |
+| Git hook before a push | `python -m infra2_sdk.delivery run local.pre` (budget of `local.pre` in `stages.yaml`; stops at the first failure) |
+| CI of each pull request | `python -m infra2_sdk.delivery run ci.pre` (budget of `ci.pre` in `stages.yaml`) |
 | Against a running App, for example a local stack in CI | `python -m infra2_sdk.delivery run preview.post --app-url http://127.0.0.1:8000` |
 
 What it does, in order:
@@ -59,10 +59,10 @@ What it does, in order:
 2. Each check of the manifest whose cells include the cell, in manifest order. A check that
    needs only `code` goes to the `local` and `ci` cells; one that needs `running_service`
    goes to the cells after a deploy, and `run` asks for `--app-url`.
-3. The `bootstrap` commands of the checks run once each, in `bootstrap_cap_seconds` (120 s).
+3. The `bootstrap` commands of the checks run once each, in `bootstrap_cap_seconds` of `stages.yaml`.
    The budget of the cell then starts: the sum of the check timeouts, at most the budget of
    the cell. Each check gets its own timeout or the rest of the budget, whichever is shorter;
-   a timeout kills the process group of the check (exit 124), and so do 90 s with no output.
+   a timeout kills the process group of the check (exit 124), and so does no output for `STALL_SECONDS` (`infra2_sdk._runner`).
 4. A check gets `PATH`, `HOME`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `USER`, `VIRTUAL_ENV`,
    `UV_CACHE_DIR` and `PLAYWRIGHT_BROWSERS_PATH`, the `required_env` and `optional_env` of the
    manifest and the check, `PYTHONPATH=.`, `HOOK_CELL`, `HOOK_SLOT` (the cell),
