@@ -15,7 +15,7 @@ runs it as the check `stack` (and `run local.post` by hand). From the repository
 3. Run the checks after a deploy against the stack, as in a preview: the command line of
    `smoke` (the platform runs it; `delivery run` refuses an operation cell) and
    `delivery run preview.post --app-url ...` (`preview_gate`).
-4. Stop Redis (503), start it again (200).
+4. Stop Redis (`/api/canary/status` gives 503; `/health` stays 200 degraded), then start it.
 The stack is removed at the end, also after a failure.
 """
 
@@ -334,7 +334,7 @@ def check_gates() -> None:
 
 
 def check_fault(compose: list[str]) -> None:
-    """Redis stops: the verdict and /health give 503 (past the 2 s cache); then 200 again."""
+    """Redis stops: /api/canary/status gives 503, /health stays 200 degraded, then recover."""
     subprocess.run([*compose, "stop", "redis"], check=True, capture_output=True, timeout=60)
     _wait(
         "no 503 on /api/canary/status with Redis stopped",
@@ -342,11 +342,25 @@ def check_fault(compose: list[str]) -> None:
         30,
         1.0,
     )
-    assert _status("/health") == 503, "expected 503 on /health with Redis stopped"
+    code, body = _call("GET", "/health")
+    assert code == 200, f"expected 200 on /health with Redis stopped, got {code}"
+    assert isinstance(body, dict) and body.get("status") == "degraded", body
+    assert body.get("checks", {}).get("redis", {}).get("ok") is False, body
+    assert body.get("checks", {}).get("redis", {}).get("detail") == "failed", body
     subprocess.run([*compose, "start", "redis"], check=True, capture_output=True, timeout=60)
+
+    def _health_recovered() -> bool:
+        h_code, h_body = _call("GET", "/health")
+        return (
+            h_code == 200
+            and isinstance(h_body, dict)
+            and h_body.get("status") == "healthy"
+            and h_body.get("checks", {}).get("redis", {}).get("ok") is True
+        )
+
     _wait(
-        "/health did not return to 200 after Redis started",
-        lambda: _status("/health") == 200,
+        "/health did not return to healthy after Redis started",
+        _health_recovered,
         30,
         1.0,
     )
@@ -367,7 +381,7 @@ def check_fault(compose: list[str]) -> None:
         check=True,
         timeout=30,
     )
-    print("stack: Redis stop gives 503, start gives 200 (/health and delivery poll)")
+    print("stack: Redis stop gives /api/canary/status 503 and /health 200 degraded; start recovers")
 
 
 def main() -> int:

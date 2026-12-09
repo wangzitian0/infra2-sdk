@@ -591,7 +591,15 @@ def _poll_until_healthy(
                     last_detail = "invalid health JSON"
                 elif payload.get("ok") is False:
                     last_detail = "ok=false"
-                elif status_val in {"unhealthy", "not_ready", "fail", "failed", "error", "down"}:
+                elif status_val in {
+                    "unhealthy",
+                    "degraded",
+                    "not_ready",
+                    "fail",
+                    "failed",
+                    "error",
+                    "down",
+                }:
                     last_detail = f"status={status_val}"
                 elif not (
                     payload.get("ok") is True

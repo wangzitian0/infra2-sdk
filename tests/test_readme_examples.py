@@ -60,13 +60,15 @@ def test_the_http_app_names_a_missing_variable_and_a_failed_database(tmp_path: P
         "import example\n"
         "with TestClient(example.app) as client:\n"
         "    answer = client.get('/health')\n"
-        "reason = answer.json()['reasons'][0].split(':')[0]\n"
-        "print('RESULT', answer.status_code, reason, 'pw-secret-77' in answer.text)\n"
+        "body = answer.json()\n"
+        "reason = body['reasons'][0].split(':')[0]\n"
+        "leaked = 'pw-secret-77' in answer.text or '127.0.0.1' in answer.text\n"
+        "print('RESULT', answer.status_code, body['status'], reason, leaked)\n"
     )
     url = "postgresql://orders:pw-secret-77@127.0.0.1:1/orders"
     down = _run(app, driver, tmp_path, DATABASE_URL=url)
     assert down.returncode == 0, down.stderr[-500:]
-    assert _result(down) == "503 postgres False"
+    assert _result(down) == "200 degraded postgres False"
 
 
 def test_the_worker_reads_its_url_and_finishes(tmp_path: Path) -> None:

@@ -30,6 +30,7 @@ def test_probe_result_contract_validation() -> None:
 
 def test_init_service_checks_timeouts_redaction_and_health_extra(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setenv("ENVIRONMENT", "local_dev")
     monkeypatch.setenv("DATABASE_URL", "postgres://app:dbsecret99@db:5432/app")
@@ -50,6 +51,13 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
     def _failing_db() -> ProbeResult:
         raise RuntimeError("failed connecting to postgres://app:dbsecret99@db:5432/app")
 
+    def _failing_probe_result() -> ProbeResult:
+        return ProbeResult(
+            name="graph",
+            ok=False,
+            detail="OperationalError: host platform-pg:5432 table public.users",
+        )
+
     def _slow_cache() -> bool:
         time.sleep(0.25)
         return True
@@ -58,7 +66,11 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
         app,
         "orders-api",
         manifest=manifest,
-        checks={"postgres": _failing_db, "slow_cache": _slow_cache},
+        checks={
+            "postgres": _failing_db,
+            "graph": _failing_probe_result,
+            "slow_cache": _slow_cache,
+        },
         health_extra=lambda: {"custom_flag": True},
         check_timeout_seconds=0.05,
         log_level=logging.INFO,
@@ -67,21 +79,41 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
     with pytest.raises(RuntimeError, match="already called"):
         init_service(app, "orders-api")
 
-    with TestClient(app) as client:
+    with caplog.at_level(logging.WARNING, logger="infra2_sdk.service"), TestClient(app) as client:
         # /health is the one health route.
         assert client.get("/livez").status_code == 404
-        unhealthy = client.get("/health", headers={"X-Request-ID": "req-abc-123"})
-        assert unhealthy.status_code == 503
-        assert unhealthy.headers["X-Request-ID"] == "req-abc-123"
-        assert any("postgres" in reason for reason in unhealthy.json()["reasons"])
+        degraded = client.get("/health", headers={"X-Request-ID": "req-abc-123"})
+        assert degraded.status_code == 200
+        assert degraded.headers["X-Request-ID"] == "req-abc-123"
 
-        health = unhealthy.json()
-        assert health["status"] == "unhealthy"
+        health = degraded.json()
+        assert health["status"] == "degraded"
         assert health["custom_flag"] is True
         assert health["checks"]["postgres"]["ok"] is False
-        assert "dbsecret99" not in health["checks"]["postgres"]["detail"]
+        assert health["checks"]["postgres"]["detail"] == "failed"
+        assert health["checks"]["graph"]["ok"] is False
+        assert health["checks"]["graph"]["detail"] == "failed"
         assert health["checks"]["slow_cache"]["ok"] is False
-        assert "timed out" in health["checks"]["slow_cache"]["detail"]
+        assert health["checks"]["slow_cache"]["detail"] == "timeout"
+        assert health["reasons"] == [
+            "graph: failed",
+            "postgres: failed",
+            "slow_cache: timeout",
+        ]
+        assert "dbsecret99" not in degraded.text
+        assert "platform-pg" not in degraded.text
+        assert "public.users" not in degraded.text
+
+    warning_text = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "infra2_sdk.service"
+    )
+    assert "platform-pg:5432" in warning_text and "dbsecret99" not in warning_text
+
+    code, detailed = asyncio.run(app.state.health_report(include_details=True))
+    assert code == 200
+    assert "platform-pg:5432" in detailed["checks"]["graph"]["detail"]
+    assert "timed out" in detailed["checks"]["slow_cache"]["detail"]
+    assert "dbsecret99" not in detailed["checks"]["postgres"]["detail"]
 
     failing_extra_app = FastAPI()
     init_service(
@@ -93,9 +125,12 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
     )
     with TestClient(failing_extra_app) as client:
         resp = client.get("/health")
-        assert resp.status_code == 503
-        assert resp.json()["status"] == "unhealthy"
-        assert "health_extra:RuntimeError" in resp.json()["reasons"]
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "degraded"
+        assert "health_extra: failed" in body["reasons"]
+        assert "health_extra_error" not in body
+        assert "RuntimeError" not in resp.text
 
     ok_app = FastAPI()
     init_service(
@@ -363,9 +398,7 @@ async def test_callers_at_the_same_time_share_one_run_of_a_sync_check(
         return await slow.state.health_report()
 
     results = await asyncio.gather(slow.state.health_report(), _late())
-    assert [(code, body["reasons"]) for code, body in results] == [
-        (503, ["db: probe timed out after 0.2s"])
-    ] * 2
+    assert [(code, body["reasons"]) for code, body in results] == [(200, ["db: timeout"])] * 2
 
     # A returned coroutine that does not end is cancelled at the timeout. The next
     # evaluation runs the check again.
@@ -390,7 +423,7 @@ async def test_callers_at_the_same_time_share_one_run_of_a_sync_check(
     )
     for expected in (1, 2):
         code, body = await hanging.state.health_report()
-        assert (code, body["reasons"]) == (503, ["db: probe timed out after 0.2s"])
+        assert (code, body["reasons"]) == (200, ["db: timeout"])
         assert cancelled["n"] == expected
 
     # A health_extra that does not end is cancelled at the timeout.
@@ -408,7 +441,7 @@ async def test_callers_at_the_same_time_share_one_run_of_a_sync_check(
         log_level=None,
     )
     code, body = await asyncio.wait_for(extra_app.state.health_report(), timeout=5)
-    assert (code, body["reasons"]) == (503, ["health_extra:TimeoutError"])
+    assert (code, body["reasons"]) == (200, ["health_extra: timeout"])
 
     # The caller that runs the checks is cancelled: the caller that waits gets the result.
     calls["check"] = 0
@@ -451,11 +484,11 @@ def test_a_probe_that_has_not_returned_gets_no_second_thread(
     try:
         with TestClient(app) as client:
             first = client.get("/health").json()["checks"]
-            assert "timed out" in first["stuck"]["detail"]
+            assert first["stuck"]["detail"] == "timeout"
             assert first["fast"]["ok"] is True
             for _ in range(3):
                 checks = client.get("/health").json()["checks"]
-                assert "ago and has not returned" in checks["stuck"]["detail"]
+                assert checks["stuck"]["detail"] == "in_progress"
                 assert checks["fast"]["ok"] is True
             assert calls["stuck"] == 1
             assert sum(t.name == "infra2-probe-stuck" for t in threading.enumerate()) == 1
@@ -576,6 +609,7 @@ def test_a_check_waits_2_s_by_default() -> None:
     started = time.monotonic()
     with TestClient(app) as client:
         answer = client.get("/health")
-    assert answer.status_code == 503
-    assert answer.json()["checks"]["slow"]["detail"] == "probe timed out after 2s"
+    assert answer.status_code == 200
+    assert answer.json()["status"] == "degraded"
+    assert answer.json()["checks"]["slow"]["detail"] == "timeout"
     assert time.monotonic() - started < 2.9

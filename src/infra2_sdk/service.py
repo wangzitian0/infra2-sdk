@@ -32,7 +32,7 @@ from infra2_sdk._telemetry_runtime import flush_pipeline, process_identity, star
 from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.telemetry import redact
 
-_HTTP_OK, _HTTP_UNAVAILABLE = 200, 503
+_HTTP_OK = 200
 _LOGGER = logging.getLogger("infra2_sdk.service")
 #: The default time of one check of ``/health``. A container check gets a few seconds.
 _DEFAULT_CHECK_TIMEOUT_SECONDS = 2.0
@@ -41,7 +41,11 @@ _INITIALIZED_ATTR = "infra2_service_name"
 
 class _HealthStatus(StrEnum):
     HEALTHY = "healthy"
-    UNHEALTHY = "unhealthy"
+    DEGRADED = "degraded"
+
+
+class _ProbeStillRunning(RuntimeError):
+    """Raised when a synchronous probe thread from an earlier run has not returned."""
 
 
 _CheckOutcome = ProbeResult | tuple[bool, str] | bool
@@ -87,7 +91,7 @@ class _RunningProbes:
             for owner, started in alive:
                 if owner is loop:
                     age = now - started
-                    raise RuntimeError(
+                    raise _ProbeStillRunning(
                         f"probe {name!r} started {age:.1f}s ago and has not returned"
                     )
             entry = (loop, now)
@@ -161,12 +165,13 @@ async def _evaluate_health(
     *,
     running: _RunningProbes,
     timeout_seconds: float = _DEFAULT_CHECK_TIMEOUT_SECONDS,
-) -> tuple[int, dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     timeout_seconds = validate_positive_float(timeout_seconds, label="timeout_seconds")
     if not entries:
-        return _HTTP_OK, {"status": _HealthStatus.HEALTHY.value, "checks": {}, "reasons": []}
+        empty = {"status": _HealthStatus.HEALTHY.value, "checks": {}, "reasons": []}
+        return empty, copy.deepcopy(empty)
 
-    async def execute(name: str, fn: _ProbeFn) -> ProbeResult:
+    async def execute(name: str, fn: _ProbeFn) -> tuple[ProbeResult, str]:
         started = time.perf_counter()
         try:
             if inspect.iscoroutinefunction(fn):
@@ -176,43 +181,87 @@ async def _evaluate_health(
             if inspect.isawaitable(raw):
                 raw = await raw
             elapsed_ms = (time.perf_counter() - started) * 1000
-            return _normalize_probe_outcome(name, raw, elapsed_ms)
+            result = _normalize_probe_outcome(name, raw, elapsed_ms)
+            if result.ok:
+                return result, "ok"
+            return (
+                ProbeResult(
+                    name=result.name,
+                    ok=False,
+                    detail=redact(result.detail or "failed"),
+                    duration_ms=result.duration_ms,
+                ),
+                "failed",
+            )
+        except _ProbeStillRunning as exc:
+            return (
+                ProbeResult(
+                    name=name,
+                    ok=False,
+                    detail=redact(exc),
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                ),
+                "in_progress",
+            )
         except Exception as exc:  # noqa: BLE001
-            return ProbeResult(
-                name=name,
-                ok=False,
-                detail=redact(exc),
-                duration_ms=(time.perf_counter() - started) * 1000,
+            return (
+                ProbeResult(
+                    name=name,
+                    ok=False,
+                    detail=redact(exc),
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                ),
+                "failed",
             )
 
-    async def bounded(name: str, fn: _ProbeFn) -> ProbeResult:
+    async def bounded(name: str, fn: _ProbeFn) -> tuple[ProbeResult, str]:
         try:
             return await asyncio.wait_for(execute(name, fn), timeout=timeout_seconds)
         except TimeoutError:
-            return ProbeResult(
-                name=name,
-                ok=False,
-                detail=f"probe timed out after {timeout_seconds:g}s",
-                duration_ms=timeout_seconds * 1000,
+            return (
+                ProbeResult(
+                    name=name,
+                    ok=False,
+                    detail=f"probe timed out after {timeout_seconds:g}s",
+                    duration_ms=timeout_seconds * 1000,
+                ),
+                "timeout",
             )
 
-    results = tuple(await asyncio.gather(*(bounded(name, fn) for name, fn in entries)))
-    entry_map: dict[str, dict[str, Any]] = {
-        r.name: {
-            "ok": r.ok,
-            "detail": r.detail,
-            "duration_ms": r.duration_ms,
+    outcomes = tuple(await asyncio.gather(*(bounded(name, fn) for name, fn in entries)))
+    public_checks: dict[str, dict[str, Any]] = {}
+    detailed_checks: dict[str, dict[str, Any]] = {}
+    for result, public_detail in sorted(outcomes, key=lambda item: item[0].name):
+        if not result.ok:
+            _LOGGER.warning(
+                "health check %s failed (%s): %s",
+                result.name,
+                public_detail,
+                result.detail or "failed",
+            )
+        public_checks[result.name] = {
+            "ok": result.ok,
+            "detail": public_detail,
+            "duration_ms": result.duration_ms,
         }
-        for r in results
-    }
-    failing = sorted(n for n, e in entry_map.items() if not e["ok"])
-    status = _HealthStatus.UNHEALTHY if failing else _HealthStatus.HEALTHY
-    body = {
+        detailed_checks[result.name] = {
+            "ok": result.ok,
+            "detail": result.detail,
+            "duration_ms": result.duration_ms,
+        }
+    failing = [name for name, entry in public_checks.items() if not entry["ok"]]
+    status = _HealthStatus.DEGRADED if failing else _HealthStatus.HEALTHY
+    public_body = {
         "status": status.value,
-        "checks": dict(sorted(entry_map.items())),
-        "reasons": [f"{n}: {entry_map[n]['detail'] or 'failed'}" for n in failing],
+        "checks": public_checks,
+        "reasons": [f"{n}: {public_checks[n]['detail']}" for n in failing],
     }
-    return (_HTTP_UNAVAILABLE if status is _HealthStatus.UNHEALTHY else _HTTP_OK), body
+    detailed_body = {
+        "status": status.value,
+        "checks": detailed_checks,
+        "reasons": [f"{n}: {detailed_checks[n]['detail'] or 'failed'}" for n in failing],
+    }
+    return public_body, detailed_body
 
 
 #: The OpenAPI response models. ``create_model`` gives each one its public schema name.
@@ -287,19 +336,16 @@ def init_service(
     The standard OpenTelemetry variables configure the export, as for ``Telemetry.init``.
     The shutdown of the application sends the buffered telemetry.
 
-    ``/health`` is the one health route: 200, or 503 when a check fails. The checks run at the
-    same time, each for ``check_timeout_seconds`` at most; then ``health_extra`` runs, for the
-    same time at most. So an answer takes up to twice ``check_timeout_seconds``. Give a probe a
-    timeout of its own below that value: a probe that is cut off keeps its thread, and the
+    ``/health`` is the one health route: 200 when the process answers, with ``status`` set to
+    ``healthy`` or ``degraded`` and sanitized check outcomes in ``checks``. The checks run at
+    the same time, each for ``check_timeout_seconds`` at most; then ``health_extra`` runs, for
+    the same time at most. So an answer takes up to twice ``check_timeout_seconds``. Give a probe
+    a timeout of its own below that value: a probe that is cut off keeps its thread, and the
     next evaluation reports it as still running. The result stays for ``cache_seconds`` (0
     keeps no result). Requests at the same time share one evaluation.
-    ``app.state.health_report`` gives the same status code and body to a route of the
-    application: ``code, body = await app.state.health_report()``.
-
-    A container check that only proves that the process answers must accept a 503 too, for
-    example ``curl -s -o /dev/null --max-time 5 http://127.0.0.1:8000/health``. With
-    ``curl -f``, a failed dependency makes the container unhealthy, and a router can then
-    stop sending it traffic.
+    ``app.state.health_report`` gives the status code and body to a route of the
+    application: ``code, body = await app.state.health_report()`` (pass
+    ``include_details=True`` for full redacted failure text).
     """
     JSONResponse = require_optional("fastapi.responses", extra="fastapi").JSONResponse
     if hasattr(app.state, _INITIALIZED_ATTR):
@@ -366,41 +412,62 @@ def init_service(
             raw = await raw
         return dict(raw)
 
-    async def evaluate() -> tuple[int, dict[str, Any]]:
+    async def evaluate() -> tuple[dict[str, Any], dict[str, Any]]:
         """Run each check, then ``health_extra``. Keep the result for ``cache_seconds``."""
-        code, body = await _evaluate_health(
+        public_body, detailed_body = await _evaluate_health(
             all_entries, running=running, timeout_seconds=check_timeout_seconds
         )
         try:
             extra = await asyncio.wait_for(extra_fields(), timeout=check_timeout_seconds)
         except Exception as exc:  # noqa: BLE001
-            extra = {"health_extra_error": type(exc).__name__}
-            body = {
-                **body,
-                "status": _HealthStatus.UNHEALTHY.value,
-                "reasons": [*body["reasons"], f"health_extra:{type(exc).__name__}"],
+            pub_reason = (
+                "health_extra: timeout" if isinstance(exc, TimeoutError) else "health_extra: failed"
+            )
+            det_reason = (
+                "health_extra: timed out"
+                if isinstance(exc, TimeoutError)
+                else f"health_extra: {redact(exc)}"
+            )
+            _LOGGER.warning(
+                "health_extra failed (%s): %s",
+                "timeout" if isinstance(exc, TimeoutError) else "failed",
+                redact(exc),
+            )
+            extra = {}
+            public_body = {
+                **public_body,
+                "status": _HealthStatus.DEGRADED.value,
+                "reasons": [*public_body["reasons"], pub_reason],
             }
-            code = _HTTP_UNAVAILABLE
-        result = code, {**extra, **body, "service": name, **release_info}
+            detailed_body = {
+                **detailed_body,
+                "status": _HealthStatus.DEGRADED.value,
+                "reasons": [*detailed_body["reasons"], det_reason],
+            }
+        result = (
+            {**extra, **public_body, "service": name, **release_info},
+            {**extra, **detailed_body, "service": name, **release_info},
+        )
         if cache_seconds > 0:
             kept["result"], kept["at"] = result, time.monotonic()
         return result
 
-    async def report() -> tuple[int, dict[str, Any]]:
+    async def report(*, include_details: bool = False) -> tuple[int, dict[str, Any]]:
         """The status code and the body of ``/health``.
 
         Callers at the same time await one evaluation. A caller that is cancelled does not
         stop it. The evaluation uses the context variables of the caller that starts it.
         """
         if kept["result"] is not None and time.monotonic() - kept["at"] < cache_seconds:
-            code, body = kept["result"]
+            public_body, detailed_body = kept["result"]
         else:
             loop = asyncio.get_running_loop()
             task = kept["task"]
             if task is None or task.done() or task.get_loop() is not loop:
                 task = kept["task"] = loop.create_task(evaluate())
-            code, body = await asyncio.shield(task)
-        return code, copy.deepcopy(body)
+            public_body, detailed_body = await asyncio.shield(task)
+        chosen = detailed_body if include_details else public_body
+        return _HTTP_OK, copy.deepcopy(chosen)
 
     app.state.health_report = report
     tags = ["Observability"]
@@ -409,7 +476,6 @@ def init_service(
         "/health",
         tags=tags,
         response_model=_HealthResponse,
-        responses={503: {"model": _HealthResponse}},
     )
     async def health():
         code, body = await report()

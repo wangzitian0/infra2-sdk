@@ -722,11 +722,13 @@ def test_poll_cli_rejects_html_empty_unhealthy_and_scrubs_secrets(
         assert rc_ok == 0
         assert json.loads(capsys.readouterr().out)["ok"] is True
 
-        # Reject 200 HTML SSO login page, empty JSON {}, and unhealthy status.
+        # Reject 200 HTML SSO login page, empty JSON {}, unhealthy, and degraded status.
         for bad_body, bad_ctype in (
             (b"<html><body>SSO Login</body></html>", "text/html"),
             (b"{}", "application/json"),
             (b'{"status":"unhealthy"}', "application/json"),
+            (b'{"status":"degraded"}', "application/json"),
+            (b'{"ok":true,"status":"degraded"}', "application/json"),
         ):
             state["responses"] = [(200, bad_ctype, bad_body)] * 20
             rc_bad = _run_delivery_cli(
@@ -743,7 +745,10 @@ def test_poll_cli_rejects_html_empty_unhealthy_and_scrubs_secrets(
             )
             bad_out = capsys.readouterr().out
             assert rc_bad == 1, f"expected fail for {bad_body!r}, got {bad_out}"
-            assert json.loads(bad_out)["ok"] is False
+            parsed_bad = json.loads(bad_out)
+            assert parsed_bad["ok"] is False
+            if b"degraded" in bad_body:
+                assert parsed_bad["detail"] == "status=degraded"
 
         # Scrubs leaked bearer secret in URL/error output.
         monkeypatch.setenv("API_SECRET_TOKEN", "sk-poll-secret-777")

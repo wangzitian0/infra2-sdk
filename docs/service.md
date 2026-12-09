@@ -28,7 +28,8 @@ text as SSE. Install the `fastapi` extra.
 
 ## `/health`
 
-`/health` is the one health route. It gives 200, or 503 when a check fails.
+`/health` is the one health route. It gives HTTP 200 whenever the process answers so transient
+dependency blips do not evict a live container.
 
 - A check is a function that gives a `ProbeResult`, a bool, or `(ok, detail)`; `checks` maps a
   name to it. A sync function runs in a thread; an async function runs in the event loop.
@@ -37,14 +38,16 @@ text as SSE. Install the `fastapi` extra.
   `health_extra` runs, for the same time at most. An answer can take twice
   `check_timeout_seconds`. Give a probe a timeout of its own below that value: a probe that is
   cut off keeps its thread, and the next evaluation reports it as still running.
-- The body has `status` (`healthy` or `unhealthy`), `checks` (each with `ok`, `detail`,
-  `duration_ms`), `reasons` (one line for each failed check), `service`, the release fields
-  above and the fields of `health_extra`.
+- The body has `status` (`healthy` or `degraded`), `checks` (each with `ok`, sanitized `detail`,
+  `duration_ms`), `reasons` (one sanitized line for each failed check), `service`, the release
+  fields above and the fields of `health_extra`.
+- Public `/health` restricts `detail` to `"ok"`, `"failed"`, `"timeout"`, or `"in_progress"` so
+  internal hostnames, ports, IPs, and table or bucket names never leave the public endpoint. Full
+  redacted details go to the warning log once per evaluation and to
+  `await app.state.health_report(include_details=True)`.
 - The result stays for `cache_seconds`; requests at the same time share one evaluation.
-  `await app.state.health_report()` gives the same status code and body to a route of the App.
-- A container check that proves only that the process answers must accept a 503 too, for
-  example `curl -s -o /dev/null --max-time 5 http://127.0.0.1:8000/health`. With `curl -f`, a
-  failed dependency makes the container unhealthy, and a router can stop sending it traffic.
+  `await app.state.health_report()` gives the same sanitized status code and body to a route of
+  the App.
 
 ## `sse_response`
 

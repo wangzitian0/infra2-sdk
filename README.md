@@ -21,8 +21,8 @@ an App of the platform. Each rule names its proof.
 4. **No secret leaves.** JSON logs, the spans that the SDK exports, the errors of the storage
    adapters and of `pydantic_ai` providers, and `to_dict()` hide credentials. Proof: the
    redaction tests of `telemetry`, `storage` and `llm`.
-5. **A failure names its cause.** `/health` gives 503 and names the failed check. `assert_env`
-   stops the start and names each missing variable.
+5. **A failure names its cause.** `/health` gives 200 with `status: "degraded"` and sanitized check
+   states in `checks`. `assert_env` stops the start and names each missing variable.
 6. **Each release runs in an App first.** The Canary image of a release runs that SDK version.
    CI runs it with PostgreSQL, Redis, S3, an OTLP stub and an LLM stub; infra2 Staging runs it
    with a real LLM call.
@@ -139,9 +139,9 @@ Each module has one document: its public names, how it behaves, and its commands
 - An older line gets security fixes from its branch `release/X.Y`: the steps are in
   [CONTRIBUTING.md](CONTRIBUTING.md#maintenance-lines).
 - A release increments the patch number.
-- A line that no App pins (today `4.15`) can change in place: an incompatible change goes into
-  the next patch release and into the CHANGELOG.
-- When an App pins a line, an incompatible change needs the approval of the repository owner
+- A compatible change or bug fix on the active line (`4.15`) goes into the next patch release and
+  into the CHANGELOG.
+- When an App pins a line, a breaking public-API removal needs the approval of the repository owner
   and a new minor line, with its own Canary slot in infra2.
 - A serialized contract carries an integer version (`EnvironmentManifest.contract_version` and
   `RuntimeHooksManifest.schema_version` are 3); a receiver refuses another value.
