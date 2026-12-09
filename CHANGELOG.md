@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## 4.15.11 - 2026-12-09
+
+Adds local `delivery doctor` & `check-hooks --strict-train` diagnostics, rejects retired environment variable names in `config`, names missing variables in `S3.from_env()`, and evolves `canary/todo` into the copy-pasteable Starter template (`#372`, `wangzitian0/infra2#2306`).
+
 ### Added
 
 - **`delivery`**: Added `python -m infra2_sdk.delivery doctor` to validate `env.manifest.json`, `runtime-hooks.manifest.json`, all 7 release-train slots (including `id="smoke"`), cell budgets, and check script paths locally, plus `check-hooks --strict-train` (`wangzitian0/infra2#2306`).
