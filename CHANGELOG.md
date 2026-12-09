@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## 4.15.10 - 2026-12-09
+
+Keeps `/health` at HTTP `200` on liveness with `"degraded"` status and a closed safe `detail` vocabulary, and rejects `"degraded"` in `delivery poll` (#369).
+
 ### Changed
 
 - **`service`**: `/health` now returns HTTP `200` when the process answers (liveness) instead of `503` on failing dependency checks, sets `status` to `"degraded"`, restricts public `checks[*].detail` and `reasons` to a closed safe vocabulary (`"ok"`, `"failed"`, `"timeout"`, `"in_progress"`), logs full redacted failure text once per evaluation, and adds `include_details=True` on `app.state.health_report(...)` (#369).
