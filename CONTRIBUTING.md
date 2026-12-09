@@ -71,7 +71,9 @@ is a new Canary image and an infra2 pin PR, so fewer releases mean fewer Staging
    then push `vX.Y.Z`. *Auto*: `release.yml` refuses a tag that is not `version`, not on the
    branch of its line (`scripts/check_release_branch.sh`: `main`, or `release/X.Y` for an
    older line), or without a green CI, publishes the wheel and the Canary image, and checks
-   that the image runs that SDK version.
+   that the image runs that SDK version. A second run of a tag keeps the release and the
+   image that exist: `scripts/registry_tag_digest.sh` reads the registry before the build,
+   and the job fails when the registry gives no clear answer.
 7. **Staging** — infra2 opens the pull request that pins its Canary slot to the release; merge
    it through the infra2 merge gate; after the Staging train,
    `python -m tools.canary_verify --env staging --require-llm` must pass. infra2 holds the App
@@ -87,11 +89,12 @@ request and the CI checks are required, and no force push or deletion is permitt
 1. **Fix on `main` first** — merge the fix to `main` through a pull request, as for each change.
 2. **Branch** — when `release/X.Y` does not exist, make it from the newest tag `vX.Y.Z` of
    the line. GitHub reads the workflows of the pushed commit, and a tag made before #350 has
-   the old ones. So the first pull request to the branch adds the release tooling of #350:
-   copy `scripts/check_release_branch.sh` and `tests/test_release_workflow.py` from `main`
-   (`git checkout main -- <file>`), and apply only the workflow change of the #350 commit
-   (`git show <commit> -- .github/workflows | git apply -3`). Do not copy the workflows whole:
-   the CI jobs of `main` test extras that an older line does not have.
+   the old ones. So the first pull request to the branch adds the release tooling of #350
+   and of #324 Slice 11: copy `scripts/check_release_branch.sh`,
+   `scripts/registry_tag_digest.sh` and `tests/test_release_workflow.py` from `main`
+   (`git checkout main -- <file>`), and apply only the workflow change of each of the two
+   commits (`git show <commit> -- .github/workflows | git apply -3`). Do not copy the
+   workflows whole: the CI jobs of `main` test extras that an older line does not have.
 3. **Cherry-pick** — open a pull request to `release/X.Y` with `git cherry-pick -x <sha>` of the
    fix, and the patch increment of the release checklist (version, CHANGELOG section). CI runs
    on the pull request and on the push to `release/X.Y`.

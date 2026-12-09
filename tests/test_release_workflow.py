@@ -1,13 +1,20 @@
-"""The release workflow accepts a tag on main or on release/X.Y of its line (#350).
+"""The release workflow accepts a tag on main or on release/X.Y of its line (#350), and keeps
+the Canary image that the registry holds for a tag (#324 Slice 11).
 
-The tests run the real script and the real workflow step against a local git origin.
+The tests run the real scripts and the real workflow steps against a local git origin and a
+local registry.
 """
 
 from __future__ import annotations
 
+import base64
+import http.server
 import os
 import shutil
+import socket
 import subprocess
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -219,3 +226,196 @@ def test_ci_runs_on_a_push_to_main_and_to_each_release_branch() -> None:
         ),
         "cancel-in-progress": "${{ github.event_name != 'push' }}",
     }
+
+
+DIGEST_SCRIPT = ROOT / "scripts" / "registry_tag_digest.sh"
+DIGEST = "sha256:" + "a" * 64
+# Each manifest type that a push can make.
+MEDIA_TYPES = [
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+]
+# The tags of each repository of the local registry: status, media type and digest.
+# `v4.15.0` to `v4.15.3` exist, one for each manifest type.
+REGISTRY_TAGS = {
+    **{f"v4.15.{n}": (200, media_type, DIGEST) for n, media_type in enumerate(MEDIA_TYPES)},
+    "v5.0.0": (500, "", ""),
+    "v6.0.0": (200, MEDIA_TYPES[0], ""),
+}
+LOGIN = "Basic " + base64.b64encode(b"actor:secret").decode()
+
+
+class _Registry(http.server.BaseHTTPRequestHandler):
+    """Answers as ghcr.io does: a read token for a repository, then the HEAD of a manifest.
+
+    `owner/image` is public and `owner/private` needs a login. `owner/denied` gets a token
+    that the manifest address refuses. A tag gives 404 when the Accept header does not name
+    its media type, as on ghcr.io.
+    """
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _answer(self, status: int, headers: dict[str, str], body: bytes = b"") -> None:
+        self.send_response(status)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        if self.path == "/token?service=ghcr.io&scope=repository:owner/image:pull":
+            self._answer(200, {}, b'{"token": "pull-image"}')
+        elif self.path == "/token?service=ghcr.io&scope=repository:owner/private:pull":
+            if self.headers.get("Authorization") == LOGIN:
+                self._answer(200, {}, b'{"token": "pull-private"}')
+            else:
+                self._answer(403, {})
+        elif self.path == "/token?service=ghcr.io&scope=repository:owner/denied:pull":
+            self._answer(200, {}, b'{"token": "pull-other"}')
+        else:
+            self._answer(400, {})
+
+    def do_HEAD(self) -> None:
+        # The path is /v2/owner/<name>/manifests/<tag>.
+        _, _, _, name, _, tag = self.path.split("/")
+        if self.headers.get("Authorization") != f"Bearer pull-{name}":
+            self._answer(401, {})
+            return
+        status, media_type, digest = REGISTRY_TAGS.get(tag, (404, "", ""))
+        accepted = [a.strip() for a in ",".join(self.headers.get_all("Accept", [])).split(",")]
+        if status == 200 and media_type not in accepted:
+            status = 404
+        headers = {"Content-Type": media_type} if status == 200 else {}
+        if status == 200 and digest:
+            headers["Docker-Content-Digest"] = digest
+        self._answer(status, headers)
+
+
+@pytest.fixture(scope="module")
+def registry() -> Iterator[str]:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Registry)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+def _closed_address() -> str:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{sock.getsockname()[1]}"
+
+
+def _registry_env(url: str, **extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in {"REGISTRY_USER", "REGISTRY_TOKEN"}}
+    return {**env, "REGISTRY_URL": url, **extra}
+
+
+def _digest(url: str, image: str, tag: str, **extra: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(DIGEST_SCRIPT), image, tag],
+        cwd=ROOT,
+        env=_registry_env(url, **extra),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize(
+    ("image", "tag", "login", "printed"),
+    [
+        # The tag exists, in each manifest type.
+        *[("ghcr.io/owner/image", f"v4.15.{n}", {}, DIGEST + "\n") for n in range(4)],
+        ("ghcr.io/owner/image", "v4.15.10", {}, ""),  # the registry has no such tag
+        (
+            "ghcr.io/owner/private",
+            "v4.15.0",
+            {"REGISTRY_USER": "actor", "REGISTRY_TOKEN": "secret"},
+            DIGEST + "\n",
+        ),
+    ],
+)
+def test_the_script_prints_the_digest_of_a_tag_and_nothing_for_no_tag(
+    registry: str, image: str, tag: str, login: dict[str, str], printed: str
+) -> None:
+    result = _digest(registry, image, tag, **login)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == printed
+
+
+@pytest.mark.parametrize(
+    ("image", "tag", "message"),
+    [
+        ("ghcr.io/owner/image", "v5.0.0", "answered HTTP 500"),
+        ("ghcr.io/owner/image", "v6.0.0", "its answer has no digest"),
+        ("ghcr.io/owner/private", "v4.15.0", "gives no read token"),  # no login
+        ("ghcr.io/owner/denied", "v4.15.0", "answered HTTP 401"),  # the token cannot read it
+    ],
+)
+def test_an_answer_that_is_not_a_tag_or_no_tag_fails(
+    registry: str, image: str, tag: str, message: str
+) -> None:
+    result = _digest(registry, image, tag)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert message in result.stderr
+
+
+def test_a_registry_that_gives_no_answer_fails() -> None:
+    result = _digest(_closed_address(), "ghcr.io/owner/image", "v4.15.0")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "gives no read token" in result.stderr
+
+
+def _image_steps() -> list[dict]:
+    workflow = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
+    return workflow["jobs"]["canary-todo-image"]["steps"]
+
+
+@pytest.mark.parametrize(
+    ("tag", "code", "output"),
+    [
+        ("v4.15.0", 0, f"digest={DIGEST}\n"),  # the tag exists: the later steps do not run
+        ("v4.15.10", 0, "digest=\n"),  # no such tag: the later steps build and push
+        ("v5.0.0", 1, ""),  # no clear answer: the job stops
+    ],
+)
+def test_the_image_step_records_the_digest_and_stops_the_job_on_an_unclear_answer(
+    registry: str, tmp_path: Path, tag: str, code: int, output: str
+) -> None:
+    (step,) = [s for s in _image_steps() if s.get("id") == "tag"]
+    recorded = tmp_path / "github_output"
+    recorded.write_text("", encoding="utf-8")
+    env = _registry_env(
+        registry, IMAGE="ghcr.io/owner/image", GITHUB_REF_NAME=tag, GITHUB_OUTPUT=str(recorded)
+    )
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == code, result.stderr
+    assert recorded.read_text(encoding="utf-8") == output
+
+
+def test_the_image_job_builds_and_pushes_only_when_the_registry_has_no_such_tag() -> None:
+    steps = _image_steps()
+    (index,) = [i for i, s in enumerate(steps) if s.get("id") == "tag"]
+    # Nothing builds or pushes before the registry is read.
+    assert all("run" not in s and "docker" not in s.get("uses", "") for s in steps[:index])
+    later = steps[index + 1 :]
+    (report,) = [s for s in later if s.get("if") == "steps.tag.outputs.digest != ''"]
+    assert "docker" not in report["run"]
+    build_and_push = [s for s in later if s is not report]
+    assert any("docker push" in s.get("run", "") for s in build_and_push)
+    assert all(s.get("if") == "steps.tag.outputs.digest == ''" for s in build_and_push)

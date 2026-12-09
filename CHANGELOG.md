@@ -2,6 +2,12 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Canary
+
+- The release job keeps the image that the registry holds for a tag: a second run of a tag builds nothing and pushes nothing, and the job fails when the registry gives no clear answer (`scripts/registry_tag_digest.sh`, #324 Slice 11).
+
 ## 4.15.9 - 2026-12-08
 
 Adds `telemetry.browser_otel_script_snippet` and shared env keys (`INFRA_SERVICE_ID`, `OPENPANEL_SCRIPT_URL`, `NEXT_PUBLIC_*`), fails closed on missing tables in `_schema_gate`, and closes Canary Todo S3 presign GET, worker `SIGTERM`, cold-start gate polling, and `env.manifest.json` gaps (#362); no public SDK name is removed.

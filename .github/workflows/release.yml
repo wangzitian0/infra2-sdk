@@ -59,12 +59,32 @@ jobs:
       IMAGE: ghcr.io/${{ github.repository_owner }}/infra2-canary-todo
     steps:
       - uses: actions/checkout@v4
+      # A tag keeps one image: infra2 names the image of a Canary App by its tag. A second run
+      # of a tag builds nothing and pushes nothing (#324 Slice 11).
+      - name: Read the digest that the registry holds for this tag
+        id: tag
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        # The assignment keeps the exit code of the script; `echo "...$(script)"` would hide it.
+        run: |
+          digest="$(scripts/registry_tag_digest.sh "$IMAGE" "$GITHUB_REF_NAME")"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: The tag exists, so print its digest and push nothing
+        if: steps.tag.outputs.digest != ''
+        env:
+          DIGEST: ${{ steps.tag.outputs.digest }}
+        run: |
+          echo "canary image: $IMAGE@$DIGEST (the registry holds this tag; no build, no push)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: The wheel of this release, as an App downloads it
+        if: steps.tag.outputs.digest == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release download "$GITHUB_REF_NAME" --pattern 'infra2_sdk-*-py3-none-any.whl' --dir dist
       - uses: docker/setup-buildx-action@v3
+        if: steps.tag.outputs.digest == ''
       - name: Build the Canary Todo image from the released wheel
+        if: steps.tag.outputs.digest == ''
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -74,15 +94,18 @@ jobs:
           cache-from: type=gha,scope=canary-todo
           cache-to: type=gha,scope=canary-todo,mode=max
       - name: The image runs the tagged SDK version
+        if: steps.tag.outputs.digest == ''
         run: scripts/check_canary_image_sdk.sh "$IMAGE:$GITHUB_REF_NAME"
       - name: Push and print the digest
+        if: steps.tag.outputs.digest == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           short_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
           docker tag "$IMAGE:$GITHUB_REF_NAME" "$IMAGE:$short_sha"
-          docker push "$IMAGE:$GITHUB_REF_NAME"
+          # The tag goes last: when the registry holds the tag, each push of this job is done.
           docker push "$IMAGE:$short_sha"
+          docker push "$IMAGE:$GITHUB_REF_NAME"
           digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_REF_NAME")"
           echo "canary image: $digest" | tee -a "$GITHUB_STEP_SUMMARY"
