@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   ci-pre:
@@ -32,6 +31,9 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
     env:
       IMAGE_NAME: ghcr.io/OWNER/APP_NAME
     steps:
