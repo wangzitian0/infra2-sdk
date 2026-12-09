@@ -110,7 +110,7 @@ Each module has one document: its public names, how it behaves, and its commands
 | Need of an App | Module | An App uses it to | Extra | Document |
 |---|---|---|---|---|
 | Configuration | `config` | declare its environment variables and check them at start | none | [docs/config.md](docs/config.md) |
-| Logs, traces and metrics | `telemetry` | write JSON logs and send OpenTelemetry data without secrets | `telemetry` | [docs/telemetry.md](docs/telemetry.md) |
+| Logs, traces, metrics and product events | `telemetry` | write JSON logs, and send OpenTelemetry data and product events without secrets | `telemetry` for the OTLP export | [docs/telemetry.md](docs/telemetry.md) |
 | Calls to other services | `http` | call HTTP services with retries and request IDs | `http` | [docs/http.md](docs/http.md) |
 | Requests to the App, and its health | `service` | serve one health route, `/health`, and SSE streams from FastAPI | `fastapi` | [docs/service.md](docs/service.md) |
 | Data stores | `storage` | connect to PostgreSQL, Redis and S3, and check them | `postgres`, `redis`, `s3` | [docs/storage.md](docs/storage.md) |
