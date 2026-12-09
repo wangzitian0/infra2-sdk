@@ -465,6 +465,66 @@ def test_cross_origin_requests_only_for_a_local_run(monkeypatch) -> None:
         assert has_header is allowed, (environment, answer.status_code, dict(answer.headers))
 
 
+def test_run_all_checks_reuses_http_client_and_records_stall_metrics(monkeypatch) -> None:
+    """#374: share one AsyncClient per run and record thread CPU and loop-lag telemetry."""
+    todo_mod = load_todo_module("todo_app_stall_metrics")
+    wire_fake_todo_pg(monkeypatch)
+    monkeypatch.setattr(
+        todo_mod,
+        "_check_postgres",
+        lambda _u: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
+    )
+    monkeypatch.setattr(
+        todo_mod,
+        "_check_redis",
+        lambda _u: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
+    )
+    monkeypatch.setattr(
+        todo_mod,
+        "_check_s3",
+        lambda _c: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
+    )
+    monkeypatch.setenv("AUTHENTIK_ENDPOINT", "https://auth.zitian.party/-/health/ready/")
+    monkeypatch.setenv("OPENPANEL_HEALTH_URL", "http://platform-openpanel-api:3000/healthcheck")
+    monkeypatch.setenv("SIGNOZ_OTEL_COLLECTOR", "http://signoz-otel-collector:4318")
+
+    client_creations = 0
+    seen_urls: list[str] = []
+
+    def _fake_async_client(**_k: Any) -> httpx.AsyncClient:
+        nonlocal client_creations
+        client_creations += 1
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: (seen_urls.append(str(req.url)), httpx.Response(200))[1]
+            )
+        )
+
+    monkeypatch.setattr(todo_mod, "create_async_http_client", _fake_async_client)
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(todo_mod.otel_trace, "get_tracer", provider.get_tracer)
+
+    verdict = todo_mod.run_all_checks()
+    assert verdict["ok"] is True
+    assert client_creations == 1
+    assert len(seen_urls) == 3
+
+    spans_by_name = {
+        span.name: dict(span.attributes or {}) for span in exporter.get_finished_spans()
+    }
+    assert "canary.run" in spans_by_name
+    run_attrs = spans_by_name["canary.run"]
+    assert run_attrs["canary.max_loop_lag_ms"] >= 0.0
+    assert run_attrs["canary.loop_cpu_ms"] >= 0.0
+    for name in ("postgres", "redis", "s3", "signoz", "openpanel", "authentik"):
+        check_attrs = spans_by_name[f"canary.check.{name}"]
+        assert check_attrs["canary.wall_ms"] >= 0.0
+        assert check_attrs["canary.cpu_ms"] >= 0.0
+
+
 def test_check_s3_executes_real_http_get_on_presigned_url_and_cleans_up(
     monkeypatch,
 ) -> None:
