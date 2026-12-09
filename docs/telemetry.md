@@ -1,9 +1,11 @@
 # `infra2_sdk.telemetry`
 
-A process writes JSON logs and sends traces, metrics and logs over OTLP, without secrets.
-Install the `telemetry` extra for the export; without it, the process writes JSON logs only.
+A process writes JSON logs, sends traces, metrics and logs over OTLP, and sends product events
+to OpenPanel, without secrets. These are the signals of the process itself. Install the
+`telemetry` extra for the OTLP export; without it, the process writes JSON logs and sends
+product events, and exports no OTLP data.
 
-**Not here:** the routes of a FastAPI App and the request ID that each request starts with (`service`; `current_request_id()` here reads it), outbound calls (`http`).
+**Not here:** the routes of a FastAPI App and the request ID that each request starts with (`service`; `current_request_id()` here reads it), the calls of the App to other services (`http`). This module sends only its own signals: the OTLP export and the product events.
 
 ## Public names
 
