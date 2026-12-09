@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+  workflow_dispatch:
   push:
     # release/X.Y: maintenance branch of an older minor line (#350). The release
     # workflow needs a green push run on the tagged commit. The release pull request
@@ -111,6 +112,9 @@ jobs:
     needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - name: The wheel of the package job
@@ -139,6 +143,26 @@ jobs:
         env:
           SKIP_COMPOSE_BUILD: "1"
         run: uv run --no-sync python -m infra2_sdk.delivery run ci.pre --manifest canary/todo/runtime-hooks.manifest.json --json ci-pre.json
+      - name: Log in to GHCR
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push short SHA Canary Todo image
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/infra2-canary-todo
+        run: |
+          set -euo pipefail
+          repo_lc="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          short_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
+          target="${repo_lc}:${short_sha}"
+          docker tag infra2-canary-todo:local "$target"
+          docker push "$target"
+          docker buildx imagetools inspect "$target" >/dev/null
+          echo "canary sha image: $target" >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the result of the Canary pipeline
         if: always()
         uses: actions/upload-artifact@v4
