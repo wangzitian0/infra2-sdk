@@ -558,9 +558,10 @@ def test_track_event_sends_sanitized_payload_and_respects_config_gate(
             raw = self.rfile.read(length).decode("utf-8")
             hdrs = {k.lower(): v for k, v in self.headers.items()}
             received.append((self.path, hdrs, json.loads(raw)))
+            # Before the answer: a caller that has its answer then clears a flag that is set.
+            done.set()
             self.send_response(status_code)
             self.end_headers()
-            done.set()
 
         def log_message(self, *_args: object) -> None:
             return
