@@ -17,7 +17,7 @@
 | `telemetry` | `_core`, `_telemetry_runtime`, `config` |
 | `http`, `llm` | `_core`, `telemetry` |
 | `service` | `_core`, `_telemetry_runtime`, `config`, `telemetry` |
-| `delivery` | `_core`, `_schema_gate` |
+| `delivery` | `_core`, `_schema_gate`, `config` |
 
 - The core needs `pydantic`, `pyyaml` and `opentelemetry-api` only. A module imports an optional
   package (`httpx`, `fastapi`, `psycopg`, `redis`, `boto3`, `pydantic_ai`, the OpenTelemetry

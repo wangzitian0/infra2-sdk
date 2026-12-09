@@ -124,6 +124,7 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
         "test_delivery",
         "test_schema_gate_cli_scoping_alembic_and_redaction",
     ),
+    "delivery doctor": ("test_delivery", "test_doctor_cli"),
 }
 
 

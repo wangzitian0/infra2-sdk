@@ -90,7 +90,9 @@ def _slot(
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}"
     finally:
@@ -207,7 +209,10 @@ def test_the_smoke_row_reads_api_health_also_after_a_slash() -> None:
             assert json.loads(proc.stdout.splitlines()[-1])["health_url"] == f"{url}/api/health"
 
 
-def test_cold_start_polling_waits_until_checked_at_populates() -> None:
+def test_cold_start_polling_waits_until_checked_at_populates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.01)
     calls = 0
 
     class Handler(BaseHTTPRequestHandler):
@@ -230,12 +235,14 @@ def test_cold_start_polling_waits_until_checked_at_populates() -> None:
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
     try:
         problems = gate.check(
             f"http://127.0.0.1:{server.server_address[1]}",
             service=KEY,
-            cold_start_seconds=3.0,
+            cold_start_seconds=1.0,
         )
     finally:
         server.shutdown()

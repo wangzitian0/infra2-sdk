@@ -19,6 +19,16 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
 | `gate.py` | The gate of a running slot: `/api/health` with a fresh verdict, the service key (`--service`, required), the release (`version` and the installed `sdk_version`), and SSO on the LLM route |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
 | `ui.py` | The page at `/` |
+| `Dockerfile.starter`, `starter-ci.yml` | Copy-pasteable standalone App Dockerfile and GitHub Actions CI template (no monorepo coupling) |
+
+## Use Canary Todo as your Starter
+
+To create a new Python FastAPI App for `infra2`, copy the pattern of 4 files and adapt them to your project name:
+
+1. **Settings (`canary_settings.py` → `settings.py`)**: keep only the `RuntimeEnvKey` variables your App reads plus your own config fields, then run `python -m infra2_sdk.config export settings:Settings --json env.manifest.json`.
+2. **App & Migrations (`app.py`, `canary_schema.py`, `migrations/`)**: wire `assert_env`, `init_service`, `serve`, `/api/health` (transitional until `infra2` unifies on `/health`), and optional `GET /api/attachments/presign` or `worker.py` (`compose.yaml` `worker` profile).
+3. **Hooks (`runtime-hooks.manifest.json`)**: adapt `service`, `unit`, `smoke`, and `gate` checks, then run `python -m infra2_sdk.delivery doctor` locally to verify manifest rules, all 7 train slots, stage budgets, and script paths.
+4. **Build & CI (`Dockerfile.starter`, `starter-ci.yml`)**: pin the released `infra2-sdk` GitHub wheel URL in your `pyproject.toml` and push your initial `v0.1.0` tag. For Next.js frontends, see [docs/frontend.md](../../docs/frontend.md).
 
 ## Rules it keeps
 

@@ -30,6 +30,7 @@ from infra2_sdk._core import (
 
 _MANIFEST_CONTRACT_VERSION: Final[int] = 3
 _ENV_VAR_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
+_RETIRED_ENV_NAMES: Final[frozenset[str]] = frozenset({"app_env", "image_tag", "service_name"})
 
 
 def _check_shared_env(manifest: EnvironmentManifest) -> list[str]:
@@ -41,6 +42,8 @@ def _check_shared_env(manifest: EnvironmentManifest) -> list[str]:
 
     issues: list[str] = []
     for fld in manifest.fields:
+        if fld.env.lower() in _RETIRED_ENV_NAMES:
+            issues.append(f"{fld.env}: retired environment variable name")
         if not _ENV_VAR_RE.fullmatch(fld.env):
             issues.append(f"{fld.env}: must be uppercase POSIX identifier")
         matched = canonical_by_lower.get(fld.env.lower())

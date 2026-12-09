@@ -760,6 +760,179 @@ def _run_cell_cli(
     return 0 if passed else 1
 
 
+_TRAIN_REQUIRED_CELLS: tuple[str, ...] = (
+    "preview.operation",
+    "preview.post",
+    "staging.operation",
+    "staging.post",
+    "prod.operation",
+    "prod.post",
+    "scheduled_audit",
+)
+
+
+def _train_slot_problems(manifest: RuntimeHooksManifest) -> list[str]:
+    """Return actionable errors for any empty train cell in ``manifest``."""
+    by_cell: dict[str, list[CheckRow]] = {cell: [] for cell in _TRAIN_REQUIRED_CELLS}
+    for check in manifest.checks:
+        if check.off is not None and check.off.is_active(datetime.now(UTC)):
+            continue
+        for cell in check.resolve_cells():
+            if cell in by_cell:
+                by_cell[cell].append(check)
+    problems: list[str] = []
+    for cell in _TRAIN_REQUIRED_CELLS:
+        if by_cell[cell]:
+            continue
+        if cell.endswith(".operation"):
+            problems.append(
+                f"cell {cell!r} has no check: declare a check with id='smoke' "
+                "and needs=['running_service']"
+            )
+        else:
+            problems.append(f"cell {cell!r} has no check")
+    return problems
+
+
+def _budget_problems(manifest: RuntimeHooksManifest) -> list[str]:
+    """Return errors for any check whose timeout exceeds its largest cell budget."""
+    policies = _cell_policies()
+    problems: list[str] = []
+    for check in manifest.checks:
+        if check.off is not None and check.off.is_active(datetime.now(UTC)):
+            continue
+        cells = check.resolve_cells()
+        if not cells:
+            continue
+        max_budget = max(policies[cell].budget_seconds for cell in cells)
+        if check.timeout_seconds > max_budget:
+            problems.append(
+                f"check {check.id!r} timeout_seconds={check.timeout_seconds}s exceeds "
+                f"max resolved cell budget {max_budget}s"
+            )
+    return problems
+
+
+def _script_path_problems(manifest: RuntimeHooksManifest, cwd: Path) -> list[str]:
+    """Verify direct .py/.sh script arguments exist relative to ``cwd`` or its ancestors."""
+    problems: list[str] = []
+    search_roots = (cwd, cwd.parent, cwd.parent.parent)
+    for check in manifest.checks:
+        if check.off is not None and check.off.is_active(datetime.now(UTC)):
+            continue
+        skip_next = False
+        for token in check.argv:
+            if skip_next:
+                skip_next = False
+                continue
+            if token in {"-c", "--code"}:
+                skip_next = True
+                continue
+            if (
+                token.startswith("-")
+                or any(ch in token for ch in ("$", "=", "*", " "))
+                or not token.endswith((".py", ".sh"))
+            ):
+                continue
+            candidate = Path(token)
+            if candidate.is_absolute():
+                exists = candidate.is_file()
+            else:
+                exists = any((root / candidate).is_file() for root in search_roots)
+            if not exists:
+                problems.append(f"check {check.id!r}: script {token!r} not found under {cwd}")
+    return problems
+
+
+def _run_doctor(
+    cwd: Path,
+    env_manifest_path: Path,
+    hooks_manifest_path: Path,
+    *,
+    as_json: bool = False,
+) -> int:
+    """Validate an App's environment and hooks manifests against SDK and infra2 train rules."""
+    base = cwd.resolve()
+    env_file = env_manifest_path if env_manifest_path.is_absolute() else (base / env_manifest_path)
+    hooks_file = (
+        hooks_manifest_path if hooks_manifest_path.is_absolute() else (base / hooks_manifest_path)
+    )
+
+    results: list[dict[str, Any]] = []
+
+    def _record(check_id: str, ok: bool, detail: str) -> None:
+        results.append({"id": check_id, "ok": ok, "detail": detail})
+
+    if not env_file.is_file():
+        _record("env_manifest", False, f"missing file: {env_file}")
+    else:
+        try:
+            from infra2_sdk.config import EnvironmentManifest
+
+            env_manifest = EnvironmentManifest.from_file(env_file)
+            offline_errors = env_manifest.validate_offline()
+            if offline_errors:
+                _record("env_manifest", False, "; ".join(offline_errors))
+            else:
+                _record(
+                    "env_manifest",
+                    True,
+                    f"{env_manifest.source} ({len(env_manifest.fields)} fields)",
+                )
+        except (ValueError, OSError) as exc:
+            _record("env_manifest", False, redact_value(exc))
+
+    hooks_manifest: RuntimeHooksManifest | None = None
+    if not hooks_file.is_file():
+        _record("hooks_manifest", False, f"missing file: {hooks_file}")
+    else:
+        try:
+            hooks_manifest = RuntimeHooksManifest.from_file(hooks_file)
+            _record(
+                "hooks_manifest",
+                True,
+                f"{hooks_manifest.service} ({len(hooks_manifest.checks)} checks)",
+            )
+        except (ValueError, OSError) as exc:
+            _record("hooks_manifest", False, redact_value(exc))
+
+    if hooks_manifest is None:
+        _record("hooks_train_slots", False, "skipped: hooks_manifest invalid or missing")
+        _record("hooks_budgets", False, "skipped: hooks_manifest invalid or missing")
+        _record("hooks_scripts", False, "skipped: hooks_manifest invalid or missing")
+    else:
+        slot_errors = _train_slot_problems(hooks_manifest)
+        _record(
+            "hooks_train_slots",
+            not slot_errors,
+            "all 7 train cells covered" if not slot_errors else "; ".join(slot_errors),
+        )
+        budget_errors = _budget_problems(hooks_manifest)
+        _record(
+            "hooks_budgets",
+            not budget_errors,
+            "all cell timeouts within stage budgets"
+            if not budget_errors
+            else "; ".join(budget_errors),
+        )
+        script_errors = _script_path_problems(hooks_manifest, base)
+        _record(
+            "hooks_scripts",
+            not script_errors,
+            "all referenced script paths exist" if not script_errors else "; ".join(script_errors),
+        )
+
+    passed = all(item["ok"] for item in results)
+    if as_json:
+        print(json.dumps({"passed": passed, "checks": results}, indent=2, sort_keys=True))
+    else:
+        for item in results:
+            tag = "PASS" if item["ok"] else "FAIL"
+            print(f"{tag}  {item['id']}: {item['detail']}")
+        print(f"doctor: {'passed' if passed else 'failed'}")
+    return 0 if passed else 1
+
+
 def _main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``python -m infra2_sdk.delivery`` subcommands."""
     arg_list = list(sys.argv[1:] if argv is None else argv)
@@ -771,6 +944,30 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     chk = sub.add_parser("check-hooks", help="Validate runtime-hooks.manifest.json.")
     chk.add_argument("manifest", help="Path to runtime-hooks.manifest.json")
+    chk.add_argument(
+        "--strict-train",
+        action="store_true",
+        help="Require all 7 release-train cells (including smoke id) to be non-empty.",
+    )
+
+    doc_p = sub.add_parser(
+        "doctor",
+        help="Validate env.manifest.json and runtime-hooks.manifest.json against platform rules.",
+    )
+    doc_p.add_argument("--cwd", type=Path, default=Path(), help="App root directory")
+    doc_p.add_argument(
+        "--env-manifest",
+        type=Path,
+        default=Path("env.manifest.json"),
+        help="env.manifest.json path (relative to --cwd)",
+    )
+    doc_p.add_argument(
+        "--hooks-manifest",
+        type=Path,
+        default=Path("runtime-hooks.manifest.json"),
+        help="runtime-hooks.manifest.json path (relative to --cwd)",
+    )
+    doc_p.add_argument("--json", action="store_true", help="Emit JSON output")
 
     poll_p = sub.add_parser("poll", help="Poll a live HTTP health endpoint until convergence.")
     poll_p.add_argument("--url", required=True)
@@ -797,6 +994,13 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(arg_list)
     try:
+        if args.command == "doctor":
+            return _run_doctor(
+                args.cwd,
+                args.env_manifest,
+                args.hooks_manifest,
+                as_json=args.json,
+            )
         if args.command == "run":
             return _run_cell_cli(
                 args.cell,
@@ -809,6 +1013,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
             )
         if args.command == "check-hooks":
             manifest = RuntimeHooksManifest.from_file(args.manifest)
+            if args.strict_train and (slot_errors := _train_slot_problems(manifest)):
+                raise ValueError("; ".join(slot_errors))
             resolved = {c.id: c.resolve_cells() for c in manifest.checks}
             print(json.dumps({"service": manifest.service, "checks": resolved}, sort_keys=True))
             return 0

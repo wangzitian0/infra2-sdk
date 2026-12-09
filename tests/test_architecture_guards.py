@@ -82,7 +82,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "service": {"_core", "_telemetry_runtime", "config", "telemetry"},
     "storage": {"_core"},
     "llm": {"_core", "telemetry"},
-    "delivery": {"_core", "_runner", "_schema_gate"},
+    "delivery": {"_core", "_runner", "_schema_gate", "config"},
 }
 
 EXPECTED_EXTRAS = frozenset(

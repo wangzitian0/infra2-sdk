@@ -1304,3 +1304,84 @@ def test_schema_gate_ignore_table_keeps_the_scope(
             assert plain[0] == exit_code, plain[1]
             assert (plain[1]["blocking_reason"] == "") == (reason == "")
             assert reason in plain[1]["blocking_reason"]
+
+
+def test_doctor_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    capsys.readouterr()
+    rc_ok = _run_delivery_cli(
+        monkeypatch,
+        [
+            "doctor",
+            "--cwd",
+            str(repo_root),
+            "--env-manifest",
+            "canary/todo/env.manifest.json",
+            "--hooks-manifest",
+            "canary/todo/runtime-hooks.manifest.json",
+            "--json",
+        ],
+    )
+    assert rc_ok == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is True
+    assert {c["id"] for c in payload["checks"]} == {
+        "env_manifest",
+        "hooks_manifest",
+        "hooks_train_slots",
+        "hooks_budgets",
+        "hooks_scripts",
+    }
+
+    # Missing smoke id, retired env var, budget overflow, and missing script are all caught.
+    (tmp_path / "env.manifest.json").write_text(
+        json.dumps(
+            {
+                "contract_version": 3,
+                "source": "demo/app",
+                "fields": [{"field": "app_env", "env": "APP_ENV", "required": False}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "runtime-hooks.manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "demo/app",
+                "checks": [
+                    {
+                        "id": "health_check",
+                        "argv": ["python3", "missing_gate.py"],
+                        "needs": ["code", "running_service"],
+                        "timeout_seconds": 9999,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _run_delivery_cli(monkeypatch, ["doctor", "--cwd", str(tmp_path), "--json"]) == 1
+    bad = json.loads(capsys.readouterr().out)
+    assert bad["passed"] is False
+    by_id = {c["id"]: c for c in bad["checks"]}
+    assert not by_id["env_manifest"]["ok"]
+    assert "retired" in by_id["env_manifest"]["detail"]
+    assert not by_id["hooks_train_slots"]["ok"]
+    assert "id='smoke'" in by_id["hooks_train_slots"]["detail"]
+    assert not by_id["hooks_budgets"]["ok"]
+    assert "max resolved cell budget" in by_id["hooks_budgets"]["detail"]
+    assert not by_id["hooks_scripts"]["ok"]
+    assert "missing_gate.py" in by_id["hooks_scripts"]["detail"]
+
+    # check-hooks --strict-train fails when any train slot is empty.
+    assert (
+        _run_delivery_cli(
+            monkeypatch,
+            ["check-hooks", str(tmp_path / "runtime-hooks.manifest.json"), "--strict-train"],
+        )
+        == 1
+    )
+    assert "id='smoke'" in capsys.readouterr().err
