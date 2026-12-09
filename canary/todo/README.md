@@ -76,7 +76,8 @@ of `ci.pre` as the artifact `canary-ci-pre`.
   installs the SDK, and the `canary` group from `uv.lock`. `.dockerignore` keeps `src/` out of
   the build context. `scripts/check_canary_image_sdk.sh` fails when the image runs another SDK
   version or an SDK that is not from a wheel. A release builds the image from the wheel of
-  the GitHub release.
+  the GitHub release, and pushes the image of a tag one time: a second run of the tag keeps
+  the image that the registry holds.
 
 ## Not covered here
 
