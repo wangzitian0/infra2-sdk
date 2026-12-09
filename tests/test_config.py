@@ -262,3 +262,15 @@ def test_from_model_refuses_a_field_with_two_environment_names() -> None:
 
     (field,) = EnvironmentManifest.from_model(_OneName).fields
     assert field.env == "ONLY_TOKEN"
+
+
+def test_offline_validation_rejects_retired_env_names() -> None:
+    for env_name in ("APP_ENV", "IMAGE_TAG", "SERVICE_NAME"):
+        manifest = EnvironmentManifest(
+            source="retired-test",
+            fields=(EnvironmentField(field="x", env=env_name, required=False),),
+        )
+        errors = manifest.validate_offline()
+        assert any("retired environment variable name" in err for err in errors), (env_name, errors)
+        with pytest.raises(ValueError, match="retired environment variable name"):
+            assert_env(manifest, {})

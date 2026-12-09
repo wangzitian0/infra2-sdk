@@ -12,12 +12,12 @@ No extra is needed.
 | `EnvironmentManifest` | The versioned list of the variables of an App: `source`, `fields`, `contract_version` (3) |
 | `EnvironmentField` | One variable: `field`, `env`, `required`, `has_default`, `sensitive`, `empty_ok`, `group`, `description` |
 | `assert_env(manifest, environ=None)` | Checks the manifest and the environment at start; see below |
-| `RuntimeEnvKey` | The 31 variable names that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
+| `RuntimeEnvKey` | The 39 variable names that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
 | `EnvironmentTier` | `local_dev`, `local_test`, `github_ci`, `preview`, `staging`, `production` |
 | `resolve_tier(value)` | The tier of a raw `ENVIRONMENT` value: `prod` → `production`, `dev` → `local_dev`, `pr-12` → `preview` |
 
-The 31 variables, each with its `group` and `sensitive` flag, are in [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml); `validate_offline()` and `assert_env` apply them. There are 4 groups:
-`runtime_identity` (8), `telemetry` (8), `storage` (9) and `llm` (6).
+The 39 variables, each with its `group` and `sensitive` flag, are in [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml); `validate_offline()` and `assert_env` apply them. There are 4 groups:
+`runtime_identity` (9), `telemetry` (15), `storage` (9) and `llm` (6).
 
 ## Make a manifest
 
@@ -38,7 +38,8 @@ The 31 variables, each with its `group` and `sensitive` flag, are in [`src/infra
 `assert_env(manifest)` does three things, in this order:
 
 1. It runs `manifest.validate_offline()` and raises `ValueError` on each problem: a name that is
-   not an upper-case POSIX identifier; a shared name with another spelling or without
+   not an upper-case POSIX identifier; a retired variable name (`APP_ENV`, `IMAGE_TAG`,
+   `SERVICE_NAME`); a shared name with another spelling or without
    `sensitive` when `shared_env.yaml` marks it sensitive; a sensitive variable with a default
    that is neither required nor `empty_ok`.
 2. It registers each sensitive value, so that `telemetry.redact()` and the JSON logs hide it.

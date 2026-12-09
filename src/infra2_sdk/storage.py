@@ -397,11 +397,24 @@ class S3(ContractModel):
             use_path_style = False
         else:
             raise ValueError(f"{style_key} must be a boolean (true/false), got {style_raw!r}")
+        endpoint_key = _storage_env_key("S3_ENDPOINT")
+        target_bucket_key = bucket_env or _storage_env_key("S3_BUCKET")
+        access_key_name = _storage_env_key("S3_ACCESS_KEY")
+        secret_key_name = _storage_env_key("S3_SECRET_KEY")
+        required_pairs = (
+            (endpoint_key, env.get(endpoint_key, "").strip()),
+            (target_bucket_key, env.get(target_bucket_key, "").strip()),
+            (access_key_name, env.get(access_key_name, "").strip()),
+            (secret_key_name, env.get(secret_key_name, "").strip()),
+        )
+        missing = [key for key, value in required_pairs if not value]
+        if missing:
+            raise ValueError(f"S3 missing required environment variable(s): {', '.join(missing)}")
         return cls(
-            endpoint_url=env.get(_storage_env_key("S3_ENDPOINT"), ""),
-            bucket=env.get(bucket_env or _storage_env_key("S3_BUCKET"), ""),
-            access_key_id=env.get(_storage_env_key("S3_ACCESS_KEY"), ""),
-            secret_access_key=env.get(_storage_env_key("S3_SECRET_KEY"), ""),
+            endpoint_url=required_pairs[0][1],
+            bucket=required_pairs[1][1],
+            access_key_id=required_pairs[2][1],
+            secret_access_key=required_pairs[3][1],
             region=env.get(_storage_env_key("S3_REGION"), "").strip() or "us-east-1",
             use_path_style=use_path_style,
             public_endpoint_url=env.get(_storage_env_key("S3_PUBLIC_ENDPOINT"), "").strip() or None,

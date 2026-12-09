@@ -186,8 +186,10 @@ def test_redis_from_env_clients_and_probe(monkeypatch: pytest.MonkeyPatch) -> No
 def test_s3_from_env_close_reopen_operations_and_redaction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with pytest.raises(ValueError, match="S3 endpoint_url"):
+    with pytest.raises(ValueError, match="S3_ENDPOINT"):
         S3.from_env({})
+    with pytest.raises(ValueError, match="S3 endpoint_url"):
+        S3(endpoint_url="", bucket="b", access_key_id="ak", secret_access_key="sk")
     with pytest.raises(ValueError, match="S3_USE_PATH_STYLE"):
         S3.from_env({"S3_USE_PATH_STYLE": "maybe"})
 
@@ -365,3 +367,18 @@ def test_to_dict_masks_each_secret_field_unless_revealed() -> None:
         assert {k: v for k, v in shown.items() if k not in secret_fields} == {
             k: v for k, v in revealed.items() if k not in secret_fields
         }
+
+
+def test_s3_from_env_names_missing_variables_without_leaking_secrets() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        S3.from_env(
+            {
+                "S3_ENDPOINT": "http://s3:9000",
+                "S3_SECRET_KEY": "do-not-leak-secret",
+            }
+        )
+    msg = str(exc_info.value)
+    assert "S3_BUCKET" in msg
+    assert "S3_ACCESS_KEY" in msg
+    assert "S3_ENDPOINT" not in msg
+    assert "do-not-leak-secret" not in msg

@@ -564,3 +564,46 @@ def test_worker_interval_stops_cleanly_on_sigterm(monkeypatch) -> None:
     monkeypatch.setattr(worker, "run_once", _tick)
     assert worker.main(["--interval", "1.0", "--health-url", "http://127.0.0.1:8000/health"]) == 0
     assert calls >= 1
+
+
+def test_attachments_presign_endpoint(monkeypatch) -> None:
+    """Business S3 presign route validates keys, fails 503 when unconfigured, and signs URLs."""
+    todo_mod = load_todo_module("todo_app_presign_route")
+    client = TestClient(todo_mod.fastapi_app)
+
+    bad = client.get("/api/attachments/presign", params={"key": "../secret.txt"})
+    assert bad.status_code == 400
+
+    for key in ("S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    unconfigured = client.get("/api/attachments/presign", params={"key": "docs/a.pdf"})
+    assert unconfigured.status_code == 503
+
+    class _FakeS3:
+        @classmethod
+        def from_env(cls, *_a: Any, **_k: Any) -> _FakeS3:
+            return cls()
+
+        def __enter__(self) -> _FakeS3:
+            return self
+
+        def __exit__(self, *_a: object) -> bool:
+            return False
+
+        def presign_get(self, key: str, *, expires_in: int, public: bool) -> str:
+            assert expires_in == 300 and public is True
+            return f"https://files.example/bucket/{key}?X-Amz-Signature=ok"
+
+    monkeypatch.setattr(todo_mod, "S3", _FakeS3)
+    monkeypatch.setenv("S3_ENDPOINT", "http://s3:9000")
+    monkeypatch.setenv("S3_PUBLIC_ENDPOINT", "https://files.example")
+    monkeypatch.setenv("S3_BUCKET", "canary")
+    monkeypatch.setenv("S3_ACCESS_KEY", "ak")
+    monkeypatch.setenv("S3_SECRET_KEY", "sk")
+    monkeypatch.setenv("S3_KEY_PREFIX", "uploads/")
+    ok = client.get("/api/attachments/presign", params={"key": "docs/a.pdf"})
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["key"] == "uploads/docs/a.pdf"
+    assert body["url"].startswith("https://files.example/bucket/uploads/docs/a.pdf?")
+    assert body["expires_in"] == 300

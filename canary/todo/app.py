@@ -990,6 +990,37 @@ async def _stream_todos_summary_sse(
     )
 
 
+@fastapi_app.get("/api/attachments/presign", tags=["Storage"])
+def fastapi_presign_attachment(key: str) -> Response:
+    """Issue a short-lived S3 presigned download URL for a safe relative object key."""
+    import re
+
+    clean = key.strip()
+    if (
+        not clean
+        or clean.startswith("/")
+        or ".." in clean.split("/")
+        or not re.fullmatch(r"[A-Za-z0-9._/-]+", clean)
+    ):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Invalid attachment key", "detail": "invalid_key"},
+        )
+    cfg = _settings()
+    if not (cfg.s3_endpoint and cfg.s3_bucket and cfg.s3_access_key and cfg.s3_secret_key):
+        return JSONResponse(
+            status_code=503,
+            content={"error": "S3 is not configured", "detail": "s3_unconfigured"},
+        )
+    full_key = f"{cfg.s3_key_prefix}{clean}"
+    with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
+        url = s3.presign_get(full_key, expires_in=300, public=bool(cfg.s3_public_endpoint))
+    return JSONResponse(
+        status_code=200,
+        content={"key": full_key, "url": url, "expires_in": 300},
+    )
+
+
 @fastapi_app.get("/api/auth/me", tags=["Auth"], response_model=AuthMeResponse)
 @fastapi_app.head("/api/auth/me", include_in_schema=False)
 def fastapi_auth_me(request: Request) -> Response:

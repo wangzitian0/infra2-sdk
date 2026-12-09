@@ -4,6 +4,16 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **`delivery`**: Added `python -m infra2_sdk.delivery doctor` to validate `env.manifest.json`, `runtime-hooks.manifest.json`, all 7 release-train slots (including `id="smoke"`), cell budgets, and check script paths locally, plus `check-hooks --strict-train` (`wangzitian0/infra2#2306`).
+- **Starter templates**: Added `canary/todo/Dockerfile.starter`, `canary/todo/starter-ci.yml`, `canary/todo/compose.yaml` `worker` profile, business `GET /api/attachments/presign` example in `canary/todo/app.py`, default `INFRA_SERVICE_ID:-todo/app` in `canary/todo/compose.yaml`, and `docs/frontend.md` (`wangzitian0/infra2#2306`).
+
+### Changed
+
+- **`config`**: `validate_offline()` and `assert_env()` now reject retired environment variable names (`APP_ENV`, `IMAGE_TAG`, `SERVICE_NAME`) matching `infra2`, and `docs/config.md` updates the `shared_env.yaml` key count to 39 (`wangzitian0/infra2#2306`).
+- **`storage`**: `S3.from_env()` now raises `ValueError` naming exact missing S3 environment variable(s) (`S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`) before Pydantic model validation (`wangzitian0/infra2#2306`).
+
 ## 4.15.10 - 2026-12-09
 
 Keeps `/health` at HTTP `200` on liveness with `"degraded"` status and a closed safe `detail` vocabulary, and rejects `"degraded"` in `delivery poll` (#369).
