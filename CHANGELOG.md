@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Canary
+
+- **`canary/todo`**: Share one `httpx.AsyncClient` across the three HTTP probes in `run_all_checks()`, record per-check `canary.wall_ms` / `canary.cpu_ms` and run-level `canary.max_loop_lag_ms` / `canary.loop_cpu_ms` span attributes, and log thread CPU/lag diagnostics on probe failures ([#374](https://github.com/wangzitian0/infra2-sdk/issues/374)).
+
 ## 4.15.11 - 2026-12-09
 
 Adds local `delivery doctor` & `check-hooks --strict-train` diagnostics, rejects retired environment variable names in `config`, names missing variables in `S3.from_env()`, and evolves `canary/todo` into the copy-pasteable Starter template (`#372`, `wangzitian0/infra2#2306`).

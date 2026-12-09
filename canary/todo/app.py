@@ -386,13 +386,14 @@ def _check_s3(cfg: CanarySettings) -> dict[str, Any]:
         return _outcome(FAIL, redact(exc), latency_ms=_elapsed_ms(started))
 
 
-async def _check_http(label: str, url: str) -> dict[str, Any]:
+async def _check_http(label: str, url: str, *, client: Any | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     if not url:
         return _unconfigured(started, f"{label} is not configured")
-    async with create_async_http_client(timeout=3.0, max_attempts=2, backoff_base=0.05) as client:
+
+    async def _get(http_client: Any) -> dict[str, Any]:
         try:
-            resp = await client.get(url)
+            resp = await http_client.get(url)
         except Exception as exc:  # noqa: BLE001
             return _outcome(FAIL, redact(exc), latency_ms=_elapsed_ms(started))
         ok = 200 <= resp.status_code < 400
@@ -400,8 +401,21 @@ async def _check_http(label: str, url: str) -> dict[str, Any]:
             PASS if ok else FAIL, f"HTTP {resp.status_code}", latency_ms=_elapsed_ms(started)
         )
 
+    if client is not None:
+        return await _get(client)
+    async with create_async_http_client(
+        timeout=3.0, max_attempts=2, backoff_base=0.05
+    ) as local_client:
+        return await _get(local_client)
 
-def _record_probe_telemetry(name: str, result: dict[str, Any]) -> None:
+
+def _record_probe_telemetry(
+    name: str,
+    result: dict[str, Any],
+    *,
+    wall_ms: float | None = None,
+    cpu_ms: float | None = None,
+) -> None:
     global _METER_INSTRUMENTS
     meter = otel_metrics.get_meter(SERVICE_TRACER_NAME)
     with _METER_LOCK:
@@ -416,7 +430,34 @@ def _record_probe_telemetry(name: str, result: dict[str, Any]) -> None:
     hist.record(float(result.get("latency_ms") or 0.0), attrs)
     counter.add(1, attrs)
     if result["status"] != PASS:
-        LOGGER.warning("canary check %s is %s: %s", name, result["status"], result["detail"])
+        timing = (
+            f" (wall_ms={wall_ms:.2f} cpu_ms={cpu_ms:.2f})"
+            if wall_ms is not None and cpu_ms is not None
+            else ""
+        )
+        LOGGER.warning(
+            "canary check %s is %s: %s%s", name, result["status"], result["detail"], timing
+        )
+
+
+def _call_sync_timed(fn: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], float]:
+    cpu_start = time.thread_time()
+    result = fn()
+    return result, round((time.thread_time() - cpu_start) * 1000.0, 2)
+
+
+async def _sample_loop_lag(stop: asyncio.Event, interval: float = 0.05) -> float:
+    max_lag_ms = 0.0
+    while not stop.is_set():
+        tick = time.perf_counter()
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+            break
+        except TimeoutError:
+            lag_ms = max(0.0, (time.perf_counter() - tick - interval) * 1000.0)
+            if lag_ms > max_lag_ms:
+                max_lag_ms = lag_ms
+    return round(max_lag_ms, 2)
 
 
 def run_all_checks() -> dict[str, Any]:
@@ -428,13 +469,20 @@ def run_all_checks() -> dict[str, Any]:
         name: str, fn: Callable[[], Any], *, is_async: bool = False
     ) -> tuple[str, dict[str, Any]]:
         started = time.perf_counter()
+        cpu_ms = 0.0
         with tracer.start_as_current_span(
             f"canary.check.{name}", attributes={"canary.check": name}
         ) as span:
             try:
-                res = await asyncio.wait_for(
-                    fn() if is_async else asyncio.to_thread(fn), timeout=CHECK_DEADLINE_SECONDS
-                )
+                if is_async:
+                    cpu_start = time.thread_time()
+                    res = await asyncio.wait_for(fn(), timeout=CHECK_DEADLINE_SECONDS)
+                    cpu_ms = round((time.thread_time() - cpu_start) * 1000.0, 2)
+                else:
+                    res, cpu_ms = await asyncio.wait_for(
+                        asyncio.to_thread(_call_sync_timed, fn),
+                        timeout=CHECK_DEADLINE_SECONDS,
+                    )
             except TimeoutError:
                 res = _outcome(
                     FAIL,
@@ -443,46 +491,82 @@ def run_all_checks() -> dict[str, Any]:
                 )
             except Exception as exc:  # noqa: BLE001
                 res = _outcome(FAIL, redact(exc), latency_ms=_elapsed_ms(started))
+            wall_ms = _elapsed_ms(started)
             span.set_attribute("canary.status", res["status"])
             span.set_attribute("canary.latency_ms", res["latency_ms"])
-            _record_probe_telemetry(name, res)
+            span.set_attribute("canary.wall_ms", wall_ms)
+            span.set_attribute("canary.cpu_ms", cpu_ms)
+            _record_probe_telemetry(name, res, wall_ms=wall_ms, cpu_ms=cpu_ms)
             return name, res
 
-    specs: tuple[tuple[str, Callable[[], Any], bool], ...] = (
-        (
-            "postgres",
-            lambda: _check_postgres(CanarySettings.read(os.environ, "database_url")),
-            False,
-        ),
-        ("redis", lambda: _check_redis(cfg.redis_url), False),
-        ("s3", lambda: _check_s3(cfg), False),
-        ("signoz", lambda: _check_http("SIGNOZ_OTEL_COLLECTOR", cfg.signoz_otel_collector), True),
-        (
-            "openpanel",
-            lambda: _check_http(
-                "OPENPANEL_API_URL", cfg.openpanel_health_url or cfg.openpanel_api_url
-            ),
-            True,
-        ),
-        ("authentik", lambda: _check_http("AUTHENTIK_ENDPOINT", cfg.authentik_endpoint), True),
-    )
-
-    async def _gather_all() -> dict[str, dict[str, Any]]:
-        return dict(await asyncio.gather(*(_run_one(n, fn, is_async=a) for n, fn, a in specs)))
+    async def _gather_all() -> tuple[dict[str, dict[str, Any]], float, float]:
+        stop = asyncio.Event()
+        loop_cpu0 = time.thread_time()
+        lag_task = asyncio.create_task(_sample_loop_lag(stop))
+        try:
+            async with create_async_http_client(
+                timeout=3.0, max_attempts=2, backoff_base=0.05
+            ) as http_client:
+                specs: tuple[tuple[str, Callable[[], Any], bool], ...] = (
+                    (
+                        "postgres",
+                        lambda: _check_postgres(CanarySettings.read(os.environ, "database_url")),
+                        False,
+                    ),
+                    ("redis", lambda: _check_redis(cfg.redis_url), False),
+                    ("s3", lambda: _check_s3(cfg), False),
+                    (
+                        "signoz",
+                        lambda: _check_http(
+                            "SIGNOZ_OTEL_COLLECTOR",
+                            cfg.signoz_otel_collector,
+                            client=http_client,
+                        ),
+                        True,
+                    ),
+                    (
+                        "openpanel",
+                        lambda: _check_http(
+                            "OPENPANEL_API_URL",
+                            cfg.openpanel_health_url or cfg.openpanel_api_url,
+                            client=http_client,
+                        ),
+                        True,
+                    ),
+                    (
+                        "authentik",
+                        lambda: _check_http(
+                            "AUTHENTIK_ENDPOINT",
+                            cfg.authentik_endpoint,
+                            client=http_client,
+                        ),
+                        True,
+                    ),
+                )
+                pairs = await asyncio.gather(*(_run_one(n, fn, is_async=a) for n, fn, a in specs))
+        finally:
+            stop.set()
+            max_loop_lag_ms = await lag_task
+        loop_cpu_ms = round((time.thread_time() - loop_cpu0) * 1000.0, 2)
+        return dict(pairs), max_loop_lag_ms, loop_cpu_ms
 
     with tracer.start_as_current_span("canary.run") as run_span:
-        final_checks = asyncio.run(_gather_all())
+        final_checks, max_loop_lag_ms, loop_cpu_ms = asyncio.run(_gather_all())
         unconfigured = [n for n in GATING_CHECKS if final_checks[n]["status"] == UNCONFIGURED]
         failed = [n for n in GATING_CHECKS if final_checks[n]["status"] not in (PASS, UNCONFIGURED)]
         all_pass = not failed and not unconfigured
         run_span.set_attribute("canary.ok", all_pass)
+        run_span.set_attribute("canary.max_loop_lag_ms", max_loop_lag_ms)
+        run_span.set_attribute("canary.loop_cpu_ms", loop_cpu_ms)
         if all_pass:
             LOGGER.info("canary run ok: %d write paths passed", len(GATING_CHECKS))
         else:
             LOGGER.error(
-                "canary run red: failed=%s unconfigured=%s",
+                "canary run red: failed=%s unconfigured=%s max_loop_lag_ms=%.2f loop_cpu_ms=%.2f",
                 ",".join(failed) or "-",
                 ",".join(unconfigured) or "-",
+                max_loop_lag_ms,
+                loop_cpu_ms,
             )
 
     return {
