@@ -7,7 +7,7 @@ stages:
     definition: GitHub CI proof required before code merges or a consumer trusts the SHA.
   preview.runtime:
     order: 2
-    definition: PR preview runtime proof outside the merge-authority CI job set.
+    definition: Runtime proof of each App main commit after merge, outside the merge-authority CI job set.
   staging.release_validation:
     order: 3
     definition: Staging validation of a release tag before any production promotion.
@@ -98,7 +98,7 @@ cells:
     stage_id: preview.runtime
     owner: platform
     check_list: [contract]
-    trigger: pr_push
+    trigger: merge_main
     budget_seconds: 60
     scale: none
     enforcement: blocks
@@ -110,7 +110,7 @@ cells:
     stage_id: preview.runtime
     owner: platform
     check_list: smoke
-    trigger: pr_push
+    trigger: merge_main
     budget_seconds: 120
     scale: none
     enforcement: blocks
@@ -122,7 +122,7 @@ cells:
     stage_id: preview.runtime
     owner: app
     check_list: preview_gate
-    trigger: pr_push
+    trigger: merge_main
     budget_seconds: 360
     scale: small
     enforcement: blocks
