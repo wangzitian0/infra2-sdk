@@ -4,8 +4,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Changed
+
+- **`service`**: `/health` now returns HTTP `200` when the process answers (liveness) instead of `503` on failing dependency checks, sets `status` to `"degraded"`, restricts public `checks[*].detail` and `reasons` to a closed safe vocabulary (`"ok"`, `"failed"`, `"timeout"`, `"in_progress"`), logs full redacted failure text once per evaluation, and adds `include_details=True` on `app.state.health_report(...)` (#369).
+- **`delivery`**: `delivery poll` now explicitly rejects `status="degraded"` (even when `ok=true` is also present) (#369).
+
 ### Canary
 
+- Updated `canary/todo/stack_check.py` and `canary/todo/tests/test_canary.py` for `/health` HTTP `200` + `status="degraded"` on Redis outage (#369).
 - The release job keeps the image that the registry holds for a tag: a second run of a tag builds nothing and pushes nothing, and the job fails when the registry gives no clear answer (`scripts/registry_tag_digest.sh`, #324 Slice 11).
 
 ## 4.15.9 - 2026-12-08

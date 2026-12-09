@@ -98,13 +98,18 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     assert api_health.json()["canary"]["ok"] is True
     assert api_health.json()["service"] == SERVICE_KEY, "the health reports INFRA_SERVICE_ID"
 
-    # Fail closed to 503 when Redis is unconfigured or failing.
+    # /api/canary/status fails closed to 503; /health stays 200 liveness with status="degraded".
     todo_mod._STATUS_CACHE = None
     monkeypatch.setattr(
         todo_mod, "_check_redis", lambda _u: {"status": "fail", "latency_ms": 1.0, "detail": "down"}
     )
     assert client.get("/api/canary/status").status_code == 503
-    assert client.get("/health").status_code == 503
+    degraded = client.get("/health")
+    assert degraded.status_code == 200
+    degraded_body = degraded.json()
+    assert degraded_body["status"] == "degraded"
+    assert degraded_body["checks"]["redis"]["ok"] is False
+    assert degraded_body["checks"]["redis"]["detail"] == "failed"
 
     # Before the migrations: 503 that names the step, and no table made by the app.
     store.table_created = False
