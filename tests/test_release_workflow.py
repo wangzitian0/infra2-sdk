@@ -250,8 +250,9 @@ LOGIN = "Basic " + base64.b64encode(b"actor:secret").decode()
 class _Registry(http.server.BaseHTTPRequestHandler):
     """Answers as ghcr.io does: a read token for a repository, then the HEAD of a manifest.
 
-    `owner/image` is public and `owner/private` needs a login. A tag gives 404 when the
-    Accept header does not name its media type, as on ghcr.io.
+    `owner/image` is public and `owner/private` needs a login. `owner/denied` gets a token
+    that the manifest address refuses. A tag gives 404 when the Accept header does not name
+    its media type, as on ghcr.io.
     """
 
     def log_message(self, format: str, *args: object) -> None:
@@ -273,6 +274,8 @@ class _Registry(http.server.BaseHTTPRequestHandler):
                 self._answer(200, {}, b'{"token": "pull-private"}')
             else:
                 self._answer(403, {})
+        elif self.path == "/token?service=ghcr.io&scope=repository:owner/denied:pull":
+            self._answer(200, {}, b'{"token": "pull-other"}')
         else:
             self._answer(400, {})
 
@@ -352,6 +355,7 @@ def test_the_script_prints_the_digest_of_a_tag_and_nothing_for_no_tag(
         ("ghcr.io/owner/image", "v5.0.0", "answered HTTP 500"),
         ("ghcr.io/owner/image", "v6.0.0", "its answer has no digest"),
         ("ghcr.io/owner/private", "v4.15.0", "gives no read token"),  # no login
+        ("ghcr.io/owner/denied", "v4.15.0", "answered HTTP 401"),  # the token cannot read it
     ],
 )
 def test_an_answer_that_is_not_a_tag_or_no_tag_fails(

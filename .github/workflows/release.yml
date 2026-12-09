@@ -104,7 +104,8 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           short_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
           docker tag "$IMAGE:$GITHUB_REF_NAME" "$IMAGE:$short_sha"
-          docker push "$IMAGE:$GITHUB_REF_NAME"
+          # The tag goes last: when the registry holds the tag, each push of this job is done.
           docker push "$IMAGE:$short_sha"
+          docker push "$IMAGE:$GITHUB_REF_NAME"
           digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_REF_NAME")"
           echo "canary image: $digest" | tee -a "$GITHUB_STEP_SUMMARY"
