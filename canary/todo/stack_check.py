@@ -13,8 +13,9 @@ runs it as the check `stack` (and `run local.post` by hand). From the repository
    the LLM summary and its SSE stream, the worker, `alembic check`, `delivery check-schema`,
    the OTLP export.
 3. Run the checks after a deploy against the stack, as in a preview: the command line of
-   `smoke` (the platform runs it; `delivery run` refuses an operation cell) and
-   `delivery run preview.post --app-url ...` (`preview_gate`).
+   `smoke`, a default check of the SDK (the platform runs it; `delivery run` refuses an
+   operation cell), and `delivery run preview.post --app-url ...` (the default check `health`,
+   then `preview_gate`).
 4. Stop Redis (`/api/canary/status` gives 503; `/health` stays 200 degraded), then start it.
 The stack is removed at the end, also after a failure.
 """
@@ -39,6 +40,8 @@ LLM_STUB = "http://127.0.0.1:8081"
 OTLP_STUB = "http://127.0.0.1:4318"
 IMAGE = "infra2-canary-todo:local"
 MANIFEST = "canary/todo/runtime-hooks.manifest.json"
+# The release that the stack serves: `SERVICE_VERSION` of the App in `compose.yaml`.
+STACK_RELEASE = "local-standalone"
 DB_URL = "postgresql://todo:local-test-postgres@postgres:5432/todo"
 
 
@@ -294,11 +297,13 @@ def check_app(compose: list[str]) -> None:
 
 def check_smoke() -> None:
     """The `smoke` row as the platform runs it in each `*.operation` cell: its command line
-    from the repository root, with `APP_URL`. `delivery run` refuses these cells."""
+    from the repository root, with `APP_URL` and the release that the stack serves
+    (`APP_VERSION_REF`). The manifest inherits the row from the SDK (`inherit`). `delivery run`
+    refuses these cells."""
     manifest = RuntimeHooksManifest.from_file(MANIFEST)
     smoke: CheckRow = next(c for c in manifest.checks if c.id == "smoke")
     assert "preview.operation" in smoke.resolve_cells(), smoke.resolve_cells()
-    env = {k: v for k, v in os.environ.items() if k != "TARGET_URL"} | {"APP_URL": APP}
+    env = os.environ | {"APP_URL": APP, "APP_VERSION_REF": STACK_RELEASE}
     subprocess.run(list(smoke.argv), check=True, timeout=smoke.timeout_seconds, env=env)
     print(f"stack: smoke ok (budget {smoke.timeout_seconds:g} s)")
 

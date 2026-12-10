@@ -5,6 +5,7 @@
   "optional_env": [
     "TARGET_URL"
   ],
+  "inherit": "sdk",
   "checks": [
     {
       "id": "env_manifest",
@@ -65,25 +66,6 @@
           }
         }
       }
-    },
-    {
-      "id": "smoke",
-      "argv": [
-        "sh",
-        "-c",
-        "script=canary/todo/worker.py; [ -f worker.py ] && script=worker.py; url=\"${TARGET_URL:-$APP_URL}\"; exec python3 \"$script\" --once --health-url \"${url%/}/api/health\""
-      ],
-      "needs": [
-        "code",
-        "running_service"
-      ],
-      "required_env": [
-        "APP_URL",
-        "INFRA_SERVICE_ID"
-      ],
-      "writes": false,
-      "accepts_scale": false,
-      "timeout_seconds": 60
     },
     {
       "id": "preview_gate",

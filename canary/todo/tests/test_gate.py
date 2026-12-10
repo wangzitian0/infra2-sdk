@@ -21,12 +21,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gate  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
-ROWS: dict[str, CheckRow] = {
-    c.id: c
-    for c in RuntimeHooksManifest.from_file(REPO / "canary/todo/runtime-hooks.manifest.json").checks
-}
-# Each row that checks a running service runs Canary code, which needs the service key.
-SERVICE_ROWS = tuple(r.id for r in ROWS.values() if "running_service" in r.needs)
+MANIFEST = REPO / "canary/todo/runtime-hooks.manifest.json"
+ROWS: dict[str, CheckRow] = {c.id: c for c in RuntimeHooksManifest.from_file(MANIFEST).checks}
+# The rows that the file writes. The other rows are the default checks of the SDK (`inherit`).
+OWN_ROWS = tuple(c["id"] for c in json.loads(MANIFEST.read_text(encoding="utf-8"))["checks"])
+# Each row of the Canary that checks a running service runs Canary code, which needs the
+# service key.
+SERVICE_ROWS = tuple(i for i in OWN_ROWS if "running_service" in ROWS[i].needs)
 # The service key that the platform sets in the App and in the hook (`INFRA_SERVICE_ID`).
 KEY = "todo_v4_15/app"
 
@@ -227,10 +228,11 @@ def test_the_gate_needs_a_service_key() -> None:
     assert stop.value.code == 2, "argparse refuses a gate without --service"
 
 
-def test_the_rows_of_a_running_service_are_the_smoke_and_the_four_gates() -> None:
-    assert sorted(SERVICE_ROWS) == sorted(
-        ["smoke", "preview_gate", "staging_gate", "prod_gate", "scheduled_audit"]
-    )
+def test_the_rows_of_a_running_service_are_the_default_checks_and_the_four_gates() -> None:
+    assert SERVICE_ROWS == ("preview_gate", "staging_gate", "prod_gate", "scheduled_audit")
+    # The Canary writes no smoke: the two default checks of the SDK come with the one line.
+    assert [i for i in ROWS if i not in OWN_ROWS] == ["smoke", "health"]
+    assert all("infra2_sdk.delivery poll" in " ".join(ROWS[i].argv) for i in ("smoke", "health"))
 
 
 @pytest.mark.parametrize("row_id", SERVICE_ROWS)
@@ -250,15 +252,6 @@ def test_a_gate_row_checks_the_service_key_of_the_hook() -> None:
         other = _run_row("preview_gate", {"APP_URL": url, "INFRA_SERVICE_ID": "todo_v4_14/app"})
     assert other.returncode == 1
     assert "service is 'todo_v4_15/app', not 'todo_v4_14/app'" in other.stderr, other.stderr
-
-
-def test_the_smoke_row_reads_api_health_also_after_a_slash() -> None:
-    with _slot() as url:
-        for target in (url, f"{url}/"):
-            env = {"TARGET_URL": target, "APP_URL": "http://127.0.0.1:9", "INFRA_SERVICE_ID": KEY}
-            proc = _run_row("smoke", env)
-            assert proc.returncode == 0, (target, proc.stdout, proc.stderr)
-            assert json.loads(proc.stdout.splitlines()[-1])["health_url"] == f"{url}/api/health"
 
 
 def test_cold_start_polling_waits_until_checked_at_populates(

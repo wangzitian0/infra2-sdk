@@ -310,6 +310,7 @@ def _delivery(
     *args: str,
     env: dict[str, str] | None = None,
     required_env: list[str] | None = None,
+    inherit: str | None = None,
 ) -> tuple[int, str, dict[str, object]]:
     """Write a manifest, run `python -m infra2_sdk.delivery <args>`, return code, output, JSON."""
     manifest = tmp_path / "runtime-hooks.manifest.json"
@@ -320,6 +321,7 @@ def _delivery(
                 "service": "demo-app",
                 "required_env": required_env or [],
                 "checks": checks,
+                **({"inherit": inherit} if inherit else {}),
             }
         ),
         encoding="utf-8",
@@ -673,6 +675,142 @@ def test_check_hooks_cli(
     assert parsed["scheduled_audit"] == ["scheduled_audit"]
     assert _run_delivery_cli(monkeypatch, ["check-hooks", str(tmp_path / "missing.json")]) == 1
     capsys.readouterr()
+
+
+_INHERIT_ONLY = {"schema_version": 3, "service": "demo/app", "inherit": "sdk"}
+
+
+def test_a_manifest_inherits_the_default_checks_with_one_line() -> None:
+    """`inherit: "sdk"` (#324): the default checks of the SDK fill the seven train cells. A check
+    of the App with the id of a default check replaces it; each other check of the App follows."""
+    only_line = RuntimeHooksManifest.from_dict(_INHERIT_ONLY)
+    assert only_line.inherit == "sdk"
+    assert [c.id for c in only_line.checks] == ["smoke", "health"]
+    cells = {c.id: c.resolve_cells() for c in only_line.checks}
+    assert cells["smoke"] == ("preview.operation", "staging.operation", "prod.operation")
+    assert cells["health"] == ("preview.post", "staging.post", "prod.post", "scheduled_audit")
+    lines = {c.id: " ".join(c.argv) for c in only_line.checks}
+    for line in lines.values():
+        assert "python3 -m infra2_sdk.delivery poll" in line and "/api/health" in line
+    # The smoke waits for the release of the deploy; the check after it reads the health only.
+    assert "--expected-version" in lines["smoke"] and "--expected-version" not in lines["health"]
+    assert not any(c.writes for c in only_line.checks), "a default check runs in prod"
+    for check in only_line.checks:
+        poll_seconds = float(lines[check.id].split("--timeout-seconds ")[1].split()[0])
+        assert poll_seconds < check.timeout_seconds, "the poll ends before the runner stops it"
+
+    unit = {"id": "unit", "argv": ["true"]}
+    own_smoke = {"id": "smoke", "argv": ["true"], "needs": ["running_service"]}
+    merged = RuntimeHooksManifest.from_dict({**_INHERIT_ONLY, "checks": [unit, own_smoke]})
+    assert [c.id for c in merged.checks] == ["health", "unit", "smoke"]
+    assert merged.checks[2].argv == ("true",), "the check of the App replaces the default"
+    typed = RuntimeHooksManifest(
+        service="demo/app", inherit="sdk", checks=(CheckRow(id="unit", argv=("true",)),)
+    )
+    assert [c.id for c in typed.checks] == ["smoke", "health", "unit"]
+
+    # A manifest that is read again gets no second copy: infra2 builds the model from its dump.
+    for again in (merged.to_dict(), merged.model_dump(), json.loads(merged.to_json())):
+        assert RuntimeHooksManifest.from_dict(again) == merged
+    with pytest.raises(ValueError):
+        RuntimeHooksManifest.from_dict({**_INHERIT_ONLY, "inherit": "platform"})
+    with pytest.raises(ValueError):
+        RuntimeHooksManifest.from_dict({**_INHERIT_ONLY, "inherit": True})
+
+
+def test_without_the_inherit_line_an_empty_cell_still_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The default checks come only with the explicit line, and only for the train cells."""
+    unit = {"id": "unit", "argv": ["true"]}
+    mfile = tmp_path / "hooks.json"
+    mfile.write_text(
+        json.dumps({"schema_version": 3, "service": "demo/app", "checks": [unit]}), "utf-8"
+    )
+    capsys.readouterr()
+    assert _run_delivery_cli(monkeypatch, ["check-hooks", str(mfile), "--strict-train"]) == 1
+    err = capsys.readouterr().err
+    # The error of each empty cell names the one line that fills it.
+    assert (
+        "cell 'preview.operation' has no check: declare a check with id='smoke' and "
+        """needs=['running_service'], or set "inherit": "sdk\"""" in err
+    )
+    assert """cell 'scheduled_audit' has no check: declare one, or set "inherit": "sdk\"""" in err
+    assert _run_delivery_cli(monkeypatch, ["check-hooks", str(mfile)]) == 0
+    assert json.loads(capsys.readouterr().out)["inherited"] == []
+    with pytest.raises(ValueError):
+        RuntimeHooksManifest.from_dict({"schema_version": 3, "service": "demo/app"})
+    with pytest.raises(ValueError, match="at least one check"):
+        RuntimeHooksManifest.from_dict({"schema_version": 3, "service": "demo/app", "checks": []})
+
+    mfile.write_text(json.dumps({**_INHERIT_ONLY, "checks": [unit]}), "utf-8")
+    assert _run_delivery_cli(monkeypatch, ["check-hooks", str(mfile), "--strict-train"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["inherited"] == ["smoke", "health"]
+    assert set(shown["checks"]) == {"smoke", "health", "unit"}
+
+    # A cell of the repository pipeline has no default check: the rule of `run` stays.
+    code, out, res = _delivery(tmp_path, [], "run", "ci.pre", inherit="sdk")
+    assert code == 1 and res["passed"] is False
+    assert "the manifest has no check for ci.pre" in out
+
+
+def test_the_default_checks_poll_api_health_of_the_app(tmp_path: Path) -> None:
+    """The two default checks as a runner starts them: their argv, with `APP_URL` and the
+    release of the deploy (`APP_VERSION_REF`)."""
+    paths: list[str] = []
+    answer = json.dumps({"ok": True, "status": "healthy", "version": "v1.2.3"}).encode()
+
+    class _App(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            # The request line as sent: `self.path` has `//` reduced to `/`.
+            paths.append(self.requestline.split()[1])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _App)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+    # `python3` of a check is the interpreter that holds the SDK, as in the venv of a runner.
+    env = {"PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"}
+    rows = {c.id: list(c.argv) for c in RuntimeHooksManifest.from_dict(_INHERIT_ONLY).checks}
+
+    def _row(row_id: str, **given: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            rows[row_id], env={**env, **given}, capture_output=True, text=True, timeout=60
+        )
+
+    try:
+        smoke = _row("smoke", APP_URL=f"{url}/", APP_VERSION_REF="v1.2.3")
+        assert smoke.returncode == 0, (smoke.stdout, smoke.stderr)
+        assert json.loads(smoke.stdout)["observed_version"] == "v1.2.3"
+        health = _row("health", APP_URL=url)
+        assert health.returncode == 0, (health.stdout, health.stderr)
+        assert paths == ["/api/health", "/api/health"], "also when APP_URL ends in a slash"
+
+        # A smoke that names no release checks no release: it stops, it does not pass.
+        no_release = _row("smoke", APP_URL=url)
+        assert no_release.returncode != 0 and "APP_VERSION_REF is not set" in no_release.stderr
+        for row_id in rows:
+            no_url = _row(row_id, APP_VERSION_REF="v1.2.3")
+            assert no_url.returncode != 0 and "APP_URL is not set" in no_url.stderr, row_id
+        assert len(paths) == 2, "a check that stops sends no request"
+
+        # Through the pipeline of the SDK: a manifest of the one line has a check after a deploy.
+        code, out, res = _delivery(
+            tmp_path, [], "run", "preview.post", "--app-url", url, env=env, inherit="sdk"
+        )
+        assert code == 0, out
+        assert [c["id"] for c in res["checks"]] == ["hooks", "health"]  # type: ignore[index]
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_poll_cli_rejects_html_empty_unhealthy_and_scrubs_secrets(
