@@ -38,7 +38,6 @@ def test_resolve_tier_all_canonical_aliases_and_preview_slots() -> None:
     assert resolve_tier("test", github_actions=True) is EnvironmentTier.GITHUB_CI
     assert resolve_tier("github_ci") is EnvironmentTier.GITHUB_CI
     assert resolve_tier("canary") is EnvironmentTier.PREVIEW
-    assert resolve_tier("preview/canary_preview") is EnvironmentTier.PREVIEW
     assert resolve_tier("pr-42") is EnvironmentTier.PREVIEW
     assert resolve_tier("pr_42") is EnvironmentTier.PREVIEW
     assert resolve_tier("branch-feat-x") is EnvironmentTier.PREVIEW
@@ -51,6 +50,10 @@ def test_resolve_tier_all_canonical_aliases_and_preview_slots() -> None:
         resolve_tier(123)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="unknown environment"):
         resolve_tier("qa-unknown")
+    with pytest.raises(ValueError, match="unknown environment"):
+        resolve_tier("canary-preview")
+    with pytest.raises(ValueError, match="unknown environment"):
+        resolve_tier("preview/canary_preview")
     with pytest.raises(ValueError, match="unknown environment"):
         resolve_tier("preview/")
     with pytest.raises(ValueError, match="unknown environment"):

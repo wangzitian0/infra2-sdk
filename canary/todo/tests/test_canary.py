@@ -718,3 +718,23 @@ def test_negative_status_cache_ttl_expires_faster_than_healthy_ttl(monkeypatch) 
     clock[0] = 133.5
     assert todo_mod.cached_canary_status()["ok"] is True
     assert calls == 3
+
+
+def test_canary_app_module_import_skips_pydantic_ai_eager_load() -> None:
+    """#380: importing canary/todo/app.py must not eagerly load pydantic_ai at boot."""
+    import subprocess
+    import sys
+
+    script = (
+        "import sys; sys.path.insert(0, str(sys.argv[1])); "
+        "import app; "
+        "assert 'pydantic_ai' not in sys.modules, 'pydantic_ai imported eagerly'; "
+        "assert 'pydantic_ai.exceptions' not in sys.modules"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(TODO_DIR)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
