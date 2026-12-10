@@ -361,15 +361,70 @@ class CheckRow(ContractModel):
         return self
 
 
+# The default checks of the SDK (#324). A manifest gets them only with ``inherit: "sdk"``. Each
+# one polls the health route that infra2 reads, so each of the seven train cells has a check.
+# ``smoke`` (the ``*.operation`` cells) waits for the release of the deploy. ``health`` (the
+# cells after a deploy and ``scheduled_audit``) reads the health only.
+_POLL_HEALTH = (
+    'url="${APP_URL:?APP_URL is not set}"; '
+    'exec python3 -m infra2_sdk.delivery poll --url "${url%/}/api/health"'
+)
+# A poll prints only at its end. It ends before a runner stops a check that prints nothing
+# (`STALL_SECONDS`), so a failed poll prints its reason.
+_SMOKE_POLL_SECONDS = int(_runner.STALL_SECONDS) - 10
+_DEFAULT_CHECKS: tuple[Mapping[str, Any], ...] = (
+    {
+        "id": "smoke",
+        "argv": (
+            "sh",
+            "-c",
+            f'{_POLL_HEALTH} --expected-version "${{APP_VERSION_REF:?APP_VERSION_REF is not set}}"'
+            f" --timeout-seconds {_SMOKE_POLL_SECONDS} --interval-seconds 5",
+        ),
+        "needs": ("running_service",),
+        "timeout_seconds": _SMOKE_POLL_SECONDS + 20,
+        "required_env": ("APP_URL",),
+    },
+    {
+        "id": "health",
+        "argv": ("sh", "-c", f"{_POLL_HEALTH} --timeout-seconds 20 --interval-seconds 2"),
+        "needs": ("running_service",),
+        "timeout_seconds": 30,
+        "required_env": ("APP_URL",),
+    },
+)
+
+
 class RuntimeHooksManifest(ContractModel):
-    """Schema v3 runtime-hooks.manifest.json contract."""
+    """Schema v3 runtime-hooks.manifest.json contract.
+
+    ``inherit: "sdk"`` puts the default checks of the SDK before the checks of the manifest. A
+    check of the manifest with the id of a default check replaces it.
+    """
 
     schema_version: int = _HOOKS_SCHEMA_VERSION
     service: str
     artifacts_dir: str = ".artifacts/hooks"
     required_env: tuple[str, ...] = ()
     optional_env: tuple[str, ...] = ()
+    inherit: Literal["sdk"] | None = None
     checks: tuple[CheckRow, ...]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _inherit_default_checks(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping) or data.get("inherit") != "sdk":
+            return data
+        own = data.get("checks") or ()
+        if not isinstance(own, (list, tuple)):
+            return data  # The validation of `checks` names the wrong type.
+        own_ids = {
+            c.id if isinstance(c, CheckRow) else c.get("id") if isinstance(c, Mapping) else None
+            for c in own
+        }
+        # A manifest that is read again holds the default checks as its own: no second copy.
+        defaults = [dict(row) for row in _DEFAULT_CHECKS if row["id"] not in own_ids]
+        return {**data, "checks": (*defaults, *own)}
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -771,6 +826,17 @@ _TRAIN_REQUIRED_CELLS: tuple[str, ...] = (
 )
 
 
+_INHERIT_HINT = '"inherit": "sdk"'
+
+
+def _inherited_ids(manifest: RuntimeHooksManifest) -> list[str]:
+    """The ids of the checks of ``manifest`` that are default checks of the SDK."""
+    if manifest.inherit is None:
+        return []
+    defaults = {row["id"]: CheckRow(**row) for row in _DEFAULT_CHECKS}
+    return [c.id for c in manifest.checks if defaults.get(c.id) == c]
+
+
 def _train_slot_problems(manifest: RuntimeHooksManifest) -> list[str]:
     """Return actionable errors for any empty train cell in ``manifest``."""
     by_cell: dict[str, list[CheckRow]] = {cell: [] for cell in _TRAIN_REQUIRED_CELLS}
@@ -787,10 +853,10 @@ def _train_slot_problems(manifest: RuntimeHooksManifest) -> list[str]:
         if cell.endswith(".operation"):
             problems.append(
                 f"cell {cell!r} has no check: declare a check with id='smoke' "
-                "and needs=['running_service']"
+                f"and needs=['running_service'], or set {_INHERIT_HINT}"
             )
         else:
-            problems.append(f"cell {cell!r} has no check")
+            problems.append(f"cell {cell!r} has no check: declare one, or set {_INHERIT_HINT}")
     return problems
 
 
@@ -1016,7 +1082,16 @@ def _main(argv: Sequence[str] | None = None) -> int:
             if args.strict_train and (slot_errors := _train_slot_problems(manifest)):
                 raise ValueError("; ".join(slot_errors))
             resolved = {c.id: c.resolve_cells() for c in manifest.checks}
-            print(json.dumps({"service": manifest.service, "checks": resolved}, sort_keys=True))
+            print(
+                json.dumps(
+                    {
+                        "service": manifest.service,
+                        "checks": resolved,
+                        "inherited": _inherited_ids(manifest),
+                    },
+                    sort_keys=True,
+                )
+            )
             return 0
 
         res = _poll_until_healthy(

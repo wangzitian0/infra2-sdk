@@ -4,6 +4,16 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+Adds the default checks of the SDK, which an App inherits with one line in its hooks manifest (#324).
+
+### Added
+
+- **`delivery`**: `"inherit": "sdk"` in `runtime-hooks.manifest.json` puts two default checks before the checks of the manifest: `smoke` (the three `*.operation` cells; `poll` of `/api/health` until the App serves `APP_VERSION_REF`) and `health` (`preview.post`, `staging.post`, `prod.post`, `scheduled_audit`; `poll` of `/api/health`). A check of the manifest with the same id replaces a default check. A manifest without the line is as before: an empty train cell fails `check-hooks --strict-train`, and its error now names the line. `check-hooks` prints the ids of the default checks in `inherited`. An SDK release without `inherit` refuses a manifest that has it.
+
+### Canary
+
+- **`canary/todo`**: The hooks manifest inherits the default checks and writes no `smoke` row (8 written rows before, 7 now). The `smoke` of the release train is now the default check: it checks `ok`, `status` and the release, where the old row ran one `worker.py --once` request and checked no release. The stack check gives the default `smoke` the release of the stack.
+
 ## 4.15.13 - 2026-12-10
 
 Shortens the Canary unhealthy status cache TTL and retries transient 5xx responses on `/api/health` in the runtime gate (#378).

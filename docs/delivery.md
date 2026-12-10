@@ -10,7 +10,7 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
 
 | Name | What it gives |
 |---|---|
-| `RuntimeHooksManifest` | The `runtime-hooks.manifest.json` of an App: `schema_version` (3), `service`, `artifacts_dir`, `required_env`, `optional_env`, `checks` |
+| `RuntimeHooksManifest` | The `runtime-hooks.manifest.json` of an App: `schema_version` (3), `service`, `artifacts_dir`, `required_env`, `optional_env`, `inherit`, `checks` |
 | `CheckRow` | One check: `id`, `argv`, `needs`, `writes`, `accepts_scale`, `timeout_seconds`, `bootstrap`, `required_env`, `optional_env`, `checkout_lineage`, `cells`, `off`; `resolve_cells()` gives the cells where it runs |
 | `CELL_POLICIES` | The 16 cells of `stages.yaml`, read only: 5 stages (`local`, `ci`, `preview`, `staging`, `prod`) × 3 phases (`pre`, `operation`, `post`), and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
@@ -39,7 +39,7 @@ budget of `ci.pre` plus `ci.operation` in `stages.yaml`; a test checks it.
 | Command | Exit |
 |---|---|
 | `python -m infra2_sdk.delivery run <cell> [--cwd .] [--manifest runtime-hooks.manifest.json] [--app-url <url>] [--version-ref local] [--json <path>]` | 0 each check passed; 1 a check failed, no check of the App is in the cell, or the cell is not one the App runs |
-| `python -m infra2_sdk.delivery check-hooks <manifest.json> [--strict-train]` | 0 valid; 1 invalid (with `--strict-train`, requires all 7 train cells and `smoke`) |
+| `python -m infra2_sdk.delivery check-hooks <manifest.json> [--strict-train]` | 0 valid; 1 invalid (with `--strict-train`, requires all 7 train cells and `smoke`). It prints `{service, checks, inherited}`: the cells of each check, and the ids of the default checks |
 | `python -m infra2_sdk.delivery doctor [--cwd .] [--env-manifest env.manifest.json] [--hooks-manifest runtime-hooks.manifest.json] [--json]` | 0 when env & hooks manifests, train slots, stage budgets, and script paths pass; 1 otherwise |
 | `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--timeout-seconds 60] [--interval-seconds 2]` | 0 when the answer is HTTP 200 with `ok=true` or a healthy `status` (never `degraded` or `unhealthy`), and the version matches; 1 at the timeout |
 | `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
@@ -82,6 +82,33 @@ exit_code, seconds, detail, stdout_tail, stderr_tail}]}`.
 
 The SDK had a runner until 4.14.4 (`run-cell`), removed because no App called it. The Canary
 Todo calls `run`; infra2 runs the stages after a deploy with its own copy.
+
+## Default checks: `inherit`
+
+One line in the manifest gives an App the default checks of the SDK: `"inherit": "sdk"`. A
+manifest without the line holds only the checks that it writes.
+
+| Id | Cells | What it runs | `timeout_seconds` |
+|---|---|---|---|
+| `smoke` | `preview.operation`, `staging.operation`, `prod.operation` | `poll --url $APP_URL/api/health --expected-version $APP_VERSION_REF --timeout-seconds 80 --interval-seconds 5` | 100 |
+| `health` | `preview.post`, `staging.post`, `prod.post`, `scheduled_audit` | `poll --url $APP_URL/api/health --timeout-seconds 20 --interval-seconds 2` | 30 |
+
+- The two checks fill the 7 cells that the release train needs (`check-hooks --strict-train`).
+  `/api/health` is the route that infra2 reads. `smoke` waits until the App serves the release
+  of the deploy. `health` reads the health only.
+- Each check stops when `APP_URL` is not set. `smoke` also stops when `APP_VERSION_REF` is not
+  set: it does not pass without a release.
+- A poll prints only at its end. Each poll ends before the runner stops a check that prints
+  nothing (`STALL_SECONDS`), so a failed check prints its reason.
+- A check of the manifest with the id `smoke` or `health` replaces the default check of that id.
+- Order: the default checks, then the checks of the manifest.
+- The cells of the repository pipeline (`local.*`, `ci.*`) have no default check, and a cell
+  with no check still fails.
+- The SDK that reads the manifest gives the default checks: the SDK of the App for `run`,
+  `check-hooks` and `doctor`, and the SDK of infra2 for the stages after a deploy. The command
+  of a check runs with the SDK of the App.
+- An SDK release that does not know `inherit` refuses the manifest (`Extra inputs are not
+  permitted`). It never runs the manifest with fewer checks.
 
 ## `check-schema`
 

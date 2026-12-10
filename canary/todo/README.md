@@ -15,7 +15,7 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
 | `canary_settings.py` | `CanarySettings`: each variable that the Canary code reads, with the shared names from `RuntimeEnvKey`; the manifest comes from it at start |
 | `env.manifest.json` | The environment manifest of `CanarySettings`, from `python -m infra2_sdk.config export canary_settings:CanarySettings`; the check `env_manifest` keeps it current. The image does not hold it, and infra2 does not read it yet |
 | `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
-| `runtime-hooks.manifest.json` | The one hooks manifest: `env_manifest`, `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and `smoke`, the three gates and `scheduled_audit` for the stages after a deploy |
+| `runtime-hooks.manifest.json` | The one hooks manifest: `env_manifest`, `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and, for the stages after a deploy, `"inherit": "sdk"` (the default checks `smoke` and `health` of the SDK, [docs/delivery.md](../../docs/delivery.md)), the three gates and `scheduled_audit` |
 | `gate.py` | The gate of a running slot: `/api/health` with a fresh verdict, the service key (`--service`, required), the release (`version` and the installed `sdk_version`), and SSO on the LLM route |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
 | `ui.py` | The page at `/` |
@@ -27,7 +27,7 @@ To create a new Python FastAPI App for `infra2`, copy the pattern of 4 files and
 
 1. **Settings (`canary_settings.py` → `settings.py`)**: keep only the `RuntimeEnvKey` variables your App reads plus your own config fields, then run `python -m infra2_sdk.config export settings:Settings --json env.manifest.json`.
 2. **App & Migrations (`app.py`, `canary_schema.py`, `migrations/`)**: wire `assert_env`, `init_service`, `serve`, `/api/health` (transitional until `infra2` unifies on `/health`), and optional `GET /api/attachments/presign` or `worker.py` (`compose.yaml` `worker` profile).
-3. **Hooks (`runtime-hooks.manifest.json`)**: adapt `service`, `unit`, `smoke`, and `gate` checks, then run `python -m infra2_sdk.delivery doctor` locally to verify manifest rules, all 7 train slots, stage budgets, and script paths.
+3. **Hooks (`runtime-hooks.manifest.json`)**: keep `"inherit": "sdk"` (the default `smoke` and `health` checks), adapt `service`, `unit`, and the gate checks, then run `python -m infra2_sdk.delivery doctor` locally to verify manifest rules, all 7 train slots, stage budgets, and script paths.
 4. **Build & CI (`Dockerfile.starter`, `starter-ci.yml`)**: pin the released `infra2-sdk` GitHub wheel URL in your `pyproject.toml` and push your initial `v0.1.0` tag. For Next.js frontends, see [docs/frontend.md](../../docs/frontend.md).
 
 ## Rules it keeps
@@ -43,8 +43,7 @@ To create a new Python FastAPI App for `infra2`, copy the pattern of 4 files and
   manifest, and the app still starts without it to report it as `unconfigured`.
 - **The service key comes from the platform.** The app, the worker and the gates read it only
   from `INFRA_SERVICE_ID`, which infra2 sets in each App container and hook environment.
-  Without it the app and the worker do not start, and each row of a running service (`smoke`
-  and the gates) stops. `/api/canary/status` and `/api/health` report it as `service`; `/health`
+  Without it the app and the worker do not start, and each gate row stops. `/api/canary/status` and `/api/health` report it as `service`; `/health`
   of the SDK reports the telemetry name (`CANARY_SERVICE_NAME`), which the platform also sets
   for each instance. The image
   holds no key, so one image runs as each service of its SDK line, for example `todo_v4_15/app`.
