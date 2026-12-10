@@ -4,9 +4,17 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## 4.15.12 - 2026-12-10
+
+Shares one async HTTP client across Canary probe runs, records Canary thread CPU and event-loop lag stall telemetry, and updates Preview stage definitions to `merge_main` (#375, #376).
+
 ### Canary
 
 - **`canary/todo`**: Share one `httpx.AsyncClient` across the three HTTP probes in `run_all_checks()`, record per-check `canary.wall_ms` / `canary.cpu_ms` and run-level `canary.max_loop_lag_ms` / `canary.loop_cpu_ms` span attributes, and log thread CPU/lag diagnostics on probe failures ([#374](https://github.com/wangzitian0/infra2-sdk/issues/374)).
+
+### Changed
+
+- **`delivery`**: Update the three Preview cells in `stages.yaml` to document `trigger: merge_main` for App `main` commit checks (`wangzitian0/infra2#2321`, `#376`).
 
 ## 4.15.11 - 2026-12-09
 
