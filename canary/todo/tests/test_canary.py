@@ -667,3 +667,48 @@ def test_attachments_presign_endpoint(monkeypatch) -> None:
     assert body["key"] == "uploads/docs/a.pdf"
     assert body["url"].startswith("https://files.example/bucket/uploads/docs/a.pdf?")
     assert body["expires_in"] == 300
+
+
+def test_negative_status_cache_ttl_expires_faster_than_healthy_ttl(monkeypatch) -> None:
+    """Healthy verdicts cache for status_cache_ttl_seconds (30s); failures expire after 3s."""
+    todo_mod = load_todo_module("todo_app_neg_cache")
+    clock = [100.0]
+    outcomes = iter(
+        [
+            {"ok": False, "status": "fail", "checks": {}},
+            {"ok": True, "status": "healthy", "checks": {}},
+            {"ok": True, "status": "healthy", "checks": {}},
+        ]
+    )
+    calls = 0
+
+    def _fake_run() -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return next(outcomes)
+
+    monkeypatch.setattr(todo_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(todo_mod, "run_all_checks", _fake_run)
+    todo_mod._STATUS_CACHE = None
+
+    assert todo_mod.cached_canary_status()["ok"] is False
+    assert calls == 1
+
+    # Within negative TTL (3s): serves cached failure without re-probing.
+    clock[0] = 102.0
+    assert todo_mod.cached_canary_status()["ok"] is False
+    assert calls == 1
+
+    # Past negative TTL (3s): refreshes even though healthy TTL is 30s.
+    clock[0] = 103.5
+    assert todo_mod.cached_canary_status()["ok"] is True
+    assert calls == 2
+
+    # Healthy verdict stays cached past 3s up to 30s, then refreshes at +30s.
+    clock[0] = 120.0
+    assert todo_mod.cached_canary_status()["ok"] is True
+    assert calls == 2
+
+    clock[0] = 133.5
+    assert todo_mod.cached_canary_status()["ok"] is True
+    assert calls == 3

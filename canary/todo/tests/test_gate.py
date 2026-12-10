@@ -136,7 +136,10 @@ def test_each_failed_check_is_named(health: dict, kwargs: dict, problem: str) ->
     assert any(problem in p for p in problems), problems
 
 
-def test_an_open_llm_route_or_a_failed_health_route_fails() -> None:
+def test_an_open_llm_route_or_a_failed_health_route_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.0)
     with _slot(summary_status=200) as url:
         assert gate.check(url, service=KEY, sso=True) == [
             "POST /api/todos/summary without a login: HTTP 200"
@@ -145,6 +148,55 @@ def test_an_open_llm_route_or_a_failed_health_route_fails() -> None:
     with _slot(health_status=503) as url:
         assert gate.check(url, service=KEY) == ["GET /api/health: HTTP 503"]
         assert gate.main([url, "--service", KEY]) == 1
+
+
+def test_transient_503_on_health_recovers_within_retry_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.0)
+    responses = iter(
+        [
+            (503, "{}"),
+            (
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "status": "healthy",
+                        "service": KEY,
+                        "canary": {"ok": True, "checked_at": _now()},
+                    }
+                ),
+            ),
+        ]
+    )
+    seen: list[str] = []
+
+    def _fake_request(url: str, **_: object) -> tuple[int, str]:
+        seen.append(url)
+        return next(responses)
+
+    monkeypatch.setattr(gate, "_request", _fake_request)
+    assert gate.check("https://todo.example.test", service=KEY) == []
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize("status_code", [404, 500])
+def test_non_retryable_health_status_fails_on_first_try(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.0)
+    seen: list[str] = []
+
+    def _fake_request(url: str, **_: object) -> tuple[int, str]:
+        seen.append(url)
+        return status_code, "{}"
+
+    monkeypatch.setattr(gate, "_request", _fake_request)
+    assert gate.check("https://todo.example.test", service=KEY) == [
+        f"GET /api/health: HTTP {status_code}"
+    ]
+    assert len(seen) == 1
 
 
 def test_no_answer_is_tried_again_then_named(monkeypatch: pytest.MonkeyPatch) -> None:

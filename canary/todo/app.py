@@ -71,6 +71,7 @@ SERVICE_TRACER_NAME = _BOOT_CFG.canary_service_name
 
 CHECK_DEADLINE_SECONDS = 8.0
 READINESS_TIMEOUT_SECONDS = CHECK_DEADLINE_SECONDS + 2.0
+NEGATIVE_STATUS_CACHE_TTL_SECONDS = 3.0
 PASS, FAIL, UNCONFIGURED = "pass", "fail", "unconfigured"
 GATING_CHECKS = ("postgres", "redis", "s3")
 INFORMATIONAL_CHECKS = ("signoz", "openpanel", "authentik")
@@ -599,7 +600,12 @@ def cached_canary_status() -> dict[str, Any]:
     ttl = _settings().status_cache_ttl_seconds
     with _STATUS_LOCK:
         cached = _STATUS_CACHE
-        if cached is None or time.monotonic() - cached[0] >= ttl:
+        effective_ttl = (
+            ttl
+            if cached is not None and cached[1].get("ok") is True
+            else min(ttl, NEGATIVE_STATUS_CACHE_TTL_SECONDS)
+        )
+        if cached is None or time.monotonic() - cached[0] >= effective_ttl:
             cached = (time.monotonic(), run_all_checks())
             _STATUS_CACHE = cached
         doc = dict(cached[1])
