@@ -8,7 +8,7 @@ Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
 
 - `GET /api/health` answers 200 with `ok`, `status: healthy` and a canary verdict that is `ok`
   and at most `--max-verdict-age` seconds old, and not more than 60 s in the future. Network
-  errors get 3 tries, 3 s apart.
+  errors and transient 502/503/504 responses on `GET /api/health` get 3 tries, 3 s apart.
 - `--service`: the `service` of the answer equals it. It is required. The gate rows pass
   `INFRA_SERVICE_ID`, the key that the platform sets in the App and in the hook, and their shell
   stops when it is not set.
@@ -39,6 +39,7 @@ from collections.abc import Sequence
 
 RELEASE_TAG = re.compile(r"v(\d+\.\d+\.\d+)")
 SSO_STATUSES = frozenset({301, 302, 303, 307, 308, 401, 403})
+RETRYABLE_HEALTH_STATUSES = frozenset({502, 503, 504})
 TRIES = 3
 FUTURE_SLACK_SECONDS = 60.0  # clock skew between the slot and the caller
 PAUSE_SECONDS = 3.0
@@ -67,14 +68,19 @@ def _request(url: str, *, method: str = "GET", data: bytes | None = None) -> tup
         return int(err.code), (err.read().decode("utf-8", "replace") if err.fp else "")
 
 
-def _with_tries(url: str, **kwargs: object) -> tuple[int, str]:
+def _with_tries(
+    url: str, *, retry_statuses: frozenset[int] = frozenset(), **kwargs: object
+) -> tuple[int, str]:
     for attempt in range(1, TRIES + 1):
         try:
-            return _request(url, **kwargs)  # type: ignore[arg-type]
+            status, body = _request(url, **kwargs)  # type: ignore[arg-type]
         except OSError as exc:
             if attempt == TRIES:
                 raise OSError(f"{url}: no HTTP answer after {TRIES} tries: {exc}") from exc
-            time.sleep(PAUSE_SECONDS)
+        else:
+            if status not in retry_statuses or attempt == TRIES:
+                return status, body
+        time.sleep(PAUSE_SECONDS)
     raise AssertionError("unreachable")
 
 
@@ -113,7 +119,7 @@ def check(
     problems: list[str] = []
     deadline = time.monotonic() + max(0.0, float(cold_start_seconds))
     while True:
-        status, body = _with_tries(f"{base}/api/health")
+        status, body = _with_tries(f"{base}/api/health", retry_statuses=RETRYABLE_HEALTH_STATUSES)
         if status != 200:
             return [f"GET /api/health: HTTP {status}"]
         try:
