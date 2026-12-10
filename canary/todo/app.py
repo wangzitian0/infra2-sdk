@@ -31,7 +31,6 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from opentelemetry import metrics as otel_metrics
 from opentelemetry import trace as otel_trace
 from pydantic import BaseModel, Field, StrictBool, StrictStr
-from pydantic_ai.exceptions import UserError
 
 from infra2_sdk import __version__ as _SDK_VERSION
 from infra2_sdk.config import (
@@ -887,6 +886,8 @@ def _prepare_todo_summary(
     """The input of one summary run. The last two items are the agent and its usage limit."""
     if not _settings().llm_api_key:
         return None
+    from pydantic_ai.exceptions import UserError
+
     try:
         settings = LlmSettings.from_env(os.environ)
         model_label = settings.role_model("small")

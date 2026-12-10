@@ -137,7 +137,6 @@ class RuntimeEnvKey(StrEnum):
 _LOCAL_DEV_VALUES = frozenset({"dev", "development", "local", "local_dev"})
 _LOCAL_TEST_VALUES = frozenset({"test", "testing", "ci", "local_ci", "local_test"})
 _PRODUCTION_VALUES = frozenset({"prod", "production"})
-_CANARY_SLOT = "canary-preview"
 _PREVIEW_RE = re.compile(
     r"\A(?:canary|branch-[a-z0-9][a-z0-9._-]*|pr-[1-9][0-9]*|commit-[0-9a-f]{7,40}|tag-v[0-9]+-[0-9]+-[0-9]+)\Z"
 )
@@ -146,8 +145,6 @@ _PREVIEW_RE = re.compile(
 def canonicalize_preview_name(cleaned: str) -> str:
     """Normalize a lowercased preview slot alias into canonical hyphenated form."""
     stripped = cleaned.removeprefix("preview/")
-    if stripped == "canary_preview":
-        return "canary-preview"
     match = _UNDERSCORE_PREVIEW_RE.match(stripped)
     if match is not None:
         rest = match["rest"].replace("_", "-") if match["prefix"] == "tag" else match["rest"]
@@ -165,9 +162,9 @@ def is_preview_alias(value: str) -> bool:
         if not stripped:
             return False
         alias = canonicalize_preview_name(stripped)
-        return alias == _CANARY_SLOT or bool(_PREVIEW_RE.match(alias))
+        return bool(_PREVIEW_RE.match(alias))
     alias = canonicalize_preview_name(cleaned)
-    return alias == _CANARY_SLOT or bool(_PREVIEW_RE.match(alias))
+    return bool(_PREVIEW_RE.match(alias))
 
 
 def resolve_tier(value: str | EnvironmentTier, *, github_actions: bool = False) -> EnvironmentTier:
