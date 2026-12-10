@@ -8,7 +8,7 @@ Adds the default checks of the SDK, which an App inherits with one line in its h
 
 ### Added
 
-- **`delivery`**: `"inherit": "sdk"` in `runtime-hooks.manifest.json` puts two default checks before the checks of the manifest: `smoke` (the three `*.operation` cells; `poll` of `/api/health` until the App serves `APP_VERSION_REF`) and `health` (`preview.post`, `staging.post`, `prod.post`, `scheduled_audit`; `poll` of `/api/health`). A check of the manifest with the same id replaces a default check. A manifest without the line is as before: an empty train cell fails `check-hooks --strict-train`, and its error now names the line. `check-hooks` prints the ids of the default checks in `inherited`. An SDK release without `inherit` refuses a manifest that has it.
+- **`delivery`**: `"inherit": "sdk"` in `runtime-hooks.manifest.json` puts two default checks before the checks of the manifest: `smoke` (the three `*.operation` cells; `poll` of `/api/health` until the App serves `APP_VERSION_REF`) and `health` (`preview.post`, `staging.post`, `prod.post`, `scheduled_audit`; `poll` of `/api/health`). A check of the manifest with the same id replaces a default check. A manifest without the line is as before: an empty train cell fails `check-hooks --strict-train`, and its error now names the line. `check-hooks` prints the ids of the default checks in `inherited`. An SDK release without `inherit` refuses a manifest that has it, so the SDK lock of infra2 moves to this release before an App manifest has the line, or in the same pull request as the Canary tag ([docs/delivery.md](docs/delivery.md)).
 
 ### Canary
 
