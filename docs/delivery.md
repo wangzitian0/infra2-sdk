@@ -105,10 +105,14 @@ manifest without the line holds only the checks that it writes.
 - The cells of the repository pipeline (`local.*`, `ci.*`) have no default check, and a cell
   with no check still fails.
 - The SDK that reads the manifest gives the default checks: the SDK of the App for `run`,
-  `check-hooks` and `doctor`, and the SDK of infra2 for the stages after a deploy. The command
-  of a check runs with the SDK of the App.
+  `check-hooks` and `doctor`, and the SDK of infra2 for the stages after a deploy. infra2 runs
+  the command of a check in the hook environment of the App: the SDK of the lock of the App,
+  or the Python of the runner when the App has no lock.
 - An SDK release that does not know `inherit` refuses the manifest (`Extra inputs are not
   permitted`). It never runs the manifest with fewer checks.
+- Order of an upgrade: first the SDK lock of infra2 holds a release with `inherit`, then an
+  App writes the line or moves to a tag that has it. In the other order the hooks of the App
+  fail at the read of the manifest.
 
 ## `check-schema`
 

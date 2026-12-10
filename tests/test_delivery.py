@@ -708,6 +708,11 @@ def test_a_manifest_inherits_the_default_checks_with_one_line() -> None:
         service="demo/app", inherit="sdk", checks=(CheckRow(id="unit", argv=("true",)),)
     )
     assert [c.id for c in typed.checks] == ["smoke", "health", "unit"]
+    # The id is compared as the check keeps it: without spaces at the ends.
+    spaced = RuntimeHooksManifest.from_dict(
+        {**_INHERIT_ONLY, "checks": [{**own_smoke, "id": " smoke "}]}
+    )
+    assert [c.id for c in spaced.checks] == ["health", "smoke"]
 
     # A manifest that is read again gets no second copy: infra2 builds the model from its dump.
     for again in (merged.to_dict(), merged.model_dump(), json.loads(merged.to_json())):
@@ -748,6 +753,14 @@ def test_without_the_inherit_line_an_empty_cell_still_fails(
     shown = json.loads(capsys.readouterr().out)
     assert shown["inherited"] == ["smoke", "health"]
     assert set(shown["checks"]) == {"smoke", "health", "unit"}
+
+    # A manifest with the line that turns its smoke off: the error does not ask for the line.
+    smoke_off = {"id": "smoke", "argv": ["true"], "off": {"reason": "test"}}
+    mfile.write_text(json.dumps({**_INHERIT_ONLY, "checks": [smoke_off]}), "utf-8")
+    assert _run_delivery_cli(monkeypatch, ["check-hooks", str(mfile), "--strict-train"]) == 1
+    err = capsys.readouterr().err
+    assert "cell 'staging.operation' has no check: declare a check with id='smoke'" in err
+    assert "inherit" not in err
 
     # A cell of the repository pipeline has no default check: the rule of `run` stays.
     code, out, res = _delivery(tmp_path, [], "run", "ci.pre", inherit="sdk")

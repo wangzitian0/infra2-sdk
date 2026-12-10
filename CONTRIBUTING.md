@@ -74,7 +74,9 @@ is a new Canary image and an infra2 pin PR, so fewer releases mean fewer Staging
    that the image runs that SDK version. A second run of a tag keeps the release and the
    image that exist: `scripts/registry_tag_digest.sh` reads the registry before the build,
    and the job fails when the registry gives no clear answer.
-7. **Staging** — infra2 opens the pull request that pins its Canary slot to the release; merge
+7. **Staging** — infra2 opens the pull request that pins its Canary slot to the release. The
+   same pull request moves the SDK lock of infra2 to the release: infra2 reads the Canary
+   manifest with its own SDK, which refuses a field that it does not know. Merge
    it through the infra2 merge gate; after the Staging train,
    `python -m tools.canary_verify --env staging --require-llm` must pass. infra2 holds the App
    pins until then. A failure is fixed in a new patch release.

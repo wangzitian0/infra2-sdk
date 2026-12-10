@@ -418,8 +418,13 @@ class RuntimeHooksManifest(ContractModel):
         own = data.get("checks") or ()
         if not isinstance(own, (list, tuple)):
             return data  # The validation of `checks` names the wrong type.
+        # The ids as `CheckRow` keeps them: without spaces at the ends.
         own_ids = {
-            c.id if isinstance(c, CheckRow) else c.get("id") if isinstance(c, Mapping) else None
+            c.id
+            if isinstance(c, CheckRow)
+            else c["id"].strip()
+            if isinstance(c, Mapping) and isinstance(c.get("id"), str)
+            else None
             for c in own
         }
         # A manifest that is read again holds the default checks as its own: no second copy.
@@ -847,16 +852,17 @@ def _train_slot_problems(manifest: RuntimeHooksManifest) -> list[str]:
             if cell in by_cell:
                 by_cell[cell].append(check)
     problems: list[str] = []
+    hint = f", or set {_INHERIT_HINT}" if manifest.inherit is None else ""
     for cell in _TRAIN_REQUIRED_CELLS:
         if by_cell[cell]:
             continue
         if cell.endswith(".operation"):
             problems.append(
                 f"cell {cell!r} has no check: declare a check with id='smoke' "
-                f"and needs=['running_service'], or set {_INHERIT_HINT}"
+                f"and needs=['running_service']{hint}"
             )
         else:
-            problems.append(f"cell {cell!r} has no check: declare one, or set {_INHERIT_HINT}")
+            problems.append(f"cell {cell!r} has no check: declare one{hint}")
     return problems
 
 
