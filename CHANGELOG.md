@@ -4,6 +4,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## 4.15.13 - 2026-12-10
+
+Shortens the Canary unhealthy status cache TTL and retries transient 5xx responses on `/api/health` in the runtime gate (#378).
+
+### Canary
+
+- **`canary/todo`**: Cap cached failing `/api/canary/status` & `/api/health` verdicts at `3.0s` (`NEGATIVE_STATUS_CACHE_TTL_SECONDS`) while retaining `30s` caching for healthy verdicts, and retry transient `502`/`503`/`504` responses on `GET /api/health` within the 3-try budget in `canary/todo/gate.py` ([#374](https://github.com/wangzitian0/infra2-sdk/issues/374), [#378](https://github.com/wangzitian0/infra2-sdk/pull/378)).
+
 ## 4.15.12 - 2026-12-10
 
 Shares one async HTTP client across Canary probe runs, records Canary thread CPU and event-loop lag stall telemetry, and updates Preview stage definitions to `merge_main` (#375, #376).
