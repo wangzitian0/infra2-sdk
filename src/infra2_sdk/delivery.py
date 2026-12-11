@@ -68,6 +68,9 @@ _NeedKind = Literal[
     "real_provider",
 ]
 _CODE_ONLY_NEEDS: frozenset[str] = frozenset({"code", "recorded_llm"})
+_DEPRECATED_PHANTOM_CELLS: frozenset[str] = frozenset(
+    {"local.operation", "local.post", "ci.operation"}
+)
 _ENV_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 
 
@@ -293,11 +296,12 @@ class _CellOverrides(ContractModel):
     @field_validator("add", "remove")
     @classmethod
     def _validate_cells(cls, value: dict[str, _OverrideReason]) -> dict[str, _OverrideReason]:
+        cleaned = {k: v for k, v in value.items() if k not in _DEPRECATED_PHANTOM_CELLS}
         known = _cell_policies()
-        unknown = sorted(set(value) - set(known))
+        unknown = sorted(set(cleaned) - set(known))
         if unknown:
             raise ValueError(f"cells override references unknown cells: {', '.join(unknown)}")
-        return value
+        return cleaned
 
     @model_validator(mode="after")
     def _disjoint_add_remove(self) -> _CellOverrides:
@@ -320,7 +324,7 @@ class CheckRow(ContractModel):
     required_env: tuple[str, ...] = ()
     optional_env: tuple[str, ...] = ()
     checkout_lineage: bool = False
-    cells: _CellOverrides = Field(default_factory=_CellOverrides)
+    cells: tuple[str, ...] | _CellOverrides = Field(default_factory=_CellOverrides)
     off: _OverrideReason | None = None
 
     def resolve_cells(self, *, now: datetime | None = None) -> tuple[str, ...]:
@@ -532,6 +536,17 @@ for _model_cls in (
     _model_cls.model_rebuild(_types_namespace=_DELIVERY_NS)
 
 
+def _validate_explicit_cell(check: CheckRow, cell_name: str, policy: CellPolicy) -> None:
+    if policy.owner == "platform" and policy.check_list != "smoke":
+        raise ValueError(f"check {check.id!r} cannot add platform-owned cell {cell_name!r}")
+    if check.writes and policy.stage == "prod":
+        raise ValueError(f"check {check.id!r} has writes=True and cannot run in prod")
+    needed = set(check.needs)
+    if not (needed <= set(policy.capabilities)):
+        missing = sorted(needed - set(policy.capabilities))
+        raise ValueError(f"check {check.id!r} requires {missing} which cell {cell_name!r} lacks")
+
+
 def _resolve_check_cells(
     check: CheckRow,
     *,
@@ -542,6 +557,16 @@ def _resolve_check_cells(
     current_time = now or datetime.now(UTC)
     if check.off is not None and check.off.is_active(current_time):
         return ()
+    order = list(active_policies)
+    if isinstance(check.cells, tuple):
+        valid = [c for c in check.cells if c not in _DEPRECATED_PHANTOM_CELLS]
+        unknown = sorted(set(valid) - set(active_policies))
+        if unknown:
+            raise ValueError(f"check {check.id!r} references unknown cells: {', '.join(unknown)}")
+        for cell_name in valid:
+            _validate_explicit_cell(check, cell_name, active_policies[cell_name])
+        return tuple(sorted(set(valid), key=order.index))
+
     needed = set(check.needs)
     resolved: set[str] = set()
 
@@ -560,8 +585,6 @@ def _resolve_check_cells(
             continue
         if check.writes and policy.scale == "read_only":
             continue
-        if not check.accepts_scale and policy.scale == "full" and policy.stage != "schedule":
-            continue
         resolved.add(cell_name)
 
     for cell_name, override in check.cells.remove.items():
@@ -571,19 +594,9 @@ def _resolve_check_cells(
     for cell_name, override in check.cells.add.items():
         if not override.is_active(current_time):
             continue
-        policy = active_policies[cell_name]
-        if policy.owner == "platform" and policy.check_list != "smoke":
-            raise ValueError(f"check {check.id!r} cannot add platform-owned cell {cell_name!r}")
-        if check.writes and policy.stage == "prod":
-            raise ValueError(f"check {check.id!r} has writes=True and cannot run in prod")
-        if not (needed <= set(policy.capabilities)):
-            missing = sorted(needed - set(policy.capabilities))
-            raise ValueError(
-                f"check {check.id!r} requires {missing} which cell {cell_name!r} lacks"
-            )
+        _validate_explicit_cell(check, cell_name, active_policies[cell_name])
         resolved.add(cell_name)
 
-    order = list(active_policies)
     return tuple(sorted(resolved, key=order.index))
 
 
@@ -1112,7 +1125,10 @@ def _main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``python -m infra2_sdk.delivery`` subcommands."""
     arg_list = list(sys.argv[1:] if argv is None else argv)
     if arg_list and arg_list[0] == "check-schema":
-        return _schema_gate.run_check_schema_cli(arg_list[1:])
+        return _schema_gate.run_check_schema_cli(
+            arg_list[1:],
+            load_hooks_manifest=RuntimeHooksManifest.from_file,
+        )
 
     parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery")
     sub = parser.add_subparsers(dest="command", required=True)

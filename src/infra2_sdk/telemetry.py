@@ -11,6 +11,7 @@ import re
 import signal
 import threading
 import urllib.request
+import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, Self
@@ -72,6 +73,30 @@ class Telemetry:
     def force_flush(self, timeout_millis: int = 5_000) -> bool:
         """Send the buffered spans, metrics and logs. False when they are not sent in time."""
         return _telemetry_runtime.flush_pipeline(timeout_millis / 1000)
+
+    @staticmethod
+    def set_log_context(**fields: Any) -> dict[str, Any]:
+        """Set structured context fields onto JSON logs and OTLP logs in the active context."""
+        prev = dict(_core.LOG_CONTEXT_VAR.get() or {})
+        clean = {k: v for k, v in fields.items() if v is not None}
+        if "request_id" in clean:
+            safe_rid = _core.safe_request_id(clean["request_id"]) or str(uuid.uuid4())
+            clean["request_id"] = safe_rid
+            _core.REQUEST_ID_VAR.set(safe_rid)
+        merged = {**prev, **clean}
+        _core.LOG_CONTEXT_VAR.set(merged)
+        return dict(merged)
+
+    @staticmethod
+    def get_log_context() -> dict[str, Any]:
+        """Return active structured context fields for JSON logs and OTLP logs."""
+        return _core.merged_log_context()
+
+    @staticmethod
+    def clear_log_context() -> None:
+        """Clear SDK structured log context fields from the active execution context."""
+        _core.LOG_CONTEXT_VAR.set(None)
+        _core.REQUEST_ID_VAR.set(None)
 
     def __enter__(self) -> Self:
         self._stopping = False

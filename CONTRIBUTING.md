@@ -5,7 +5,7 @@
 ## Layout
 
 - Seven public modules, one file each: `config`, `telemetry`, `http`, `service`, `storage`,
-  `llm`, `delivery`. Three private modules: `_core`, `_schema_gate`, `_telemetry_runtime`.
+  `llm`, `delivery`. Four private modules: `_core`, `_runner`, `_schema_gate`, `_telemetry_runtime`.
 - The SDK has no deploy logic: Vault, Traefik, Compose files and the release train stay in
   infra2.
 - A module imports only these modules of the SDK (`tests/test_architecture_guards.py`):
@@ -13,7 +13,7 @@
 | Module | May import |
 |---|---|
 | `_core` | — |
-| `_schema_gate`, `_telemetry_runtime`, `config`, `storage` | `_core` |
+| `_runner`, `_schema_gate`, `_telemetry_runtime`, `config`, `storage` | `_core` |
 | `telemetry` | `_core`, `_telemetry_runtime`, `config` |
 | `http`, `llm` | `_core`, `telemetry` |
 | `service` | `_core`, `_telemetry_runtime`, `config`, `telemetry` |

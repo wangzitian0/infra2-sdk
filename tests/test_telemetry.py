@@ -786,3 +786,41 @@ def test_browser_otel_script_snippet_validates_and_builds_otlp_payload(
     with_path = browser_otel_script_snippet(endpoint="https://otel.zitian.party/v1/traces")
     assert "https://otel.zitian.party/v1/traces" in with_path
     assert "/v1/traces/v1/traces" not in with_path
+
+
+def test_telemetry_static_log_context_set_get_and_clear(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    Telemetry.clear_log_context()
+    assert Telemetry.get_log_context() == {}
+
+    Telemetry.init("static-ctx", log_level=logging.INFO)
+    capsys.readouterr()
+
+    set_out = Telemetry.set_log_context(
+        job="nightly",
+        ignored=None,
+        request_id="bad\r\ninjection",
+    )
+    assert set_out["job"] == "nightly" and "ignored" not in set_out
+    assert set_out["request_id"] != "bad\r\ninjection"
+    set_out["mutated"] = True
+    assert "mutated" not in Telemetry.get_log_context()
+
+    ctx = Telemetry.get_log_context()
+    assert ctx["job"] == "nightly"
+    assert current_request_id() == ctx["request_id"]
+
+    with bind_log_context(step="inner"):
+        inner_ctx = Telemetry.get_log_context()
+        assert inner_ctx["job"] == "nightly" and inner_ctx["step"] == "inner"
+        logging.getLogger("t").info("with static context")
+
+    assert "step" not in Telemetry.get_log_context()
+    Telemetry.clear_log_context()
+    assert Telemetry.get_log_context() == {}
+    assert current_request_id() is None
+
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert line["job"] == "nightly" and line["step"] == "inner"

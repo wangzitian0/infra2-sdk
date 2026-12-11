@@ -13,6 +13,9 @@ product events, and exports no OTLP data.
 |---|---|
 | `Telemetry.init(name, *, manifest=None, log_level=INFO, on_sigterm=None)` | Starts redaction, JSON logs and the OTLP export; `.enabled` is True when it exports |
 | `Telemetry.force_flush(timeout_millis=5000)` | Sends the buffered data; False when it is not sent in time |
+| `Telemetry.set_log_context(**fields)` | Persists structured context fields on JSON logs and OTLP logs in the active execution context |
+| `Telemetry.get_log_context()` | Returns the active structured log context dictionary |
+| `Telemetry.clear_log_context()` | Clears SDK structured log context fields from the active execution context |
 | `bind_log_context(**fields)` | A context manager: the fields go on each log line and OTLP log record of the block |
 | `current_request_id()` | The request ID of the current request or job, or None |
 | `redact(value, *, extra_secrets=())` | The text of a value or an exception, with credentials, tokens, emails and registered secrets replaced |

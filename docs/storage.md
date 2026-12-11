@@ -17,6 +17,9 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 
 - `Postgres.from_env()`, `Redis.from_env()` and `S3.from_env()` read the variables above; an
   argument `environ` gives another mapping. The constructors take the values directly.
+- Direct construction of `S3` accepts `endpoint_url: str | None = None` (default `None` or `""`
+  resolves to `None` so `boto3` uses the standard AWS S3 endpoint), while `S3.from_env()` still
+  requires `S3_ENDPOINT`.
 - The default connect timeout is 5 s; `S3` reads for 10 s at most. `Postgres` takes a
   `statement_timeout` too.
 - `S3.client()` keeps one client; `client(**kwargs)` with arguments makes a new one. `with

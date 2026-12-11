@@ -19,7 +19,12 @@
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 30
+      "timeout_seconds": 30,
+      "cells": [
+        "local.pre",
+        "ci.pre",
+        "ci.post"
+      ]
     },
     {
       "id": "unit",
@@ -37,7 +42,12 @@
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 120
+      "timeout_seconds": 120,
+      "cells": [
+        "local.pre",
+        "ci.pre",
+        "ci.post"
+      ]
     },
     {
       "id": "stack",
@@ -58,14 +68,10 @@
         "CONTAINER_HOST",
         "XDG_RUNTIME_DIR"
       ],
-      "cells": {
-        "remove": {
-          "local.pre": {
-            "reason": "The stack needs a container runtime and about one minute; run `delivery run local.post` by hand.",
-            "issue": "wangzitian0/infra2-sdk#324"
-          }
-        }
-      }
+      "cells": [
+        "ci.pre",
+        "ci.post"
+      ]
     },
     {
       "id": "preview_gate",
@@ -85,22 +91,9 @@
       "writes": false,
       "accepts_scale": false,
       "timeout_seconds": 90,
-      "cells": {
-        "remove": {
-          "staging.post": {
-            "reason": "preview_gate runs in preview.post only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          },
-          "prod.post": {
-            "reason": "preview_gate runs in preview.post only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          },
-          "scheduled_audit": {
-            "reason": "preview_gate runs in preview.post only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          }
-        }
-      }
+      "cells": [
+        "preview.post"
+      ]
     },
     {
       "id": "staging_gate",
@@ -120,22 +113,9 @@
       "writes": false,
       "accepts_scale": false,
       "timeout_seconds": 90,
-      "cells": {
-        "remove": {
-          "preview.post": {
-            "reason": "staging_gate runs in staging.post only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          },
-          "prod.post": {
-            "reason": "staging_gate runs in staging.post only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          },
-          "scheduled_audit": {
-            "reason": "staging_gate runs in staging.post only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          }
-        }
-      }
+      "cells": [
+        "staging.post"
+      ]
     },
     {
       "id": "prod_gate",
@@ -155,22 +135,9 @@
       "writes": false,
       "accepts_scale": false,
       "timeout_seconds": 90,
-      "cells": {
-        "remove": {
-          "preview.post": {
-            "reason": "prod_gate runs in prod.post only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          },
-          "staging.post": {
-            "reason": "prod_gate runs in prod.post only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          },
-          "scheduled_audit": {
-            "reason": "prod_gate runs in prod.post only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          }
-        }
-      }
+      "cells": [
+        "prod.post"
+      ]
     },
     {
       "id": "scheduled_audit",
@@ -190,22 +157,9 @@
       "writes": false,
       "accepts_scale": false,
       "timeout_seconds": 90,
-      "cells": {
-        "remove": {
-          "preview.post": {
-            "reason": "scheduled_audit runs in the schedule cell only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          },
-          "staging.post": {
-            "reason": "scheduled_audit runs in the schedule cell only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          },
-          "prod.post": {
-            "reason": "scheduled_audit runs in the schedule cell only",
-            "issue": "wangzitian0/infra2-sdk#324"
-          }
-        }
-      }
+      "cells": [
+        "scheduled_audit"
+      ]
     }
   ]
 }

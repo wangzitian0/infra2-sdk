@@ -9,7 +9,7 @@ text as SSE. Install the `fastapi` extra.
 
 | Name | What it gives |
 |---|---|
-| `init_service(app, name, *, checks=None, manifest=None, health_extra=None, check_timeout_seconds=2.0, cache_seconds=5.0, log_level=INFO)` | See below; a second call on the same app raises `RuntimeError` |
+| `init_service(app, name, *, checks=None, manifest=None, health_extra=None, check_timeout_seconds=2.0, cache_seconds=5.0, log_level=INFO, include_api_health=False)` | See below; a second call on the same app raises `RuntimeError` |
 | `ProbeResult(name, ok, detail="", duration_ms=0.0)` | The result of one check |
 | `sse_response(text_stream, *, meta=None, done=None, on_error=None)` | An SSE response from an async iterator of text |
 | `serve(app, *, host="0.0.0.0", port=None, environ=None, log_level=None, **kwargs)` | uvicorn on `port`, else `PORT`, else 8000, with the logs of the SDK |
@@ -22,6 +22,8 @@ text as SSE. Install the `fastapi` extra.
   carries it, and the logs and the request span name it.
 - FastAPI makes the request spans and metrics; requests to `/health` and `/api/health` make none
   and write no access log.
+- When `include_api_health=True`, `init_service` also mounts `GET /api/health` (hidden from
+  OpenAPI via `include_in_schema=False`) serving the same health handler alongside `/health`.
 - The shutdown of the App sends the buffered telemetry, 5 s at most.
 - `app.state.service_release` holds `version`, `git_sha` and, when they are set,
   `configuration_sha256`, `image_digest` and `release_id`.

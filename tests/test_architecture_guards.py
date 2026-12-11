@@ -409,6 +409,7 @@ def test_functional_tests_use_public_surface_only() -> None:
     def _sdk_internal_violation(path: Path) -> list[str]:
         private_modules = {
             "infra2_sdk._core",
+            "infra2_sdk._runner",
             "infra2_sdk._schema_gate",
             "infra2_sdk._telemetry_runtime",
         }

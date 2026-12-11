@@ -9,7 +9,8 @@ import math
 import os
 import re
 import sys
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import field_validator
@@ -368,6 +369,7 @@ def classify_rollback(
     missing_tables: Sequence[str] = (),
     missing_columns: Sequence[str] = (),
     missing_enums: Sequence[str] = (),
+    additive_breaks_rollback: Sequence[str] = (),
     migrations_pending: bool = False,
     migrations_managed: bool = False,
 ) -> tuple[Literal["A", "C"], str]:
@@ -377,11 +379,13 @@ def classify_rollback(
     and the code does not know. ``extra_breaks_code`` is the part of ``extra`` that fails
     the code with no migration: a column that needs a value, an enum type, an enum label.
     ``missing_tables``, ``missing_columns`` and ``missing_enums`` name what the code needs
-    and the database lacks.
+    and the database lacks. ``additive_breaks_rollback`` names new NOT NULL columns on
+    existing tables with no server_default or identity (N-1 code cannot insert).
 
     - No Alembic configuration: the gate does not know if the release migrates.
       ``extra`` blocks with class C. ``missing_enums`` blocks.
-    - A pending migration: ``extra`` blocks with class C. The migration adds the rest.
+    - A pending migration: ``extra`` and ``additive_breaks_rollback`` block with class C.
+      The migration adds the rest.
     - No pending migration: nothing is removed, so a table or an optional column in
       ``extra`` is a report only. ``extra_breaks_code``, ``missing_tables``,
       ``missing_columns`` and ``missing_enums`` block.
@@ -395,6 +399,12 @@ def classify_rollback(
     if migrations_pending:
         if extra:
             return ROLLBACK_CLASS_C, f"a pending migration can remove {_name_list(extra)}"
+        if additive_breaks_rollback:
+            return (
+                ROLLBACK_CLASS_C,
+                "a pending migration adds non-null column(s) without server_default: "
+                f"{_name_list(additive_breaks_rollback)}",
+            )
         return ROLLBACK_CLASS_A, ""
     drift = [*missing_tables, *missing_enums, *missing_columns, *extra_breaks_code]
     if drift:
@@ -455,9 +465,18 @@ def check_schema(
     live_tables = {key: cols for key, cols in live_tables.items() if key not in ignored}
 
     additive_cols: list[TableColumn] = []
+    additive_breaks_rollback: list[TableColumn] = []
     dropped_cols: list[TableColumn] = []
     new_tables: list[tuple[str, str]] = []
     dropped_tables: list[tuple[str, str]] = []
+    metadata_cols: dict[tuple[str, str], dict[str, Any]] = {}
+    if metadata is not None and hasattr(metadata, "tables"):
+        for _tkey, table in metadata.tables.items():
+            schema_name = str(getattr(table, "schema", None) or default_schema)
+            table_name = str(getattr(table, "name", None) or str(_tkey).rsplit(".", 1)[-1])
+            metadata_cols[(schema_name, table_name)] = {
+                str(getattr(col, "name", None) or str(col)): col for col in table.columns
+            }
     scoped_schemas = (
         {s for s, _ in target_tables}
         | {e.schema_name for e in merged_enums}
@@ -484,15 +503,23 @@ def check_schema(
         for table_key in sorted(set(declared) & set(scoped_live_tables)):
             exp_cols = declared[table_key]
             act_cols = scoped_live_tables[table_key]
+            meta_table_cols = metadata_cols.get(table_key, {})
             for cname in sorted(set(exp_cols) - set(act_cols)):
-                additive_cols.append(
-                    TableColumn(
-                        schema_name=table_key[0],
-                        table_name=table_key[1],
-                        column_name=cname,
-                        data_type=exp_cols[cname],
-                    )
+                col_entry = TableColumn(
+                    schema_name=table_key[0],
+                    table_name=table_key[1],
+                    column_name=cname,
+                    data_type=exp_cols[cname],
                 )
+                additive_cols.append(col_entry)
+                raw_col = meta_table_cols.get(cname)
+                if (
+                    raw_col is not None
+                    and not getattr(raw_col, "nullable", True)
+                    and getattr(raw_col, "server_default", None) is None
+                    and getattr(raw_col, "identity", None) is None
+                ):
+                    additive_breaks_rollback.append(col_entry)
             for cname in sorted(set(act_cols) - set(exp_cols)):
                 dropped_cols.append(
                     TableColumn(
@@ -538,6 +565,7 @@ def check_schema(
         missing_tables=[f"{schema}.{table}" for schema, table in new_tables],
         missing_columns=[column_name(col) for col in additive_cols],
         missing_enums=missing_enums,
+        additive_breaks_rollback=[column_name(col) for col in additive_breaks_rollback],
         migrations_pending=pending,
         migrations_managed=managed,
     )
@@ -564,7 +592,11 @@ def _qualified_table(name: str, *, default_schema: str = "public") -> tuple[str,
     return parts
 
 
-def run_check_schema_cli(argv: Sequence[str] | None = None) -> int:
+def run_check_schema_cli(
+    argv: Sequence[str] | None = None,
+    *,
+    load_hooks_manifest: Callable[[str | Path], Any] | None = None,
+) -> int:
     """Execute the ``check-schema`` subcommand arguments."""
     parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery check-schema")
     db_env_key = "DATABASE_URL"
@@ -574,6 +606,10 @@ def run_check_schema_cli(argv: Sequence[str] | None = None) -> int:
         "--db-url",
         dest="database_url",
         default=os.environ.get(db_env_key, ""),
+    )
+    parser.add_argument(
+        "--hooks-manifest",
+        help="Path to runtime-hooks.manifest.json to pull schema_check defaults from",
     )
     parser.add_argument(
         "--import",
@@ -606,20 +642,53 @@ def run_check_schema_cli(argv: Sequence[str] | None = None) -> int:
         print("DATABASE_URL is required", file=sys.stderr)
         return EXIT_NOT_EVALUATED
     try:
-        if args.import_modules:
+        metadata_spec = args.metadata
+        import_modules = list(args.import_modules)
+        alembic_config = args.alembic_config
+        ignore_tables = list(args.ignore_tables)
+        if args.hooks_manifest:
+            loader = (
+                load_hooks_manifest
+                if load_hooks_manifest is not None
+                else importlib.import_module("infra2_sdk.delivery").RuntimeHooksManifest.from_file
+            )
+            manifest = loader(args.hooks_manifest)
+            spec = getattr(manifest, "schema_check", None)
+            if spec is not None:
+                if metadata_spec is None:
+                    metadata_spec = spec.metadata
+                if not import_modules:
+                    import_modules = list(spec.imports)
+                if alembic_config is None:
+                    alembic_config = spec.alembic_config
+                if not ignore_tables:
+                    ignore_tables = list(spec.ignore_tables)
+            elif metadata_spec is None and alembic_config is None:
+                raise GateNotEvaluated(
+                    f"{args.hooks_manifest} has no schema_check; "
+                    "give --metadata or --alembic-config"
+                )
+        if import_modules:
             if "" not in sys.path:
                 sys.path.insert(0, "")
-            for mod_name in args.import_modules:
+            for mod_name in import_modules:
                 importlib.import_module(mod_name)
-        metadata = load_dotted_symbol(args.metadata) if args.metadata else None
+        metadata = load_dotted_symbol(metadata_spec) if metadata_spec else None
         report = check_schema(
             args.database_url,
             metadata=metadata,
-            alembic_config_path=args.alembic_config,
+            alembic_config_path=alembic_config,
             connect_timeout=args.timeout,
-            ignore_tables=[_qualified_table(name) for name in args.ignore_tables],
+            ignore_tables=[_qualified_table(name) for name in ignore_tables],
         )
-    except (GateNotEvaluated, RuntimeError, ValueError, ImportError, AttributeError) as exc:
+    except (
+        GateNotEvaluated,
+        RuntimeError,
+        ValueError,
+        ImportError,
+        AttributeError,
+        OSError,
+    ) as exc:
         print(redact_value(exc, extra_secrets=(args.database_url,)), file=sys.stderr)
         return EXIT_NOT_EVALUATED
     payload = report.to_dict()

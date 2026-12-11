@@ -12,6 +12,7 @@ import contextlib
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -82,6 +83,12 @@ def hook_env(
     if missing := [name for name in required if not ambient.get(name, "").strip()]:
         raise ValueError(f"missing required hook env: {', '.join(missing)}")
     env = {k: v for k, v in ambient.items() if k in PASSTHROUGH_ENV and v}
+    venv_bin = str(Path(os.path.abspath(sys.executable)).parent)
+    if existing_path := env.get("PATH", ""):
+        parts = [p for p in existing_path.split(os.pathsep) if p and p != venv_bin]
+        env["PATH"] = os.pathsep.join([venv_bin, *parts])
+    else:
+        env["PATH"] = venv_bin
     env["PYTHONPATH"] = "."
     env.update({name: ambient[name] for name in required})
     env.update({name: ambient[name] for name in optional if ambient.get(name, "").strip()})

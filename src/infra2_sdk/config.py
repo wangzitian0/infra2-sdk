@@ -25,6 +25,7 @@ from infra2_sdk._core import (
     refresh_redaction,
     require_contract_version,
     resolve_tier,
+    shared_env_contract,
     shared_env_map,
 )
 
@@ -65,6 +66,7 @@ class EnvironmentField(ContractModel):
     has_default: bool = True
     sensitive: bool = False
     empty_ok: bool = False
+    # Deprecated on 4.15.x: kept for v4.15.15 consumer compatibility; removal deferred to 4.16.0.
     preview_exclude: bool = False
     group: str = "Application"
     description: str = ""
@@ -155,6 +157,7 @@ class EnvironmentManifest(ContractModel):
         *,
         source: str | None = None,
         overrides: Mapping[str, Mapping[str, object]] | None = None,
+        include_shared_env: Sequence[str] = (),
     ) -> EnvironmentManifest:
         """Extract an EnvironmentManifest from a Pydantic v2 BaseModel."""
         if not (isinstance(model, type) and issubclass(model, BaseModel)):
@@ -178,13 +181,17 @@ class EnvironmentManifest(ContractModel):
                 )
             canonical = (val_aliases[0] if val_aliases else f"{prefix}{name}").strip().upper()
             extra = info.json_schema_extra if isinstance(info.json_schema_extra, Mapping) else {}
-            required = bool(info.is_required())
+            model_required = bool(info.is_required())
+            required = bool(extra["required"]) if "required" in extra else model_required
+            has_default = (
+                bool(extra["has_default"]) if "has_default" in extra else not model_required
+            )
             fields.append(
                 EnvironmentField(
                     field=str(name),
                     env=str(canonical),
                     required=required,
-                    has_default=not required,
+                    has_default=has_default,
                     sensitive=(
                         bool(extra.get("sensitive")) or _is_secret_annotation(info.annotation)
                     ),
@@ -209,6 +216,38 @@ class EnvironmentManifest(ContractModel):
                     changes["has_default"] = not bool(changes["required"])
                 merged_field = {**base_data, **changes}
                 fields[by_name[name]] = EnvironmentField.model_validate(merged_field)
+        if include_shared_env:
+            if isinstance(include_shared_env, (str, bytes)):
+                raise TypeError("include_shared_env must be a sequence of group names")
+            groups_data = shared_env_contract()["groups"]
+            requested = list(dict.fromkeys(include_shared_env))
+            if unknown_groups := sorted(g for g in requested if g not in groups_data):
+                raise ValueError(f"unknown shared_env group(s): {', '.join(unknown_groups)}")
+            declared_envs = {f.env for f in fields}
+            declared_fields = {f.field for f in fields}
+            for group_name in requested:
+                for entry in groups_data[group_name]:
+                    if entry.get("sensitive", False):
+                        continue
+                    env_name = str(entry["name"])
+                    if env_name in declared_envs:
+                        continue
+                    declared_envs.add(env_name)
+                    candidate_field = env_name.lower()
+                    if candidate_field in declared_fields:
+                        candidate_field = f"shared_{candidate_field}"
+                    declared_fields.add(candidate_field)
+                    fields.append(
+                        EnvironmentField(
+                            field=candidate_field,
+                            env=env_name,
+                            required=False,
+                            has_default=True,
+                            sensitive=False,
+                            empty_ok=True,
+                            group=group_name,
+                        )
+                    )
         return cls(
             source=source or f"{model.__module__}.{model.__qualname__}",
             fields=tuple(fields),
@@ -221,6 +260,8 @@ EnvironmentManifest.model_rebuild(_types_namespace={"EnvironmentField": Environm
 def assert_env(
     manifest: EnvironmentManifest | str | Path,
     environ: Mapping[str, str] | None = None,
+    *,
+    tier: EnvironmentTier | str | None = None,
 ) -> EnvironmentManifest:
     """Fail closed when ``environ`` misses required variables and register sensitive keys."""
     if isinstance(manifest, EnvironmentManifest):
@@ -236,11 +277,35 @@ def assert_env(
         raise ValueError(f"{label}: invalid manifest: {'; '.join(offline_errors)}")
     env = os.environ if environ is None else environ
     refresh_redaction(env, extra_sensitive_keys=loaded._sensitive_env_names())
-    missing = [
-        fld.env
-        for fld in loaded.fields
-        if fld.required and not (isinstance(val := env.get(fld.env), str) and val.strip())
-    ]
+    effective_tier: EnvironmentTier | None
+    if tier is not None:
+        effective_tier = resolve_tier(tier)
+    else:
+        raw_tier = env.get("ENVIRONMENT")
+        if isinstance(raw_tier, str) and raw_tier.strip():
+            github_actions = str(env.get("GITHUB_ACTIONS") or "").strip().lower() == "true"
+            try:
+                effective_tier = resolve_tier(raw_tier, github_actions=github_actions)
+            except ValueError:
+                effective_tier = None
+        else:
+            effective_tier = None
+    allow_code_default = effective_tier in {
+        EnvironmentTier.LOCAL_DEV,
+        EnvironmentTier.LOCAL_TEST,
+    }
+    missing: list[str] = []
+    for fld in loaded.fields:
+        if not fld.required:
+            continue
+        if fld.env not in env:
+            if allow_code_default and fld.has_default:
+                continue
+            missing.append(fld.env)
+            continue
+        val = env.get(fld.env)
+        if not (isinstance(val, str) and val.strip()):
+            missing.append(fld.env)
     if missing:
         names = ", ".join(sorted(missing))
         raise ValueError(f"{label}: missing {len(missing)} variable(s): {names}")

@@ -68,7 +68,10 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
         api_key: SecretStr = Field(description="Upstream token")
         aliased: str = Field(default="a", alias="lowercase_alias")
         optional_flag: str = Field(default="", json_schema_extra={"empty_ok": True})
-        local_only: str = Field(default="", json_schema_extra={"preview_exclude": True})
+        dev_default_req: str = Field(
+            default="local-secret",
+            json_schema_extra={"required": True, "sensitive": True},
+        )
 
     with pytest.raises(TypeError, match="BaseModel"):
         EnvironmentManifest.from_model(dict)  # type: ignore[arg-type]
@@ -91,18 +94,33 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
     assert m1.contract_version == 3
     by_env = {f.env: f for f in m1.fields}
     assert by_env["APP_PORT"].has_default is True
-    assert by_env["APP_PORT"].preview_exclude is False
-    assert by_env["APP_LOCAL_ONLY"].preview_exclude is True
+    assert by_env["APP_DEV_DEFAULT_REQ"].required is True
+    assert by_env["APP_DEV_DEFAULT_REQ"].has_default is True
+    assert by_env["APP_DEV_DEFAULT_REQ"].sensitive is True
+    assert set(EnvironmentField.model_fields) == {
+        "field",
+        "env",
+        "required",
+        "has_default",
+        "sensitive",
+        "empty_ok",
+        "preview_exclude",
+        "group",
+        "description",
+    }
     assert "LOWERCASE_ALIAS" in by_env
     assert by_env["LLM_API_KEY"].sensitive is True
     assert m1.validate_offline() == []
 
-    # Legacy manifest JSON without preview_exclude remains valid and defaults to False.
-    legacy_payload = m1.to_dict()
-    for item in legacy_payload["fields"]:
-        item.pop("preview_exclude", None)
-    legacy_loaded = EnvironmentManifest.from_dict(legacy_payload)
-    assert all(not f.preview_exclude for f in legacy_loaded.fields)
+    # Backward-compatible preview_exclude remains accepted on 4.15.x; unknown keys stay forbidden.
+    compat_payload = m1.to_dict()
+    compat_payload["fields"][0]["preview_exclude"] = True
+    assert EnvironmentManifest.from_dict(compat_payload).fields[0].preview_exclude is True
+
+    rejected_payload = m1.to_dict()
+    rejected_payload["fields"][0]["unknown_extra_attr"] = False
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        EnvironmentManifest.from_dict(rejected_payload)
 
     env_a = {"APP_PORT": " 8000 ", "LLM_API_KEY": "secret-1"}
     env_b = {"APP_PORT": "8000", "LLM_API_KEY": "secret-1"}
@@ -287,3 +305,135 @@ def test_offline_validation_rejects_retired_env_names() -> None:
         assert any("retired environment variable name" in err for err in errors), (env_name, errors)
         with pytest.raises(ValueError, match="retired environment variable name"):
             assert_env(manifest, {})
+
+
+def test_from_model_include_shared_env_excludes_sensitive_and_validates_groups() -> None:
+    class _Svc(BaseModel):
+        otel_service_name: str = Field(default="svc", alias="OTEL_SERVICE_NAME")
+        custom_db: str = Field(
+            alias="CUSTOM_DB", json_schema_extra={"sensitive": True, "required": True}
+        )
+        port: str = Field(default="8000", alias="CUSTOM_PORT")
+
+    with pytest.raises(TypeError, match="sequence"):
+        EnvironmentManifest.from_model(_Svc, include_shared_env="telemetry")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="sequence"):
+        EnvironmentManifest.from_model(_Svc, include_shared_env=b"telemetry")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unknown shared_env group"):
+        EnvironmentManifest.from_model(_Svc, include_shared_env=("telemetry", "bogus_group"))
+
+    manifest = EnvironmentManifest.from_model(
+        _Svc,
+        source="svc",
+        overrides={"custom_db": {"env": "DATABASE_URL"}},
+        include_shared_env=("runtime_identity", "telemetry", "storage", "llm", "telemetry"),
+    )
+    assert manifest.validate_offline() == []
+    by_env = {f.env: f for f in manifest.fields}
+
+    # Declared fields stay intact and are not duplicated; colliding field names disambiguate.
+    assert by_env["OTEL_SERVICE_NAME"].field == "otel_service_name"
+    assert by_env["DATABASE_URL"].sensitive is True
+    assert by_env["CUSTOM_PORT"].field == "port"
+    assert by_env["PORT"].field == "shared_port"
+
+    # Non-sensitive shared keys from requested groups are included with safe defaults.
+    for non_sensitive in (
+        "PORT",
+        "ENVIRONMENT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "S3_BUCKET",
+        "LLM_PROVIDER",
+    ):
+        fld = by_env[non_sensitive]
+        assert (fld.required, fld.has_default, fld.sensitive, fld.empty_ok) == (
+            False,
+            True,
+            False,
+            True,
+        )
+        expected_field = "shared_port" if non_sensitive == "PORT" else non_sensitive.lower()
+        assert fld.field == expected_field
+
+    # Sensitive shared keys are NEVER injected automatically.
+    for sensitive_key in (
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "REDIS_URL",
+        "S3_ACCESS_KEY",
+        "S3_SECRET_KEY",
+        "LLM_API_KEY",
+    ):
+        assert sensitive_key not in by_env
+
+
+def test_assert_env_tier_aware_code_defaults_and_fail_closed() -> None:
+    class _TierSettings(BaseModel):
+        jwt_secret: str = Field(
+            default="local-only-jwt-secret",
+            json_schema_extra={"required": True, "sensitive": True},
+        )
+        database_url: str = Field(json_schema_extra={"sensitive": True})
+
+    manifest = EnvironmentManifest.from_model(_TierSettings, source="tier-app")
+    assert {(f.env, f.required, f.has_default) for f in manifest.fields} == {
+        ("JWT_SECRET", True, True),
+        ("DATABASE_URL", True, False),
+    }
+
+    # LOCAL_DEV and LOCAL_TEST allow required+has_default to fall back to code default when absent.
+    for local_env in (
+        {"ENVIRONMENT": "local_dev", "DATABASE_URL": "postgresql://u:p@h/db"},
+        {"ENVIRONMENT": "dev", "DATABASE_URL": "postgresql://u:p@h/db"},
+        {"ENVIRONMENT": "local_test", "DATABASE_URL": "postgresql://u:p@h/db"},
+        {"ENVIRONMENT": "test", "DATABASE_URL": "postgresql://u:p@h/db"},
+    ):
+        assert assert_env(manifest, local_env) is manifest
+    assert (
+        assert_env(manifest, {"DATABASE_URL": "postgresql://u:p@h/db"}, tier="local_dev")
+        is manifest
+    )
+    assert (
+        assert_env(
+            manifest,
+            {"DATABASE_URL": "postgresql://u:p@h/db"},
+            tier=EnvironmentTier.LOCAL_TEST,
+        )
+        is manifest
+    )
+
+    # Explicitly blank env var still fails even in local_dev; required+not has_default still fails.
+    with pytest.raises(ValueError, match="JWT_SECRET"):
+        assert_env(
+            manifest,
+            {
+                "ENVIRONMENT": "local_dev",
+                "DATABASE_URL": "postgresql://u:p@h/db",
+                "JWT_SECRET": "  ",
+            },
+        )
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        assert_env(manifest, {"ENVIRONMENT": "local_dev"})
+
+    # Deployed tiers, GITHUB_CI (ENVIRONMENT=test with GITHUB_ACTIONS=true), and None fail closed.
+    for env_dict, tier_arg in (
+        ({"DATABASE_URL": "postgresql://u:p@h/db"}, None),
+        ({"ENVIRONMENT": "unknown-env", "DATABASE_URL": "postgresql://u:p@h/db"}, None),
+        (
+            {
+                "ENVIRONMENT": "test",
+                "GITHUB_ACTIONS": "true",
+                "DATABASE_URL": "postgresql://u:p@h/db",
+            },
+            None,
+        ),
+        ({"ENVIRONMENT": "preview", "DATABASE_URL": "postgresql://u:p@h/db"}, None),
+        ({"ENVIRONMENT": "staging", "DATABASE_URL": "postgresql://u:p@h/db"}, None),
+        ({"ENVIRONMENT": "production", "DATABASE_URL": "postgresql://u:p@h/db"}, None),
+        ({"DATABASE_URL": "postgresql://u:p@h/db"}, EnvironmentTier.GITHUB_CI),
+        ({"DATABASE_URL": "postgresql://u:p@h/db"}, "prod"),
+    ):
+        with pytest.raises(ValueError, match="JWT_SECRET"):
+            assert_env(manifest, env_dict, tier=tier_arg)
+
+    with pytest.raises(ValueError, match="unknown environment"):
+        assert_env(manifest, {"DATABASE_URL": "postgresql://u:p@h/db"}, tier="not-a-tier")

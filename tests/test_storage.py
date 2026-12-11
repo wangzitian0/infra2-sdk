@@ -189,9 +189,24 @@ def test_s3_from_env_close_reopen_operations_and_redaction(
     with pytest.raises(ValueError, match="S3_ENDPOINT"):
         S3.from_env({})
     with pytest.raises(ValueError, match="S3 endpoint_url"):
-        S3(endpoint_url="", bucket="b", access_key_id="ak", secret_access_key="sk")
+        S3(endpoint_url="ftp://bad", bucket="b", access_key_id="ak", secret_access_key="sk")
+    with pytest.raises(TypeError, match="S3 endpoint_url"):
+        S3(endpoint_url=123, bucket="b", access_key_id="ak", secret_access_key="sk")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="S3_USE_PATH_STYLE"):
         S3.from_env({"S3_USE_PATH_STYLE": "maybe"})
+
+    # Direct construction allows optional endpoint_url (None or "" stored as None).
+    aws_default = S3(bucket="aws-b", access_key_id="ak", secret_access_key="sk")
+    aws_blank = S3(endpoint_url="  ", bucket="aws-b", access_key_id="ak", secret_access_key="sk")
+    assert aws_default.endpoint_url is None and aws_blank.endpoint_url is None
+    aws_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        boto3,
+        "client",
+        lambda svc, **kw: (aws_calls.append({"svc": svc, **kw}), object())[1],
+    )
+    aws_default.client()
+    assert aws_calls[0]["svc"] == "s3" and aws_calls[0]["endpoint_url"] is None
 
     s3 = S3.from_env(
         {
