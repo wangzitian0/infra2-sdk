@@ -486,8 +486,8 @@ def test_the_image_job_promotes_only_when_the_registry_has_no_such_tag(
 
 def test_ci_write_once_short_sha_matrix_and_census_schedule() -> None:
     ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
-    matrix_expr = ci["jobs"]["test"]["strategy"]["matrix"]["python-version"]
-    assert "pull_request" in matrix_expr and '["3.12"]' in matrix_expr
+    matrix_versions = ci["jobs"]["test"]["strategy"]["matrix"]["python-version"]
+    assert matrix_versions == ["3.11", "3.12", "3.13"]
     canary_steps = ci["jobs"]["canary-todo"]["steps"]
     (push_step,) = [s for s in canary_steps if s.get("name") == "Push short SHA Canary Todo image"]
     assert "refs/heads/release/" in push_step["if"]
