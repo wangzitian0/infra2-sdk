@@ -60,7 +60,7 @@ The Canary runs the default pipeline of the SDK, from the repository root:
 | When | Command | Runs |
 |---|---|---|
 | Before a push (Git hook) | `python -m infra2_sdk.delivery run local.pre --manifest canary/todo/runtime-hooks.manifest.json` | `env_manifest`, `unit` |
-| By hand, the whole App | `... run local.post --manifest canary/todo/runtime-hooks.manifest.json` | `env_manifest`, `unit`, `stack` |
+| By hand, the whole App | `python3 canary/todo/stack_check.py` | `stack` (and `preview.post`) |
 | CI (job `canary-todo`) | `... run ci.pre --manifest canary/todo/runtime-hooks.manifest.json` | `env_manifest`, `unit`, `stack` |
 
 Run it with `uv run` (or an active virtual environment), so `python3` is the one with the SDK.

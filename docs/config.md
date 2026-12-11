@@ -11,7 +11,7 @@ No extra is needed.
 |---|---|
 | `EnvironmentManifest` | The versioned list of the variables of an App: `source`, `fields`, `contract_version` (3) |
 | `EnvironmentField` | One variable: `field`, `env`, `required`, `has_default`, `sensitive`, `empty_ok`, `group`, `description` |
-| `assert_env(manifest, environ=None)` | Checks the manifest and the environment at start; see below |
+| `assert_env(manifest, environ=None, *, tier=None)` | Checks the manifest and the environment at start; see below |
 | `RuntimeEnvKey` | The 39 variable names that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
 | `EnvironmentTier` | `local_dev`, `local_test`, `github_ci`, `preview`, `staging`, `production` |
 | `resolve_tier(value)` | The tier of a raw `ENVIRONMENT` value: `prod` → `production`, `dev` → `local_dev`, `pr-12` → `preview` |
@@ -21,21 +21,27 @@ The 39 variables, each with its `group` and `sensitive` flag, are in [`src/infra
 
 ## Make a manifest
 
-`EnvironmentManifest.from_model(Settings, source="orders-api")` reads each field of a Pydantic model:
+`EnvironmentManifest.from_model(Settings, source="orders-api", overrides=None, include_shared_env=())` reads each field of a Pydantic model:
 
 - The variable name is the `validation_alias` of the field (one string), else the `env_prefix` of
   the model plus the field name, in upper case. A field with 2 or more names (`AliasChoices`)
   raises `ValueError`.
-- `required` comes from the model. `sensitive` comes from `json_schema_extra={"sensitive": True}`
-  or a `SecretStr` type. `empty_ok`, `group` and `description` come from the field too.
+- `required` comes from the model (or `json_schema_extra={"required": True}` when a field has a
+  local code default, keeping `has_default=True`). `sensitive` comes from
+  `json_schema_extra={"sensitive": True}` or a `SecretStr` type. `empty_ok`, `group` and
+  `description` come from the field too.
 - `overrides={"field": {...}}` changes the attributes of a field; an unknown field or attribute
   raises `ValueError`.
+- `include_shared_env=("telemetry", ...)` opts into including non-sensitive (`sensitive: false`)
+  shared keys from the named `shared_env.yaml` group(s) that are not already declared on the
+  model (`required=False`, `has_default=True`, `empty_ok=True`). Sensitive shared keys are never
+  injected. An unknown group name raises `ValueError`.
 
 `manifest.fingerprint(environ)` gives a SHA-256 of the configured values, sorted by name.
 
 ## Check at start
 
-`assert_env(manifest)` does three things, in this order:
+`assert_env(manifest, environ=None, *, tier=None)` does three things, in this order:
 
 1. It runs `manifest.validate_offline()` and raises `ValueError` on each problem: a name that is
    not an upper-case POSIX identifier; a retired variable name (`APP_ENV`, `IMAGE_TAG`,
@@ -43,7 +49,11 @@ The 39 variables, each with its `group` and `sensitive` flag, are in [`src/infra
    `sensitive` when `shared_env.yaml` marks it sensitive; a sensitive variable with a default
    that is neither required nor `empty_ok`.
 2. It registers each sensitive value, so that `telemetry.redact()` and the JSON logs hide it.
-3. It raises `ValueError` that names each required variable that is missing or blank:
+3. It checks required variables: when the effective tier (from `tier`, or `ENVIRONMENT` if
+   non-empty and valid) is `local_dev` or `local_test`, a field with `required=True` and
+   `has_default=True` may be absent from `environ` (using its code default). For deployed tiers
+   (`preview`, `staging`, `production`, `github_ci`) or when the tier is unset/unrecognized, all
+   `required=True` variables must be present and non-blank, else `ValueError` names them:
    `orders-api: missing 1 variable(s): DATABASE_URL`.
 
 ## Commands

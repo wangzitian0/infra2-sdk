@@ -331,10 +331,10 @@ def _is_s3_not_found(exc: BaseException) -> bool:
 class S3(ContractModel):
     """Standard ``boto3`` S3 adapter with lazy client caching and public presigning."""
 
-    endpoint_url: str
     bucket: str
     access_key_id: str = Field(repr=False)
     secret_access_key: str = Field(repr=False)
+    endpoint_url: str | None = None
     region: str = "us-east-1"
     use_path_style: bool = True
     public_endpoint_url: str | None = None
@@ -345,10 +345,16 @@ class S3(ContractModel):
     _internal_client: Any | None = PrivateAttr(default=None)
     _public_client: Any | None = PrivateAttr(default=None)
 
-    @field_validator("endpoint_url")
+    @field_validator("endpoint_url", mode="before")
     @classmethod
-    def _validate_endpoint(cls, value: str) -> str:
+    def _validate_endpoint(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise TypeError("S3 endpoint_url must be a string")
         text = value.strip()
+        if not text:
+            return None
         validate_http_url(text, label="S3 endpoint_url")
         return text
 
@@ -422,7 +428,7 @@ class S3(ContractModel):
             read_timeout=read_timeout,
         )
 
-    def _build_client(self, endpoint: str, **kwargs: Any) -> Any:
+    def _build_client(self, endpoint: str | None, **kwargs: Any) -> Any:
         boto3 = require_optional("boto3", extra="s3")
         botocore_config = require_optional("botocore.config", extra="s3")
         cfg = botocore_config.Config(

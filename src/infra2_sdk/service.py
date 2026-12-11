@@ -330,6 +330,7 @@ def init_service(
     check_timeout_seconds: float = _DEFAULT_CHECK_TIMEOUT_SECONDS,
     cache_seconds: float = 5.0,
     log_level: int | None = logging.INFO,
+    include_api_health: bool = False,
 ) -> None:
     """Mount /health and the request-ID middleware, and start logs and telemetry.
 
@@ -480,6 +481,18 @@ def init_service(
     async def health():
         code, body = await report()
         return JSONResponse(body, status_code=code)
+
+    if include_api_health:
+
+        @app.get(
+            "/api/health",
+            tags=tags,
+            response_model=_HealthResponse,
+            include_in_schema=False,
+        )
+        async def api_health():
+            code, body = await report()
+            return JSONResponse(body, status_code=code)
 
 
 async def sse_response(

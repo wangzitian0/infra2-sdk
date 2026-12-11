@@ -613,3 +613,40 @@ def test_a_check_waits_2_s_by_default() -> None:
     assert answer.json()["status"] == "degraded"
     assert answer.json()["checks"]["slow"]["detail"] == "timeout"
     assert time.monotonic() - started < 2.9
+
+
+def test_init_service_include_api_health_mounts_hidden_probe_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "local_dev")
+    default_app = FastAPI()
+    init_service(default_app, "default-health-app", log_level=None)
+    with TestClient(default_app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/api/health").status_code == 404
+
+    api_health_app = FastAPI()
+    init_service(
+        api_health_app,
+        "dual-health-app",
+        checks={"db": lambda: True},
+        log_level=None,
+        include_api_health=True,
+    )
+    schema = api_health_app.openapi()
+    assert "/health" in schema["paths"]
+    assert "/api/health" not in schema["paths"]
+
+    exclude_fn = api_health_app._telemetry.get("exclude")
+    assert callable(exclude_fn)
+    assert exclude_fn({"path": "/api/health"}) is True
+
+    with TestClient(api_health_app) as client:
+        r_health = client.get("/health", headers={"X-Request-ID": "rid-h"})
+        r_api = client.get("/api/health", headers={"X-Request-ID": "rid-ah"})
+        assert r_health.status_code == 200 and r_api.status_code == 200
+        assert r_health.headers["X-Request-ID"] == "rid-h"
+        assert r_api.headers["X-Request-ID"] == "rid-ah"
+        assert r_health.json() == r_api.json()
+        assert r_api.json()["status"] == "healthy"
+        assert r_api.json()["checks"]["db"]["ok"] is True

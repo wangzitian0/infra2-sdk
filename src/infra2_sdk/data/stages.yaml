@@ -1,7 +1,7 @@
 stages:
   local.advisory:
     order: 0
-    definition: Developer-local feedback that aids iteration but does not block merge.
+    definition: Developer-local feedback; local.pre blocks the local git hook on failure without blocking PR merge.
   github_ci.merge_authority:
     order: 1
     definition: GitHub CI proof required before code merges or a consumer trusts the SHA.
@@ -13,7 +13,7 @@ stages:
     definition: Staging validation of a release tag before any production promotion.
   staging.provider_regression:
     order: 4
-    definition: Staging regression against real external providers.
+    definition: Scheduled staging regression against real external providers (reports only; does not block release).
   prod.release_integrity:
     order: 5
     definition: Production release integrity and post-deploy runtime proof.
@@ -32,30 +32,6 @@ cells:
     enforcement: blocks
     stop_on_fail: true
     capabilities: [code, recorded_llm]
-  local.operation:
-    stage: local
-    phase: operation
-    stage_id: local.advisory
-    owner: platform
-    check_list: null
-    trigger: git_push
-    budget_seconds: 30
-    scale: none
-    enforcement: blocks
-    stop_on_fail: true
-    capabilities: [code]
-  local.post:
-    stage: local
-    phase: post
-    stage_id: local.advisory
-    owner: app
-    check_list: local_post
-    trigger: manual
-    budget_seconds: 300
-    scale: none
-    enforcement: reports
-    stop_on_fail: false
-    capabilities: [code, recorded_llm]
   ci.pre:
     stage: ci
     phase: pre
@@ -68,18 +44,6 @@ cells:
     enforcement: blocks
     stop_on_fail: false
     capabilities: [code, recorded_llm]
-  ci.operation:
-    stage: ci
-    phase: operation
-    stage_id: github_ci.merge_authority
-    owner: platform
-    check_list: null
-    trigger: pr_push
-    budget_seconds: 240
-    scale: none
-    enforcement: blocks
-    stop_on_fail: true
-    capabilities: [code]
   ci.post:
     stage: ci
     phase: post

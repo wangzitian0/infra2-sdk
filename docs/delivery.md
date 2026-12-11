@@ -10,17 +10,24 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
 
 | Name | What it gives |
 |---|---|
-| `RuntimeHooksManifest` | The `runtime-hooks.manifest.json` of an App: `schema_version` (3), `service`, `artifacts_dir`, `required_env`, `optional_env`, `inherit`, `checks` |
-| `CheckRow` | One check: `id`, `argv`, `needs`, `writes`, `accepts_scale`, `timeout_seconds`, `bootstrap`, `required_env`, `optional_env`, `checkout_lineage`, `cells`, `off`; `resolve_cells()` gives the cells where it runs |
-| `CELL_POLICIES` | The 16 cells of `stages.yaml`, read only: 5 stages (`local`, `ci`, `preview`, `staging`, `prod`) × 3 phases (`pre`, `operation`, `post`), and `scheduled_audit` |
+| `RuntimeHooksManifest` | The `runtime-hooks.manifest.json` of an App: `schema_version` (3), `service`, `artifacts_dir`, `required_env`, `optional_env`, `inherit`, `schema_check`, `checks` |
+| `CheckRow` | One check: `id`, `argv`, `needs`, `writes`, `accepts_scale`, `timeout_seconds`, `bootstrap`, `required_env`, `optional_env`, `checkout_lineage`, `cells` (explicit list or `{add, remove}`), `off`; `resolve_cells()` gives the cells where it runs |
+| `CELL_POLICIES` | The 13 cells of `stages.yaml`, read only: `local.pre`, `ci.pre`, `ci.post`, `preview.{pre,operation,post}`, `staging.{pre,operation,post}`, `prod.{pre,operation,post}`, and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
 | `STAGE_METADATA` | `policy_version`, `bootstrap_cap_seconds` and `stages` of `stages.yaml`, read only. The infra2 runner reads it. An App does not import it. |
-| `BOARD_METRICS` | The numbers of the delivery board in `board.yaml`, read only, by id: the train level and the App level. It is for the daily and weekly board of the infra2 watchdog. An App does not import it. |
-| `BoardMetric` | One number: `level`, `unit`, `direction`, `goal`, `goal_source`, `window_days` or `window_runs`, `formula`; `meets(value)` compares a value with the goal. It is for the infra2 watchdog board. An App does not import it. |
+| `BOARD_METRICS` | **Deprecated in 4.15.16.** The numbers of the delivery board in `board.yaml`, read only, by id: the train level and the App level. Kept for backwards compatibility in `4.15.x`. An App does not import it. |
+| `BoardMetric` | **Deprecated in 4.15.16.** One number: `level`, `unit`, `direction`, `goal`, `goal_source`, `window_days` or `window_runs`, `formula`; `meets(value)` compares a value with the goal. Kept for backwards compatibility in `4.15.x`. An App does not import it. |
 
 A check with `writes=True` cannot run in `prod`: the manifest raises `ValueError`.
+Checks can declare an explicit `cells: [...]` list (which validates ownership, `writes` in `prod`,
+and cell capabilities directly without `needs` broadcasting) or legacy `{add, remove}` overrides.
+Deprecated phantom cell names (`local.operation`, `local.post`, `ci.operation`) are stripped from
+`cells` during migration.
 
-## The delivery board
+## The delivery board (deprecated)
+
+> **Deprecated:** `board.yaml` (`BOARD_METRICS` / `BoardMetric`) is deprecated as of `4.15.16`
+> and retained for backwards compatibility in `4.15.x`; `infra2` owns delivery board metrics.
 
 `board.yaml` defines each number of the delivery board; it computes nothing. infra2 computes each
 number from the GitHub API and the stage records, and its watchdog sends the daily card and the
@@ -32,7 +39,7 @@ raises `ValueError` for a bool or a value that is not finite. The head of `board
 the formulas (window, finished run, train, production promotion, train job, pin file, test file,
 p90). The last word of an id names its unit
 (`_hours`, `_minutes`, `_prs`, `_rate`, `_ratio`, `_share`). The goal of `pr_ci_p90_minutes` is the
-budget of `ci.pre` plus `ci.operation` in `stages.yaml`; a test checks it.
+budget of `ci.pre` in `stages.yaml`; a test checks it.
 
 ## Commands
 
@@ -42,7 +49,7 @@ budget of `ci.pre` plus `ci.operation` in `stages.yaml`; a test checks it.
 | `python -m infra2_sdk.delivery check-hooks <manifest.json> [--strict-train]` | 0 valid; 1 invalid (with `--strict-train`, requires all 7 train cells and `smoke`). It prints `{service, checks, inherited}`: the cells of each check, and the ids of the default checks |
 | `python -m infra2_sdk.delivery doctor [--cwd .] [--env-manifest env.manifest.json] [--hooks-manifest runtime-hooks.manifest.json] [--json]` | 0 when env & hooks manifests, train slots, stage budgets, and script paths pass; 1 otherwise |
 | `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--timeout-seconds 60] [--interval-seconds 2]` | 0 when the answer is HTTP 200 with `ok=true` or a healthy `status` (never `degraded` or `unhealthy`), and the version matches; 1 at the timeout |
-| `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
+| `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--hooks-manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
 
 ## `run`: the pipeline of an App
 
@@ -118,13 +125,17 @@ manifest without the line holds only the checks that it writes.
 
 It compares the table names, column names and enum labels of the code (`--metadata`, for
 example SQLAlchemy metadata) with the database, and the Alembic heads when `--alembic-config`
-is given. It does not compare column types.
+is given. `--hooks-manifest` pulls defaults from `manifest.schema_check` (`metadata`, `imports`,
+`alembic_config`, `ignore_tables`); explicit CLI flags override manifest defaults. It does not
+compare column types.
 
-- No `--metadata` and no `--alembic-config`: not evaluated (exit 3).
+- No `--metadata` and no `--alembic-config` (and no `--hooks-manifest` with `schema_check`):
+  not evaluated (exit 3).
 - Without `--alembic-config` the gate does not know if the release migrates: a table, column,
   enum type or enum label that the code does not know blocks with class `C`, and a missing
   enum type or label blocks.
-- With a pending migration: the same unknown objects block with class `C`.
+- With a pending migration: the same unknown objects block with class `C`, and a new `NOT NULL`
+  column on an existing table without `server_default` or `identity` also blocks with class `C`.
 - With no pending migration: an unknown table or optional column is a report only; a missing
   column, a missing enum type or label, an unknown enum type or label, and an unknown column
   that needs a value block.

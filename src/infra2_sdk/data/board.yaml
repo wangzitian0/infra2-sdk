@@ -115,8 +115,8 @@ metrics:
     level: train
     unit: minutes
     direction: at_most
-    goal: 8
-    goal_source: "stages.yaml: budget_seconds of ci.pre plus ci.operation."
+    goal: 4
+    goal_source: "stages.yaml: budget_seconds of ci.pre."
     window_days: 7
     formula: For each finished CI run of a PR, its end minus its start. The p90.
   green_pr_wait_p90_minutes:

@@ -265,6 +265,22 @@ def test_cell_policies_are_the_stage_table() -> None:
     assert CELL_POLICIES["local.pre"].budget_seconds <= CELL_POLICIES["ci.pre"].budget_seconds
     assert CELL_POLICIES["staging.post"].enforcement == "blocks"
     assert CELL_POLICIES["prod.post"].enforcement == "blocks"
+    assert set(CELL_POLICIES) == {
+        "local.pre",
+        "ci.pre",
+        "ci.post",
+        "preview.pre",
+        "preview.operation",
+        "preview.post",
+        "staging.pre",
+        "staging.operation",
+        "staging.post",
+        "prod.pre",
+        "prod.operation",
+        "prod.post",
+        "scheduled_audit",
+    }
+    assert set(CELL_POLICIES).isdisjoint({"local.operation", "local.post", "ci.operation"})
     with pytest.raises(TypeError):
         CELL_POLICIES["local.pre"] = CELL_POLICIES["ci.pre"]  # type: ignore[index]
     with pytest.raises(ValueError):
@@ -321,8 +337,8 @@ def test_board_metrics_are_the_board_table() -> None:
     for bad_value in (True, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             lead.meets(bad_value)
-    # stages.yaml is the one source of the budgets: the PR CI goal is the two CI cells.
-    ci_seconds = sum(CELL_POLICIES[cell].budget_seconds for cell in ("ci.pre", "ci.operation"))
+    # stages.yaml is the one source of the budgets: the PR CI goal is the ci.pre cell.
+    ci_seconds = CELL_POLICIES["ci.pre"].budget_seconds
     assert BOARD_METRICS["pr_ci_p90_minutes"].goal == ci_seconds / 60
 
     with pytest.raises(TypeError):
@@ -1635,3 +1651,258 @@ def test_doctor_cli(
         == 1
     )
     assert "id='smoke'" in capsys.readouterr().err
+
+
+def test_explicit_cells_list_and_deprecated_phantom_cell_stripping() -> None:
+    # Explicit cells list resolves directly in stages.yaml order (no needs broadcast to ci.post).
+    explicit = CheckRow(id="unit", argv=("true",), needs=("code",), cells=["ci.pre", "local.pre"])
+    assert explicit.resolve_cells() == ("local.pre", "ci.pre")
+
+    # Deprecated phantom cells are stripped from both explicit lists and legacy overrides.
+    migrated_list = CheckRow(
+        id="unit",
+        argv=("true",),
+        cells=["ci.pre", "local.post", "local.operation", "ci.operation"],
+    )
+    assert migrated_list.resolve_cells() == ("ci.pre",)
+
+    migrated_override = CheckRow(
+        id="unit",
+        argv=("true",),
+        needs=("code",),
+        cells={"remove": {"local.post": {"reason": "retired phantom cell"}}},
+    )
+    assert migrated_override.resolve_cells() == ("local.pre", "ci.pre", "ci.post")
+
+    # Smoke check with explicit *.operation cells is allowed.
+    explicit_smoke = CheckRow(
+        id="smoke",
+        argv=("true",),
+        needs=("running_service",),
+        cells=["prod.operation", "preview.operation", "staging.operation"],
+    )
+    assert explicit_smoke.resolve_cells() == (
+        "preview.operation",
+        "staging.operation",
+        "prod.operation",
+    )
+
+    # Explicit empty list (or only phantom cells) fails closed in RuntimeHooksManifest.
+    with pytest.raises(ValueError, match="resolves to no delivery cells"):
+        RuntimeHooksManifest(
+            service="demo",
+            checks=(CheckRow(id="unit", argv=("true",), cells=[]),),
+        )
+    with pytest.raises(ValueError, match="resolves to no delivery cells"):
+        RuntimeHooksManifest(
+            service="demo",
+            checks=(CheckRow(id="unit", argv=("true",), cells=["local.post"]),),
+        )
+
+    # Explicit list enforces unknown cells, platform ownership, writes in prod, and capabilities.
+    with pytest.raises(ValueError, match="unknown cells"):
+        CheckRow(id="unit", argv=("true",), cells=["nowhere.pre"]).resolve_cells()
+    with pytest.raises(ValueError, match="platform-owned"):
+        CheckRow(id="unit", argv=("true",), cells=["staging.pre"]).resolve_cells()
+    with pytest.raises(ValueError, match="writes=True and cannot run in prod"):
+        CheckRow(
+            id="mutator",
+            argv=("true",),
+            needs=("code", "running_service"),
+            writes=True,
+            cells=["prod.post"],
+        ).resolve_cells()
+    with pytest.raises(ValueError, match="lacks"):
+        CheckRow(
+            id="svc",
+            argv=("true",),
+            needs=("running_service",),
+            cells=["ci.pre"],
+        ).resolve_cells()
+
+
+def test_runner_hook_env_prepends_active_venv_bin_to_path(tmp_path: Path) -> None:
+    venv_bin = str(Path(os.path.abspath(sys.executable)).parent)
+    code, out, res = _delivery(
+        tmp_path,
+        [
+            _py(
+                "import os, shutil; print(os.environ['PATH'].split(os.pathsep)[0]); "
+                "print(shutil.which('python3'))",
+                "venv_path",
+            )
+        ],
+        "run",
+        "ci.pre",
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    assert code == 0, out
+    lines = res["checks"][1]["stdout_tail"].strip().splitlines()  # type: ignore[index]
+    assert lines[0] == venv_bin
+    assert Path(lines[1]).parent == Path(venv_bin)
+
+
+def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state: dict[str, Any] = {
+        "columns": [
+            ("public", "todos", "id", "integer", False, False),
+            ("public", "todos", "title", "text", True, False),
+        ],
+        "enums": {},
+        "extension_enums": set(),
+        "rev": "rev-1",
+        "heads": ["rev-2"],
+        "connects": 0,
+    }
+    alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
+
+    # Real SQLAlchemy MetaData adding a NOT NULL column without server_default or identity.
+    (tmp_path / "sa_meta.py").write_text(
+        "from sqlalchemy import Column, Identity, Integer, MetaData, String, Table, text\n"
+        "MD_BAD = MetaData()\n"
+        "Table('todos', MD_BAD,\n"
+        "    Column('id', Integer, primary_key=True),\n"
+        "    Column('title', String, nullable=False),\n"
+        "    Column('author', String, nullable=False),\n"
+        ")\n"
+        "MD_SAFE_DEFAULT = MetaData()\n"
+        "Table('todos', MD_SAFE_DEFAULT,\n"
+        "    Column('id', Integer, primary_key=True),\n"
+        "    Column('title', String, nullable=False),\n"
+        "    Column('author', String, nullable=False, server_default=text(\"'anon'\")),\n"
+        ")\n"
+        "MD_SAFE_IDENTITY = MetaData()\n"
+        "Table('todos', MD_SAFE_IDENTITY,\n"
+        "    Column('id', Integer, primary_key=True),\n"
+        "    Column('title', String, nullable=False),\n"
+        "    Column('seq', Integer, Identity(), nullable=False),\n"
+        ")\n"
+        "MD_SYNC = MetaData()\n"
+        "Table('todos', MD_SYNC,\n"
+        "    Column('id', Integer, primary_key=True),\n"
+        "    Column('title', String, nullable=False),\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    hooks_file = tmp_path / "runtime-hooks.manifest.json"
+    hooks_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "sa-app",
+                "schema_check": {
+                    "metadata": "sa_meta:MD_BAD",
+                    "alembic_config": alembic_ini,
+                    "ignore_tables": [],
+                },
+                "checks": [{"id": "unit", "argv": ["true"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Pending migration adding NOT NULL column without server_default -> Class C (EXIT_BLOCKED).
+    capsys.readouterr()
+    rc_bad = _run_delivery_cli(
+        monkeypatch,
+        [
+            "check-schema",
+            "--database-url",
+            _GATE_URL,
+            "--hooks-manifest",
+            str(hooks_file),
+            "--json",
+        ],
+    )
+    assert rc_bad == 1
+    bad_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert bad_report["rollback_class"] == "C"
+    assert (
+        "a pending migration adds non-null column(s) without server_default: public.todos.author"
+        in bad_report["blocking_reason"]
+    )
+
+    # Explicit CLI --metadata overrides manifest default;
+    # server_default & identity are rollback-safe.
+    for safe_attr in ("MD_SAFE_DEFAULT", "MD_SAFE_IDENTITY"):
+        rc_safe = _run_delivery_cli(
+            monkeypatch,
+            [
+                "check-schema",
+                "--database-url",
+                _GATE_URL,
+                "--hooks-manifest",
+                str(hooks_file),
+                "--metadata",
+                f"sa_meta:{safe_attr}",
+                "--json",
+            ],
+        )
+        assert rc_safe == 0
+        safe_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert safe_report["rollback_class"] == "A"
+
+    # --hooks-manifest without schema_check and without --metadata/--alembic-config fails cleanly.
+    no_schema_hooks = tmp_path / "no-schema-hooks.json"
+    no_schema_hooks.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "no-schema",
+                "checks": [{"id": "unit", "argv": ["true"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    connects_before = state["connects"]
+    rc_missing_target = _run_delivery_cli(
+        monkeypatch,
+        [
+            "check-schema",
+            "--database-url",
+            _GATE_URL,
+            "--hooks-manifest",
+            str(no_schema_hooks),
+        ],
+    )
+    assert rc_missing_target == 3
+    assert state["connects"] == connects_before
+    assert "has no schema_check" in capsys.readouterr().err
+
+    # Missing --hooks-manifest file returns EXIT_NOT_EVALUATED (3).
+    assert (
+        _run_delivery_cli(
+            monkeypatch,
+            [
+                "check-schema",
+                "--database-url",
+                _GATE_URL,
+                "--hooks-manifest",
+                str(tmp_path / "missing-hooks.json"),
+            ],
+        )
+        == 3
+    )
+    capsys.readouterr()
+
+    # --hooks-manifest without schema_check succeeds when explicit --metadata is passed.
+    state["heads"] = ["rev-1"]
+    rc_override = _run_delivery_cli(
+        monkeypatch,
+        [
+            "check-schema",
+            "--database-url",
+            _GATE_URL,
+            "--hooks-manifest",
+            str(no_schema_hooks),
+            "--metadata",
+            "sa_meta:MD_SYNC",
+            "--alembic-config",
+            alembic_ini,
+            "--json",
+        ],
+    )
+    assert rc_override == 0
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["rollback_class"] == "A"

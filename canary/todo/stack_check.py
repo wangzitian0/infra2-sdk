@@ -1,7 +1,8 @@
 """The Canary Todo on its own stack: the integration check of the App (#324).
 
 `python -m infra2_sdk.delivery run ci.pre --manifest canary/todo/runtime-hooks.manifest.json`
-runs it as the check `stack` (and `run local.post` by hand). From the repository root:
+runs it as the check `stack` (or run `python3 canary/todo/stack_check.py` directly).
+From the repository root:
 
 1. Set `INFRA_SERVICE_ID` to the `service` of the hooks manifest, as infra2 sets the service
    key in each App container and hook environment. The App and the gates read it.
@@ -347,11 +348,23 @@ def check_fault(compose: list[str]) -> None:
         30,
         1.0,
     )
-    code, body = _call("GET", "/health")
-    assert code == 200, f"expected 200 on /health with Redis stopped, got {code}"
-    assert isinstance(body, dict) and body.get("status") == "degraded", body
-    assert body.get("checks", {}).get("redis", {}).get("ok") is False, body
-    assert body.get("checks", {}).get("redis", {}).get("detail") == "failed", body
+
+    def _health_degraded() -> bool:
+        h_code, h_body = _call("GET", "/health")
+        return (
+            h_code == 200
+            and isinstance(h_body, dict)
+            and h_body.get("status") == "degraded"
+            and h_body.get("checks", {}).get("redis", {}).get("ok") is False
+            and h_body.get("checks", {}).get("redis", {}).get("detail") == "failed"
+        )
+
+    _wait(
+        "/health did not report degraded with redis failed after Redis stopped",
+        _health_degraded,
+        15,
+        0.5,
+    )
     subprocess.run([*compose, "start", "redis"], check=True, capture_output=True, timeout=60)
 
     def _health_recovered() -> bool:

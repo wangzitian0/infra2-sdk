@@ -1,7 +1,7 @@
 # infra2-sdk
 
 The runtime library that each App of the infra2 platform uses. Python 3.11 or later.
-Release: `v4.15.15`. History: [CHANGELOG.md](CHANGELOG.md).
+Release: `v4.15.16`. History: [CHANGELOG.md](CHANGELOG.md).
 
 The SDK has no deploy logic: Vault, Traefik, Compose files and the release train are in
 infra2.
@@ -31,7 +31,7 @@ an App of the platform. Each rule names its proof.
 
 Pin the wheel of one GitHub release, and only the extras that the App calls:
 
-    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.15.15/infra2_sdk-4.15.15-py3-none-any.whl
+    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.15.16/infra2_sdk-4.15.16-py3-none-any.whl
 
 | Extra | Adds | For |
 |---|---|---|
