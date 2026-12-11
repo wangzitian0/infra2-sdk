@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import canary_schema
 import httpx
+import pytest
 import worker
 from canary_settings import CanarySettings
 from conftest import SERVICE_KEY, TODO_DIR, load_todo_module, wire_fake_todo_pg
@@ -483,7 +487,7 @@ def test_run_all_checks_reuses_http_client_and_records_stall_metrics(monkeypatch
     monkeypatch.setattr(
         todo_mod,
         "_check_postgres",
-        lambda _u: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
+        lambda _u: (time.sleep(0.01), {"status": "pass", "latency_ms": 1.0, "detail": "ok"})[1],
     )
     monkeypatch.setattr(
         todo_mod,
@@ -528,12 +532,14 @@ def test_run_all_checks_reuses_http_client_and_records_stall_metrics(monkeypatch
     }
     assert "canary.run" in spans_by_name
     run_attrs = spans_by_name["canary.run"]
-    assert run_attrs["canary.max_loop_lag_ms"] >= 0.0
-    assert run_attrs["canary.loop_cpu_ms"] >= 0.0
+    for key in ("canary.max_loop_lag_ms", "canary.loop_cpu_ms"):
+        assert isinstance(run_attrs[key], float) and math.isfinite(run_attrs[key]), key
     for name in ("postgres", "redis", "s3", "signoz", "openpanel", "authentik"):
         check_attrs = spans_by_name[f"canary.check.{name}"]
-        assert check_attrs["canary.wall_ms"] >= 0.0
-        assert check_attrs["canary.cpu_ms"] >= 0.0
+        for key in ("canary.wall_ms", "canary.cpu_ms"):
+            assert math.isfinite(check_attrs[key]) and check_attrs[key] >= 0.0, (name, key)
+    # The postgres fake sleeps 10 ms in its thread: the wall time measures the probe.
+    assert spans_by_name["canary.check.postgres"]["canary.wall_ms"] >= 10.0
 
 
 def test_check_s3_executes_real_http_get_on_presigned_url_and_cleans_up(
@@ -743,3 +749,68 @@ def test_canary_app_module_import_skips_pydantic_ai_eager_load() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_a_hung_sync_probe_fails_at_the_deadline_and_does_not_hold_the_run(monkeypatch) -> None:
+    """#374: a blocked driver call fails its check at the deadline; the run returns at once.
+
+    `asyncio.to_thread` would join the blocked thread when `asyncio.run()` returns.
+    """
+    todo_mod = load_todo_module("todo_app_hung_probe")
+    monkeypatch.setattr(todo_mod, "CHECK_DEADLINE_SECONDS", 0.2)
+    release = threading.Event()
+
+    def _hung_postgres(_url: str) -> dict[str, Any]:
+        release.wait(5.0)
+        return {"status": "pass", "latency_ms": 1.0, "detail": "late"}
+
+    monkeypatch.setattr(todo_mod, "_check_postgres", _hung_postgres)
+    for name in ("_check_redis", "_check_s3"):
+        monkeypatch.setattr(
+            todo_mod, name, lambda _a: {"status": "pass", "latency_ms": 1.0, "detail": "ok"}
+        )
+    monkeypatch.setattr(
+        todo_mod,
+        "create_async_http_client",
+        lambda **_k: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200))
+        ),
+    )
+    started = time.monotonic()
+    try:
+        verdict = todo_mod.run_all_checks()
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert elapsed < 2.0, elapsed
+    assert verdict["ok"] is False and verdict["failed"] == ["postgres"]
+    assert "timed out" in verdict["checks"]["postgres"]["detail"]
+
+
+def test_the_app_does_not_start_without_database_url(monkeypatch) -> None:
+    todo_mod = load_todo_module("todo_app_startup_env")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        todo_mod.validate_startup_environment()
+    monkeypatch.setenv("DATABASE_URL", "postgresql://todo:pw@db:5432/todo")
+    todo_mod.validate_startup_environment()
+
+
+def test_a_redis_url_without_a_password_is_unconfigured_not_pass() -> None:
+    todo_mod = load_todo_module("todo_app_redis_no_password")
+    outcome = todo_mod._check_redis("redis://platform-redis:6379/0")
+    assert outcome["status"] == "unconfigured", outcome
+    assert "no password" in outcome["detail"]
+
+
+def test_the_worker_validates_its_environment_only_with_validate_env(monkeypatch) -> None:
+    monkeypatch.setattr(
+        worker, "run_once", lambda *, health_url: {"ok": True, "health_url": health_url}
+    )
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    args = ["--once", "--health-url", "http://127.0.0.1:9/health"]
+    assert worker.main(args) == 0, "the worker reads no database without --validate-env"
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        worker.main([*args, "--validate-env"])
+    monkeypatch.setenv("DATABASE_URL", "postgresql://todo:pw@db:5432/todo")
+    assert worker.main([*args, "--validate-env"]) == 0

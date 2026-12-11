@@ -8,7 +8,9 @@ Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
 
 - `GET /api/health` answers 200 with `ok`, `status: healthy` and a canary verdict that is `ok`
   and at most `--max-verdict-age` seconds old, and not more than 60 s in the future. Network
-  errors and transient 502/503/504 responses on `GET /api/health` get 3 tries, 3 s apart.
+  errors and transient 502/503/504 responses on `GET /api/health` get 3 tries, 3 s apart. With
+  `--cold-start-seconds N`, the gate instead polls every 3 s for up to N s through these errors
+  and until the canary verdict has a `checked_at`.
 - `--service`: the `service` of the answer equals it. It is required. The gate rows pass
   `INFRA_SERVICE_ID`, the key that the platform sets in the App and in the hook, and their shell
   stops when it is not set.
@@ -84,6 +86,21 @@ def _with_tries(
     raise AssertionError("unreachable")
 
 
+def _poll_until(url: str, *, deadline: float, window: float) -> tuple[int, str]:
+    """One request per pause until ``deadline``: a cold start answers 503 or refuses the
+    connection until its first verdict. The last answer is returned at the deadline."""
+    while True:
+        try:
+            status, body = _request(url)
+        except OSError as exc:
+            if time.monotonic() >= deadline:
+                raise OSError(f"{url}: no HTTP answer within {window:g}s: {exc}") from exc
+        else:
+            if status not in RETRYABLE_HEALTH_STATUSES or time.monotonic() >= deadline:
+                return status, body
+        time.sleep(min(PAUSE_SECONDS, max(0.05, deadline - time.monotonic())))
+
+
 def _verdict_age(checked_at: object) -> float | None:
     try:
         stamp = calendar.timegm(time.strptime(str(checked_at), "%Y-%m-%dT%H:%M:%SZ"))
@@ -117,9 +134,15 @@ def check(
     """The failed checks of the slot at ``base_url``; an empty list when each check passes."""
     base = base_url.rstrip("/")
     problems: list[str] = []
-    deadline = time.monotonic() + max(0.0, float(cold_start_seconds))
+    window = max(0.0, float(cold_start_seconds))
+    deadline = time.monotonic() + window
     while True:
-        status, body = _with_tries(f"{base}/api/health", retry_statuses=RETRYABLE_HEALTH_STATUSES)
+        if window > 0:
+            status, body = _poll_until(f"{base}/api/health", deadline=deadline, window=window)
+        else:
+            status, body = _with_tries(
+                f"{base}/api/health", retry_statuses=RETRYABLE_HEALTH_STATUSES
+            )
         if status != 200:
             return [f"GET /api/health: HTTP {status}"]
         try:

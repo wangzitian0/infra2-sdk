@@ -15,8 +15,8 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
 | `CELL_POLICIES` | The 12 cells of `stages.yaml`, read only: `local.pre`, `ci.pre`, `preview.{pre,operation,post}`, `staging.{pre,operation,post}`, `prod.{pre,operation,post}`, and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
 | `STAGE_METADATA` | `policy_version`, `bootstrap_cap_seconds` and `stages` of `stages.yaml`, read only. The infra2 runner reads it. An App does not import it. |
-| `BOARD_METRICS` | **Deprecated in 4.15.16.** The numbers of the delivery board in `board.yaml`, read only, by id: the train level and the App level. Kept for backwards compatibility in `4.15.x`. An App does not import it. |
-| `BoardMetric` | **Deprecated in 4.15.16.** One number: `level`, `unit`, `direction`, `goal`, `goal_source`, `window_days` or `window_runs`, `formula`; `meets(value)` compares a value with the goal. Kept for backwards compatibility in `4.15.x`. An App does not import it. |
+| `BOARD_METRICS` | **Deprecated in 4.15.16.** The numbers of the delivery board in `board.yaml`, read only, by id: the train level and the App level. Kept for backwards compatibility in `4.x`. An App does not import it. |
+| `BoardMetric` | **Deprecated in 4.15.16.** One number: `level`, `unit`, `direction`, `goal`, `goal_source`, `window_days` or `window_runs`, `formula`; `meets(value)` compares a value with the goal. Kept for backwards compatibility in `4.x`. An App does not import it. |
 
 A check with `writes=True` cannot run in `prod`: the manifest raises `ValueError`.
 Checks can declare an explicit `cells: [...]` list (which validates ownership, `writes` in `prod`,
@@ -27,7 +27,7 @@ Deprecated phantom cell names (`local.operation`, `local.post`, `ci.operation`, 
 ## The delivery board (deprecated)
 
 > **Deprecated:** `board.yaml` (`BOARD_METRICS` / `BoardMetric`) is deprecated as of `4.15.16`
-> and retained for backwards compatibility in `4.15.x`; `infra2` owns delivery board metrics.
+> and retained for backwards compatibility in `4.x`; `infra2` owns delivery board metrics.
 
 `board.yaml` defines each number of the delivery board; it computes nothing. infra2 computes each
 number from the GitHub API and the stage records, and its watchdog sends the daily card and the

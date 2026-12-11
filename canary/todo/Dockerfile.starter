@@ -1,5 +1,11 @@
 # Standalone App Dockerfile template derived from Canary Todo.
-# Install the released infra2-sdk wheel declared in pyproject.toml / uv.lock.
+# Copy it to `Dockerfile` in the App repository. When you copy from canary/todo, rename
+# canary_settings.py -> settings.py and canary_schema.py -> schema.py (add ui.py when the App
+# keeps the page at `/`).
+# Declare infra2-sdk[...] (the released wheel URL), alembic and sqlalchemy in
+# [project.dependencies] of pyproject.toml, so `uv sync` below installs them. (canary/todo keeps
+# them in the `canary` dependency group only because it lives in the SDK repository.)
+# The container runs the migrations, then the app. Request handlers run no DDL.
 FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
 
 COPY --from=ghcr.io/astral-sh/uv:0.11.7 /uv /usr/local/bin/uv
@@ -16,7 +22,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
 
-COPY app.py settings.py schema.py worker.py gate.py alembic.ini ./
+COPY app.py settings.py schema.py worker.py gate.py alembic.ini runtime-hooks.manifest.json env.manifest.json ./
 COPY migrations ./migrations
 
 RUN chown -R 65532:65532 /app
