@@ -6,24 +6,21 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## 4.15.16 - 2026-12-11
 
-Freezes the `v4.15.16` contract baseline across all 7 modules: prunes phantom cells in `stages.yaml`, adds explicit `CheckRow.cells` lists, closes the N-1 `NOT NULL` schema gate gap and adds `--hooks-manifest` to `check-schema`, restores the strict 8-field `EnvironmentField` with opt-in `include_shared_env` and tier-aware `assert_env`, and adds `Telemetry.*_log_context`, optional `S3.endpoint_url`, and `init_service(..., include_api_health=...)` (#386).
+Freezes the `v4.15.16` contract baseline across all 7 modules cleanly without breaking `v4.15.x` consumers: prunes 3 phantom cells in `stages.yaml`, adds explicit `CheckRow.cells` lists, closes the N-1 `NOT NULL` schema gate gap and adds `--hooks-manifest` to `check-schema`, adds opt-in `include_shared_env` and tier-aware `assert_env`, retains deprecated `preview_exclude` on `EnvironmentField` for `v4.15.15` manifest compatibility, and adds `Telemetry.*_log_context`, optional `S3.endpoint_url`, and `init_service(..., include_api_health=...)` (#386).
 
 ### Added
 
-- **`config`**: Opt-in `include_shared_env: Sequence[str] = ()` on `EnvironmentManifest.from_model()` to include non-sensitive (`sensitive: false`) keys from requested `shared_env.yaml` groups, support for `json_schema_extra={"required": True}` alongside code defaults (`has_default=True`), and tier-aware `assert_env(manifest, environ=None, *, tier=None)` allowing `required=True` + `has_default=True` fallback in `local_dev` and `local_test`.
+- **`config`**: Opt-in `include_shared_env: Sequence[str] = ()` on `EnvironmentManifest.from_model()` to include non-sensitive (`sensitive: false`) keys from requested `shared_env.yaml` groups, support for `json_schema_extra={"required": True}` alongside code defaults (`has_default=True`), and tier-aware `assert_env(manifest, environ=None, *, tier=None)` allowing `required=True` + `has_default=True` fallback in `local_dev` and `local_test` (respecting `GITHUB_ACTIONS=true` as `github_ci`).
 - **`delivery`**: Explicit `cells: [...]` list support on `CheckRow` (validating ownership, `writes` in `prod`, and capabilities directly without `needs` broadcasting), `--hooks-manifest` option on `delivery check-schema` pulling defaults from `manifest.schema_check`, and `ROLLBACK_CLASS_C` blocking when a pending migration adds a `NOT NULL` column without `server_default` or `identity` to an existing table.
 - **`telemetry`**: Static context helpers `Telemetry.set_log_context(**fields)`, `Telemetry.get_log_context()`, and `Telemetry.clear_log_context()`.
 - **`service`**: Opt-in `include_api_health: bool = False` on `init_service(...)` mounting `GET /api/health` (`include_in_schema=False`) alongside `/health`.
 
 ### Changed
 
+- **`config`**: Deprecate `preview_exclude` on `EnvironmentField` (retained as `False` by default on the `4.15` line so `v4.15.15` manifests keep loading cleanly; removal deferred to `4.16.0`).
 - **`delivery`**: Remove the 3 phantom cells (`local.operation`, `local.post`, `ci.operation`) from `stages.yaml` (leaving 13 real cells including `ci.post`), align stage enforcement descriptions and `pr_ci_p90_minutes` (`ci.pre`), strip deprecated phantom cell names from `CheckRow.cells` during migration, prepend the active Python venv `bin/` directory to `PATH` in `_runner.hook_env()`, and mark `board.yaml` (`BOARD_METRICS` / `BoardMetric`) deprecated in `docs/delivery.md`.
 - **`storage`**: Allow `S3.endpoint_url: str | None = None` in direct construction (mapping `None` or `""` to `None` for standard AWS S3) while `S3.from_env()` still requires `S3_ENDPOINT`.
-- **`canary/todo`**: Switch `canary/todo/runtime-hooks.manifest.json` to explicit `cells: [...]` lists and re-export `canary/todo/env.manifest.json` with pure 8-field entries.
-
-### Removed
-
-- **`config`**: Remove `preview_exclude` from `EnvironmentField` and `EnvironmentManifest.from_model()`, restoring the strict 8-field `EnvironmentField` schema.
+- **`canary/todo`**: Switch `canary/todo/runtime-hooks.manifest.json` to explicit `cells: [...]` lists (`0` `cells.remove` entries).
 
 ## 4.15.15 - 2026-12-11
 

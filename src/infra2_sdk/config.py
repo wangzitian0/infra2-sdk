@@ -66,6 +66,8 @@ class EnvironmentField(ContractModel):
     has_default: bool = True
     sensitive: bool = False
     empty_ok: bool = False
+    # Deprecated on 4.15.x: kept for v4.15.15 consumer compatibility; removal deferred to 4.16.0.
+    preview_exclude: bool = False
     group: str = "Application"
     description: str = ""
 
@@ -194,6 +196,7 @@ class EnvironmentManifest(ContractModel):
                         bool(extra.get("sensitive")) or _is_secret_annotation(info.annotation)
                     ),
                     empty_ok=bool(extra.get("empty_ok", False)),
+                    preview_exclude=bool(extra.get("preview_exclude", False)),
                     group=str(extra.get("group", "Application")),
                     description=str(info.description or ""),
                 )
@@ -214,13 +217,14 @@ class EnvironmentManifest(ContractModel):
                 merged_field = {**base_data, **changes}
                 fields[by_name[name]] = EnvironmentField.model_validate(merged_field)
         if include_shared_env:
-            if isinstance(include_shared_env, str):
+            if isinstance(include_shared_env, (str, bytes)):
                 raise TypeError("include_shared_env must be a sequence of group names")
             groups_data = shared_env_contract()["groups"]
             requested = list(dict.fromkeys(include_shared_env))
             if unknown_groups := sorted(g for g in requested if g not in groups_data):
                 raise ValueError(f"unknown shared_env group(s): {', '.join(unknown_groups)}")
             declared_envs = {f.env for f in fields}
+            declared_fields = {f.field for f in fields}
             for group_name in requested:
                 for entry in groups_data[group_name]:
                     if entry.get("sensitive", False):
@@ -229,9 +233,13 @@ class EnvironmentManifest(ContractModel):
                     if env_name in declared_envs:
                         continue
                     declared_envs.add(env_name)
+                    candidate_field = env_name.lower()
+                    if candidate_field in declared_fields:
+                        candidate_field = f"shared_{candidate_field}"
+                    declared_fields.add(candidate_field)
                     fields.append(
                         EnvironmentField(
-                            field=env_name.lower(),
+                            field=candidate_field,
                             env=env_name,
                             required=False,
                             has_default=True,
@@ -275,8 +283,9 @@ def assert_env(
     else:
         raw_tier = env.get("ENVIRONMENT")
         if isinstance(raw_tier, str) and raw_tier.strip():
+            github_actions = str(env.get("GITHUB_ACTIONS") or "").strip().lower() == "true"
             try:
-                effective_tier = resolve_tier(raw_tier)
+                effective_tier = resolve_tier(raw_tier, github_actions=github_actions)
             except ValueError:
                 effective_tier = None
         else:

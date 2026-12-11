@@ -80,7 +80,9 @@ class Telemetry:
         prev = dict(_core.LOG_CONTEXT_VAR.get() or {})
         clean = {k: v for k, v in fields.items() if v is not None}
         if "request_id" in clean:
-            clean["request_id"] = _core.safe_request_id(clean["request_id"]) or str(uuid.uuid4())
+            safe_rid = _core.safe_request_id(clean["request_id"]) or str(uuid.uuid4())
+            clean["request_id"] = safe_rid
+            _core.REQUEST_ID_VAR.set(safe_rid)
         merged = {**prev, **clean}
         _core.LOG_CONTEXT_VAR.set(merged)
         return dict(merged)
@@ -94,6 +96,7 @@ class Telemetry:
     def clear_log_context() -> None:
         """Clear SDK structured log context fields from the active execution context."""
         _core.LOG_CONTEXT_VAR.set(None)
+        _core.REQUEST_ID_VAR.set(None)
 
     def __enter__(self) -> Self:
         self._stopping = False

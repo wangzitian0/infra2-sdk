@@ -104,6 +104,7 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
         "has_default",
         "sensitive",
         "empty_ok",
+        "preview_exclude",
         "group",
         "description",
     }
@@ -111,9 +112,13 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
     assert by_env["LLM_API_KEY"].sensitive is True
     assert m1.validate_offline() == []
 
-    # ContractModel(extra="forbid") rejects removed preview_exclude attribute on EnvironmentField.
+    # Backward-compatible preview_exclude remains accepted on 4.15.x; unknown keys stay forbidden.
+    compat_payload = m1.to_dict()
+    compat_payload["fields"][0]["preview_exclude"] = True
+    assert EnvironmentManifest.from_dict(compat_payload).fields[0].preview_exclude is True
+
     rejected_payload = m1.to_dict()
-    rejected_payload["fields"][0]["preview_exclude"] = False
+    rejected_payload["fields"][0]["unknown_extra_attr"] = False
     with pytest.raises(ValueError, match="Extra inputs are not permitted"):
         EnvironmentManifest.from_dict(rejected_payload)
 
@@ -308,9 +313,12 @@ def test_from_model_include_shared_env_excludes_sensitive_and_validates_groups()
         custom_db: str = Field(
             alias="CUSTOM_DB", json_schema_extra={"sensitive": True, "required": True}
         )
+        port: str = Field(default="8000", alias="CUSTOM_PORT")
 
     with pytest.raises(TypeError, match="sequence"):
         EnvironmentManifest.from_model(_Svc, include_shared_env="telemetry")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="sequence"):
+        EnvironmentManifest.from_model(_Svc, include_shared_env=b"telemetry")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="unknown shared_env group"):
         EnvironmentManifest.from_model(_Svc, include_shared_env=("telemetry", "bogus_group"))
 
@@ -323,9 +331,11 @@ def test_from_model_include_shared_env_excludes_sensitive_and_validates_groups()
     assert manifest.validate_offline() == []
     by_env = {f.env: f for f in manifest.fields}
 
-    # Declared fields stay intact and are not duplicated.
+    # Declared fields stay intact and are not duplicated; colliding field names disambiguate.
     assert by_env["OTEL_SERVICE_NAME"].field == "otel_service_name"
     assert by_env["DATABASE_URL"].sensitive is True
+    assert by_env["CUSTOM_PORT"].field == "port"
+    assert by_env["PORT"].field == "shared_port"
 
     # Non-sensitive shared keys from requested groups are included with safe defaults.
     for non_sensitive in (
@@ -342,7 +352,8 @@ def test_from_model_include_shared_env_excludes_sensitive_and_validates_groups()
             False,
             True,
         )
-        assert fld.field == non_sensitive.lower()
+        expected_field = "shared_port" if non_sensitive == "PORT" else non_sensitive.lower()
+        assert fld.field == expected_field
 
     # Sensitive shared keys are NEVER injected automatically.
     for sensitive_key in (
@@ -374,6 +385,7 @@ def test_assert_env_tier_aware_code_defaults_and_fail_closed() -> None:
         {"ENVIRONMENT": "local_dev", "DATABASE_URL": "postgresql://u:p@h/db"},
         {"ENVIRONMENT": "dev", "DATABASE_URL": "postgresql://u:p@h/db"},
         {"ENVIRONMENT": "local_test", "DATABASE_URL": "postgresql://u:p@h/db"},
+        {"ENVIRONMENT": "test", "DATABASE_URL": "postgresql://u:p@h/db"},
     ):
         assert assert_env(manifest, local_env) is manifest
     assert (
@@ -402,10 +414,18 @@ def test_assert_env_tier_aware_code_defaults_and_fail_closed() -> None:
     with pytest.raises(ValueError, match="DATABASE_URL"):
         assert_env(manifest, {"ENVIRONMENT": "local_dev"})
 
-    # Deployed tiers, GITHUB_CI, None, and unrecognized ENVIRONMENT fail closed on JWT_SECRET.
+    # Deployed tiers, GITHUB_CI (ENVIRONMENT=test with GITHUB_ACTIONS=true), and None fail closed.
     for env_dict, tier_arg in (
         ({"DATABASE_URL": "postgresql://u:p@h/db"}, None),
         ({"ENVIRONMENT": "unknown-env", "DATABASE_URL": "postgresql://u:p@h/db"}, None),
+        (
+            {
+                "ENVIRONMENT": "test",
+                "GITHUB_ACTIONS": "true",
+                "DATABASE_URL": "postgresql://u:p@h/db",
+            },
+            None,
+        ),
         ({"ENVIRONMENT": "preview", "DATABASE_URL": "postgresql://u:p@h/db"}, None),
         ({"ENVIRONMENT": "staging", "DATABASE_URL": "postgresql://u:p@h/db"}, None),
         ({"ENVIRONMENT": "production", "DATABASE_URL": "postgresql://u:p@h/db"}, None),

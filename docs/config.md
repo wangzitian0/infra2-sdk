@@ -10,7 +10,7 @@ No extra is needed.
 | Name | What it gives |
 |---|---|
 | `EnvironmentManifest` | The versioned list of the variables of an App: `source`, `fields`, `contract_version` (3) |
-| `EnvironmentField` | One variable: `field`, `env`, `required`, `has_default`, `sensitive`, `empty_ok`, `group`, `description` |
+| `EnvironmentField` | One variable: `field`, `env`, `required`, `has_default`, `sensitive`, `empty_ok`, `group`, `description` (`preview_exclude` deprecated on `4.15.x`) |
 | `assert_env(manifest, environ=None, *, tier=None)` | Checks the manifest and the environment at start; see below |
 | `RuntimeEnvKey` | The 39 variable names that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
 | `EnvironmentTier` | `local_dev`, `local_test`, `github_ci`, `preview`, `staging`, `production` |
@@ -49,12 +49,12 @@ The 39 variables, each with its `group` and `sensitive` flag, are in [`src/infra
    `sensitive` when `shared_env.yaml` marks it sensitive; a sensitive variable with a default
    that is neither required nor `empty_ok`.
 2. It registers each sensitive value, so that `telemetry.redact()` and the JSON logs hide it.
-3. It checks required variables: when the effective tier (from `tier`, or `ENVIRONMENT` if
-   non-empty and valid) is `local_dev` or `local_test`, a field with `required=True` and
-   `has_default=True` may be absent from `environ` (using its code default). For deployed tiers
-   (`preview`, `staging`, `production`, `github_ci`) or when the tier is unset/unrecognized, all
-   `required=True` variables must be present and non-blank, else `ValueError` names them:
-   `orders-api: missing 1 variable(s): DATABASE_URL`.
+3. It checks required variables: when the effective tier (from `tier`, or `ENVIRONMENT` with
+   `GITHUB_ACTIONS` via `resolve_tier` if non-empty and valid) is `local_dev` or `local_test`, a
+   field with `required=True` and `has_default=True` may be absent from `environ` (using its code
+   default). For deployed tiers (`preview`, `staging`, `production`, `github_ci`) or when the tier
+   is unset/unrecognized, all `required=True` variables must be present and non-blank, else
+   `ValueError` names them: `orders-api: missing 1 variable(s): DATABASE_URL`.
 
 ## Commands
 
