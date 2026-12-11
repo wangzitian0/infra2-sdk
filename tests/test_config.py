@@ -68,6 +68,7 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
         api_key: SecretStr = Field(description="Upstream token")
         aliased: str = Field(default="a", alias="lowercase_alias")
         optional_flag: str = Field(default="", json_schema_extra={"empty_ok": True})
+        local_only: str = Field(default="", json_schema_extra={"preview_exclude": True})
 
     with pytest.raises(TypeError, match="BaseModel"):
         EnvironmentManifest.from_model(dict)  # type: ignore[arg-type]
@@ -90,9 +91,18 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
     assert m1.contract_version == 3
     by_env = {f.env: f for f in m1.fields}
     assert by_env["APP_PORT"].has_default is True
+    assert by_env["APP_PORT"].preview_exclude is False
+    assert by_env["APP_LOCAL_ONLY"].preview_exclude is True
     assert "LOWERCASE_ALIAS" in by_env
     assert by_env["LLM_API_KEY"].sensitive is True
     assert m1.validate_offline() == []
+
+    # Legacy manifest JSON without preview_exclude remains valid and defaults to False.
+    legacy_payload = m1.to_dict()
+    for item in legacy_payload["fields"]:
+        item.pop("preview_exclude", None)
+    legacy_loaded = EnvironmentManifest.from_dict(legacy_payload)
+    assert all(not f.preview_exclude for f in legacy_loaded.fields)
 
     env_a = {"APP_PORT": " 8000 ", "LLM_API_KEY": "secret-1"}
     env_b = {"APP_PORT": "8000", "LLM_API_KEY": "secret-1"}

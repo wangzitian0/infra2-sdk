@@ -20,7 +20,37 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --quiet origin "${{ github.base_ref }}"
+          changed="$(git diff --name-only FETCH_HEAD...HEAD)"
+          if [ -z "$changed" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if printf '%s\n' "$changed" | grep -qvE '^(docs/.*|.*\.md)$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -33,16 +63,20 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
       - run: uv sync --frozen --group dev
-      - if: matrix.python-version == '3.12'
+      - if: needs.changes.outputs.code == 'true' && matrix.python-version == '3.12'
         run: uv run --no-sync ruff check .
-      - if: matrix.python-version == '3.12'
+      - if: needs.changes.outputs.code == 'true' && matrix.python-version == '3.12'
         run: uv run --no-sync ruff format --check .
-      - if: matrix.python-version == '3.12'
+      - if: needs.changes.outputs.code == 'true' && matrix.python-version == '3.12'
         run: uv run --no-sync pytest --cov --cov-report=term-missing
-      - if: matrix.python-version != '3.12'
+      - if: needs.changes.outputs.code == 'true' && matrix.python-version != '3.12'
         run: uv run --no-sync pytest
+      - if: needs.changes.outputs.code != 'true' && matrix.python-version == '3.12'
+        run: uv run --no-sync pytest tests/test_architecture_guards.py tests/test_readme_examples.py tests/test_public_name_census.py -x
 
   package:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -59,7 +93,8 @@ jobs:
           if-no-files-found: error
 
   extras-smoke:
-    needs: package
+    needs: [changes, package]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -109,7 +144,8 @@ jobs:
           fi
 
   canary-todo:
-    needs: package
+    needs: [changes, package]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -144,25 +180,32 @@ jobs:
           SKIP_COMPOSE_BUILD: "1"
         run: uv run --no-sync python -m infra2_sdk.delivery run ci.pre --manifest canary/todo/runtime-hooks.manifest.json --json ci-pre.json
       - name: Log in to GHCR
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push short SHA Canary Todo image
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/infra2-canary-todo
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           repo_lc="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
           short_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
           target="${repo_lc}:${short_sha}"
-          docker tag infra2-canary-todo:local "$target"
-          docker push "$target"
-          docker buildx imagetools inspect "$target" >/dev/null
-          echo "canary sha image: $target" >> "$GITHUB_STEP_SUMMARY"
+          existing_digest="$(scripts/registry_tag_digest.sh "$repo_lc" "$short_sha")"
+          if [ -n "$existing_digest" ]; then
+            echo "canary sha image: ${repo_lc}@${existing_digest} (the registry holds ${short_sha}; no push)" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            docker tag infra2-canary-todo:local "$target"
+            docker push "$target"
+            docker buildx imagetools inspect "$target" >/dev/null
+            echo "canary sha image: $target" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Keep the result of the Canary pipeline
         if: always()
         uses: actions/upload-artifact@v4

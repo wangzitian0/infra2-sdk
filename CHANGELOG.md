@@ -4,6 +4,21 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## 4.15.15 - 2026-12-11
+
+Adds Control-Inversion manifest fields (`schema_check`, `preview_exclude`), `429` `Retry-After` backoff in `delivery poll`, blocking enforcement for `staging.post` and `prod.post`, write-once `:<7-hex>` registry guards with `imagetools create` release promotion, and PR CI matrix slimming (#382).
+
+### Added
+
+- **`config`**: Optional `preview_exclude: bool = False` field attribute on `EnvironmentField` and `EnvironmentManifest.from_model()` (defaults to `False`; existing manifests remain valid).
+- **`delivery`**: Optional `schema_check` block (`metadata`, `imports`, `alembic_config`, `ignore_tables`, `image_repository`) on `RuntimeHooksManifest` for App-declared PostgreSQL schema gate metadata.
+
+### Changed
+
+- **`delivery`**: `_poll_until_healthy` / `_default_http_get` now handle HTTP `429` with `Retry-After` header parsing and jittered exponential backoff while preserving 2-tuple and 3-tuple `http_get` caller compatibility.
+- **`delivery`**: Flip `enforcement` from `reports` to `blocks` for `staging.post` and `prod.post` in `stages.yaml`.
+- **CI & Release**: Extend write-once `:<7-hex>` GHCR push/guard to `main` and `release/*` in `.github/workflows/ci.yml` and `canary/todo/starter-ci.yml`, promote `:<7-hex>` to `vX.Y.Z` via `docker buildx imagetools create` in `.github/workflows/release.yml`, narrow PR CI matrix to Python `3.12` with a doc-only fast path, and drop `schedule:` cron from `.github/workflows/public-name-census.yml`.
+
 ## 4.15.14 - 2026-12-10
 
 Adds SDK default hooks inheritance (`inherit: "sdk"`), lazy-imports `pydantic_ai` in Canary Todo (`-25.8 MiB` RSS), sets `PYTHONDONTWRITEBYTECODE=1`, and removes retired `canary-preview` slot routing (#381, #383).

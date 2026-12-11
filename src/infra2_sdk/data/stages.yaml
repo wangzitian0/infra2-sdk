@@ -161,7 +161,7 @@ cells:
     trigger: release_tag
     budget_seconds: 600
     scale: medium
-    enforcement: reports
+    enforcement: blocks
     stop_on_fail: false
     capabilities: [code, running_service, real_llm, staging_data, real_provider]
   prod.pre:
@@ -197,7 +197,7 @@ cells:
     trigger: owner_approval
     budget_seconds: 300
     scale: read_only
-    enforcement: reports
+    enforcement: blocks
     stop_on_fail: false
     capabilities: [code, running_service, real_llm, real_provider]
   scheduled_audit:

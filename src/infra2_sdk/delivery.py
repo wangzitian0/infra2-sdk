@@ -8,6 +8,7 @@ import functools
 import json
 import math
 import os
+import random
 import re
 import sys
 import time
@@ -15,6 +16,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from importlib import resources
 from pathlib import Path
 from types import MappingProxyType
@@ -395,6 +397,50 @@ _DEFAULT_CHECKS: tuple[Mapping[str, Any], ...] = (
 )
 
 
+class _SchemaCheckSpec(ContractModel):
+    """App-declared PostgreSQL schema gate metadata for ``check-schema``."""
+
+    metadata: str
+    imports: tuple[str, ...] = ()
+    alembic_config: str | None = None
+    ignore_tables: tuple[str, ...] = ()
+    image_repository: str | None = None
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_metadata(cls, value: str) -> str:
+        text = value.strip()
+        module_name, sep, attr_path = text.partition(":")
+        if not sep or not module_name.strip() or not attr_path.strip():
+            raise ValueError(f"schema_check.metadata must be 'module:attr', not {value!r}")
+        return text
+
+    @field_validator("imports")
+    @classmethod
+    def _validate_imports(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(item.strip() for item in value)
+        if any(not item for item in cleaned):
+            raise ValueError("schema_check.imports entries must be non-empty")
+        return cleaned
+
+    @field_validator("alembic_config", "image_repository")
+    @classmethod
+    def _validate_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if not text:
+            raise ValueError("schema_check optional string fields must not be blank")
+        return text
+
+    @field_validator("ignore_tables")
+    @classmethod
+    def _validate_ignore_tables(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for table_name in value:
+            _schema_gate._qualified_table(table_name)
+        return tuple(item.strip() for item in value)
+
+
 class RuntimeHooksManifest(ContractModel):
     """Schema v3 runtime-hooks.manifest.json contract.
 
@@ -408,6 +454,7 @@ class RuntimeHooksManifest(ContractModel):
     required_env: tuple[str, ...] = ()
     optional_env: tuple[str, ...] = ()
     inherit: Literal["sdk"] | None = None
+    schema_check: _SchemaCheckSpec | None = None
     checks: tuple[CheckRow, ...]
 
     @model_validator(mode="before")
@@ -478,6 +525,7 @@ for _model_cls in (
     CellPolicy,
     _OverrideReason,
     _CellOverrides,
+    _SchemaCheckSpec,
     CheckRow,
     RuntimeHooksManifest,
 ):
@@ -539,7 +587,8 @@ def _resolve_check_cells(
     return tuple(sorted(resolved, key=order.index))
 
 
-_HttpGet = Callable[[str, float], tuple[int, bytes]]
+_HttpGetResult = tuple[int, bytes] | tuple[int, bytes, Mapping[str, str]]
+_HttpGet = Callable[[str, float], _HttpGetResult]
 
 
 class _HealthPollResult(ContractModel):
@@ -558,7 +607,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _MAX_HEALTH_BODY_BYTES = 1_048_576
 
 
-def _default_http_get(url: str, timeout_seconds: float) -> tuple[int, bytes]:
+def _default_http_get(
+    url: str, timeout_seconds: float, *, include_headers: bool = False
+) -> _HttpGetResult:
     req = urllib.request.Request(
         url,
         headers={
@@ -570,11 +621,39 @@ def _default_http_get(url: str, timeout_seconds: float) -> tuple[int, bytes]:
     opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
         with opener.open(req, timeout=timeout_seconds) as resp:  # noqa: S310
-            return (int(resp.status), resp.read(_MAX_HEALTH_BODY_BYTES))
+            body = resp.read(_MAX_HEALTH_BODY_BYTES)
+            return (
+                (int(resp.status), body, dict(resp.headers))
+                if include_headers
+                else (int(resp.status), body)
+            )
     except urllib.error.HTTPError as exc:
         with exc:
             body = exc.read(_MAX_HEALTH_BODY_BYTES) if hasattr(exc, "read") else b""
-            return (int(exc.code), body)
+            return (
+                (int(exc.code), body, dict(exc.headers or {}))
+                if include_headers
+                else (int(exc.code), body)
+            )
+
+
+_DEFAULT_HTTP_GET_IMPL = _default_http_get
+
+
+def _parse_retry_after(headers: Mapping[str, str]) -> float | None:
+    raw = next((str(v).strip() for k, v in headers.items() if k.lower() == "retry-after"), "")
+    if not raw:
+        return None
+    try:
+        delay = float(raw)
+        return max(0.0, delay) if math.isfinite(delay) else None
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(raw)
+            dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+            return max(0.0, (dt - datetime.now(UTC)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 def _version_matches(expected: str, candidates: Sequence[str]) -> bool:
@@ -615,9 +694,11 @@ def _poll_until_healthy(
     ):
         validate_positive_float(val, label=label)
 
+    use_default = http_get is None and _default_http_get is _DEFAULT_HTTP_GET_IMPL
     getter: _HttpGet = _default_http_get if http_get is None else http_get
     deadline = monotonic() + timeout_seconds
     attempts = 0
+    rate_limit_streak = 0
     last_status: int | None = None
     last_version = ""
     last_detail = ""
@@ -626,8 +707,18 @@ def _poll_until_healthy(
         attempts += 1
         remaining = deadline - monotonic()
         effective_timeout = min(request_timeout_seconds, max(0.1, remaining))
+        wait_seconds = interval_seconds
         try:
-            status_code, body = getter(url, effective_timeout)
+            raw_resp = (
+                _default_http_get(url, effective_timeout, include_headers=True)
+                if use_default
+                else getter(url, effective_timeout)
+            )
+            if len(raw_resp) == 3:
+                status_code, body, resp_headers = raw_resp
+            else:
+                status_code, body = raw_resp
+                resp_headers = {}
             last_status = status_code
             payload: Mapping[str, Any] = {}
             json_valid = False
@@ -646,6 +737,7 @@ def _poll_until_healthy(
             ]
             last_version = version_candidates[0] if version_candidates else ""
             if status_code == 200:
+                rate_limit_streak = 0
                 status_val = str(payload.get("status") or "").strip().lower()
                 if not json_valid:
                     last_detail = "invalid health JSON"
@@ -681,7 +773,18 @@ def _poll_until_healthy(
                     )
             else:
                 last_detail = f"HTTP {status_code}"
+                if status_code == 429:
+                    rate_limit_streak += 1
+                    retry_after = _parse_retry_after(resp_headers)
+                    if retry_after is not None:
+                        wait_seconds = min(30.0, retry_after)
+                    else:
+                        backoff = min(30.0, interval_seconds * (2 ** min(rate_limit_streak - 1, 6)))
+                        wait_seconds = backoff * random.uniform(0.5, 1.0)
+                else:
+                    rate_limit_streak = 0
         except Exception as exc:  # noqa: BLE001
+            rate_limit_streak = 0
             last_status = None
             last_detail = redact_value(exc)
 
@@ -694,7 +797,7 @@ def _poll_until_healthy(
                 observed_version=last_version,
                 detail=last_detail or "health poll timed out",
             )
-        sleep(min(interval_seconds, remaining))
+        sleep(min(wait_seconds, remaining))
 
 
 # ENVIRONMENT of a check: the tier of the first word of the `stage_id` of its cell
