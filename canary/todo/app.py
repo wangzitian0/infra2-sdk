@@ -446,6 +446,41 @@ def _call_sync_timed(fn: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], 
     return result, round((time.thread_time() - cpu_start) * 1000.0, 2)
 
 
+def _run_sync_in_daemon_thread(
+    fn: Callable[[], dict[str, Any]],
+) -> asyncio.Future[tuple[dict[str, Any], float]]:
+    """Run a blocking probe in its own daemon thread (#374).
+
+    `asyncio.to_thread` uses the default executor, and `asyncio.run()` joins that executor when
+    it returns: a hung driver call then holds the run past `CHECK_DEADLINE_SECONDS`. A daemon
+    thread is not joined, so the deadline of `asyncio.wait_for` holds.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[tuple[dict[str, Any], float]] = loop.create_future()
+
+    def _settle(result: tuple[dict[str, Any], float] | None, exc: BaseException | None) -> None:
+        if future.done():
+            return
+        if exc is not None:
+            future.set_exception(exc)
+        else:
+            future.set_result(result)  # type: ignore[arg-type]
+
+    def _target() -> None:
+        result: tuple[dict[str, Any], float] | None = None
+        error: BaseException | None = None
+        try:
+            result = _call_sync_timed(fn)
+        except BaseException as exc:  # noqa: BLE001
+            error = exc
+        # The loop is closed when the probe answers after the deadline: drop the answer.
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_settle, result, error)
+
+    threading.Thread(target=_target, name="canary-probe", daemon=True).start()
+    return future
+
+
 async def _sample_loop_lag(stop: asyncio.Event, interval: float = 0.05) -> float:
     max_lag_ms = 0.0
     while not stop.is_set():
@@ -480,7 +515,7 @@ def run_all_checks() -> dict[str, Any]:
                     cpu_ms = round((time.thread_time() - cpu_start) * 1000.0, 2)
                 else:
                     res, cpu_ms = await asyncio.wait_for(
-                        asyncio.to_thread(_call_sync_timed, fn),
+                        _run_sync_in_daemon_thread(fn),
                         timeout=CHECK_DEADLINE_SECONDS,
                     )
             except TimeoutError:

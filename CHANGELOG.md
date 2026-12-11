@@ -4,6 +4,17 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Changed
+
+- **`canary/todo`** (#390): The Starter and the Canary follow the 4.16 App pattern.
+  - `runtime-hooks.manifest.json` declares `schema_check`; `stack_check.py` runs `check-schema --manifest`.
+  - `Dockerfile.starter` copies both manifests and names the dependencies and file renames of an App.
+  - `starter-ci.yml` builds the image on a pull request without a push, does not cancel push runs, checks that a tag is on `main` with a full clone, sets `provenance: false` and `sbom: false`, and keeps `ci-pre.json`.
+  - A blocked sync probe no longer holds `run_all_checks()` past `CHECK_DEADLINE_SECONDS`: each probe runs in a daemon thread instead of the default executor that `asyncio.run()` joins (#374).
+  - `gate.py --cold-start-seconds N` polls through 502/503/504 and connection errors for up to N s instead of stopping after 3 tries.
+  - `README.md` and `docs/delivery.md` drop stale text (`ci.post`, `4.15.x`, the `DATABASE_URL` start claim) and give the exact `--cwd`, `--json` and `--source` options.
+  - The Canary tests pass without `uv run` (`test_gate.py` puts the interpreter of the test first on `PATH`), and new tests cover the hung probe, the cold-start 503 window, `validate_startup_environment`, `worker.py --validate-env` and the Starter templates.
+
 ## [4.16.1] - 2026-12-11
 
 ### Changed

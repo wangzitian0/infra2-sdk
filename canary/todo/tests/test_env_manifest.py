@@ -21,7 +21,8 @@ def test_the_five_credentials_of_the_canary_are_sensitive() -> None:
     fields: dict[str, EnvironmentField] = {f.env: f for f in manifest.fields}
     for secret in ("DATABASE_URL", "REDIS_URL", "S3_ACCESS_KEY", "S3_SECRET_KEY", "LLM_API_KEY"):
         assert fields[secret].sensitive, secret
-    # The app starts without DATABASE_URL to report it unconfigured, but the manifest needs it.
+    # DATABASE_URL is required: `validate_startup_environment()` stops the app without it, and
+    # infra2 composes it from POSTGRES_PASSWORD, which needs a required target.
     assert fields["DATABASE_URL"].required
     assert fields["S3_SECRET_KEY"].empty_ok and not fields["S3_SECRET_KEY"].required
 

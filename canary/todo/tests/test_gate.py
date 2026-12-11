@@ -37,7 +37,12 @@ def _run_row(row_id: str, env: dict[str, str]) -> subprocess.CompletedProcess[st
     return subprocess.run(
         list(ROWS[row_id].argv),
         cwd=REPO,
-        env={"PATH": os.environ["PATH"], **env},
+        # The interpreter of this test first: a row runs `python3`, which must have the SDK also
+        # when pytest runs from a virtual environment that is not active (no `uv run`).
+        env={
+            "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
+            **env,
+        },
         capture_output=True,
         text=True,
         timeout=ROWS[row_id].timeout_seconds,
@@ -293,3 +298,57 @@ def test_cold_start_polling_waits_until_checked_at_populates(
         server.shutdown()
     assert problems == []
     assert calls >= 2
+
+
+def test_cold_start_polling_waits_through_503_until_the_slot_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slot that starts answers 503 longer than the 3 tries; the cold start window covers it."""
+    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.01)
+    answers = iter([(503, "{}")] * 5)
+    healthy = json.dumps(
+        {
+            "ok": True,
+            "status": "healthy",
+            "service": KEY,
+            "canary": {"ok": True, "checked_at": _now()},
+        }
+    )
+    calls = 0
+
+    def _fake_request(_url: str, **_kwargs: object) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        return next(answers, (200, healthy))
+
+    monkeypatch.setattr(gate, "_request", _fake_request)
+    assert gate.check("http://slot", service=KEY, cold_start_seconds=2.0) == []
+    assert calls == 6
+
+
+def test_cold_start_polling_stops_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.01)
+    monkeypatch.setattr(gate, "_request", lambda _url, **_k: (503, "{}"))
+    started = time.monotonic()
+    assert gate.check("http://slot", service=KEY, cold_start_seconds=0.3) == [
+        "GET /api/health: HTTP 503"
+    ]
+    assert time.monotonic() - started < 2.0
+
+
+def test_cold_start_polling_does_not_wait_on_a_non_retryable_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.01)
+    calls = 0
+
+    def _fake_request(_url: str, **_kwargs: object) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        return 404, "{}"
+
+    monkeypatch.setattr(gate, "_request", _fake_request)
+    assert gate.check("http://slot", service=KEY, cold_start_seconds=5.0) == [
+        "GET /api/health: HTTP 404"
+    ]
+    assert calls == 1
