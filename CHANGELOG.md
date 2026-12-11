@@ -4,6 +4,12 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.1] - 2026-12-11
+
+### Changed
+
+- **`canary/todo`**: Split `canary/todo/Dockerfile` with a `deps-export` stage (`uv export --locked --no-dev --no-emit-project ...`) so the 272 MB third-party dependency layer stays cached across routine SDK version bumps.
+
 ## [4.16.0] - 2026-12-11
 
 Freezes the `4.16` minor line public contract (`#386`, `#382`), removes `ci.post` leaving the 12 MECE cells in `stages.yaml`, adds `delivery surface`, per-cell aggregate budget validation in `delivery doctor`, `EnvironmentField.required_in`, `init_service(..., include_api_health=True)` default, tolerant runtime reads (`strict=False`), `--manifest` / `--hooks-manifest` aliasing on `check-schema`, and CI contract freeze guards.
