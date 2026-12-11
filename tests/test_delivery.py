@@ -196,6 +196,48 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
             cells={"add": {"unknown.cell": {"reason": "bad"}}},
         )
 
+    schema_manifest = RuntimeHooksManifest.from_dict(
+        {
+            "schema_version": 3,
+            "service": "demo-app",
+            "schema_check": {
+                "metadata": "src.database:Base.metadata",
+                "imports": ["src.orm_registry"],
+                "alembic_config": "alembic.ini",
+                "ignore_tables": ["public.legacy"],
+                "image_repository": "ghcr.io/example/backend",
+            },
+            "checks": [{"id": "unit", "argv": ["true"]}],
+        }
+    )
+    assert schema_manifest.schema_check is not None
+    assert schema_manifest.schema_check.metadata == "src.database:Base.metadata"
+    assert schema_manifest.schema_check.imports == ("src.orm_registry",)
+    assert schema_manifest.schema_check.ignore_tables == ("public.legacy",)
+    assert manifest.schema_check is None
+
+    with pytest.raises(ValueError, match="module:attr"):
+        RuntimeHooksManifest.from_dict(
+            {
+                "schema_version": 3,
+                "service": "demo-app",
+                "schema_check": {"metadata": "bad_metadata"},
+                "checks": [{"id": "unit", "argv": ["true"]}],
+            }
+        )
+    with pytest.raises(ValueError, match="invalid table name"):
+        RuntimeHooksManifest.from_dict(
+            {
+                "schema_version": 3,
+                "service": "demo-app",
+                "schema_check": {
+                    "metadata": "src.db:Base.metadata",
+                    "ignore_tables": ["bad table"],
+                },
+                "checks": [{"id": "unit", "argv": ["true"]}],
+            }
+        )
+
 
 def test_cell_policies_are_the_stage_table() -> None:
     """`CELL_POLICIES` holds one read-only `CellPolicy` for each cell of `stages.yaml`, with its
@@ -221,6 +263,8 @@ def test_cell_policies_are_the_stage_table() -> None:
         assert policy.stop_on_fail is raw["stop_on_fail"]
         assert policy.capabilities == tuple(raw.get("capabilities") or ())
     assert CELL_POLICIES["local.pre"].budget_seconds <= CELL_POLICIES["ci.pre"].budget_seconds
+    assert CELL_POLICIES["staging.post"].enforcement == "blocks"
+    assert CELL_POLICIES["prod.post"].enforcement == "blocks"
     with pytest.raises(TypeError):
         CELL_POLICIES["local.pre"] = CELL_POLICIES["ci.pre"]  # type: ignore[index]
     with pytest.raises(ValueError):
@@ -918,6 +962,61 @@ def test_poll_cli_rejects_html_empty_unhealthy_and_scrubs_secrets(
         cap_err = capsys.readouterr()
         assert rc_err == 1
         assert "sk-poll-secret-777" not in cap_err.out + cap_err.err
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_poll_cli_handles_429_retry_after_and_exhaustion(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state: dict[str, Any] = {"responses": []}
+
+    class _RateLimitHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            code, headers, body = state["responses"].pop(0)
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RateLimitHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{srv.server_port}/api/health"
+    try:
+        # 429 with numeric Retry-After, then 429 without header (jittered backoff), then 200 ok.
+        state["responses"] = [
+            (429, {"Retry-After": "0.02"}, b'{"error":"rate_limited"}'),
+            (429, {}, b'{"error":"rate_limited"}'),
+            (200, {}, b'{"ok":true,"status":"healthy"}'),
+        ]
+        capsys.readouterr()
+        rc_ok = _run_delivery_cli(
+            monkeypatch,
+            ["poll", "--url", url, "--timeout-seconds", "2.0", "--interval-seconds", "0.02"],
+        )
+        assert rc_ok == 0
+        ok_out = json.loads(capsys.readouterr().out)
+        assert ok_out["ok"] is True and ok_out["attempts"] == 3
+
+        # Continuous 429 exhausts timeout and reports status_code=429.
+        state["responses"] = [(429, {"Retry-After": "0.02"}, b'{"error":"rate_limited"}')] * 30
+        rc_exhaust = _run_delivery_cli(
+            monkeypatch,
+            ["poll", "--url", url, "--timeout-seconds", "0.08", "--interval-seconds", "0.02"],
+        )
+        assert rc_exhaust == 1
+        exhaust_out = json.loads(capsys.readouterr().out)
+        assert exhaust_out["ok"] is False
+        assert exhaust_out["status_code"] == 429
+        assert exhaust_out["detail"] == "HTTP 429"
     finally:
         srv.shutdown()
         srv.server_close()

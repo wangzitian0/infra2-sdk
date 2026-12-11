@@ -241,6 +241,7 @@ MEDIA_TYPES = [
 # `v4.15.0` to `v4.15.3` exist, one for each manifest type.
 REGISTRY_TAGS = {
     **{f"v4.15.{n}": (200, media_type, DIGEST) for n, media_type in enumerate(MEDIA_TYPES)},
+    "abcdef1": (200, MEDIA_TYPES[0], DIGEST),
     "v5.0.0": (500, "", ""),
     "v6.0.0": (200, MEDIA_TYPES[0], ""),
 }
@@ -408,14 +409,91 @@ def test_the_image_step_records_the_digest_and_stops_the_job_on_an_unclear_answe
     assert recorded.read_text(encoding="utf-8") == output
 
 
-def test_the_image_job_builds_and_pushes_only_when_the_registry_has_no_such_tag() -> None:
+def test_the_image_job_promotes_only_when_the_registry_has_no_such_tag(
+    registry: str, tmp_path: Path
+) -> None:
     steps = _image_steps()
     (index,) = [i for i, s in enumerate(steps) if s.get("id") == "tag"]
-    # Nothing builds or pushes before the registry is read.
+    # Nothing builds or promotes before the registry is read.
     assert all("run" not in s and "docker" not in s.get("uses", "") for s in steps[:index])
     later = steps[index + 1 :]
     (report,) = [s for s in later if s.get("if") == "steps.tag.outputs.digest != ''"]
     assert "docker" not in report["run"]
-    build_and_push = [s for s in later if s is not report]
-    assert any("docker push" in s.get("run", "") for s in build_and_push)
-    assert all(s.get("if") == "steps.tag.outputs.digest == ''" for s in build_and_push)
+    promote_steps = [s for s in later if s is not report]
+    assert all(s.get("if") == "steps.tag.outputs.digest == ''" for s in promote_steps)
+    (promote,) = [s for s in promote_steps if "run" in s]
+    assert "docker buildx imagetools create" in promote["run"]
+    assert "docker push" not in promote["run"]
+    assert not any("build-push-action" in s.get("uses", "") for s in steps)
+
+    # Missing short-SHA image in the registry fails closed before invoking docker.
+    summary = tmp_path / "summary.md"
+    summary.write_text("", encoding="utf-8")
+    missing = subprocess.run(
+        ["bash", "-e", "-c", promote["run"]],
+        cwd=ROOT,
+        env=_registry_env(
+            registry,
+            IMAGE="ghcr.io/owner/image",
+            GITHUB_SHA="deadbeef0000",
+            GITHUB_REF_NAME="v4.15.10",
+            REGISTRY_USER="actor",
+            REGISTRY_TOKEN="secret",
+            GITHUB_STEP_SUMMARY=str(summary),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert missing.returncode != 0
+    assert "missing source short-SHA image" in missing.stderr
+
+    # Existing short-SHA image promotes via `docker buildx imagetools create` with @digest.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    calls_log = tmp_path / "docker.calls"
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{calls_log}"\n',
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    present = subprocess.run(
+        ["bash", "-e", "-c", promote["run"]],
+        cwd=ROOT,
+        env=_registry_env(
+            registry,
+            PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            IMAGE="ghcr.io/owner/image",
+            GITHUB_SHA="ABCDEF1999999",
+            GITHUB_REF_NAME="v4.15.0",
+            REGISTRY_USER="actor",
+            REGISTRY_TOKEN="secret",
+            GITHUB_STEP_SUMMARY=str(summary),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert present.returncode == 0, present.stderr
+    calls = calls_log.read_text(encoding="utf-8").splitlines()
+    assert any("login ghcr.io" in c for c in calls)
+    assert any(
+        f"buildx imagetools create -t ghcr.io/owner/image:v4.15.0 ghcr.io/owner/image@{DIGEST}" in c
+        for c in calls
+    )
+
+
+def test_ci_write_once_short_sha_matrix_and_census_schedule() -> None:
+    ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+    matrix_expr = ci["jobs"]["test"]["strategy"]["matrix"]["python-version"]
+    assert "pull_request" in matrix_expr and '["3.12"]' in matrix_expr
+    canary_steps = ci["jobs"]["canary-todo"]["steps"]
+    (push_step,) = [s for s in canary_steps if s.get("name") == "Push short SHA Canary Todo image"]
+    assert "refs/heads/release/" in push_step["if"]
+    assert "scripts/registry_tag_digest.sh" in push_step["run"]
+    assert push_step["env"]["REGISTRY_USER"] == "${{ github.actor }}"
+    assert push_step["env"]["REGISTRY_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+
+    census = yaml.safe_load((WORKFLOWS / "public-name-census.yml").read_text(encoding="utf-8"))
+    assert "schedule" not in census[True]

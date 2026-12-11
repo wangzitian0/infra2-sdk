@@ -44,20 +44,75 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Compute tags
+      - name: Check registry tags (write-once)
         id: meta
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           repo_lc="$(printf '%s' "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          registry="${repo_lc%%/*}"
+          repository="${repo_lc#*/}"
           short_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
-          tags="${repo_lc}:${short_sha}"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            tags="${tags},${repo_lc}:${GITHUB_REF_NAME}"
+
+          tag_digest() {
+            local tag="$1"
+            local token status headers digest
+            token="$(printf 'user = "%s:%s"\n' "$REGISTRY_USER" "$REGISTRY_TOKEN" \
+              | curl -sf --max-time 30 --config - "https://${registry}/token?service=${registry}&scope=repository:${repository}:pull" \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')"
+            headers="$(mktemp)"
+            status="$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
+              | curl -sS --max-time 30 --config - --head \
+                --header "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+                --output /dev/null --dump-header "$headers" --write-out '%{http_code}' \
+                "https://${registry}/v2/${repository}/manifests/${tag}")"
+            if [ "$status" = "200" ]; then
+              digest="$(tr -d '\r' <"$headers" | awk 'tolower($1) == "docker-content-digest:" {print $2}' | head -n 1)"
+              rm -f "$headers"
+              test -n "$digest"
+              printf '%s\n' "$digest"
+            elif [ "$status" = "404" ]; then
+              rm -f "$headers"
+            else
+              rm -f "$headers"
+              echo "::error::${registry} answered HTTP ${status} for ${repo_lc}:${tag}" >&2
+              return 1
+            fi
+          }
+
+          short_digest="$(tag_digest "$short_sha")"
+          tags=""
+          promote_digest=""
+          if [ -z "$short_digest" ]; then
+            tags="${repo_lc}:${short_sha}"
+          else
+            echo "short-SHA image already exists: ${repo_lc}@${short_digest}" >> "$GITHUB_STEP_SUMMARY"
           fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ref_digest="$(tag_digest "$GITHUB_REF_NAME")"
+            if [ -n "$ref_digest" ]; then
+              echo "release tag already exists: ${repo_lc}@${ref_digest}" >> "$GITHUB_STEP_SUMMARY"
+            elif [ -n "$short_digest" ]; then
+              promote_digest="$short_digest"
+            else
+              tags="${tags:+${tags},}${repo_lc}:${GITHUB_REF_NAME}"
+            fi
+          fi
+          echo "repo_lc=${repo_lc}" >> "$GITHUB_OUTPUT"
           echo "tags=${tags}" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
+          echo "promote_digest=${promote_digest}" >> "$GITHUB_OUTPUT"
+      - if: steps.meta.outputs.tags != ''
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Promote existing short-SHA image to release tag
+        if: steps.meta.outputs.promote_digest != ''
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "${{ steps.meta.outputs.repo_lc }}:${GITHUB_REF_NAME}" "${{ steps.meta.outputs.repo_lc }}@${{ steps.meta.outputs.promote_digest }}"

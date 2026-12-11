@@ -68,7 +68,8 @@ jobs:
           REGISTRY_TOKEN: ${{ github.token }}
         # The assignment keeps the exit code of the script; `echo "...$(script)"` would hide it.
         run: |
-          digest="$(scripts/registry_tag_digest.sh "$IMAGE" "$GITHUB_REF_NAME")"
+          repo_lc="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          digest="$(scripts/registry_tag_digest.sh "$repo_lc" "$GITHUB_REF_NAME")"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: The tag exists, so print its digest and push nothing
         if: steps.tag.outputs.digest != ''
@@ -76,36 +77,27 @@ jobs:
           DIGEST: ${{ steps.tag.outputs.digest }}
         run: |
           echo "canary image: $IMAGE@$DIGEST (the registry holds this tag; no build, no push)" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: The wheel of this release, as an App downloads it
-        if: steps.tag.outputs.digest == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download "$GITHUB_REF_NAME" --pattern 'infra2_sdk-*-py3-none-any.whl' --dir dist
       - uses: docker/setup-buildx-action@v3
         if: steps.tag.outputs.digest == ''
-      - name: Build the Canary Todo image from the released wheel
-        if: steps.tag.outputs.digest == ''
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: canary/todo/Dockerfile
-          load: true
-          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
-          cache-from: type=gha,scope=canary-todo
-          cache-to: type=gha,scope=canary-todo,mode=max
-      - name: The image runs the tagged SDK version
-        if: steps.tag.outputs.digest == ''
-        run: scripts/check_canary_image_sdk.sh "$IMAGE:$GITHUB_REF_NAME"
-      - name: Push and print the digest
+      - name: Promote short SHA image to release tag
         if: steps.tag.outputs.digest == ''
         env:
-          GH_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
         run: |
-          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          set -euo pipefail
+          repo_lc="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
           short_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
-          docker tag "$IMAGE:$GITHUB_REF_NAME" "$IMAGE:$short_sha"
-          # The tag goes last: when the registry holds the tag, each push of this job is done.
-          docker push "$IMAGE:$short_sha"
-          docker push "$IMAGE:$GITHUB_REF_NAME"
-          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_REF_NAME")"
-          echo "canary image: $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          short_digest="$(scripts/registry_tag_digest.sh "$repo_lc" "$short_sha")"
+          if [ -z "$short_digest" ]; then
+            echo "::error::missing source short-SHA image ${repo_lc}:${short_sha}; CI must push it before release promotion" >&2
+            exit 1
+          fi
+          echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          docker buildx imagetools create -t "${repo_lc}:${GITHUB_REF_NAME}" "${repo_lc}@${short_digest}"
+          promoted_digest="$(scripts/registry_tag_digest.sh "$repo_lc" "$GITHUB_REF_NAME")"
+          if [ -z "$promoted_digest" ]; then
+            echo "::error::promoted tag ${repo_lc}:${GITHUB_REF_NAME} not found in registry after imagetools create" >&2
+            exit 1
+          fi
+          echo "canary image: ${repo_lc}@${promoted_digest} (promoted from ${short_sha})" | tee -a "$GITHUB_STEP_SUMMARY"

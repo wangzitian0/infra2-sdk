@@ -1,5 +1,5 @@
 # Writes the table of wangzitian0/infra2-sdk#338: where the Canary Todo uses each public
-# name. It runs on each push to main that can change the table, each day, and on demand.
+# name. It runs on each push to main that can change the table and on demand.
 name: Public name census
 
 on:
@@ -12,8 +12,6 @@ on:
       - "scripts/public_name_census.py"
       - "docs/*.md"
       - ".github/workflows/public-name-census.yml"
-  schedule:
-    - cron: "17 2 * * *"
   workflow_dispatch:
 
 concurrency:

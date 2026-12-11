@@ -65,6 +65,7 @@ class EnvironmentField(ContractModel):
     has_default: bool = True
     sensitive: bool = False
     empty_ok: bool = False
+    preview_exclude: bool = False
     group: str = "Application"
     description: str = ""
 
@@ -188,6 +189,7 @@ class EnvironmentManifest(ContractModel):
                         bool(extra.get("sensitive")) or _is_secret_annotation(info.annotation)
                     ),
                     empty_ok=bool(extra.get("empty_ok", False)),
+                    preview_exclude=bool(extra.get("preview_exclude", False)),
                     group=str(extra.get("group", "Application")),
                     description=str(info.description or ""),
                 )
