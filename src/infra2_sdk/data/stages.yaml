@@ -44,18 +44,6 @@ cells:
     enforcement: blocks
     stop_on_fail: false
     capabilities: [code, recorded_llm]
-  ci.post:
-    stage: ci
-    phase: post
-    stage_id: github_ci.merge_authority
-    owner: app
-    check_list: ci_post
-    trigger: merge_main
-    budget_seconds: 480
-    scale: none
-    enforcement: reports
-    stop_on_fail: false
-    capabilities: [code, recorded_llm]
   preview.pre:
     stage: preview
     phase: pre

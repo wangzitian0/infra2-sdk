@@ -439,12 +439,13 @@ class S3(ContractModel):
             s3={"addressing_style": "path" if self.use_path_style else "virtual"},
         )
         client_kw: dict[str, Any] = {
-            "endpoint_url": endpoint,
             "aws_access_key_id": self.access_key_id,
             "aws_secret_access_key": self.secret_access_key,
             "region_name": self.region,
             "config": cfg,
         }
+        if endpoint is not None:
+            client_kw["endpoint_url"] = endpoint
         client_kw.update(kwargs)
         return boto3.client("s3", **client_kw)
 

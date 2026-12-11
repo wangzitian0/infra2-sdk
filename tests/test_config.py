@@ -72,6 +72,11 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
             default="local-secret",
             json_schema_extra={"required": True, "sensitive": True},
         )
+        local_only: str = Field(default="", json_schema_extra={"preview_exclude": True})
+        prod_token: str = Field(
+            default="",
+            json_schema_extra={"empty_ok": True, "required_in": ["staging", "production"]},
+        )
 
     with pytest.raises(TypeError, match="BaseModel"):
         EnvironmentManifest.from_model(dict)  # type: ignore[arg-type]
@@ -101,6 +106,7 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
         "field",
         "env",
         "required",
+        "required_in",
         "has_default",
         "sensitive",
         "empty_ok",
@@ -108,11 +114,17 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
         "group",
         "description",
     }
+    assert by_env["APP_PORT"].preview_exclude is False
+    assert by_env["APP_LOCAL_ONLY"].preview_exclude is True
+    assert by_env["APP_PROD_TOKEN"].required_in == (
+        EnvironmentTier.STAGING,
+        EnvironmentTier.PRODUCTION,
+    )
     assert "LOWERCASE_ALIAS" in by_env
     assert by_env["LLM_API_KEY"].sensitive is True
     assert m1.validate_offline() == []
 
-    # Backward-compatible preview_exclude remains accepted on 4.15.x; unknown keys stay forbidden.
+    # Backward-compatible preview_exclude remains accepted; unknown keys require strict=True.
     compat_payload = m1.to_dict()
     compat_payload["fields"][0]["preview_exclude"] = True
     assert EnvironmentManifest.from_dict(compat_payload).fields[0].preview_exclude is True
@@ -120,7 +132,15 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
     rejected_payload = m1.to_dict()
     rejected_payload["fields"][0]["unknown_extra_attr"] = False
     with pytest.raises(ValueError, match="Extra inputs are not permitted"):
-        EnvironmentManifest.from_dict(rejected_payload)
+        EnvironmentManifest.from_dict(rejected_payload, strict=True)
+
+    # Legacy manifest JSON without preview_exclude or required_in remains valid.
+    legacy_payload = m1.to_dict()
+    for item in legacy_payload["fields"]:
+        item.pop("preview_exclude", None)
+        item.pop("required_in", None)
+    legacy_loaded = EnvironmentManifest.from_dict(legacy_payload)
+    assert all(not f.preview_exclude and f.required_in == () for f in legacy_loaded.fields)
 
     env_a = {"APP_PORT": " 8000 ", "LLM_API_KEY": "secret-1"}
     env_b = {"APP_PORT": "8000", "LLM_API_KEY": "secret-1"}
@@ -437,3 +457,73 @@ def test_assert_env_tier_aware_code_defaults_and_fail_closed() -> None:
 
     with pytest.raises(ValueError, match="unknown environment"):
         assert_env(manifest, {"DATABASE_URL": "postgresql://u:p@h/db"}, tier="not-a-tier")
+
+
+def test_required_in_and_tolerant_read_strict_author(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValueError):
+        EnvironmentField(field="x", env="X_VAR", required_in=("not_a_tier",))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="sequence"):
+        EnvironmentField(field="x", env="X_VAR", required_in="production")  # type: ignore[arg-type]
+
+    manifest = EnvironmentManifest(
+        source="tier-req",
+        fields=(
+            EnvironmentField(field="base", env="BASE_VAR", required=True),
+            EnvironmentField(
+                field="prod_only",
+                env="PROD_SECRET",
+                sensitive=True,
+                empty_ok=True,
+                required_in=(EnvironmentTier.STAGING, EnvironmentTier.PRODUCTION),
+            ),
+        ),
+    )
+    # Backward compatible when tier=None and ENVIRONMENT unset.
+    assert_env(manifest, {"BASE_VAR": "ok"})
+    # Explicit tier or ENVIRONMENT enforces required_in.
+    assert_env(manifest, {"BASE_VAR": "ok"}, tier="local_dev")
+    with pytest.raises(ValueError, match="PROD_SECRET"):
+        assert_env(manifest, {"BASE_VAR": "ok"}, tier=EnvironmentTier.PRODUCTION)
+    with pytest.raises(ValueError, match="PROD_SECRET"):
+        assert_env(manifest, {"BASE_VAR": "ok", "ENVIRONMENT": "staging"})
+    assert_env(
+        manifest,
+        {"BASE_VAR": "ok", "ENVIRONMENT": "prod", "PROD_SECRET": "top-secret-val"},
+    )
+
+    # Invariant 1: Tolerant Read (default strict=False) vs Strict Author (strict=True).
+    future_payload = manifest.to_dict()
+    future_payload["future_attr"] = "x"
+    future_payload["fields"][0]["future_attr"] = "x"
+    assert EnvironmentManifest.from_dict(future_payload) == manifest
+    future_file = tmp_path / "future.env.manifest.json"
+    future_file.write_text(json.dumps(future_payload), encoding="utf-8")
+    assert EnvironmentManifest.from_file(future_file) == manifest
+    with pytest.raises(ValueError, match="Extra inputs"):
+        EnvironmentManifest.from_dict(future_payload, strict=True)
+    with pytest.raises(ValueError, match="Extra inputs"):
+        EnvironmentManifest.from_file(future_file, strict=True)
+
+    # Authoring CLI (`config check`) rejects extra fields with exit 1.
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(repo_root / "canary" / "todo"))
+    canary_manifest = json.loads((repo_root / "canary" / "todo" / "env.manifest.json").read_text())
+    canary_manifest["future_attr"] = "x"
+    bad_canary = tmp_path / "bad.env.manifest.json"
+    bad_canary.write_text(json.dumps(canary_manifest), encoding="utf-8")
+    assert (
+        _run_config_cli(
+            monkeypatch,
+            [
+                "check",
+                "canary_settings:CanarySettings",
+                "--source",
+                "canary/todo",
+                "--json",
+                str(bad_canary),
+            ],
+        )
+        == 1
+    )

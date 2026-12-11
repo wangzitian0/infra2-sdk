@@ -206,7 +206,7 @@ def test_s3_from_env_close_reopen_operations_and_redaction(
         lambda svc, **kw: (aws_calls.append({"svc": svc, **kw}), object())[1],
     )
     aws_default.client()
-    assert aws_calls[0]["svc"] == "s3" and aws_calls[0]["endpoint_url"] is None
+    assert aws_calls[0]["svc"] == "s3" and aws_calls[0].get("endpoint_url") is None
 
     s3 = S3.from_env(
         {
@@ -397,3 +397,17 @@ def test_s3_from_env_names_missing_variables_without_leaking_secrets() -> None:
     assert "S3_ACCESS_KEY" in msg
     assert "S3_ENDPOINT" not in msg
     assert "do-not-leak-secret" not in msg
+
+
+def test_s3_allows_optional_none_endpoint_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        boto3,
+        "client",
+        lambda svc, **kw: (assert_eq(svc, "s3"), captured.append(kw), object())[2],
+    )
+    s3 = S3(bucket="aws-bucket", access_key_id="ak-aws", secret_access_key="sk-aws")
+    assert s3.endpoint_url is None
+    assert s3.client() is not None
+    assert "endpoint_url" not in captured[0]
+    s3.close()

@@ -9,9 +9,9 @@ No extra is needed.
 
 | Name | What it gives |
 |---|---|
-| `EnvironmentManifest` | The versioned list of the variables of an App: `source`, `fields`, `contract_version` (3) |
-| `EnvironmentField` | One variable: `field`, `env`, `required`, `has_default`, `sensitive`, `empty_ok`, `group`, `description` (`preview_exclude` deprecated on `4.15.x`) |
-| `assert_env(manifest, environ=None, *, tier=None)` | Checks the manifest and the environment at start; see below |
+| `EnvironmentManifest` | The versioned list of the variables of an App: `source`, `fields`, `contract_version` (3); `from_dict(..., strict=False)` / `from_file(..., strict=False)` ignore unknown extra fields unless `strict=True` |
+| `EnvironmentField` | One variable: `field`, `env`, `required`, `required_in`, `has_default`, `sensitive`, `empty_ok`, `preview_exclude`, `group`, `description` |
+| `assert_env(manifest, environ=None, *, tier=None)` | Checks the manifest and the environment at start (enforcing `required` and `required_in` for `tier` or `ENVIRONMENT`); see below |
 | `RuntimeEnvKey` | The 39 variable names that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
 | `EnvironmentTier` | `local_dev`, `local_test`, `github_ci`, `preview`, `staging`, `production` |
 | `resolve_tier(value)` | The tier of a raw `ENVIRONMENT` value: `prod` → `production`, `dev` → `local_dev`, `pr-12` → `preview` |

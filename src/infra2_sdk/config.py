@@ -63,6 +63,7 @@ class EnvironmentField(ContractModel):
     field: str
     env: str
     required: bool = False
+    required_in: tuple[EnvironmentTier, ...] = ()
     has_default: bool = True
     sensitive: bool = False
     empty_ok: bool = False
@@ -70,6 +71,17 @@ class EnvironmentField(ContractModel):
     preview_exclude: bool = False
     group: str = "Application"
     description: str = ""
+
+    @field_validator("required_in", mode="before")
+    @classmethod
+    def _validate_required_in(cls, value: Any) -> tuple[Any, ...]:
+        if value is None:
+            return ()
+        if isinstance(value, str | bytes | Mapping | EnvironmentTier):
+            raise ValueError("required_in must be a sequence of EnvironmentTier")
+        if not isinstance(value, Sequence):
+            raise ValueError("required_in must be a sequence of EnvironmentTier")
+        return tuple(dict.fromkeys(value))
 
     @model_validator(mode="after")
     def _validate_field(self) -> EnvironmentField:
@@ -146,9 +158,30 @@ class EnvironmentManifest(ContractModel):
         return canonical_sha256(lines)
 
     @classmethod
-    def from_file(cls, path: str | Path) -> EnvironmentManifest:
+    def _strip_unknown_fields(cls, raw: Mapping[str, Any]) -> dict[str, Any]:
+        top = {k: v for k, v in raw.items() if k in cls.model_fields}
+        raw_fields = top.get("fields")
+        if isinstance(raw_fields, Sequence) and not isinstance(raw_fields, str | bytes):
+            allowed = set(EnvironmentField.model_fields)
+            top["fields"] = [
+                {fk: fv for fk, fv in item.items() if fk in allowed}
+                if isinstance(item, Mapping)
+                else item
+                for item in raw_fields
+            ]
+        return top
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = False) -> EnvironmentManifest:
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"{cls.__name__} requires a mapping")
+        data = raw if strict else cls._strip_unknown_fields(raw)
+        return cls.model_validate(data)
+
+    @classmethod
+    def from_file(cls, path: str | Path, *, strict: bool = False) -> EnvironmentManifest:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls.from_dict(raw)
+        return cls.from_dict(raw, strict=strict)
 
     @classmethod
     def from_model(
@@ -186,11 +219,19 @@ class EnvironmentManifest(ContractModel):
             has_default = (
                 bool(extra["has_default"]) if "has_default" in extra else not model_required
             )
+            raw_required_in = extra.get("required_in", ())
+            if raw_required_in is None:
+                raw_required_in = ()
+            if isinstance(
+                raw_required_in, str | bytes | Mapping | EnvironmentTier
+            ) or not isinstance(raw_required_in, Sequence):
+                raise ValueError(f"{name}: required_in must be a sequence of EnvironmentTier")
             fields.append(
                 EnvironmentField(
                     field=str(name),
                     env=str(canonical),
                     required=required,
+                    required_in=tuple(raw_required_in),
                     has_default=has_default,
                     sensitive=(
                         bool(extra.get("sensitive")) or _is_secret_annotation(info.annotation)
@@ -254,7 +295,9 @@ class EnvironmentManifest(ContractModel):
         )
 
 
-EnvironmentManifest.model_rebuild(_types_namespace={"EnvironmentField": EnvironmentField})
+_CONFIG_NS = {"EnvironmentField": EnvironmentField, "EnvironmentTier": EnvironmentTier}
+EnvironmentField.model_rebuild(_types_namespace=_CONFIG_NS)
+EnvironmentManifest.model_rebuild(_types_namespace=_CONFIG_NS)
 
 
 def assert_env(
@@ -281,9 +324,15 @@ def assert_env(
     if tier is not None:
         effective_tier = resolve_tier(tier)
     else:
-        raw_tier = env.get("ENVIRONMENT")
+        raw_tier = env.get(RuntimeEnvKey.ENVIRONMENT.value)
         if isinstance(raw_tier, str) and raw_tier.strip():
-            github_actions = str(env.get("GITHUB_ACTIONS") or "").strip().lower() == "true"
+            github_actions = str(
+                env.get(RuntimeEnvKey.GITHUB_ACTIONS.value) or ""
+            ).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+            }
             try:
                 effective_tier = resolve_tier(raw_tier, github_actions=github_actions)
             except ValueError:
@@ -296,10 +345,11 @@ def assert_env(
     }
     missing: list[str] = []
     for fld in loaded.fields:
-        if not fld.required:
+        tier_required = effective_tier is not None and effective_tier in fld.required_in
+        if not (fld.required or tier_required):
             continue
         if fld.env not in env:
-            if allow_code_default and fld.has_default:
+            if allow_code_default and fld.has_default and not tier_required:
                 continue
             missing.append(fld.env)
             continue
@@ -322,6 +372,8 @@ def _handle_export_or_check(args: argparse.Namespace, *, check_only: bool) -> in
         return 1
     text = manifest.to_json()
     path: Path = args.json
+    if check_only and path.is_file():
+        EnvironmentManifest.from_file(path, strict=True)
     current = path.read_text(encoding="utf-8") if path.exists() else ""
     if current == text:
         return 0

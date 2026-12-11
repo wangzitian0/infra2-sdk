@@ -10,9 +10,9 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
 
 | Name | What it gives |
 |---|---|
-| `RuntimeHooksManifest` | The `runtime-hooks.manifest.json` of an App: `schema_version` (3), `service`, `artifacts_dir`, `required_env`, `optional_env`, `inherit`, `schema_check`, `checks` |
+| `RuntimeHooksManifest` | The `runtime-hooks.manifest.json` of an App: `schema_version` (3), `service`, `artifacts_dir`, `required_env`, `optional_env`, `inherit`, `schema_check`, `checks`; `from_dict(..., strict=False)` / `from_file(..., strict=False)` ignore unknown extra fields unless `strict=True` |
 | `CheckRow` | One check: `id`, `argv`, `needs`, `writes`, `accepts_scale`, `timeout_seconds`, `bootstrap`, `required_env`, `optional_env`, `checkout_lineage`, `cells` (explicit list or `{add, remove}`), `off`; `resolve_cells()` gives the cells where it runs |
-| `CELL_POLICIES` | The 13 cells of `stages.yaml`, read only: `local.pre`, `ci.pre`, `ci.post`, `preview.{pre,operation,post}`, `staging.{pre,operation,post}`, `prod.{pre,operation,post}`, and `scheduled_audit` |
+| `CELL_POLICIES` | The 12 cells of `stages.yaml`, read only: `local.pre`, `ci.pre`, `preview.{pre,operation,post}`, `staging.{pre,operation,post}`, `prod.{pre,operation,post}`, and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
 | `STAGE_METADATA` | `policy_version`, `bootstrap_cap_seconds` and `stages` of `stages.yaml`, read only. The infra2 runner reads it. An App does not import it. |
 | `BOARD_METRICS` | **Deprecated in 4.15.16.** The numbers of the delivery board in `board.yaml`, read only, by id: the train level and the App level. Kept for backwards compatibility in `4.15.x`. An App does not import it. |
@@ -21,8 +21,8 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra.
 A check with `writes=True` cannot run in `prod`: the manifest raises `ValueError`.
 Checks can declare an explicit `cells: [...]` list (which validates ownership, `writes` in `prod`,
 and cell capabilities directly without `needs` broadcasting) or legacy `{add, remove}` overrides.
-Deprecated phantom cell names (`local.operation`, `local.post`, `ci.operation`) are stripped from
-`cells` during migration.
+Deprecated phantom cell names (`local.operation`, `local.post`, `ci.operation`, `ci.post`) are stripped from
+`{add, remove}` overrides during migration.
 
 ## The delivery board (deprecated)
 
@@ -49,7 +49,8 @@ budget of `ci.pre` in `stages.yaml`; a test checks it.
 | `python -m infra2_sdk.delivery check-hooks <manifest.json> [--strict-train]` | 0 valid; 1 invalid (with `--strict-train`, requires all 7 train cells and `smoke`). It prints `{service, checks, inherited}`: the cells of each check, and the ids of the default checks |
 | `python -m infra2_sdk.delivery doctor [--cwd .] [--env-manifest env.manifest.json] [--hooks-manifest runtime-hooks.manifest.json] [--json]` | 0 when env & hooks manifests, train slots, stage budgets, and script paths pass; 1 otherwise |
 | `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--timeout-seconds 60] [--interval-seconds 2]` | 0 when the answer is HTTP 200 with `ok=true` or a healthy `status` (never `degraded` or `unhealthy`), and the version matches; 1 at the timeout |
-| `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--hooks-manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
+| `python -m infra2_sdk.delivery surface [--url <url>] [--component name=url] [--expected-sha <sha>] [--expected-version <v>] [--sha-field <field>] [--check-mcp-unauth] [--timeout-seconds 80] [--interval-seconds 5] [--json]` | 0 when all health targets, version/SHA fields, and optional unauth MCP 401 checks pass; 1 otherwise |
+| `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--manifest <path> | --hooks-manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
 
 ## `run`: the pipeline of an App
 

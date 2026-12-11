@@ -215,6 +215,29 @@ def _normalize_expected_tables(
     return out
 
 
+def _unsafe_additive_columns(
+    metadata: Any, *, default_schema: str = "public"
+) -> set[tuple[str, str, str]]:
+    """Return ``(schema, table, column)`` for NOT NULL columns lacking a server default."""
+    out: set[tuple[str, str, str]] = set()
+    if metadata is None or not hasattr(metadata, "tables"):
+        return out
+    for table_key, table in metadata.tables.items():
+        schema_name = str(getattr(table, "schema", None) or default_schema)
+        table_name = str(getattr(table, "name", None) or str(table_key).rsplit(".", 1)[-1])
+        for col in table.columns:
+            col_name = str(getattr(col, "name", None) or str(col))
+            if (
+                getattr(col, "nullable", True) is False
+                and getattr(col, "server_default", None) is None
+                and getattr(col, "identity", None) is None
+                and getattr(col, "computed", None) is None
+                and not getattr(col, "primary_key", False)
+            ):
+                out.add((schema_name, table_name, col_name))
+    return out
+
+
 class EnumSchemaSpec(ContractModel):
     schema_name: str = "public"
     name: str
@@ -370,6 +393,7 @@ def classify_rollback(
     missing_columns: Sequence[str] = (),
     missing_enums: Sequence[str] = (),
     additive_breaks_rollback: Sequence[str] = (),
+    additive_not_null_no_default: Sequence[str] = (),
     migrations_pending: bool = False,
     migrations_managed: bool = False,
 ) -> tuple[Literal["A", "C"], str]:
@@ -379,13 +403,14 @@ def classify_rollback(
     and the code does not know. ``extra_breaks_code`` is the part of ``extra`` that fails
     the code with no migration: a column that needs a value, an enum type, an enum label.
     ``missing_tables``, ``missing_columns`` and ``missing_enums`` name what the code needs
-    and the database lacks. ``additive_breaks_rollback`` names new NOT NULL columns on
-    existing tables with no server_default or identity (N-1 code cannot insert).
+    and the database lacks. ``additive_breaks_rollback`` (or ``additive_not_null_no_default``)
+    names new NOT NULL columns on existing tables with no server_default or identity (N-1 code
+    cannot insert).
 
     - No Alembic configuration: the gate does not know if the release migrates.
       ``extra`` blocks with class C. ``missing_enums`` blocks.
-    - A pending migration: ``extra`` and ``additive_breaks_rollback`` block with class C.
-      The migration adds the rest.
+    - A pending migration: ``extra`` and additive ``NOT NULL`` columns without
+      ``server_default`` block with class C. The migration adds the rest.
     - No pending migration: nothing is removed, so a table or an optional column in
       ``extra`` is a report only. ``extra_breaks_code``, ``missing_tables``,
       ``missing_columns`` and ``missing_enums`` block.
@@ -396,14 +421,15 @@ def classify_rollback(
         if missing_enums:
             return ROLLBACK_CLASS_A, f"the database lacks {_name_list(missing_enums)}"
         return ROLLBACK_CLASS_A, ""
+    unsafe_additive = list(additive_breaks_rollback) or list(additive_not_null_no_default)
     if migrations_pending:
         if extra:
             return ROLLBACK_CLASS_C, f"a pending migration can remove {_name_list(extra)}"
-        if additive_breaks_rollback:
+        if unsafe_additive:
             return (
                 ROLLBACK_CLASS_C,
                 "a pending migration adds non-null column(s) without server_default: "
-                f"{_name_list(additive_breaks_rollback)}",
+                f"{_name_list(unsafe_additive)}",
             )
         return ROLLBACK_CLASS_A, ""
     drift = [*missing_tables, *missing_enums, *missing_columns, *extra_breaks_code]
@@ -435,6 +461,7 @@ def check_schema(
     target_tables = _normalize_expected_tables(
         expected_tables, metadata=metadata, default_schema=default_schema
     )
+    unsafe_additive = _unsafe_additive_columns(metadata, default_schema=default_schema)
     merged_enums = list(expected_enums)
     if metadata is not None:
         by_key = {(e.schema_name, e.name): e for e in merged_enums}
@@ -465,18 +492,9 @@ def check_schema(
     live_tables = {key: cols for key, cols in live_tables.items() if key not in ignored}
 
     additive_cols: list[TableColumn] = []
-    additive_breaks_rollback: list[TableColumn] = []
     dropped_cols: list[TableColumn] = []
     new_tables: list[tuple[str, str]] = []
     dropped_tables: list[tuple[str, str]] = []
-    metadata_cols: dict[tuple[str, str], dict[str, Any]] = {}
-    if metadata is not None and hasattr(metadata, "tables"):
-        for _tkey, table in metadata.tables.items():
-            schema_name = str(getattr(table, "schema", None) or default_schema)
-            table_name = str(getattr(table, "name", None) or str(_tkey).rsplit(".", 1)[-1])
-            metadata_cols[(schema_name, table_name)] = {
-                str(getattr(col, "name", None) or str(col)): col for col in table.columns
-            }
     scoped_schemas = (
         {s for s, _ in target_tables}
         | {e.schema_name for e in merged_enums}
@@ -503,23 +521,15 @@ def check_schema(
         for table_key in sorted(set(declared) & set(scoped_live_tables)):
             exp_cols = declared[table_key]
             act_cols = scoped_live_tables[table_key]
-            meta_table_cols = metadata_cols.get(table_key, {})
             for cname in sorted(set(exp_cols) - set(act_cols)):
-                col_entry = TableColumn(
-                    schema_name=table_key[0],
-                    table_name=table_key[1],
-                    column_name=cname,
-                    data_type=exp_cols[cname],
+                additive_cols.append(
+                    TableColumn(
+                        schema_name=table_key[0],
+                        table_name=table_key[1],
+                        column_name=cname,
+                        data_type=exp_cols[cname],
+                    )
                 )
-                additive_cols.append(col_entry)
-                raw_col = meta_table_cols.get(cname)
-                if (
-                    raw_col is not None
-                    and not getattr(raw_col, "nullable", True)
-                    and getattr(raw_col, "server_default", None) is None
-                    and getattr(raw_col, "identity", None) is None
-                ):
-                    additive_breaks_rollback.append(col_entry)
             for cname in sorted(set(act_cols) - set(exp_cols)):
                 dropped_cols.append(
                     TableColumn(
@@ -559,13 +569,18 @@ def check_schema(
             extra_breaks_code.append(label)
 
     managed = alembic_config_path is not None
+    additive_not_null = [
+        column_name(col)
+        for col in additive_cols
+        if (col.schema_name, col.table_name, col.column_name) in unsafe_additive
+    ]
     rollback_class, blocking_reason = classify_rollback(
         extra=extra,
         extra_breaks_code=extra_breaks_code,
         missing_tables=[f"{schema}.{table}" for schema, table in new_tables],
         missing_columns=[column_name(col) for col in additive_cols],
         missing_enums=missing_enums,
-        additive_breaks_rollback=[column_name(col) for col in additive_breaks_rollback],
+        additive_not_null_no_default=additive_not_null,
         migrations_pending=pending,
         migrations_managed=managed,
     )
@@ -595,6 +610,7 @@ def _qualified_table(name: str, *, default_schema: str = "public") -> tuple[str,
 def run_check_schema_cli(
     argv: Sequence[str] | None = None,
     *,
+    manifest_loader: Callable[[Path], Any] | None = None,
     load_hooks_manifest: Callable[[str | Path], Any] | None = None,
 ) -> int:
     """Execute the ``check-schema`` subcommand arguments."""
@@ -608,8 +624,12 @@ def run_check_schema_cli(
         default=os.environ.get(db_env_key, ""),
     )
     parser.add_argument(
+        "--manifest",
         "--hooks-manifest",
-        help="Path to runtime-hooks.manifest.json to pull schema_check defaults from",
+        dest="manifest",
+        type=Path,
+        default=None,
+        help="Path to runtime-hooks.manifest.json providing schema_check defaults",
     )
     parser.add_argument(
         "--import",
@@ -642,32 +662,50 @@ def run_check_schema_cli(
         print("DATABASE_URL is required", file=sys.stderr)
         return EXIT_NOT_EVALUATED
     try:
-        metadata_spec = args.metadata
-        import_modules = list(args.import_modules)
-        alembic_config = args.alembic_config
-        ignore_tables = list(args.ignore_tables)
-        if args.hooks_manifest:
-            loader = (
-                load_hooks_manifest
-                if load_hooks_manifest is not None
-                else importlib.import_module("infra2_sdk.delivery").RuntimeHooksManifest.from_file
-            )
-            manifest = loader(args.hooks_manifest)
-            spec = getattr(manifest, "schema_check", None)
-            if spec is not None:
-                if metadata_spec is None:
-                    metadata_spec = spec.metadata
-                if not import_modules:
-                    import_modules = list(spec.imports)
-                if alembic_config is None:
-                    alembic_config = spec.alembic_config
-                if not ignore_tables:
-                    ignore_tables = list(spec.ignore_tables)
-            elif metadata_spec is None and alembic_config is None:
-                raise GateNotEvaluated(
-                    f"{args.hooks_manifest} has no schema_check; "
-                    "give --metadata or --alembic-config"
+        schema_spec = None
+        if args.manifest is not None:
+            if manifest_loader is not None:
+                schema_spec = manifest_loader(args.manifest)
+            else:
+                loader = (
+                    load_hooks_manifest
+                    if load_hooks_manifest is not None
+                    else importlib.import_module(
+                        "infra2_sdk.delivery"
+                    ).RuntimeHooksManifest.from_file
                 )
+                schema_spec = getattr(loader(args.manifest), "schema_check", None)
+            if schema_spec is None and args.metadata is None and args.alembic_config is None:
+                raise GateNotEvaluated(
+                    f"{args.manifest} has no schema_check; give --metadata or --alembic-config"
+                )
+        import_modules = list(args.import_modules)
+        if not import_modules and schema_spec is not None:
+            import_modules = list(getattr(schema_spec, "imports", ()) or ())
+        metadata_spec = args.metadata or (
+            getattr(schema_spec, "metadata", None) if schema_spec is not None else None
+        )
+        alembic_config = args.alembic_config
+        if (
+            alembic_config is None
+            and schema_spec is not None
+            and getattr(schema_spec, "alembic_config", None)
+        ):
+            raw_cfg = str(schema_spec.alembic_config)
+            cfg_path = Path(raw_cfg)
+            if (
+                not cfg_path.is_absolute()
+                and not cfg_path.exists()
+                and args.manifest is not None
+                and (args.manifest.parent / cfg_path).is_file()
+            ):
+                alembic_config = str(args.manifest.parent / cfg_path)
+            else:
+                alembic_config = raw_cfg
+        ignore_tables = list(args.ignore_tables)
+        if not ignore_tables and schema_spec is not None:
+            ignore_tables = list(getattr(schema_spec, "ignore_tables", ()) or ())
+
         if import_modules:
             if "" not in sys.path:
                 sys.path.insert(0, "")
