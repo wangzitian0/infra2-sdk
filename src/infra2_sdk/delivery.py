@@ -29,6 +29,7 @@ from infra2_sdk._core import (
     ContractModel,
     default_user_agent,
     parse_iso_utc,
+    redact_url,
     redact_value,
     require_contract_version,
     sensitive_shared_env_names,
@@ -68,9 +69,6 @@ _NeedKind = Literal[
     "real_provider",
 ]
 _CODE_ONLY_NEEDS: frozenset[str] = frozenset({"code", "recorded_llm"})
-_DEPRECATED_PHANTOM_CELLS: frozenset[str] = frozenset(
-    {"local.operation", "local.post", "ci.operation"}
-)
 _ENV_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 
 
@@ -287,6 +285,11 @@ class _OverrideReason(ContractModel):
         return self.expires_at > current
 
 
+_RETIRED_CELLS: frozenset[str] = frozenset(
+    {"local.operation", "local.post", "ci.operation", "ci.post"}
+)
+
+
 class _CellOverrides(ContractModel):
     """Explicit cell additions and removals for one CheckRow."""
 
@@ -296,8 +299,8 @@ class _CellOverrides(ContractModel):
     @field_validator("add", "remove")
     @classmethod
     def _validate_cells(cls, value: dict[str, _OverrideReason]) -> dict[str, _OverrideReason]:
-        cleaned = {k: v for k, v in value.items() if k not in _DEPRECATED_PHANTOM_CELLS}
         known = _cell_policies()
+        cleaned = {k: v for k, v in value.items() if k not in _RETIRED_CELLS}
         unknown = sorted(set(cleaned) - set(known))
         if unknown:
             raise ValueError(f"cells override references unknown cells: {', '.join(unknown)}")
@@ -309,6 +312,22 @@ class _CellOverrides(ContractModel):
         if overlap:
             raise ValueError(f"cells cannot both add and remove: {', '.join(overlap)}")
         return self
+
+
+def _validate_cell_target(
+    check_id: str,
+    needed: set[str],
+    writes: bool,
+    cell_name: str,
+    policy: CellPolicy,
+) -> None:
+    if policy.owner == "platform" and policy.check_list != "smoke":
+        raise ValueError(f"check {check_id!r} cannot add platform-owned cell {cell_name!r}")
+    if writes and policy.stage == "prod":
+        raise ValueError(f"check {check_id!r} has writes=True and cannot run in prod")
+    if not (needed <= set(policy.capabilities)):
+        missing = sorted(needed - set(policy.capabilities))
+        raise ValueError(f"check {check_id!r} requires {missing} which cell {cell_name!r} lacks")
 
 
 class CheckRow(ContractModel):
@@ -324,12 +343,36 @@ class CheckRow(ContractModel):
     required_env: tuple[str, ...] = ()
     optional_env: tuple[str, ...] = ()
     checkout_lineage: bool = False
-    cells: tuple[str, ...] | _CellOverrides = Field(default_factory=_CellOverrides)
+    cells: _CellOverrides | tuple[str, ...] = Field(default_factory=_CellOverrides)
     off: _OverrideReason | None = None
 
     def resolve_cells(self, *, now: datetime | None = None) -> tuple[str, ...]:
         """Derive the ordered delivery cells in which this CheckRow should execute."""
         return _resolve_check_cells(self, now=now)
+
+    @field_validator("cells", mode="before")
+    @classmethod
+    def _coerce_cells(cls, value: Any) -> Any:
+        if value is None:
+            return _CellOverrides()
+        if isinstance(value, (_CellOverrides, Mapping)):
+            return value
+        if isinstance(value, str | bytes) or not isinstance(value, Sequence):
+            raise ValueError("cells must be a sequence of cell names or an override mapping")
+        known = _cell_policies()
+        items: list[str] = []
+        seen: set[str] = set()
+        for raw_cell in value:
+            if not isinstance(raw_cell, str):
+                raise ValueError(f"cell name must be a string, got {type(raw_cell).__name__}")
+            name = raw_cell.strip()
+            if name not in known:
+                raise ValueError(f"cells references unknown cells: {name}")
+            if name in seen:
+                raise ValueError(f"duplicate cell {name!r} in cells")
+            seen.add(name)
+            items.append(name)
+        return tuple(items)
 
     @field_validator("id")
     @classmethod
@@ -364,6 +407,11 @@ class CheckRow(ContractModel):
             raise ValueError(
                 f"check {self.id!r} env var(s) in both required and optional: {overlap}"
             )
+        if isinstance(self.cells, tuple):
+            policies = _cell_policies()
+            needed = set(self.needs)
+            for cell_name in self.cells:
+                _validate_cell_target(self.id, needed, self.writes, cell_name, policies[cell_name])
         return self
 
 
@@ -517,10 +565,56 @@ class RuntimeHooksManifest(ContractModel):
         return self
 
     @classmethod
-    def from_file(cls, path: str | Path) -> RuntimeHooksManifest:
+    def _strip_unknown_override(cls, raw: Any) -> Any:
+        if not isinstance(raw, Mapping):
+            return raw
+        allowed = set(_OverrideReason.model_fields)
+        return {k: v for k, v in raw.items() if k in allowed}
+
+    @classmethod
+    def _strip_unknown_fields(cls, raw: Mapping[str, Any]) -> dict[str, Any]:
+        top = {k: v for k, v in raw.items() if k in cls.model_fields}
+        if isinstance(sc := top.get("schema_check"), Mapping):
+            sc_allowed = set(_SchemaCheckSpec.model_fields)
+            top["schema_check"] = {k: v for k, v in sc.items() if k in sc_allowed}
+        if isinstance(checks := top.get("checks"), Sequence) and not isinstance(
+            checks, str | bytes
+        ):
+            row_allowed = set(CheckRow.model_fields)
+            ov_allowed = set(_CellOverrides.model_fields)
+            cleaned_checks: list[Any] = []
+            for item in checks:
+                if not isinstance(item, Mapping):
+                    cleaned_checks.append(item)
+                    continue
+                row = {k: v for k, v in item.items() if k in row_allowed}
+                if "off" in row:
+                    row["off"] = cls._strip_unknown_override(row["off"])
+                if isinstance(cells := row.get("cells"), Mapping):
+                    cleaned_cells = {k: v for k, v in cells.items() if k in ov_allowed}
+                    for bucket in ("add", "remove"):
+                        if isinstance(bmap := cleaned_cells.get(bucket), Mapping):
+                            cleaned_cells[bucket] = {
+                                ck: cls._strip_unknown_override(cv) for ck, cv in bmap.items()
+                            }
+                    row["cells"] = cleaned_cells
+                cleaned_checks.append(row)
+            top["checks"] = cleaned_checks
+        return top
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = False) -> RuntimeHooksManifest:
+        """Validate a runtime hooks manifest mapping (tolerant on unknown keys by default)."""
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"{cls.__name__} requires a mapping")
+        data = raw if strict else cls._strip_unknown_fields(raw)
+        return cls.model_validate(data)
+
+    @classmethod
+    def from_file(cls, path: str | Path, *, strict: bool = False) -> RuntimeHooksManifest:
         """Load and validate a runtime-hooks.manifest.json file."""
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls.model_validate(raw)
+        return cls.from_dict(raw, strict=strict)
 
 
 _DELIVERY_NS = dict(globals())
@@ -536,17 +630,6 @@ for _model_cls in (
     _model_cls.model_rebuild(_types_namespace=_DELIVERY_NS)
 
 
-def _validate_explicit_cell(check: CheckRow, cell_name: str, policy: CellPolicy) -> None:
-    if policy.owner == "platform" and policy.check_list != "smoke":
-        raise ValueError(f"check {check.id!r} cannot add platform-owned cell {cell_name!r}")
-    if check.writes and policy.stage == "prod":
-        raise ValueError(f"check {check.id!r} has writes=True and cannot run in prod")
-    needed = set(check.needs)
-    if not (needed <= set(policy.capabilities)):
-        missing = sorted(needed - set(policy.capabilities))
-        raise ValueError(f"check {check.id!r} requires {missing} which cell {cell_name!r} lacks")
-
-
 def _resolve_check_cells(
     check: CheckRow,
     *,
@@ -554,20 +637,20 @@ def _resolve_check_cells(
 ) -> tuple[str, ...]:
     """Derive the ordered delivery cells in which a CheckRow should execute."""
     active_policies = _cell_policies()
+    order = list(active_policies)
     current_time = now or datetime.now(UTC)
     if check.off is not None and check.off.is_active(current_time):
         return ()
-    order = list(active_policies)
+    needed = set(check.needs)
     if isinstance(check.cells, tuple):
-        valid = [c for c in check.cells if c not in _DEPRECATED_PHANTOM_CELLS]
-        unknown = sorted(set(valid) - set(active_policies))
+        unknown = sorted(set(check.cells) - set(active_policies))
         if unknown:
             raise ValueError(f"check {check.id!r} references unknown cells: {', '.join(unknown)}")
-        for cell_name in valid:
-            _validate_explicit_cell(check, cell_name, active_policies[cell_name])
-        return tuple(sorted(set(valid), key=order.index))
-
-    needed = set(check.needs)
+        for cell_name in check.cells:
+            _validate_cell_target(
+                check.id, needed, check.writes, cell_name, active_policies[cell_name]
+            )
+        return tuple(sorted(set(check.cells), key=order.index))
     resolved: set[str] = set()
 
     for cell_name, policy in active_policies.items():
@@ -594,7 +677,8 @@ def _resolve_check_cells(
     for cell_name, override in check.cells.add.items():
         if not override.is_active(current_time):
             continue
-        _validate_explicit_cell(check, cell_name, active_policies[cell_name])
+        policy = active_policies[cell_name]
+        _validate_cell_target(check.id, needed, check.writes, cell_name, policy)
         resolved.add(cell_name)
 
     return tuple(sorted(resolved, key=order.index))
@@ -983,20 +1067,43 @@ def _train_slot_problems(manifest: RuntimeHooksManifest) -> list[str]:
 
 
 def _budget_problems(manifest: RuntimeHooksManifest) -> list[str]:
-    """Return errors for any check whose timeout exceeds its largest cell budget."""
+    """Return errors for individual or per-cell aggregate check timeouts exceeding cell budgets."""
     policies = _cell_policies()
+    now = datetime.now(UTC)
     problems: list[str] = []
+    by_cell: dict[str, list[CheckRow]] = {}
     for check in manifest.checks:
-        if check.off is not None and check.off.is_active(datetime.now(UTC)):
+        if check.off is not None and check.off.is_active(now):
             continue
-        cells = check.resolve_cells()
+        cells = check.resolve_cells(now=now)
         if not cells:
             continue
+        for cell in cells:
+            by_cell.setdefault(cell, []).append(check)
         max_budget = max(policies[cell].budget_seconds for cell in cells)
         if check.timeout_seconds > max_budget:
             problems.append(
                 f"check {check.id!r} timeout_seconds={check.timeout_seconds}s exceeds "
                 f"max resolved cell budget {max_budget}s"
+            )
+        else:
+            for cell in cells:
+                cell_budget = policies[cell].budget_seconds
+                if check.timeout_seconds > cell_budget:
+                    problems.append(
+                        f"check {check.id!r} timeout_seconds={check.timeout_seconds}s exceeds "
+                        f"cell {cell!r} budget {cell_budget}s"
+                    )
+    for cell in policies:
+        active = by_cell.get(cell, ())
+        if not active:
+            continue
+        total = sum(c.timeout_seconds for c in active)
+        cell_budget = policies[cell].budget_seconds
+        if total > cell_budget:
+            problems.append(
+                f"cell {cell!r} aggregate timeout_seconds={total}s exceeds "
+                f"cell budget {cell_budget}s"
             )
     return problems
 
@@ -1057,7 +1164,7 @@ def _run_doctor(
         try:
             from infra2_sdk.config import EnvironmentManifest
 
-            env_manifest = EnvironmentManifest.from_file(env_file)
+            env_manifest = EnvironmentManifest.from_file(env_file, strict=True)
             offline_errors = env_manifest.validate_offline()
             if offline_errors:
                 _record("env_manifest", False, "; ".join(offline_errors))
@@ -1075,7 +1182,7 @@ def _run_doctor(
         _record("hooks_manifest", False, f"missing file: {hooks_file}")
     else:
         try:
-            hooks_manifest = RuntimeHooksManifest.from_file(hooks_file)
+            hooks_manifest = RuntimeHooksManifest.from_file(hooks_file, strict=True)
             _record(
                 "hooks_manifest",
                 True,
@@ -1121,13 +1228,364 @@ def _run_doctor(
     return 0 if passed else 1
 
 
+def _default_http_post(
+    url: str, timeout_seconds: float, *, body: bytes = b"{}"
+) -> tuple[int, bytes, Mapping[str, str]]:
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "User-Agent": default_user_agent(),
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout_seconds) as resp:  # noqa: S310
+            resp_body = resp.read(_MAX_HEALTH_BODY_BYTES)
+            return int(resp.status), resp_body, dict(resp.headers)
+    except urllib.error.HTTPError as exc:
+        with exc:
+            resp_body = exc.read(_MAX_HEALTH_BODY_BYTES) if hasattr(exc, "read") else b""
+            return int(exc.code), resp_body, dict(exc.headers or {})
+
+
+def _parse_surface_components(items: Sequence[str]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw in items:
+        name, sep, url = raw.partition("=")
+        comp_name = name.strip()
+        comp_url = url.strip()
+        if not sep or not comp_name or not comp_url:
+            raise ValueError(f"invalid --component {raw!r}; expected NAME=URL")
+        validate_http_url(comp_url, label=f"component {comp_name!r} url")
+        if comp_name == "base" or comp_name in parsed:
+            raise ValueError(f"duplicate or reserved component name {comp_name!r}")
+        parsed[comp_name] = comp_url
+    return parsed
+
+
+def _health_probe_urls(target_url: str) -> tuple[str, ...]:
+    from urllib.parse import urlsplit
+
+    path = urlsplit(target_url).path.rstrip("/")
+    if path.endswith(("/api/health", "/health")):
+        return (target_url,)
+    base = target_url.rstrip("/")
+    return (f"{base}/api/health", f"{base}/health")
+
+
+def _mcp_unauth_url(base_url: str) -> str:
+    stripped = base_url.rstrip("/")
+    for suffix in ("/api/health", "/health"):
+        if stripped.endswith(suffix):
+            stripped = stripped[: -len(suffix)]
+            break
+    return f"{stripped.rstrip('/')}/api/mcp/"
+
+
+def _evaluate_surface_health(
+    target_url: str,
+    *,
+    is_base: bool,
+    has_base: bool,
+    expected_version: str | None,
+    expected_sha: str | None,
+    sha_fields: Sequence[str],
+    timeout_seconds: float,
+) -> tuple[dict[str, Any], float | None]:
+    candidates = _health_probe_urls(target_url)
+    last_status: int | None = None
+    last_body = b""
+    last_headers: Mapping[str, str] = {}
+    probed_url = candidates[0]
+    for idx, cand in enumerate(candidates):
+        probed_url = cand
+        status_code, body, headers = _default_http_get(cand, timeout_seconds, include_headers=True)
+        last_status, last_body, last_headers = status_code, body, headers
+        if idx == 0 and len(candidates) > 1 and status_code in (404, 405):
+            continue
+        break
+
+    payload: Mapping[str, Any] = {}
+    json_valid = False
+    if last_body:
+        try:
+            parsed = json.loads(last_body.decode("utf-8", errors="replace"))
+            if isinstance(parsed, Mapping):
+                payload = parsed
+                json_valid = True
+        except json.JSONDecodeError:
+            payload = {}
+
+    version_candidates = [
+        str(payload.get(k) or "").strip()
+        for k in ("service_version", "version", "git_sha")
+        if str(payload.get(k) or "").strip()
+    ]
+    sha_candidates = [
+        str(payload.get(k) or "").strip()
+        for k in ("git_sha", "service_version", "version")
+        if str(payload.get(k) or "").strip()
+    ]
+    observed_version = str(payload.get("git_sha") or "").strip() or (
+        version_candidates[0] if version_candidates else ""
+    )
+    retry_after: float | None = None
+    ok = False
+    detail = ""
+
+    if last_status == 200:
+        status_val = str(payload.get("status") or "").strip().lower()
+        if not json_valid:
+            detail = "invalid health JSON"
+        elif payload.get("ok") is False:
+            detail = "ok=false"
+        elif status_val in {
+            "unhealthy",
+            "degraded",
+            "not_ready",
+            "fail",
+            "failed",
+            "error",
+            "down",
+        }:
+            detail = f"status={status_val}"
+        elif not (
+            payload.get("ok") is True or status_val in {"healthy", "ready", "alive", "ok", "pass"}
+        ):
+            detail = "missing positive health indicator"
+        elif expected_version and not _version_matches(expected_version, version_candidates):
+            detail = f"version mismatch: expected {expected_version!r}, got {version_candidates!r}"
+        elif expected_sha:
+            if sha_candidates and not _version_matches(expected_sha, sha_candidates):
+                detail = f"sha mismatch: expected {expected_sha!r}, got {sha_candidates!r}"
+            elif not sha_candidates and not sha_fields:
+                detail = f"missing sha for expected {expected_sha!r}"
+            else:
+                for sf in sha_fields:
+                    must_exist = is_base or not has_base or (sf in payload)
+                    if not must_exist:
+                        continue
+                    sf_val = str(payload.get(sf) or "").strip()
+                    if not sf_val:
+                        detail = f"missing sha field {sf!r}"
+                        break
+                    if not _version_matches(expected_sha, [sf_val]):
+                        detail = (
+                            f"sha field {sf!r} mismatch: expected {expected_sha!r}, got {sf_val!r}"
+                        )
+                        break
+                else:
+                    ok = True
+                    detail = "ok"
+        elif sha_fields and (is_base or not has_base):
+            for sf in sha_fields:
+                if not str(payload.get(sf) or "").strip():
+                    detail = f"missing sha field {sf!r}"
+                    break
+            else:
+                ok = True
+                detail = "ok"
+        else:
+            ok = True
+            detail = "ok"
+    else:
+        detail = f"HTTP {last_status}"
+        if last_status == 429:
+            retry_after = _parse_retry_after(last_headers)
+
+    return (
+        {
+            "ok": ok,
+            "url": redact_url(probed_url),
+            "status_code": last_status,
+            "observed_version": observed_version,
+            "detail": redact_value(detail),
+        },
+        retry_after,
+    )
+
+
+def _probe_surface(
+    *,
+    url: str | None = None,
+    components: Mapping[str, str] = (),  # type: ignore[assignment]
+    expected_version: str | None = None,
+    expected_sha: str | None = None,
+    sha_fields: Sequence[str] = (),
+    check_mcp_unauth: bool = False,
+    timeout_seconds: float = 80.0,
+    request_timeout_seconds: float = 5.0,
+    interval_seconds: float = 5.0,
+    as_json: bool = False,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    if not url and not components:
+        raise ValueError("give --url or at least one --component")
+    if check_mcp_unauth and not url:
+        raise ValueError("--check-mcp-unauth requires --url")
+    if url:
+        validate_http_url(url, label="surface url")
+    for comp_name, comp_url in components.items():
+        validate_http_url(comp_url, label=f"component {comp_name!r} url")
+    for label, val in (
+        ("timeout_seconds", timeout_seconds),
+        ("request_timeout_seconds", request_timeout_seconds),
+        ("interval_seconds", interval_seconds),
+    ):
+        validate_positive_float(val, label=label)
+
+    targets: list[tuple[str, str, bool]] = []
+    if url:
+        targets.append(("base", url, True))
+    for comp_name, comp_url in components.items():
+        targets.append((comp_name, comp_url, False))
+
+    cleaned_sha_fields = tuple(f.strip() for f in sha_fields if f.strip())
+    deadline = monotonic() + timeout_seconds
+    attempts = 0
+    rate_limit_streak = 0
+    last_targets: dict[str, dict[str, Any]] = {}
+    last_mcp: dict[str, Any] | None = None
+
+    while True:
+        attempts += 1
+        remaining = deadline - monotonic()
+        eff_timeout = min(request_timeout_seconds, max(0.1, remaining))
+        wait_seconds = interval_seconds
+        saw_429 = False
+        retry_after_max: float | None = None
+        current_targets: dict[str, dict[str, Any]] = {}
+        failures: list[str] = []
+
+        for name, target_url, is_base in targets:
+            try:
+                res, retry_after = _evaluate_surface_health(
+                    target_url,
+                    is_base=is_base,
+                    has_base=bool(url),
+                    expected_version=expected_version,
+                    expected_sha=expected_sha,
+                    sha_fields=cleaned_sha_fields,
+                    timeout_seconds=eff_timeout,
+                )
+            except Exception as exc:  # noqa: BLE001
+                res = {
+                    "ok": False,
+                    "url": redact_url(target_url),
+                    "status_code": None,
+                    "observed_version": "",
+                    "detail": redact_value(exc, extra_secrets=(target_url,)),
+                }
+                retry_after = None
+            current_targets[name] = res
+            if res["status_code"] == 429:
+                saw_429 = True
+                if retry_after is not None:
+                    retry_after_max = (
+                        retry_after
+                        if retry_after_max is None
+                        else max(retry_after_max, retry_after)
+                    )
+            if not res["ok"]:
+                failures.append(f"{name}: {res['detail']}")
+
+        current_mcp: dict[str, Any] | None = None
+        if check_mcp_unauth and url:
+            mcp_url = _mcp_unauth_url(url)
+            try:
+                mcp_status, _mcp_body, mcp_headers = _default_http_post(mcp_url, eff_timeout)
+                if mcp_status == 401:
+                    current_mcp = {
+                        "ok": True,
+                        "url": redact_url(mcp_url),
+                        "status_code": mcp_status,
+                        "detail": "ok",
+                    }
+                else:
+                    mcp_detail = f"POST /api/mcp/ returned HTTP {mcp_status}, expected 401"
+                    current_mcp = {
+                        "ok": False,
+                        "url": redact_url(mcp_url),
+                        "status_code": mcp_status,
+                        "detail": mcp_detail,
+                    }
+                    failures.append(f"mcp_unauth: {mcp_detail}")
+                    if mcp_status == 429:
+                        saw_429 = True
+                        if (ra := _parse_retry_after(mcp_headers)) is not None:
+                            retry_after_max = (
+                                ra if retry_after_max is None else max(retry_after_max, ra)
+                            )
+            except Exception as exc:  # noqa: BLE001
+                mcp_detail = redact_value(exc, extra_secrets=(mcp_url,))
+                current_mcp = {
+                    "ok": False,
+                    "url": redact_url(mcp_url),
+                    "status_code": None,
+                    "detail": mcp_detail,
+                }
+                failures.append(f"mcp_unauth: {mcp_detail}")
+
+        last_targets = current_targets
+        last_mcp = current_mcp
+        if not failures:
+            out: dict[str, Any] = {
+                "ok": True,
+                "attempts": attempts,
+                "targets": last_targets,
+                "detail": "ok",
+            }
+            if url:
+                out["url"] = redact_url(url)
+            if last_mcp is not None:
+                out["mcp_unauth"] = last_mcp
+            return out
+
+        if saw_429:
+            rate_limit_streak += 1
+            if retry_after_max is not None:
+                wait_seconds = min(30.0, retry_after_max)
+            else:
+                backoff = min(30.0, interval_seconds * (2 ** min(rate_limit_streak - 1, 6)))
+                wait_seconds = backoff * random.uniform(0.5, 1.0)
+        else:
+            rate_limit_streak = 0
+
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            out = {
+                "ok": False,
+                "attempts": attempts,
+                "targets": last_targets,
+                "detail": redact_value("; ".join(failures)),
+            }
+            if url:
+                out["url"] = redact_url(url)
+            if last_mcp is not None:
+                out["mcp_unauth"] = last_mcp
+            return out
+
+        progress_stream = sys.stderr if as_json else sys.stdout
+        print(
+            f"surface: attempt {attempts} waiting ({redact_value('; '.join(failures))})",
+            file=progress_stream,
+            flush=True,
+        )
+        sleep(min(wait_seconds, remaining))
+
+
 def _main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``python -m infra2_sdk.delivery`` subcommands."""
     arg_list = list(sys.argv[1:] if argv is None else argv)
     if arg_list and arg_list[0] == "check-schema":
         return _schema_gate.run_check_schema_cli(
             arg_list[1:],
-            load_hooks_manifest=RuntimeHooksManifest.from_file,
+            manifest_loader=lambda path: RuntimeHooksManifest.from_file(path).schema_check,
         )
 
     parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery")
@@ -1166,6 +1624,37 @@ def _main(argv: Sequence[str] | None = None) -> int:
     poll_p.add_argument("--timeout-seconds", type=float, default=60.0)
     poll_p.add_argument("--interval-seconds", type=float, default=2.0)
 
+    surf_p = sub.add_parser(
+        "surface",
+        help="Probe live App and component health surfaces, versions/SHAs, and unauth MCP.",
+    )
+    surf_p.add_argument("--url", default=None, help="Base URL of the deployed service")
+    surf_p.add_argument(
+        "--component",
+        action="append",
+        dest="components",
+        default=[],
+        metavar="NAME=URL",
+        help="Named component health URL to probe alongside --url (repeatable)",
+    )
+    surf_p.add_argument("--expected-sha", default=None, help="Expected git commit SHA")
+    surf_p.add_argument("--expected-version", default=None, help="Expected service version")
+    surf_p.add_argument(
+        "--sha-field",
+        action="append",
+        dest="sha_fields",
+        default=[],
+        help="Additional JSON health payload SHA field name to verify (repeatable)",
+    )
+    surf_p.add_argument(
+        "--check-mcp-unauth",
+        action="store_true",
+        help="Verify POST <url>/api/mcp/ returns HTTP 401 without credentials",
+    )
+    surf_p.add_argument("--timeout-seconds", type=float, default=80.0)
+    surf_p.add_argument("--interval-seconds", type=float, default=5.0)
+    surf_p.add_argument("--json", action="store_true", help="Emit JSON-only stdout")
+
     sub.add_parser("check-schema", help="Run PostgreSQL schema/enum/Alembic pre-deploy gate.")
 
     run_p = sub.add_parser("run", help="Run the checks of one stage cell (local.pre, ci.pre, ...).")
@@ -1203,7 +1692,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 environ=os.environ,
             )
         if args.command == "check-hooks":
-            manifest = RuntimeHooksManifest.from_file(args.manifest)
+            manifest = RuntimeHooksManifest.from_file(args.manifest, strict=True)
             if args.strict_train and (slot_errors := _train_slot_problems(manifest)):
                 raise ValueError("; ".join(slot_errors))
             resolved = {c.id: c.resolve_cells() for c in manifest.checks}
@@ -1218,6 +1707,21 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0
+        if args.command == "surface":
+            components = _parse_surface_components(args.components)
+            surface_res = _probe_surface(
+                url=args.url.strip() if args.url else None,
+                components=components,
+                expected_version=args.expected_version,
+                expected_sha=args.expected_sha,
+                sha_fields=args.sha_fields,
+                check_mcp_unauth=args.check_mcp_unauth,
+                timeout_seconds=args.timeout_seconds,
+                interval_seconds=args.interval_seconds,
+                as_json=args.json,
+            )
+            print(json.dumps(surface_res, sort_keys=True), flush=True)
+            return 0 if surface_res["ok"] else 1
 
         res = _poll_until_healthy(
             args.url,

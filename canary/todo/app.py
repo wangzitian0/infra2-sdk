@@ -690,6 +690,7 @@ init_service(
     # The status cache of this application holds the check results.
     cache_seconds=0,
     health_extra=_todo_health_extra,
+    include_api_health=False,
 )
 
 

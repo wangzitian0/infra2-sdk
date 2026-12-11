@@ -156,9 +156,30 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
         health_body = client.get("/health").json()
         assert health_body["status"] == "healthy"
         assert health_body["checks"]["db"]["duration_ms"] > 0
+        api_health_resp = client.get("/api/health")
+        assert api_health_resp.status_code == 200
+        assert api_health_resp.json()["status"] == "healthy"
+        assert "/api/health" not in ok_app.openapi()["paths"]
         boom_resp = client.get("/boom", headers={"X-Request-ID": "outer-500-rid"})
         assert boom_resp.status_code == 500
         assert boom_resp.headers["X-Request-ID"] == "outer-500-rid"
+
+    no_api_health_app = FastAPI()
+    init_service(no_api_health_app, "no-api-health", log_level=None, include_api_health=False)
+    with TestClient(no_api_health_app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/api/health").status_code == 404
+
+    custom_app = FastAPI()
+
+    @custom_app.get("/api/health")
+    def _custom_api_health() -> dict[str, str]:
+        return {"custom": "route"}
+
+    init_service(custom_app, "custom-api-health", log_level=None)
+    with TestClient(custom_app) as client:
+        assert client.get("/health").json()["status"] == "healthy"
+        assert client.get("/api/health").json() == {"custom": "route"}
 
 
 async def test_sse_response_ok_429_503_midstream_and_custom_error(
@@ -619,9 +640,9 @@ def test_init_service_include_api_health_mounts_hidden_probe_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ENVIRONMENT", "local_dev")
-    default_app = FastAPI()
-    init_service(default_app, "default-health-app", log_level=None)
-    with TestClient(default_app) as client:
+    disabled_app = FastAPI()
+    init_service(disabled_app, "disabled-health-app", log_level=None, include_api_health=False)
+    with TestClient(disabled_app) as client:
         assert client.get("/health").status_code == 200
         assert client.get("/api/health").status_code == 404
 
@@ -631,7 +652,6 @@ def test_init_service_include_api_health_mounts_hidden_probe_route(
         "dual-health-app",
         checks={"db": lambda: True},
         log_level=None,
-        include_api_health=True,
     )
     schema = api_health_app.openapi()
     assert "/health" in schema["paths"]

@@ -249,7 +249,21 @@ def test_cell_policies_are_the_stage_table() -> None:
     table = yaml.safe_load(
         importlib.resources.files("infra2_sdk").joinpath("data/stages.yaml").read_text("utf-8")
     )
-    assert set(CELL_POLICIES) == set(table["cells"])
+    expected_cells = {
+        "local.pre",
+        "ci.pre",
+        "preview.pre",
+        "preview.operation",
+        "preview.post",
+        "staging.pre",
+        "staging.operation",
+        "staging.post",
+        "prod.pre",
+        "prod.operation",
+        "prod.post",
+        "scheduled_audit",
+    }
+    assert set(CELL_POLICIES) == expected_cells == set(table["cells"])
     for cell_id, raw in table["cells"].items():
         policy = CELL_POLICIES[cell_id]
         assert isinstance(policy, CellPolicy)
@@ -268,7 +282,6 @@ def test_cell_policies_are_the_stage_table() -> None:
     assert set(CELL_POLICIES) == {
         "local.pre",
         "ci.pre",
-        "ci.post",
         "preview.pre",
         "preview.operation",
         "preview.post",
@@ -280,7 +293,9 @@ def test_cell_policies_are_the_stage_table() -> None:
         "prod.post",
         "scheduled_audit",
     }
-    assert set(CELL_POLICIES).isdisjoint({"local.operation", "local.post", "ci.operation"})
+    assert set(CELL_POLICIES).isdisjoint(
+        {"local.operation", "local.post", "ci.operation", "ci.post"}
+    )
     with pytest.raises(TypeError):
         CELL_POLICIES["local.pre"] = CELL_POLICIES["ci.pre"]  # type: ignore[index]
     with pytest.raises(ValueError):
@@ -1654,17 +1669,13 @@ def test_doctor_cli(
 
 
 def test_explicit_cells_list_and_deprecated_phantom_cell_stripping() -> None:
-    # Explicit cells list resolves directly in stages.yaml order (no needs broadcast to ci.post).
+    # Explicit cells list resolves directly in stages.yaml order.
     explicit = CheckRow(id="unit", argv=("true",), needs=("code",), cells=["ci.pre", "local.pre"])
     assert explicit.resolve_cells() == ("local.pre", "ci.pre")
 
-    # Deprecated phantom cells are stripped from both explicit lists and legacy overrides.
-    migrated_list = CheckRow(
-        id="unit",
-        argv=("true",),
-        cells=["ci.pre", "local.post", "local.operation", "ci.operation"],
-    )
-    assert migrated_list.resolve_cells() == ("ci.pre",)
+    # Explicit cells rejects retired phantom cells cleanly while legacy _CellOverrides strips them.
+    with pytest.raises(ValueError, match="unknown cells"):
+        CheckRow(id="unit", argv=("true",), cells=["ci.pre", "local.post"])
 
     migrated_override = CheckRow(
         id="unit",
@@ -1672,7 +1683,7 @@ def test_explicit_cells_list_and_deprecated_phantom_cell_stripping() -> None:
         needs=("code",),
         cells={"remove": {"local.post": {"reason": "retired phantom cell"}}},
     )
-    assert migrated_override.resolve_cells() == ("local.pre", "ci.pre", "ci.post")
+    assert migrated_override.resolve_cells() == ("local.pre", "ci.pre")
 
     # Smoke check with explicit *.operation cells is allowed.
     explicit_smoke = CheckRow(
@@ -1687,16 +1698,11 @@ def test_explicit_cells_list_and_deprecated_phantom_cell_stripping() -> None:
         "prod.operation",
     )
 
-    # Explicit empty list (or only phantom cells) fails closed in RuntimeHooksManifest.
+    # Explicit empty list fails closed in RuntimeHooksManifest.
     with pytest.raises(ValueError, match="resolves to no delivery cells"):
         RuntimeHooksManifest(
             service="demo",
             checks=(CheckRow(id="unit", argv=("true",), cells=[]),),
-        )
-    with pytest.raises(ValueError, match="resolves to no delivery cells"):
-        RuntimeHooksManifest(
-            service="demo",
-            checks=(CheckRow(id="unit", argv=("true",), cells=["local.post"]),),
         )
 
     # Explicit list enforces unknown cells, platform ownership, writes in prod, and capabilities.
@@ -1742,9 +1748,473 @@ def test_runner_hook_env_prepends_active_venv_bin_to_path(tmp_path: Path) -> Non
     assert Path(lines[1]).parent == Path(venv_bin)
 
 
+def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_budgets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Explicit CheckRow.cells sequence orders by stages.yaml and validates constraints.
+    ordered_row = CheckRow(
+        id="gate",
+        argv=("true",),
+        needs=("code", "running_service"),
+        cells=("prod.post", "preview.post"),
+    )
+    assert ordered_row.resolve_cells() == ("preview.post", "prod.post")
+    assert (
+        CheckRow(
+            id="gate",
+            argv=("true",),
+            needs=("code", "running_service"),
+            cells=("preview.post",),
+            off={"reason": "disabled"},
+        ).resolve_cells()
+        == ()
+    )
+
+    for bad_kwargs in (
+        {"cells": ("unknown.cell",)},
+        {"cells": ("local.pre", "local.pre")},
+        {"cells": ("ci.post",)},
+        {"cells": ("staging.pre",)},
+        {"writes": True, "needs": ("running_service",), "cells": ("prod.post",)},
+        {"needs": ("real_llm",), "cells": ("local.pre",)},
+    ):
+        with pytest.raises(ValueError):
+            CheckRow(id="bad", argv=("true",), **bad_kwargs)  # type: ignore[arg-type]
+
+    # Legacy _CellOverrides strips retired phantom cells while still rejecting unknown cells.
+    legacy = CheckRow(
+        id="unit",
+        argv=("true",),
+        needs=("code",),
+        cells={
+            "add": {"local.post": {"reason": "legacy"}},
+            "remove": {"ci.post": {"reason": "legacy"}},
+        },
+    )
+    assert legacy.resolve_cells() == ("local.pre", "ci.pre")
+    with pytest.raises(ValueError, match="unknown cells"):
+        CheckRow(
+            id="unit",
+            argv=("true",),
+            cells={"remove": {"nowhere.cell": {"reason": "bad"}}},
+        )
+
+    # Invariant 1: Tolerant Read (strict=False) vs Strict Author (strict=True).
+    valid_manifest = RuntimeHooksManifest(
+        service="demo/app",
+        schema_check={"metadata": "app.db:METADATA"},
+        checks=(ordered_row,),
+    )
+    future_payload = valid_manifest.to_dict()
+    future_payload["future_attr"] = "x"
+    future_payload["schema_check"]["future_attr"] = "x"
+    future_payload["checks"][0]["future_attr"] = "x"
+    assert RuntimeHooksManifest.from_dict(future_payload) == valid_manifest
+    future_file = tmp_path / "runtime-hooks.manifest.json"
+    future_file.write_text(json.dumps(future_payload), encoding="utf-8")
+    assert RuntimeHooksManifest.from_file(future_file) == valid_manifest
+    with pytest.raises(ValueError, match="Extra inputs"):
+        RuntimeHooksManifest.from_dict(future_payload, strict=True)
+    with pytest.raises(ValueError, match="Extra inputs"):
+        RuntimeHooksManifest.from_file(future_file, strict=True)
+
+    # Strict author CLIs (`check-hooks`, `doctor`) reject unknown fields; `delivery run` tolerates.
+    assert _run_delivery_cli(monkeypatch, ["check-hooks", str(future_file)]) == 1
+    capsys.readouterr()
+    (tmp_path / "env.manifest.json").write_text(
+        json.dumps({"contract_version": 3, "source": "demo/app", "fields": []}),
+        encoding="utf-8",
+    )
+    assert _run_delivery_cli(monkeypatch, ["doctor", "--cwd", str(tmp_path), "--json"]) == 1
+    doc_extra = json.loads(capsys.readouterr().out)
+    assert not next(c for c in doc_extra["checks"] if c["id"] == "hooks_manifest")["ok"]
+
+    run_future = tmp_path / "run-hooks.json"
+    run_future.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "demo/app",
+                "future_attr": "x",
+                "checks": [
+                    {
+                        "id": "unit",
+                        "argv": [sys.executable, "-c", "print('ok')"],
+                        "cells": ["local.pre"],
+                        "timeout_seconds": 10,
+                        "future_attr": "x",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        _run_delivery_cli(
+            monkeypatch, ["run", "local.pre", "--cwd", str(tmp_path), "--manifest", run_future.name]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Doctor per-cell aggregate budget sum check catches overflow even when each check fits alone.
+    sum_overflow = {
+        "schema_version": 3,
+        "service": "demo/app",
+        "inherit": "sdk",
+        "checks": [
+            {"id": "c1", "argv": ["true"], "timeout_seconds": 20, "cells": ["local.pre"]},
+            {"id": "c2", "argv": ["true"], "timeout_seconds": 20, "cells": ["local.pre"]},
+            {
+                "id": "gate",
+                "argv": ["true"],
+                "needs": ["code", "running_service"],
+                "timeout_seconds": 30,
+                "cells": ["preview.post", "staging.post", "prod.post", "scheduled_audit"],
+            },
+        ],
+    }
+    future_file.write_text(json.dumps(sum_overflow), encoding="utf-8")
+    assert _run_delivery_cli(monkeypatch, ["doctor", "--cwd", str(tmp_path), "--json"]) == 1
+    sum_res = json.loads(capsys.readouterr().out)
+    budgets = next(c for c in sum_res["checks"] if c["id"] == "hooks_budgets")
+    assert not budgets["ok"]
+    assert "aggregate timeout_seconds=40s exceeds cell budget 30s" in budgets["detail"]
+
+    # Individual check exceeding one cell's budget (40 > 30 in local.pre) also fails.
+    indiv_overflow = {
+        **sum_overflow,
+        "checks": [
+            {
+                "id": "c1",
+                "argv": ["true"],
+                "timeout_seconds": 40,
+                "cells": ["local.pre", "ci.pre"],
+            },
+            sum_overflow["checks"][2],
+        ],
+    }
+    future_file.write_text(json.dumps(indiv_overflow), encoding="utf-8")
+    assert _run_delivery_cli(monkeypatch, ["doctor", "--cwd", str(tmp_path), "--json"]) == 1
+    indiv_res = json.loads(capsys.readouterr().out)
+    budgets2 = next(c for c in indiv_res["checks"] if c["id"] == "hooks_budgets")
+    assert not budgets2["ok"]
+    assert "exceeds cell 'local.pre' budget 30s" in budgets2["detail"]
+
+
+def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state: dict[str, Any] = {
+        "base_calls": 0,
+        "base_use_health_fallback": False,
+        "mcp_status": 401,
+        "base_payloads": [],
+        "comp_payload": {"status": "healthy", "version": "v4.16.0", "git_sha": "abc1234def"},
+    }
+
+    class _SurfaceHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/health":
+                if state["base_use_health_fallback"]:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                state["base_calls"] += 1
+                code, body = (
+                    state["base_payloads"].pop(0)
+                    if state["base_payloads"]
+                    else (
+                        200,
+                        {
+                            "ok": True,
+                            "status": "healthy",
+                            "version": "v4.16.0",
+                            "git_sha": "abc1234def",
+                            "data_engine_git_sha": "abc1234def",
+                        },
+                    )
+                )
+            elif self.path == "/health":
+                code, body = (
+                    200,
+                    {"status": "healthy", "version": "v4.16.0", "git_sha": "abc1234def"},
+                )
+            elif self.path == "/comp/api/health":
+                code, body = 200, state["comp_payload"]
+            else:
+                code, body = 404, {"error": "not found"}
+            raw = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            code = state["mcp_status"] if self.path == "/api/mcp/" else 404
+            self.send_response(code)
+            self.end_headers()
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SurfaceHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        # 503 then pass -> stdout heartbeat on retry, --component, SHA fields, and MCP 401.
+        state["base_payloads"] = [
+            (503, {"status": "not_ready"}),
+            (
+                200,
+                {
+                    "ok": True,
+                    "status": "healthy",
+                    "version": "v4.16.0",
+                    "git_sha": "abc1234def",
+                    "data_engine_git_sha": "abc1234def",
+                },
+            ),
+        ]
+        capsys.readouterr()
+        rc_ok = _run_delivery_cli(
+            monkeypatch,
+            [
+                "surface",
+                "--url",
+                base_url,
+                "--component",
+                f"engine={base_url}/comp",
+                "--expected-version",
+                "v4.16.0",
+                "--expected-sha",
+                "abc1234",
+                "--sha-field",
+                "data_engine_git_sha",
+                "--check-mcp-unauth",
+                "--timeout-seconds",
+                "2.0",
+                "--interval-seconds",
+                "0.02",
+            ],
+        )
+        cap_ok = capsys.readouterr()
+        assert rc_ok == 0, cap_ok.out + cap_ok.err
+        lines = cap_ok.out.strip().splitlines()
+        assert any("surface: attempt 1 waiting" in ln for ln in lines[:-1])
+        payload_ok = json.loads(lines[-1])
+        assert payload_ok["ok"] is True
+        assert payload_ok["targets"]["base"]["ok"] is True
+        assert payload_ok["targets"]["engine"]["ok"] is True
+        assert payload_ok["mcp_unauth"]["status_code"] == 401
+
+        # /api/health 404 falls back to /health cleanly with --json.
+        state["base_use_health_fallback"] = True
+        rc_fb = _run_delivery_cli(
+            monkeypatch,
+            [
+                "surface",
+                "--url",
+                base_url,
+                "--expected-sha",
+                "abc1234",
+                "--json",
+                "--timeout-seconds",
+                "1.0",
+                "--interval-seconds",
+                "0.02",
+            ],
+        )
+        fb_out = capsys.readouterr()
+        assert rc_fb == 0
+        fb_json = json.loads(fb_out.out)
+        assert fb_json["targets"]["base"]["url"].endswith("/health")
+        state["base_use_health_fallback"] = False
+
+        # Mismatched --sha-field fails with exit 1.
+        state["base_payloads"] = [
+            (
+                200,
+                {
+                    "ok": True,
+                    "status": "healthy",
+                    "git_sha": "abc1234def",
+                    "data_engine_git_sha": "9999999",
+                },
+            )
+        ] * 10
+        rc_bad_sha = _run_delivery_cli(
+            monkeypatch,
+            [
+                "surface",
+                "--url",
+                base_url,
+                "--expected-sha",
+                "abc1234",
+                "--sha-field",
+                "data_engine_git_sha",
+                "--json",
+                "--timeout-seconds",
+                "0.08",
+                "--interval-seconds",
+                "0.02",
+            ],
+        )
+        assert rc_bad_sha == 1
+        bad_sha_json = json.loads(capsys.readouterr().out)
+        assert bad_sha_json["ok"] is False
+        assert "data_engine_git_sha" in bad_sha_json["detail"]
+
+        # MCP returning 200 instead of 401 fails.
+        state["base_payloads"] = []
+        state["mcp_status"] = 200
+        rc_bad_mcp = _run_delivery_cli(
+            monkeypatch,
+            [
+                "surface",
+                "--url",
+                base_url,
+                "--check-mcp-unauth",
+                "--json",
+                "--timeout-seconds",
+                "0.08",
+                "--interval-seconds",
+                "0.02",
+            ],
+        )
+        assert rc_bad_mcp == 1
+        assert "expected 401" in json.loads(capsys.readouterr().out)["detail"]
+
+        # Secrets in URL/errors are redacted.
+        monkeypatch.setenv("API_SECRET_TOKEN", "sk-surface-secret-888")
+        rc_sec = _run_delivery_cli(
+            monkeypatch,
+            [
+                "surface",
+                "--url",
+                "http://127.0.0.1:1?token=sk-surface-secret-888",
+                "--json",
+                "--timeout-seconds",
+                "0.05",
+                "--interval-seconds",
+                "0.02",
+            ],
+        )
+        sec_cap = capsys.readouterr()
+        assert rc_sec == 1
+        assert "sk-surface-secret-888" not in sec_cap.out + sec_cap.err
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_check_schema_manifest_defaults_and_additive_not_null_rollback_c(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state: dict[str, Any] = {
+        "columns": [_TODOS[0]],
+        "enums": {},
+        "extension_enums": set(),
+        "rev": "rev-1",
+        "heads": ["rev-2"],
+        "connects": 0,
+    }
+    alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
+
+    # Create a real SQLAlchemy-like column metadata module with nullable/server_default.
+    (tmp_path / "sa_meta.py").write_text(
+        "\n".join(
+            [
+                "from dataclasses import dataclass",
+                "@dataclass(frozen=True)",
+                "class _T: name: str; enums: tuple = (); native_enum: bool = False",
+                "@dataclass(frozen=True)",
+                "class _C:",
+                "    name: str",
+                "    type: _T",
+                "    nullable: bool = True",
+                "    server_default: object = None",
+                "    primary_key: bool = False",
+                "@dataclass(frozen=True)",
+                "class _Tbl: name: str; columns: tuple; schema: str | None = None",
+                "@dataclass(frozen=True)",
+                "class _M: tables: dict",
+                "_ID = _C('id', _T('integer'), False, None, True)",
+                "_BAD = _C('title', _T('text'), False, None, False)",
+                "_OK = _C('title', _T('text'), False, 'untitled', False)",
+                "UNSAFE = _M(tables={'todos': _Tbl('todos', (_ID, _BAD))})",
+                "SAFE_DEFAULT = _M(tables={'todos': _Tbl('todos', (_ID, _OK))})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    manifest_path = tmp_path / "runtime-hooks.manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "demo/app",
+                "schema_check": {
+                    "metadata": "sa_meta:UNSAFE",
+                    "alembic_config": Path(alembic_ini).name,
+                    "ignore_tables": [],
+                    "image_repository": "ghcr.io/example/demo",
+                },
+                "checks": [{"id": "unit", "argv": ["true"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # --manifest reads schema_check; pending additive NOT NULL without server_default -> Class C.
+    capsys.readouterr()
+    rc_unsafe = _run_delivery_cli(
+        monkeypatch,
+        [
+            "check-schema",
+            "--database-url",
+            _GATE_URL,
+            "--manifest",
+            str(manifest_path),
+            "--json",
+        ],
+    )
+    unsafe_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc_unsafe == 1
+    assert unsafe_report["migrations_pending"] is True
+    assert unsafe_report["rollback_class"] == "C"
+    assert "non-null" in unsafe_report["blocking_reason"].lower()
+
+    # Explicit CLI --metadata overrides manifest default; SAFE_DEFAULT -> Class A, exit 0.
+    rc_safe = _run_delivery_cli(
+        monkeypatch,
+        [
+            "check-schema",
+            "--database-url",
+            _GATE_URL,
+            "--manifest",
+            str(manifest_path),
+            "--metadata",
+            "sa_meta:SAFE_DEFAULT",
+            "--json",
+        ],
+    )
+    safe_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc_safe == 0
+    assert safe_report["migrations_pending"] is True
+    assert safe_report["rollback_class"] == "A"
+
+
 def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    hooks_dir = tmp_path / "hooks_sa"
+    hooks_dir.mkdir()
     state: dict[str, Any] = {
         "columns": [
             ("public", "todos", "id", "integer", False, False),
@@ -1756,10 +2226,10 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
         "heads": ["rev-2"],
         "connects": 0,
     }
-    alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
+    alembic_ini = _install_gate_fakes(monkeypatch, hooks_dir, state)
 
     # Real SQLAlchemy MetaData adding a NOT NULL column without server_default or identity.
-    (tmp_path / "sa_meta.py").write_text(
+    (hooks_dir / "sa_hooks_meta.py").write_text(
         "from sqlalchemy import Column, Identity, Integer, MetaData, String, Table, text\n"
         "MD_BAD = MetaData()\n"
         "Table('todos', MD_BAD,\n"
@@ -1786,14 +2256,15 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
         ")\n",
         encoding="utf-8",
     )
-    hooks_file = tmp_path / "runtime-hooks.manifest.json"
+    monkeypatch.syspath_prepend(str(hooks_dir))
+    hooks_file = hooks_dir / "runtime-hooks.manifest.json"
     hooks_file.write_text(
         json.dumps(
             {
                 "schema_version": 3,
                 "service": "sa-app",
                 "schema_check": {
-                    "metadata": "sa_meta:MD_BAD",
+                    "metadata": "sa_hooks_meta:MD_BAD",
                     "alembic_config": alembic_ini,
                     "ignore_tables": [],
                 },
@@ -1836,7 +2307,7 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
                 "--hooks-manifest",
                 str(hooks_file),
                 "--metadata",
-                f"sa_meta:{safe_attr}",
+                f"sa_hooks_meta:{safe_attr}",
                 "--json",
             ],
         )
@@ -1845,7 +2316,7 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
         assert safe_report["rollback_class"] == "A"
 
     # --hooks-manifest without schema_check and without --metadata/--alembic-config fails cleanly.
-    no_schema_hooks = tmp_path / "no-schema-hooks.json"
+    no_schema_hooks = hooks_dir / "no-schema-hooks.json"
     no_schema_hooks.write_text(
         json.dumps(
             {
@@ -1880,7 +2351,7 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
                 "--database-url",
                 _GATE_URL,
                 "--hooks-manifest",
-                str(tmp_path / "missing-hooks.json"),
+                str(hooks_dir / "missing-hooks.json"),
             ],
         )
         == 3
@@ -1898,7 +2369,7 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
             "--hooks-manifest",
             str(no_schema_hooks),
             "--metadata",
-            "sa_meta:MD_SYNC",
+            "sa_hooks_meta:MD_SYNC",
             "--alembic-config",
             alembic_ini,
             "--json",

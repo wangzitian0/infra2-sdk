@@ -324,6 +324,11 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
         )[1],
     )
     monkeypatch.setattr(
+        todo_mod.S3,
+        "client",
+        lambda _self, **_k: (_ for _ in ()).throw(OSError("offline")),
+    )
+    monkeypatch.setattr(
         todo_mod,
         "_check_postgres",
         lambda _u: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},

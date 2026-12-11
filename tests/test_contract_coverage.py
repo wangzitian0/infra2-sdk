@@ -120,6 +120,10 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
         "test_delivery",
         "test_poll_cli_rejects_html_empty_unhealthy_and_scrubs_secrets",
     ),
+    "delivery surface": (
+        "test_delivery",
+        "test_surface_cli_probes_components_sha_mcp_and_heartbeats",
+    ),
     "delivery check-schema": (
         "test_delivery",
         "test_schema_gate_cli_scoping_alembic_and_redaction",

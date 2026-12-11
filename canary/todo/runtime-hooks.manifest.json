@@ -19,11 +19,10 @@
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 30,
+      "timeout_seconds": 5,
       "cells": [
         "local.pre",
-        "ci.pre",
-        "ci.post"
+        "ci.pre"
       ]
     },
     {
@@ -42,11 +41,10 @@
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 120,
+      "timeout_seconds": 25,
       "cells": [
         "local.pre",
-        "ci.pre",
-        "ci.post"
+        "ci.pre"
       ]
     },
     {
@@ -69,8 +67,7 @@
         "XDG_RUNTIME_DIR"
       ],
       "cells": [
-        "ci.pre",
-        "ci.post"
+        "ci.pre"
       ]
     },
     {

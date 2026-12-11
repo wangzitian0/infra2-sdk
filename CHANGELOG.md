@@ -4,6 +4,23 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.0] - 2026-12-11
+
+Freezes the `4.16` minor line public contract (`#386`, `#382`), removes `ci.post` leaving the 12 MECE cells in `stages.yaml`, adds `delivery surface`, per-cell aggregate budget validation in `delivery doctor`, `EnvironmentField.required_in`, `init_service(..., include_api_health=True)` default, tolerant runtime reads (`strict=False`), `--manifest` / `--hooks-manifest` aliasing on `check-schema`, and CI contract freeze guards.
+
+### Added
+
+- **`config`**: Add `EnvironmentField.required_in: tuple[EnvironmentTier, ...] = ()` and enforce `required_in` in `assert_env(..., tier=None)`; add `strict: bool = False` tolerant read / strict author separation on `EnvironmentManifest.from_dict()` / `from_file()` (strict in `config check` and `delivery doctor`).
+- **`delivery`**: Add `python -m infra2_sdk.delivery surface` CLI (`--url`, `--component name=url`, `--expected-sha`, `--expected-version`, `--sha-field`, `--check-mcp-unauth`, retry heartbeats, `--json`).
+- **`delivery`**: Add per-cell aggregate budget validation in `delivery doctor`, add `strict: bool = False` on `RuntimeHooksManifest.from_dict()` / `from_file()` (strict in `delivery doctor` and `check-hooks`), and accept `--manifest` alongside `--hooks-manifest` on `delivery check-schema`.
+- **`service`**: Default `include_api_health: bool = True` in `init_service(...)` so both `/health` and `/api/health` (`include_in_schema=False`) mount unless disabled or already registered on `app.routes`.
+- **Tests**: Add `tests/contract_freeze_baseline.json` and `tests/test_contract_freeze.py` enforcing the `4.16.Z` contract freeze and Invariant 5 boundary.
+
+### Changed & Removed
+
+- **`delivery`**: Remove `ci.post` from `stages.yaml` (retaining the 12 MECE cells); strip all 4 retired phantom cells (`local.operation`, `local.post`, `ci.operation`, `ci.post`) in `_CellOverrides`.
+- **`canary/todo`**: Tune `local.pre`/`ci.pre` check budgets, wire `delivery surface` in `canary/todo/stack_check.py`, pass `include_api_health=False` in `canary/todo/app.py`, and re-export `canary/todo/env.manifest.json`.
+
 ## 4.15.16 - 2026-12-11
 
 Freezes the `v4.15.16` contract baseline across all 7 modules cleanly without breaking `v4.15.x` consumers: prunes 3 phantom cells in `stages.yaml`, adds explicit `CheckRow.cells` lists, closes the N-1 `NOT NULL` schema gate gap and adds `--hooks-manifest` to `check-schema`, adds opt-in `include_shared_env` and tier-aware `assert_env`, retains deprecated `preview_exclude` on `EnvironmentField` for `v4.15.15` manifest compatibility, and adds `Telemetry.*_log_context`, optional `S3.endpoint_url`, and `init_service(..., include_api_health=...)` (#386).

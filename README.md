@@ -1,7 +1,7 @@
 # infra2-sdk
 
 The runtime library that each App of the infra2 platform uses. Python 3.11 or later.
-Release: `v4.15.16`. History: [CHANGELOG.md](CHANGELOG.md).
+Release: `v4.16.0`. History: [CHANGELOG.md](CHANGELOG.md).
 
 The SDK has no deploy logic: Vault, Traefik, Compose files and the release train are in
 infra2.
@@ -31,7 +31,7 @@ an App of the platform. Each rule names its proof.
 
 Pin the wheel of one GitHub release, and only the extras that the App calls:
 
-    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.15.16/infra2_sdk-4.15.16-py3-none-any.whl
+    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.16.0/infra2_sdk-4.16.0-py3-none-any.whl
 
 | Extra | Adds | For |
 |---|---|---|
@@ -140,7 +140,7 @@ Each module has one document: its public names, how it behaves, and its commands
 - An older line gets security fixes from its branch `release/X.Y`: the steps are in
   [CONTRIBUTING.md](CONTRIBUTING.md#maintenance-lines).
 - A release increments the patch number.
-- A compatible change or bug fix on the active line (`4.15`) goes into the next patch release and
+- A compatible change or bug fix on the active line (`4.16`) goes into the next patch release and
   into the CHANGELOG.
 - When an App pins a line, a breaking public-API removal needs the approval of the repository owner
   and a new minor line, with its own Canary slot in infra2.

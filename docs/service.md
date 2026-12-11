@@ -9,7 +9,7 @@ text as SSE. Install the `fastapi` extra.
 
 | Name | What it gives |
 |---|---|
-| `init_service(app, name, *, checks=None, manifest=None, health_extra=None, check_timeout_seconds=2.0, cache_seconds=5.0, log_level=INFO, include_api_health=False)` | See below; a second call on the same app raises `RuntimeError` |
+| `init_service(app, name, *, checks=None, manifest=None, health_extra=None, check_timeout_seconds=2.0, cache_seconds=5.0, log_level=INFO, include_api_health=True)` | See below; mounts `/health` and `/api/health` (`include_in_schema=False` unless disabled or already registered); a second call on the same app raises `RuntimeError` |
 | `ProbeResult(name, ok, detail="", duration_ms=0.0)` | The result of one check |
 | `sse_response(text_stream, *, meta=None, done=None, on_error=None)` | An SSE response from an async iterator of text |
 | `serve(app, *, host="0.0.0.0", port=None, environ=None, log_level=None, **kwargs)` | uvicorn on `port`, else `PORT`, else 8000, with the logs of the SDK |
