@@ -4,15 +4,21 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
-Adds the default checks of the SDK, which an App inherits with one line in its hooks manifest (#324).
+## 4.15.14 - 2026-12-10
+
+Adds SDK default hooks inheritance (`inherit: "sdk"`), lazy-imports `pydantic_ai` in Canary Todo (`-25.8 MiB` RSS), sets `PYTHONDONTWRITEBYTECODE=1`, and removes retired `canary-preview` slot routing (#381, #383).
 
 ### Added
 
 - **`delivery`**: `"inherit": "sdk"` in `runtime-hooks.manifest.json` puts two default checks before the checks of the manifest: `smoke` (the three `*.operation` cells; `poll` of `/api/health` until the App serves `APP_VERSION_REF`) and `health` (`preview.post`, `staging.post`, `prod.post`, `scheduled_audit`; `poll` of `/api/health`). A check of the manifest with the same id replaces a default check. A manifest without the line is as before: an empty train cell fails `check-hooks --strict-train`, and its error now names the line. `check-hooks` prints the ids of the default checks in `inherited`. An SDK release without `inherit` refuses a manifest that has it, so the SDK lock of infra2 moves to this release before an App manifest has the line, or in the same pull request as the Canary tag ([docs/delivery.md](docs/delivery.md)).
 
+### Removed
+
+- **`config`**: Remove retired `canary-preview` / `canary_preview` preview alias handling from `resolve_tier` ([#264](https://github.com/wangzitian0/infra2-sdk/issues/264), [#383](https://github.com/wangzitian0/infra2-sdk/pull/383)).
+
 ### Canary
 
-- **`canary/todo`**: The hooks manifest inherits the default checks and writes no `smoke` row (8 written rows before, 7 now). The `smoke` of the release train is now the default check: it checks `ok`, `status` and the release, where the old row ran one `worker.py --once` request and checked no release. The stack check gives the default `smoke` the release of the stack.
+- **`canary/todo`**: The hooks manifest inherits the default checks and writes no `smoke` row (8 written rows before, 7 now). Lazy-import `pydantic_ai.exceptions.UserError` inside `_prepare_todo_summary` to avoid loading `pydantic_ai` eagerly on boot, and add `PYTHONDONTWRITEBYTECODE=1` to `Dockerfile` and `Dockerfile.starter` ([#380](https://github.com/wangzitian0/infra2-sdk/issues/380), [#383](https://github.com/wangzitian0/infra2-sdk/pull/383)).
 
 ## 4.15.13 - 2026-12-10
 
