@@ -6,6 +6,12 @@
     "TARGET_URL"
   ],
   "inherit": "sdk",
+  "schema_check": {
+    "image_repository": "ghcr.io/wangzitian0/infra2-canary-todo",
+    "metadata": "canary_schema:METADATA",
+    "imports": [],
+    "alembic_config": "alembic.ini"
+  },
   "checks": [
     {
       "id": "env_manifest",

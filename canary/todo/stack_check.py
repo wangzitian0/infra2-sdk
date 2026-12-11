@@ -253,10 +253,10 @@ def check_app(compose: list[str]) -> None:
             "-m",
             "infra2_sdk.delivery",
             "check-schema",
-            "--metadata",
-            "canary_schema:METADATA",
-            "--alembic-config",
-            "/app/alembic.ini",
+            # The `schema_check` of the hooks manifest names the metadata and the Alembic
+            # config: the same source that infra2 reads before a deploy.
+            "--manifest",
+            "/app/runtime-hooks.manifest.json",
             "--db-url",
             DB_URL,
             "--label",
