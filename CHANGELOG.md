@@ -4,6 +4,12 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.3] - 2026-12-15
+
+### Fixed
+
+- **`delivery`**: Reject `"unknown"` sentinel values (case-insensitive) in `delivery surface --sha-field` presence and expected-SHA checks (`#397`).
+
 ## [4.16.2] - 2026-12-15
 
 Addressed config CLI ergonomics (`--include-shared-env`, `assert --deployed`), `Postgres` connection pooling (`psycopg-pool`), the standalone `starter/` template, and Canary daemon-thread probe/cold-start hardening; zero breaking changes.
