@@ -28,8 +28,8 @@ repository and adapt them to your project name:
 
 | From `canary/todo` | To the App repository |
 |---|---|
-| `app.py`, `worker.py` (optional), `gate.py`, `alembic.ini`, `migrations/`, `env.manifest.json`, `runtime-hooks.manifest.json` | the same names |
-| `canary_settings.py`, `canary_schema.py` | `settings.py`, `schema.py` |
+| `app.py`, `ui.py`, `worker.py` (optional), `gate.py`, `alembic.ini`, `migrations/`, `env.manifest.json`, `runtime-hooks.manifest.json` | the same names |
+| `canary_settings.py`, `canary_schema.py` | `settings.py`, `schema.py` (update the imports in `app.py`, `worker.py` and `migrations/env.py`) |
 | `Dockerfile.starter`, `starter-ci.yml` | `Dockerfile`, `.github/workflows/ci.yml` |
 
 1. **Dependencies (`pyproject.toml`, `uv.lock`)**: pin the released `infra2-sdk` GitHub wheel URL

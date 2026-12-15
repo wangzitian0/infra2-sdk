@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import hashlib
 import html
@@ -446,17 +447,30 @@ def _call_sync_timed(fn: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], 
     return result, round((time.thread_time() - cpu_start) * 1000.0, 2)
 
 
+_IN_FLIGHT_SYNC_LOCK = threading.Lock()
+_IN_FLIGHT_SYNC_PROBES: set[str] = set()
+
+
 def _run_sync_in_daemon_thread(
+    name: str,
     fn: Callable[[], dict[str, Any]],
 ) -> asyncio.Future[tuple[dict[str, Any], float]]:
     """Run a blocking probe in its own daemon thread (#374).
 
     `asyncio.to_thread` uses the default executor, and `asyncio.run()` joins that executor when
     it returns: a hung driver call then holds the run past `CHECK_DEADLINE_SECONDS`. A daemon
-    thread is not joined, so the deadline of `asyncio.wait_for` holds.
+    thread is not joined, so the deadline of `asyncio.wait_for` holds, and at most one thread per
+    probe name runs at a time.
     """
     loop = asyncio.get_running_loop()
     future: asyncio.Future[tuple[dict[str, Any], float]] = loop.create_future()
+    with _IN_FLIGHT_SYNC_LOCK:
+        if name in _IN_FLIGHT_SYNC_PROBES:
+            future.set_result(
+                (_outcome(FAIL, "previous probe thread is still blocked", latency_ms=0.0), 0.0)
+            )
+            return future
+        _IN_FLIGHT_SYNC_PROBES.add(name)
 
     def _settle(result: tuple[dict[str, Any], float] | None, exc: BaseException | None) -> None:
         if future.done():
@@ -473,11 +487,17 @@ def _run_sync_in_daemon_thread(
             result = _call_sync_timed(fn)
         except BaseException as exc:  # noqa: BLE001
             error = exc
+        finally:
+            with _IN_FLIGHT_SYNC_LOCK:
+                _IN_FLIGHT_SYNC_PROBES.discard(name)
         # The loop is closed when the probe answers after the deadline: drop the answer.
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(_settle, result, error)
 
-    threading.Thread(target=_target, name="canary-probe", daemon=True).start()
+    ctx = contextvars.copy_context()
+    threading.Thread(
+        target=ctx.run, args=(_target,), name=f"canary-probe-{name}", daemon=True
+    ).start()
     return future
 
 
@@ -515,7 +535,7 @@ def run_all_checks() -> dict[str, Any]:
                     cpu_ms = round((time.thread_time() - cpu_start) * 1000.0, 2)
                 else:
                     res, cpu_ms = await asyncio.wait_for(
-                        _run_sync_in_daemon_thread(fn),
+                        _run_sync_in_daemon_thread(name, fn),
                         timeout=CHECK_DEADLINE_SECONDS,
                     )
             except TimeoutError:

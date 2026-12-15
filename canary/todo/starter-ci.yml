@@ -10,10 +10,10 @@ on:
     branches: [main]
     tags: ["v*.*.*"]
 
-# A push run has a group of its own commit, so a newer push never cancels it. A pull request
-# run is cancelled by a newer push to the same pull request.
+# A push run has a group of its ref and commit, so a newer push or a tag on the same commit
+# never cancels it. A pull request run is cancelled by a newer push to the same pull request.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
