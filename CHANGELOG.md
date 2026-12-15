@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.2] - 2026-12-15
+
+Addressed config CLI ergonomics (`--include-shared-env`, `assert --deployed`), `Postgres` connection pooling (`psycopg-pool`), the standalone `starter/` template, and Canary daemon-thread probe/cold-start hardening; zero breaking changes.
+
 ### Added
 
 - **`config`**: Expose `--include-shared-env <group>...` on `python -m infra2_sdk.config {export|check}` (forwarding to `EnvironmentManifest.from_model(..., include_shared_env=...)`), and add `python -m infra2_sdk.config assert <manifest_json> [--tier <tier>] [--deployed]` for fail-closed container startup checks without inline Python wrappers.
