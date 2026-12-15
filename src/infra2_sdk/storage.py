@@ -147,21 +147,42 @@ class Postgres(ContractModel):
             return None
         return validate_positive_float(value, label="statement_timeout")
 
-    @field_validator("pool_min_size")
+    @field_validator("pool_min_size", mode="before")
     @classmethod
-    def _validate_pool_min_size(cls, value: int) -> int:
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    def _validate_pool_min_size(cls, value: Any) -> int:
+        if isinstance(value, bool):
+            raise ValueError("pool_min_size must be a non-negative integer")
+        return int(value)
+
+    @field_validator("pool_min_size", mode="after")
+    @classmethod
+    def _validate_pool_min_size_non_negative(cls, value: int) -> int:
+        if value < 0:
             raise ValueError("pool_min_size must be a non-negative integer")
         return value
 
-    @field_validator("pool_max_size")
+    @field_validator("pool_max_size", mode="before")
     @classmethod
-    def _validate_pool_max_size(cls, value: int) -> int:
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+    def _validate_pool_max_size(cls, value: Any) -> int:
+        if isinstance(value, bool):
+            raise ValueError("pool_max_size must be an integer >= 1")
+        return int(value)
+
+    @field_validator("pool_max_size", mode="after")
+    @classmethod
+    def _validate_pool_max_size_min(cls, value: int) -> int:
+        if value < 1:
             raise ValueError("pool_max_size must be an integer >= 1")
         return value
 
-    @field_validator("pool_timeout")
+    @field_validator("pool_timeout", mode="before")
+    @classmethod
+    def _validate_pool_timeout_not_bool(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("pool_timeout must be positive")
+        return value
+
+    @field_validator("pool_timeout", mode="after")
     @classmethod
     def _validate_pool_timeout(cls, value: float | None) -> float | None:
         if value is None:
@@ -224,8 +245,9 @@ class Postgres(ContractModel):
         key = (*self._pool_key_prefix(), row_factory)
         with _ACTIVE_POOLS_LOCK:
             cached = _ACTIVE_POOLS.get(key)
-            if cached is not None:
+            if cached is not None and not getattr(cached, "closed", False):
                 return cached
+            _ACTIVE_POOLS.pop(key, None)
             overrides = {"row_factory": row_factory} if row_factory is not None else {}
             dsn, connect_kw = self._connect_target(overrides)
             timeout_arg = max(1, int(math.ceil(self.connect_timeout)))

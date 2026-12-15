@@ -426,8 +426,12 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
         Postgres(url="postgresql://u:p@db:5432/app", pool_max_size=0)
     with pytest.raises(ValueError, match="pool_max_size"):
         Postgres(url="postgresql://u:p@db:5432/app", pool_min_size=4, pool_max_size=2)
+    with pytest.raises(ValueError, match="pool_min_size"):
+        Postgres(url="postgresql://u:p@db:5432/app", pool_min_size=True)
     with pytest.raises(ValueError, match="pool_timeout"):
         Postgres(url="postgresql://u:p@db:5432/app", pool_timeout=0)
+    with pytest.raises(ValueError, match="pool_timeout"):
+        Postgres(url="postgresql://u:p@db:5432/app", pool_timeout=True)
 
     events: list[str] = []
     statements: list[str] = []
@@ -515,8 +519,12 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
             "tx_exit",
             "return",
         ]
+        # Closing the raw pool directly evicts the closed entry on the next .pool() call.
+        p1.close()
+        p3 = pg.pool()
+        assert p3 is not p1 and p3.closed is False
 
-    assert events[-1] == "close" and p1.closed is True
+    assert events[-1] == "close" and p1.closed is True and p3.closed is True
 
     # Direct bypass and monkeypatched psycopg.connect bypass avoid pool allocation.
     direct_calls: list[tuple[str, dict[str, Any]]] = []
@@ -538,5 +546,5 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
     with pg.connection() as conn:
         assert isinstance(conn, _FakeDirectConn)
     assert len(direct_calls) == 2
-    assert len(pool_inits) == 1
+    assert len(pool_inits) == 2
     Postgres.close_pools()
