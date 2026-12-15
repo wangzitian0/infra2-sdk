@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from fastapi import FastAPI
-from settings import Settings
-
 from infra2_sdk.config import EnvironmentManifest, assert_env
 from infra2_sdk.service import ProbeResult, init_service, serve
 from infra2_sdk.storage import Postgres
+
+from settings import Settings
 
 MANIFEST = EnvironmentManifest.from_model(Settings)
 
