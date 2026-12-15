@@ -411,3 +411,140 @@ def test_s3_allows_optional_none_endpoint_url(monkeypatch: pytest.MonkeyPatch) -
     assert s3.client() is not None
     assert "endpoint_url" not in captured[0]
     s3.close()
+
+
+def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    import psycopg_pool
+
+    with pytest.raises(ValueError, match="pool_min_size"):
+        Postgres(url="postgresql://u:p@db:5432/app", pool_min_size=-1)
+    with pytest.raises(ValueError, match="pool_max_size"):
+        Postgres(url="postgresql://u:p@db:5432/app", pool_max_size=0)
+    with pytest.raises(ValueError, match="pool_max_size"):
+        Postgres(url="postgresql://u:p@db:5432/app", pool_min_size=4, pool_max_size=2)
+    with pytest.raises(ValueError, match="pool_min_size"):
+        Postgres(url="postgresql://u:p@db:5432/app", pool_min_size=True)
+    with pytest.raises(ValueError, match="pool_timeout"):
+        Postgres(url="postgresql://u:p@db:5432/app", pool_timeout=0)
+    with pytest.raises(ValueError, match="pool_timeout"):
+        Postgres(url="postgresql://u:p@db:5432/app", pool_timeout=True)
+
+    events: list[str] = []
+    statements: list[str] = []
+    pool_inits: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeTx:
+        def __enter__(self) -> _FakeTx:
+            events.append("tx_enter")
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            events.append("tx_exit")
+
+    class _FakeCur:
+        def __enter__(self) -> _FakeCur:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def execute(self, sql: str) -> None:
+            statements.append(sql)
+
+        def fetchone(self) -> tuple[int]:
+            return (1,)
+
+    class _FakePooledConn:
+        def transaction(self) -> _FakeTx:
+            return _FakeTx()
+
+        def cursor(self) -> _FakeCur:
+            return _FakeCur()
+
+    class _FakePool:
+        def __init__(self, dsn: str, **kwargs: Any) -> None:
+            pool_inits.append((dsn, kwargs))
+            self.closed = False
+
+        @contextmanager
+        def connection(self, timeout: float | None = None):
+            events.append(f"borrow:{timeout}")
+            try:
+                yield _FakePooledConn()
+            finally:
+                events.append("return")
+
+        def close(self) -> None:
+            self.closed = True
+            events.append("close")
+
+    Postgres.close_pools()
+    monkeypatch.setattr(psycopg_pool, "ConnectionPool", _FakePool)
+
+    with Postgres(
+        url="postgresql://user:poolpw@db.internal:5432/appdb",
+        connect_timeout=2.0,
+        statement_timeout=1.5,
+        pool_min_size=1,
+        pool_max_size=4,
+        pool_timeout=2.5,
+    ) as pg:
+        p1 = pg.pool()
+        p2 = pg.pool()
+        assert p1 is p2
+        assert len(pool_inits) == 1
+        assert pool_inits[0][1]["min_size"] == 1
+        assert pool_inits[0][1]["max_size"] == 4
+        assert pool_inits[0][1]["timeout"] == 2.5
+        assert pool_inits[0][1]["kwargs"]["connect_timeout"] == 2
+        assert "-c statement_timeout=1500" in pool_inits[0][1]["kwargs"]["options"]
+
+        with pg.connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT 42")
+
+        res = pg.probe(pooled=True, name="database")
+        assert res.ok is True and res.name == "database" and res.detail == "ok"
+        assert any("SET LOCAL statement_timeout = '1500ms'" in sql for sql in statements)
+        assert events == [
+            "borrow:None",
+            "tx_enter",
+            "tx_exit",
+            "return",
+            "borrow:2.5",
+            "tx_enter",
+            "tx_exit",
+            "return",
+        ]
+        # Closing the raw pool directly evicts the closed entry on the next .pool() call.
+        p1.close()
+        p3 = pg.pool()
+        assert p3 is not p1 and p3.closed is False
+
+    assert events[-1] == "close" and p1.closed is True and p3.closed is True
+
+    # Direct bypass and monkeypatched psycopg.connect bypass avoid pool allocation.
+    direct_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeDirectConn(AbstractContextManager["_FakeDirectConn"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def cursor(self) -> _FakeCur:
+            return _FakeCur()
+
+    monkeypatch.setattr(
+        psycopg,
+        "connect",
+        lambda dsn, **kw: (direct_calls.append((dsn, kw)), _FakeDirectConn())[1],
+    )
+    with pg.connection(direct=True) as conn:
+        assert isinstance(conn, _FakeDirectConn)
+    with pg.connection() as conn:
+        assert isinstance(conn, _FakeDirectConn)
+    assert len(direct_calls) == 2
+    assert len(pool_inits) == 2
+    Postgres.close_pools()

@@ -527,3 +527,117 @@ def test_required_in_and_tolerant_read_strict_author(
         )
         == 1
     )
+
+
+def test_config_cli_assert_and_include_shared_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(repo_root / "canary" / "todo"))
+    shared_manifest = tmp_path / "shared.manifest.json"
+
+    assert (
+        _run_config_cli(
+            monkeypatch,
+            [
+                "export",
+                "canary_settings:CanarySettings",
+                "--source",
+                "canary/todo",
+                "--include-shared-env",
+                "runtime_identity",
+                "telemetry",
+                "--json",
+                str(shared_manifest),
+            ],
+        )
+        == 0
+    )
+    exported = json.loads(shared_manifest.read_text(encoding="utf-8"))
+    exported_envs = {entry["env"] for entry in exported["fields"]}
+    assert {"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_RESOURCE_ATTRIBUTES", "SERVICE_VERSION"} <= (
+        exported_envs
+    )
+    assert "OTEL_EXPORTER_OTLP_HEADERS" not in exported_envs
+    assert (
+        _run_config_cli(
+            monkeypatch,
+            [
+                "check",
+                "canary_settings:CanarySettings",
+                "--source",
+                "canary/todo",
+                "--include-shared-env",
+                "runtime_identity",
+                "telemetry",
+                "--json",
+                str(shared_manifest),
+            ],
+        )
+        == 0
+    )
+    assert (
+        _run_config_cli(
+            monkeypatch,
+            [
+                "check",
+                "canary_settings:CanarySettings",
+                "--source",
+                "canary/todo",
+                "--json",
+                str(shared_manifest),
+            ],
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    # assert CLI validates deployed-required variables even when ENVIRONMENT is unset/local.
+    tier_manifest = EnvironmentManifest(
+        source="cli-assert-test",
+        fields=(
+            EnvironmentField(field="base", env="BASE_VAR", required=True),
+            EnvironmentField(
+                field="sec_agent",
+                env="SEC_USER_AGENT",
+                required=False,
+                has_default=True,
+                required_in=(
+                    EnvironmentTier.PREVIEW,
+                    EnvironmentTier.STAGING,
+                    EnvironmentTier.PRODUCTION,
+                ),
+            ),
+            EnvironmentField(field="db", env="DATABASE_URL", sensitive=True, required=True),
+        ),
+    )
+    assert_path = tmp_path / "assert.manifest.json"
+    assert_path.write_text(tier_manifest.to_json(), encoding="utf-8")
+
+    monkeypatch.setenv("BASE_VAR", "ok")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:secret-assert-pw@db:5432/app")
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+
+    assert _run_config_cli(monkeypatch, ["assert", str(assert_path), "--tier", "local_dev"]) == 0
+
+    # --deployed clamps unset, invalid, or local ENVIRONMENT tiers to production.
+    for env_val in (None, "dev", "unknown-env"):
+        if env_val is None:
+            monkeypatch.delenv("ENVIRONMENT", raising=False)
+        else:
+            monkeypatch.setenv("ENVIRONMENT", env_val)
+        assert _run_config_cli(monkeypatch, ["assert", str(assert_path), "--deployed"]) == 1
+        err = capsys.readouterr().err
+        assert "SEC_USER_AGENT" in err
+        assert "secret-assert-pw" not in err
+
+    monkeypatch.setenv("SEC_USER_AGENT", "agent@example.test")
+    assert _run_config_cli(monkeypatch, ["assert", str(assert_path), "--deployed"]) == 0
+    assert (
+        _run_config_cli(
+            monkeypatch,
+            ["assert", str(assert_path), "--tier", "invalid-tier", "--deployed"],
+        )
+        == 1
+    )

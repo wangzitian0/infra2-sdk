@@ -47,6 +47,7 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
     ),
     "config export": ("test_config", "test_config_cli_export_and_check"),
     "config check": ("test_config", "test_config_cli_export_and_check"),
+    "config assert": ("test_config", "test_config_cli_assert_and_include_shared_env"),
     "telemetry.Telemetry": (
         "test_telemetry",
         "test_standard_variables_configure_the_export_of_a_plain_service",

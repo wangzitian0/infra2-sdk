@@ -9,7 +9,7 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 
 | Name | Reads | Gives |
 |---|---|---|
-| `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a `psycopg` connection; `.probe(write=False)` |
+| `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a direct `psycopg` connection; `.pool(row_factory=None)`: cached `psycopg_pool.ConnectionPool`; `.connection(row_factory=None, timeout=None, direct=False)`: pooled transaction context manager; `.close()` / `Postgres.close_pools()`; `.probe(write=False, pooled=False)` |
 | `Redis` | `REDIS_URL` | `.client(**kwargs)`: a `redis.Redis`; `.async_client(**kwargs)`; `.probe(write=False)` |
 | `S3` | `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION`, `S3_USE_PATH_STYLE` | `.client(public=False, **kwargs)`: a `boto3` client; `.ensure_bucket()`; `.presign_get(key, expires_in=3600, public=True)`; `.probe(write=False)` |
 
@@ -20,8 +20,12 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 - Direct construction of `S3` accepts `endpoint_url: str | None = None` (default `None` or `""`
   resolves to `None` so `boto3` uses the standard AWS S3 endpoint), while `S3.from_env()` still
   requires `S3_ENDPOINT`.
-- The default connect timeout is 5 s; `S3` reads for 10 s at most. `Postgres` takes a
-  `statement_timeout` too.
+- The default connect timeout is 5 s; `S3` reads for 10 s at most. `Postgres` accepts
+  `statement_timeout`, `pool_min_size` (0), `pool_max_size` (8), and `pool_timeout`.
+- `with Postgres.from_env() as db:` and `db.close()` close cached pools for that `Postgres`
+  configuration; `Postgres.close_pools()` closes all cached pools across the process.
+  `db.connection()` yields a pooled transactional connection (falling back to `.connect()` when
+  `direct=True` or `psycopg.connect` is monkeypatched).
 - `S3.client()` keeps one client; `client(**kwargs)` with arguments makes a new one. `with
   S3.from_env() as s3:` and `s3.close()` close the kept clients. `public=True` and
   `presign_get` use `S3_PUBLIC_ENDPOINT` when it is set.
