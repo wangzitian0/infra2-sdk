@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "service": "starter/app",
+  "inherit": "sdk",
+  "schema_check": {
+    "image_repository": "ghcr.io/OWNER/starter-app",
+    "metadata": "schema:METADATA",
+    "imports": [],
+    "alembic_config": "alembic.ini"
+  },
+  "checks": [
+    {
+      "id": "env_manifest",
+      "argv": [
+        "python3",
+        "-m",
+        "infra2_sdk.config",
+        "check",
+        "settings:Settings",
+        "--json",
+        "env.manifest.json"
+      ],
+      "needs": [
+        "code"
+      ],
+      "writes": false,
+      "accepts_scale": false,
+      "timeout_seconds": 5,
+      "cells": [
+        "local.pre",
+        "ci.pre"
+      ]
+    },
+    {
+      "id": "unit",
+      "argv": [
+        "python3",
+        "-m",
+        "pytest",
+        "tests",
+        "-q",
+        "-p",
+        "no:cacheprovider"
+      ],
+      "needs": [
+        "code"
+      ],
+      "writes": false,
+      "accepts_scale": false,
+      "timeout_seconds": 20,
+      "cells": [
+        "local.pre",
+        "ci.pre"
+      ]
+    },
+    {
+      "id": "surface",
+      "argv": [
+        "sh",
+        "-c",
+        "set -- --url \"${APP_URL%/}\"; case \"${APP_VERSION_REF:-}\" in \"\"|local) ;; *) set -- \"$@\" --expected-version \"$APP_VERSION_REF\" ;; esac; exec python3 -m infra2_sdk.delivery surface \"$@\""
+      ],
+      "needs": [
+        "running_service"
+      ],
+      "required_env": [
+        "APP_URL"
+      ],
+      "writes": false,
+      "accepts_scale": false,
+      "timeout_seconds": 60,
+      "cells": [
+        "staging.post",
+        "prod.post"
+      ]
+    }
+  ]
+}

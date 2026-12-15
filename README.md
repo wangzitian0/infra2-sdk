@@ -121,7 +121,8 @@ Each module has one document: its public names, how it behaves, and its commands
 
 | Question | Where |
 |---|---|
-| What does a complete App look like? | [canary/todo/README.md](canary/todo/README.md) |
+| What does a clean new App look like? | [starter/README.md](starter/README.md) |
+| What does a complete platform Canary App look like? | [canary/todo/README.md](canary/todo/README.md) |
 | How does a Next.js / TypeScript frontend connect? | [docs/frontend.md](docs/frontend.md) |
 | Which public names does the Canary use? | [#338](https://github.com/wangzitian0/infra2-sdk/issues/338), updated by CI |
 | What changed in a release? | [CHANGELOG.md](CHANGELOG.md) |

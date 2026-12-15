@@ -6,7 +6,8 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Changed
 
-- **`canary/todo`** (#390): The Starter and the Canary follow the 4.16 App pattern.
+- **`starter/` (#392)**: Split a standalone minimal new-App skeleton (`starter/`, exact target filenames, default `/api/health`, `required_in`, built-in `delivery surface`) out of `canary/todo/`, removing `canary/todo/{Dockerfile.starter,starter-ci.yml,tests/test_starter_templates.py}` and testing `starter/` directly via `delivery doctor` and `delivery run local.pre`.
+- **`canary/todo`** (#390): The Canary follows the 4.16 App pattern.
   - `runtime-hooks.manifest.json` declares `schema_check`; `stack_check.py` runs `check-schema --manifest`.
   - `Dockerfile.starter` copies both manifests and names the dependencies and file renames of an App.
   - `starter-ci.yml` builds the image on a pull request without a push, does not cancel push runs, checks that a tag is on `main` with a full clone, sets `provenance: false` and `sbom: false`, and keeps `ci-pre.json`.

@@ -56,7 +56,7 @@ release is made at most once a day, except the fix of a release that is broken. 
 is a new Canary image and an infra2 pin PR, so fewer releases mean fewer Staging trains.
 
 1. **Version** — `version` in `pyproject.toml`, the `Release:` line and the wheel URL of
-   `README.md`, and `uv lock`. *Auto*: the guard test compares them.
+   `README.md` and `starter/pyproject.toml`, and `uv lock`. *Auto*: the guard test compares them.
 2. **Changes** — a `## X.Y.Z - <date>` section in `CHANGELOG.md` with each incompatible change
    and what replaces it. For each removed name or parameter, a search of infra2,
    finance_report and truealpha. *Manual*.

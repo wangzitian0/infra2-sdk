@@ -1,7 +1,4 @@
-# Starter GitHub Actions workflow template for a new App repository using infra2-sdk.
-# Copy it to .github/workflows/ci.yml and replace IMAGE_NAME with ghcr.io/<owner>/<app-image>.
-# A pull request builds the image without a push; a push to main or a tag vX.Y.Z on main
-# pushes it.
+# Copy this file to .github/workflows/ci.yml in the new App repository and set IMAGE_NAME.
 name: CI
 
 on:
@@ -10,8 +7,6 @@ on:
     branches: [main]
     tags: ["v*.*.*"]
 
-# A push run has a group of its ref and commit, so a newer push or a tag on the same commit
-# never cancels it. A pull request run is cancelled by a newer push to the same pull request.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
@@ -80,8 +75,7 @@ jobs:
           short_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
 
           tag_digest() {
-            local tag="$1"
-            local token status headers digest
+            local tag="$1" token status headers digest
             token="$(printf 'user = "%s:%s"\n' "$REGISTRY_USER" "$REGISTRY_TOKEN" \
               | curl -sf --max-time 30 --config - "https://${registry}/token?service=${registry}&scope=repository:${repository}:pull" \
               | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')"
@@ -110,13 +104,11 @@ jobs:
           promote_digest=""
           if [ -z "$short_digest" ]; then
             tags="${repo_lc}:${short_sha}"
-          else
-            echo "short-SHA image already exists: ${repo_lc}@${short_digest}" >> "$GITHUB_STEP_SUMMARY"
           fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             ref_digest="$(tag_digest "$GITHUB_REF_NAME")"
             if [ -n "$ref_digest" ]; then
-              echo "release tag already exists: ${repo_lc}@${ref_digest}" >> "$GITHUB_STEP_SUMMARY"
+              :
             elif [ -n "$short_digest" ]; then
               promote_digest="$short_digest"
             else
