@@ -19,46 +19,13 @@ Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/inf
 | `gate.py` | The gate of a running slot: `/api/health` with a fresh verdict, the service key (`--service`, required), the release (`version` and the installed `sdk_version`), and SSO on the LLM route |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
 | `ui.py` | The page at `/` |
-| `Dockerfile.starter`, `starter-ci.yml` | Copy-pasteable standalone App Dockerfile and GitHub Actions CI template (no monorepo coupling) |
 
-## Use Canary Todo as your Starter
-
-To create a new Python FastAPI App for `infra2`, copy these files to the root of the App
-repository and adapt them to your project name:
-
-| From `canary/todo` | To the App repository |
-|---|---|
-| `app.py`, `ui.py`, `worker.py` (optional), `gate.py`, `alembic.ini`, `migrations/`, `env.manifest.json`, `runtime-hooks.manifest.json` | the same names |
-| `canary_settings.py`, `canary_schema.py` | `settings.py`, `schema.py` (update the imports in `app.py`, `worker.py` and `migrations/env.py`) |
-| `Dockerfile.starter`, `starter-ci.yml` | `Dockerfile`, `.github/workflows/ci.yml` |
-
-1. **Dependencies (`pyproject.toml`, `uv.lock`)**: pin the released `infra2-sdk` GitHub wheel URL
-   with the extras that you use, and put `alembic` and `sqlalchemy` in `[project.dependencies]`.
-   The Canary keeps them in the dependency group `canary` only because it lives in the SDK
-   repository; `Dockerfile.starter` installs `[project.dependencies]`.
-2. **Settings (`settings.py`)**: keep only the `RuntimeEnvKey` variables your App reads plus your
-   own config fields, then run `python -m infra2_sdk.config export settings:Settings --json env.manifest.json`.
-   A variable that only some tiers need sets `required_in`, and the App checks it with
-   `assert_env(manifest, tier=resolve_tier(os.environ))`. Keep `required` on a variable that
-   infra2 composes (for example `DATABASE_URL`).
-3. **App & Migrations (`app.py`, `schema.py`, `migrations/`)**: wire `assert_env`,
-   `init_service` and `serve`. `init_service` mounts `/health` and `/api/health` by default
-   (`include_api_health=True`); infra2 and the SDK checks `smoke` and `health` call `/api/health`.
-   The Canary passes `include_api_health=False` only because its own `/api/health` reports
-   `INFRA_SERVICE_ID` and its probe verdict for the platform; a normal App does not copy that.
-   Optional: `GET /api/attachments/presign`, or `worker.py` (`compose.yaml` `worker` profile).
-4. **Hooks (`runtime-hooks.manifest.json`)**: keep `"inherit": "sdk"` (the default `smoke` and
-   `health` checks), adapt `service`, `schema_check`, `unit` and the gate checks, then run
-   `python -m infra2_sdk.delivery doctor` in the App repository to verify manifest rules, all
-   7 train slots, stage budgets, and script paths.
-5. **Build & CI (`Dockerfile`, `.github/workflows/ci.yml`)**: set `IMAGE_NAME`, then push your
-   initial `v0.1.0` tag on `main`. For Next.js frontends, see [docs/frontend.md](../../docs/frontend.md).
+For a minimal new FastAPI App template with zero Canary probes or file renames, see [starter/README.md](../../starter/README.md).
 
 ## Rules it keeps
 
 - **Migrations before the app.** `alembic -c alembic.ini upgrade head` with `DATABASE_URL` makes
-  the schema before the app serves: `Dockerfile.starter` runs it in the container before
-  `exec python /app/app.py`, and the local `compose.yaml` runs it in the service `db-init`.
+  the schema before the app serves (the local `compose.yaml` runs it in `db-init`).
   Request handlers run no DDL: a request without the `todos` table gets HTTP 503 that names
   the command. The first revision adopts a table that a platform made, with its rows, and has no
   downgrade.

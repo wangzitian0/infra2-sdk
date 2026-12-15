@@ -327,7 +327,9 @@ def test_readme_and_module_documents_match_the_code() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     version = pyproject["project"]["version"]
     assert f"Release: `v{version}`" in readme
-    assert f"/releases/download/v{version}/infra2_sdk-{version}-py3-none-any.whl" in readme
+    wheel_url = f"/releases/download/v{version}/infra2_sdk-{version}-py3-none-any.whl"
+    assert wheel_url in readme
+    assert wheel_url in (ROOT / "starter" / "pyproject.toml").read_text(encoding="utf-8")
     assert "## Versions" in readme
     for extra in pyproject["project"]["optional-dependencies"]:
         assert f"| `{extra}` |" in readme, f"README.md misses the extra {extra}"
@@ -371,6 +373,7 @@ def test_the_relative_links_of_the_documents_resolve() -> None:
         ROOT / "CONTRIBUTING.md",
         ROOT / "AGENTS.md",
         ROOT / "canary" / "todo" / "README.md",
+        ROOT / "starter" / "README.md",
         *sorted((ROOT / "docs").glob("*.md")),
     ]
     for doc in documents:
@@ -471,6 +474,7 @@ def test_functional_tests_use_public_surface_only() -> None:
         if p.name not in {"conftest.py", "test_architecture_guards.py"}
     ]
     targets.extend(sorted((ROOT / "canary" / "todo").rglob("*.py")))
+    targets.extend(sorted((ROOT / "starter").rglob("*.py")))
     violations = [v for p in targets for v in _sdk_internal_violation(p)]
     assert not violations, "Private SDK access in black-box tests:\n" + "\n".join(violations)
 

@@ -9,4 +9,5 @@ src
 tests
 docs
 scripts
+starter
 dist/*.tar.gz
