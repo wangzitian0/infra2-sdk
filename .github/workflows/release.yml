@@ -34,13 +34,19 @@ jobs:
         run: |
           package_version="$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           test "${GITHUB_REF_NAME}" = "v${package_version}"
-      - name: Verify CI passed on the tagged commit
+      - name: Download verified CI package artifacts for tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          passed="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --status success --json databaseId --jq length)"
-          test "$passed" -ge 1
-      - run: uv build
+          set -euo pipefail
+          run_id="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --status success --json databaseId --jq '.[0].databaseId // empty')"
+          test -n "$run_id"
+          rm -rf dist
+          gh run download "$run_id" --name python-package --dir dist
+          package_version="$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          test -f "dist/infra2_sdk-${package_version}-py3-none-any.whl"
+          test -f "dist/infra2_sdk-${package_version}.tar.gz"
+          sha256sum dist/* | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Publish immutable GitHub release artifacts
         env:
           GH_TOKEN: ${{ github.token }}

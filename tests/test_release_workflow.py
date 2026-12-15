@@ -214,6 +214,19 @@ def test_only_a_tag_on_main_becomes_the_latest_release() -> None:
     assert '"--latest=${LATEST}"' in publish["run"]
 
 
+def test_release_promotes_ci_wheel_without_rebuilding() -> None:
+    steps = _release_steps()
+    assert not any("uv build" in str(step.get("run", "")) for step in steps)
+    (download,) = [
+        s
+        for s in steps
+        if s.get("name") == "Download verified CI package artifacts for tagged commit"
+    ]
+    assert "--name python-package" in download["run"]
+    assert '--commit "$GITHUB_SHA"' in download["run"]
+    assert "sha256sum dist/*" in download["run"]
+
+
 def test_ci_runs_on_a_push_to_main_and_to_each_release_branch() -> None:
     ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
     # PyYAML reads the key `on` as True. The pattern does not match the release pull

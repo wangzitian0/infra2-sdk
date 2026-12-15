@@ -143,7 +143,6 @@ Each module has one document: its public names, how it behaves, and its commands
 - A release increments the patch number.
 - A compatible change or bug fix on the active line (`4.16`) goes into the next patch release and
   into the CHANGELOG.
-- When an App pins a line, a breaking public-API removal needs the approval of the repository owner
-  and a new minor line, with its own Canary slot in infra2.
+- When an App pins a line, a breaking public-API removal ships on a new minor line, with its own Canary slot in infra2.
 - A serialized contract carries an integer version (`EnvironmentManifest.contract_version` and
   `RuntimeHooksManifest.schema_version` are 3); a receiver refuses another value.
