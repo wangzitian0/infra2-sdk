@@ -2379,44 +2379,81 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["rollback_class"] == "A"
 
 
-def test_evaluate_surface_health_rejects_unknown_sha_field(
-    monkeypatch: pytest.MonkeyPatch,
+def test_surface_cli_rejects_unknown_sha_field(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from infra2_sdk import delivery as delivery_mod
+    payload_ref: dict[str, Any] = {
+        "body": {"status": "ok", "data_engine_git_sha": "unknown"},
+    }
 
-    payloads: list[dict[str, Any]] = [
-        {"status": "ok", "data_engine_git_sha": "unknown"},
-        {"status": "ok", "data_engine_git_sha": "  Unknown  "},
-    ]
+    class _UnknownShaHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            raw = json.dumps(payload_ref["body"]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
 
-    def _fake_get(
-        _url: str, _timeout: float, *, include_headers: bool = False
-    ) -> tuple[int, bytes, dict[str, str]]:
-        body = json.dumps(payloads.pop(0)).encode("utf-8")
-        return (200, body, {}) if include_headers else (200, body, {})
+        def log_message(self, *_a: object) -> None:
+            return
 
-    monkeypatch.setattr(delivery_mod, "_default_http_get", _fake_get)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _UnknownShaHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        # Without --expected-sha (expected_sha unset), "unknown" triggers missing sha field.
+        rc_unset = _run_delivery_cli(
+            monkeypatch,
+            [
+                "surface",
+                "--url",
+                base_url,
+                "--sha-field",
+                "data_engine_git_sha",
+                "--json",
+                "--timeout-seconds",
+                "0.05",
+                "--interval-seconds",
+                "0.01",
+            ],
+        )
+        assert rc_unset == 1
+        out_unset = json.loads(capsys.readouterr().out)
+        assert out_unset["ok"] is False
+        assert out_unset["targets"]["base"]["ok"] is False
+        assert out_unset["targets"]["base"]["detail"] == "missing sha field 'data_engine_git_sha'"
 
-    res_unset, _ = delivery_mod._evaluate_surface_health(
-        "https://example.invalid/api/health",
-        is_base=True,
-        has_base=True,
-        expected_version=None,
-        expected_sha="",
-        sha_fields=("data_engine_git_sha",),
-        timeout_seconds=1.0,
-    )
-    assert res_unset["ok"] is False
-    assert res_unset["detail"] == "missing sha field 'data_engine_git_sha'"
-
-    res_with_expected, _ = delivery_mod._evaluate_surface_health(
-        "https://example.invalid/api/health",
-        is_base=True,
-        has_base=True,
-        expected_version=None,
-        expected_sha="abc1234",
-        sha_fields=("data_engine_git_sha",),
-        timeout_seconds=1.0,
-    )
-    assert res_with_expected["ok"] is False
-    assert res_with_expected["detail"] == "missing sha field 'data_engine_git_sha'"
+        # With --expected-sha set and mixed-case padded sentinel, it still reports missing.
+        payload_ref["body"] = {
+            "status": "ok",
+            "git_sha": "abc1234def",
+            "data_engine_git_sha": "  Unknown  ",
+        }
+        rc_expected = _run_delivery_cli(
+            monkeypatch,
+            [
+                "surface",
+                "--url",
+                base_url,
+                "--expected-sha",
+                "abc1234",
+                "--sha-field",
+                "data_engine_git_sha",
+                "--json",
+                "--timeout-seconds",
+                "0.05",
+                "--interval-seconds",
+                "0.01",
+            ],
+        )
+        assert rc_expected == 1
+        out_expected = json.loads(capsys.readouterr().out)
+        assert out_expected["ok"] is False
+        assert out_expected["targets"]["base"]["ok"] is False
+        assert (
+            out_expected["targets"]["base"]["detail"] == "missing sha field 'data_engine_git_sha'"
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
