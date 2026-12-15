@@ -1286,6 +1286,12 @@ def _mcp_unauth_url(base_url: str) -> str:
     return f"{stripped.rstrip('/')}/api/mcp/"
 
 
+def _sha_field_value(payload: Mapping[str, Any], field: str) -> str:
+    """Return a stripped SHA field value, treating the 'unknown' sentinel as missing."""
+    val = str(payload.get(field) or "").strip()
+    return "" if val.lower() == "unknown" else val
+
+
 def _evaluate_surface_health(
     target_url: str,
     *,
@@ -1369,7 +1375,7 @@ def _evaluate_surface_health(
                     must_exist = is_base or not has_base or (sf in payload)
                     if not must_exist:
                         continue
-                    sf_val = str(payload.get(sf) or "").strip()
+                    sf_val = _sha_field_value(payload, sf)
                     if not sf_val:
                         detail = f"missing sha field {sf!r}"
                         break
@@ -1383,7 +1389,7 @@ def _evaluate_surface_health(
                     detail = "ok"
         elif sha_fields and (is_base or not has_base):
             for sf in sha_fields:
-                if not str(payload.get(sf) or "").strip():
+                if not _sha_field_value(payload, sf):
                     detail = f"missing sha field {sf!r}"
                     break
             else:

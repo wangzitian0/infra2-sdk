@@ -2377,3 +2377,46 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
     )
     assert rc_override == 0
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["rollback_class"] == "A"
+
+
+def test_evaluate_surface_health_rejects_unknown_sha_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from infra2_sdk import delivery as delivery_mod
+
+    payloads: list[dict[str, Any]] = [
+        {"status": "ok", "data_engine_git_sha": "unknown"},
+        {"status": "ok", "data_engine_git_sha": "  Unknown  "},
+    ]
+
+    def _fake_get(
+        _url: str, _timeout: float, *, include_headers: bool = False
+    ) -> tuple[int, bytes, dict[str, str]]:
+        body = json.dumps(payloads.pop(0)).encode("utf-8")
+        return (200, body, {}) if include_headers else (200, body, {})
+
+    monkeypatch.setattr(delivery_mod, "_default_http_get", _fake_get)
+
+    res_unset, _ = delivery_mod._evaluate_surface_health(
+        "https://example.invalid/api/health",
+        is_base=True,
+        has_base=True,
+        expected_version=None,
+        expected_sha="",
+        sha_fields=("data_engine_git_sha",),
+        timeout_seconds=1.0,
+    )
+    assert res_unset["ok"] is False
+    assert res_unset["detail"] == "missing sha field 'data_engine_git_sha'"
+
+    res_with_expected, _ = delivery_mod._evaluate_surface_health(
+        "https://example.invalid/api/health",
+        is_base=True,
+        has_base=True,
+        expected_version=None,
+        expected_sha="abc1234",
+        sha_fields=("data_engine_git_sha",),
+        timeout_seconds=1.0,
+    )
+    assert res_with_expected["ok"] is False
+    assert res_with_expected["detail"] == "missing sha field 'data_engine_git_sha'"
