@@ -43,7 +43,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE_NAME: ghcr.io/OWNER/APP_NAME
+      IMAGE_NAME: ghcr.io/OWNER/starter-app
     steps:
       - uses: actions/checkout@v4
         with:
