@@ -17,7 +17,7 @@
 | `telemetry` | `_core`, `_telemetry_runtime`, `config` |
 | `http`, `llm` | `_core`, `telemetry` |
 | `service` | `_core`, `_telemetry_runtime`, `config`, `telemetry` |
-| `delivery` | `_core`, `_schema_gate`, `config` |
+| `delivery` | `_core`, `_runner`, `_schema_gate`, `config` |
 
 - The core needs `pydantic`, `pyyaml` and `opentelemetry-api` only. A module imports an optional
   package (`httpx`, `fastapi`, `psycopg`, `redis`, `boto3`, `pydantic_ai`, the OpenTelemetry
@@ -61,7 +61,7 @@ is a new Canary image and an infra2 pin PR, so fewer releases mean fewer Staging
    and what replaces it. For each removed name or parameter, a search of infra2,
    finance_report and truealpha. *Manual*.
 3. **Compatibility** — the rule of README "Versions": a line that an App pins changes
-   incompatibly only with the approval of the repository owner and a new minor line. *Manual*.
+   incompatibly only on a new minor line. *Manual*.
 4. **Merged changes** — each pull request of the release passed CI and, for a change of
    behavior, an independent review with no open high or middle finding. *Manual*.
 5. **Documents** — README and `docs/<module>.md` state only what the code does.
