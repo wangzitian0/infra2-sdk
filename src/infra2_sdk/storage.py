@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import math
 import os
@@ -9,12 +10,13 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any, Self
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from opentelemetry import trace
-from pydantic import Field, PrivateAttr, field_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 
 from infra2_sdk._core import (
     ContractModel,
@@ -29,6 +31,33 @@ from infra2_sdk._core import (
 
 _DEFAULT_CONNECT_TIMEOUT = 5.0
 _PROBE_TABLE_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+_ACTIVE_POOLS_LOCK = threading.Lock()
+_ACTIVE_POOLS: dict[tuple[Any, ...], Any] = {}
+
+
+def _close_all_postgres_pools() -> None:
+    """Close all cached ``Postgres`` connection pools cleanly."""
+    with _ACTIVE_POOLS_LOCK:
+        pools = list(_ACTIVE_POOLS.values())
+        _ACTIVE_POOLS.clear()
+    for pool in pools:
+        close_fn = getattr(pool, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+
+
+atexit.register(_close_all_postgres_pools)
+
+
+def _is_unpatched_psycopg_connect(psycopg_mod: Any) -> bool:
+    """Return True unless ``psycopg.connect`` has been replaced by a test stub."""
+    fn = getattr(psycopg_mod, "connect", None)
+    conn_cls = getattr(psycopg_mod, "Connection", None)
+    real = getattr(conn_cls, "connect", None) if conn_cls is not None else None
+    if fn is None or real is None:
+        return False
+    return bool(fn == real or getattr(fn, "_real_connect", None) == real)
 
 
 def _storage_env_key(name: str) -> str:
@@ -96,6 +125,9 @@ class Postgres(ContractModel):
     url: str = Field(repr=False)
     connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT
     statement_timeout: float | None = None
+    pool_min_size: int = 0
+    pool_max_size: int = 8
+    pool_timeout: float | None = None
 
     @field_validator("url")
     @classmethod
@@ -115,6 +147,33 @@ class Postgres(ContractModel):
             return None
         return validate_positive_float(value, label="statement_timeout")
 
+    @field_validator("pool_min_size")
+    @classmethod
+    def _validate_pool_min_size(cls, value: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("pool_min_size must be a non-negative integer")
+        return value
+
+    @field_validator("pool_max_size")
+    @classmethod
+    def _validate_pool_max_size(cls, value: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("pool_max_size must be an integer >= 1")
+        return value
+
+    @field_validator("pool_timeout")
+    @classmethod
+    def _validate_pool_timeout(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        return validate_positive_float(value, label="pool_timeout")
+
+    @model_validator(mode="after")
+    def _validate_pool_bounds(self) -> Postgres:
+        if self.pool_max_size < self.pool_min_size:
+            raise ValueError("pool_max_size must be >= pool_min_size")
+        return self
+
     @property
     def dsn(self) -> str:
         """Return normalized libpq ``postgresql://`` DSN for direct ``psycopg`` calls."""
@@ -128,6 +187,9 @@ class Postgres(ContractModel):
         env_var: str = "",
         connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
         statement_timeout: float | None = None,
+        pool_min_size: int = 0,
+        pool_max_size: int = 8,
+        pool_timeout: float | None = None,
     ) -> Self:
         env = os.environ if environ is None else environ
         key = env_var or _storage_env_key("DATABASE_URL")
@@ -138,7 +200,77 @@ class Postgres(ContractModel):
             url=raw,
             connect_timeout=connect_timeout,
             statement_timeout=statement_timeout,
+            pool_min_size=pool_min_size,
+            pool_max_size=pool_max_size,
+            pool_timeout=pool_timeout,
         )
+
+    def _pool_key_prefix(self) -> tuple[Any, ...]:
+        timeout_arg = max(1, int(math.ceil(self.connect_timeout)))
+        eff_pool_timeout = float(timeout_arg) if self.pool_timeout is None else self.pool_timeout
+        return (
+            self.dsn,
+            timeout_arg,
+            self.statement_timeout,
+            self.pool_min_size,
+            self.pool_max_size,
+            eff_pool_timeout,
+        )
+
+    def pool(self, *, row_factory: Any = None) -> Any:
+        """Return a thread-safe cached ``psycopg_pool.ConnectionPool`` for this configuration."""
+        require_optional("psycopg", extra="postgres")
+        psycopg_pool = require_optional("psycopg_pool", extra="postgres")
+        key = (*self._pool_key_prefix(), row_factory)
+        with _ACTIVE_POOLS_LOCK:
+            cached = _ACTIVE_POOLS.get(key)
+            if cached is not None:
+                return cached
+            overrides = {"row_factory": row_factory} if row_factory is not None else {}
+            dsn, connect_kw = self._connect_target(overrides)
+            timeout_arg = max(1, int(math.ceil(self.connect_timeout)))
+            eff_pool_timeout = (
+                float(timeout_arg) if self.pool_timeout is None else self.pool_timeout
+            )
+            pool_cls = psycopg_pool.ConnectionPool
+            created = pool_cls(
+                dsn,
+                min_size=self.pool_min_size,
+                max_size=self.pool_max_size,
+                timeout=eff_pool_timeout,
+                kwargs=connect_kw,
+                check=getattr(pool_cls, "check_connection", None),
+                open=True,
+            )
+            _ACTIVE_POOLS[key] = created
+            return created
+
+    def close(self) -> None:
+        """Close cached pools matching this ``Postgres`` configuration."""
+        prefix = self._pool_key_prefix()
+        to_close: list[Any] = []
+        with _ACTIVE_POOLS_LOCK:
+            matching = [key for key in _ACTIVE_POOLS if key[: len(prefix)] == prefix]
+            for key in matching:
+                to_close.append(_ACTIVE_POOLS.pop(key))
+        for pool in to_close:
+            close_fn = getattr(pool, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+
+    @classmethod
+    def close_pools(cls) -> None:
+        """Close all cached ``Postgres`` connection pools across the process."""
+        _close_all_postgres_pools()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        del exc
+        self.close()
+        return False
 
     def _connect_target(self, overrides: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         connect_kw = dict(overrides)
@@ -164,12 +296,33 @@ class Postgres(ContractModel):
         with tracer.start_as_current_span("postgres.connect"):
             return psycopg.connect(dsn, **connect_kw)
 
+    @contextmanager
+    def connection(
+        self,
+        *,
+        row_factory: Any = None,
+        timeout: float | None = None,
+        direct: bool = False,
+    ) -> Iterator[Any]:
+        """Yield a pooled transactional connection, or direct connect on bypass."""
+        psycopg = require_optional("psycopg", extra="postgres")
+        if direct or not _is_unpatched_psycopg_connect(psycopg):
+            kw = {"row_factory": row_factory} if row_factory is not None else {}
+            with self.connect(**kw) as conn:
+                yield conn
+            return
+        pool = self.pool(row_factory=row_factory)
+        conn_ctx = pool.connection(timeout=timeout) if timeout is not None else pool.connection()
+        with conn_ctx as conn, conn.transaction():
+            yield conn
+
     def probe(
         self,
         *,
         write: bool = False,
         name: str = "postgres",
         probe_table: str = "infra2_sdk_probe",
+        pooled: bool = False,
     ) -> ProbeResult:
         """Verify PostgreSQL connectivity (`SELECT 1`) and optional temp-table round-trip."""
         if not _PROBE_TABLE_RE.fullmatch(probe_table):
@@ -182,14 +335,18 @@ class Postgres(ContractModel):
         stmt_ms = max(1, int(math.ceil(eff_stmt * 1000)))
 
         def _check() -> str:
-            with (
-                psycopg.connect(
+            conn_ctx = (
+                self.connection(timeout=self.pool_timeout)
+                if pooled
+                else psycopg.connect(
                     self.dsn,
                     connect_timeout=timeout_arg,
                     options=f"-c statement_timeout={stmt_ms}",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
+                )
+            )
+            with conn_ctx as conn, conn.cursor() as cur:
+                if pooled:
+                    cur.execute(f"SET LOCAL statement_timeout = '{stmt_ms}ms'")
                 cur.execute("SELECT 1")
                 row = cur.fetchone()
                 if not row or row[0] != 1:

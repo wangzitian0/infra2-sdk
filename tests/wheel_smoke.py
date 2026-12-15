@@ -173,11 +173,13 @@ def _check_fastapi() -> None:
 
 def _check_postgres() -> None:
     import psycopg  # noqa: F401
+    import psycopg_pool  # noqa: F401
 
     from infra2_sdk.storage import Postgres
 
-    pg = Postgres(url="postgresql+asyncpg://user:pass@127.0.0.1:5432/appdb")
-    assert pg.dsn == "postgresql://user:pass@127.0.0.1:5432/appdb"
+    with Postgres(url="postgresql+asyncpg://user:pass@127.0.0.1:5432/appdb") as pg:
+        assert pg.dsn == "postgresql://user:pass@127.0.0.1:5432/appdb"
+    Postgres.close_pools()
 
 
 def _check_redis() -> None:

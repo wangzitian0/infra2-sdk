@@ -39,7 +39,7 @@ Pin the wheel of one GitHub release, and only the extras that the App calls:
 | `telemetry` | OpenTelemetry SDK, OTLP HTTP exporter, logging instrumentation | OTLP export |
 | `http` | `httpx` | `http` |
 | `fastapi` | `fastapi`, `uvicorn[standard]`, `httpx`, the `telemetry` packages | `service` |
-| `postgres` | `psycopg[binary]` | `storage.Postgres`, `delivery check-schema` |
+| `postgres` | `psycopg[binary]`, `psycopg-pool` | `storage.Postgres`, `delivery check-schema` |
 | `redis` | `redis` | `storage.Redis` |
 | `s3` | `boto3` | `storage.S3` |
 | `llm` | `pydantic-ai-slim[openai,openrouter,zai]`, the `telemetry` packages | `llm` |

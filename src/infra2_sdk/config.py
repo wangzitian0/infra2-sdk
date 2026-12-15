@@ -32,6 +32,13 @@ from infra2_sdk._core import (
 _MANIFEST_CONTRACT_VERSION: Final[int] = 3
 _ENV_VAR_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 _RETIRED_ENV_NAMES: Final[frozenset[str]] = frozenset({"app_env", "image_tag", "service_name"})
+_DEPLOYED_TIERS: Final[frozenset[EnvironmentTier]] = frozenset(
+    {
+        EnvironmentTier.PREVIEW,
+        EnvironmentTier.STAGING,
+        EnvironmentTier.PRODUCTION,
+    }
+)
 
 
 def _check_shared_env(manifest: EnvironmentManifest) -> list[str]:
@@ -364,7 +371,9 @@ def assert_env(
 
 def _handle_export_or_check(args: argparse.Namespace, *, check_only: bool) -> int:
     manifest = EnvironmentManifest.from_model(
-        load_dotted_symbol(args.settings, require_type=True), source=args.source
+        load_dotted_symbol(args.settings, require_type=True),
+        source=args.source,
+        include_shared_env=tuple(args.include_shared_env),
     )
     if offline_errors := manifest.validate_offline():
         for err in offline_errors:
@@ -393,8 +402,30 @@ def _handle_export_or_check(args: argparse.Namespace, *, check_only: bool) -> in
     return 0
 
 
+def _handle_assert(args: argparse.Namespace) -> int:
+    tier_arg: EnvironmentTier | str | None = args.tier
+    if args.deployed:
+        if tier_arg is not None:
+            resolved = resolve_tier(tier_arg)
+        else:
+            raw_tier = (os.environ.get(RuntimeEnvKey.ENVIRONMENT.value) or "").strip()
+            if raw_tier:
+                github_actions = str(
+                    os.environ.get(RuntimeEnvKey.GITHUB_ACTIONS.value) or ""
+                ).strip().lower() in {"1", "true", "yes"}
+                try:
+                    resolved = resolve_tier(raw_tier, github_actions=github_actions)
+                except ValueError:
+                    resolved = EnvironmentTier.PRODUCTION
+            else:
+                resolved = EnvironmentTier.PRODUCTION
+        tier_arg = resolved if resolved in _DEPLOYED_TIERS else EnvironmentTier.PRODUCTION
+    assert_env(args.manifest, tier=tier_arg)
+    return 0
+
+
 def _main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint: ``python -m infra2_sdk.config {export|check} ...``."""
+    """CLI entrypoint: ``python -m infra2_sdk.config {export|check|assert} ...``."""
     parser = argparse.ArgumentParser(prog="python -m infra2_sdk.config")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -403,9 +434,28 @@ def _main(argv: Sequence[str] | None = None) -> int:
         sp.add_argument("settings", help="settings class as module:Class")
         sp.add_argument("--source", default=None, help="manifest source label")
         sp.add_argument("--json", type=Path, required=True, help="manifest JSON path")
+        sp.add_argument(
+            "--include-shared-env",
+            action="extend",
+            nargs="+",
+            default=[],
+            metavar="GROUP",
+            help="include non-sensitive shared_env.yaml group(s)",
+        )
+
+    assert_sp = sub.add_parser("assert")
+    assert_sp.add_argument("manifest", type=Path, help="manifest JSON path")
+    assert_sp.add_argument("--tier", default=None, help="explicit environment tier override")
+    assert_sp.add_argument(
+        "--deployed",
+        action="store_true",
+        help="clamp unset, unrecognized, or non-deployed ENVIRONMENT tiers to production",
+    )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        if args.command == "assert":
+            return _handle_assert(args)
         return _handle_export_or_check(args, check_only=(args.command == "check"))
     except (
         RuntimeError,

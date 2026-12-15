@@ -4,6 +4,11 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **`config`**: Expose `--include-shared-env <group>...` on `python -m infra2_sdk.config {export|check}` (forwarding to `EnvironmentManifest.from_model(..., include_shared_env=...)`), and add `python -m infra2_sdk.config assert <manifest_json> [--tier <tier>] [--deployed]` for fail-closed container startup checks without inline Python wrappers.
+- **`storage`**: Bundle `psycopg-pool>=3.2,<4` in `[postgres]` / `[all]` and add thread-safe connection pooling on `Postgres` (`pool_min_size`, `pool_max_size`, `pool_timeout`, `.pool()`, `.connection()`, `.close()`, `Postgres.close_pools()`, context-manager cleanup, monkeypatch-safe direct fallback, and `.probe(..., pooled=False)`).
+
 ### Changed
 
 - **`starter/` (#392)**: Split a standalone minimal new-App skeleton (`starter/`, exact target filenames, default `/api/health`, `required_in`, built-in `delivery surface`) out of `canary/todo/`, removing `canary/todo/{Dockerfile.starter,starter-ci.yml,tests/test_starter_templates.py}` and testing `starter/` directly via `delivery doctor` and `delivery run local.pre`.

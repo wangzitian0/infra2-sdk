@@ -60,5 +60,6 @@ The 39 variables, each with its `group` and `sensitive` flag, are in [`src/infra
 
 | Command | Exit |
 |---|---|
-| `python -m infra2_sdk.config export <module:Settings> --json <path> [--source <label>]` | 0 written or unchanged; 1 when `validate_offline()` fails |
-| `python -m infra2_sdk.config check <module:Settings> --json <path> [--source <label>]` | 0 when the file equals the model; 1 with a diff when it is stale or the manifest is invalid |
+| `python -m infra2_sdk.config export <module:Settings> --json <path> [--source <label>] [--include-shared-env <group>...]` | 0 written or unchanged; 1 when `validate_offline()` fails |
+| `python -m infra2_sdk.config check <module:Settings> --json <path> [--source <label>] [--include-shared-env <group>...]` | 0 when the file equals the model; 1 with a diff when it is stale or the manifest is invalid |
+| `python -m infra2_sdk.config assert <manifest_json> [--tier <tier>] [--deployed]` | 0 when `assert_env()` passes (`--deployed` clamps unset, unrecognized, or non-deployed tiers to `production`); 1 with redacted error on missing/invalid variables |
