@@ -1,7 +1,7 @@
 # Standalone App Dockerfile template derived from Canary Todo.
 # Copy it to `Dockerfile` in the App repository. When you copy from canary/todo, rename
-# canary_settings.py -> settings.py and canary_schema.py -> schema.py (add ui.py when the App
-# keeps the page at `/`).
+# canary_settings.py -> settings.py and canary_schema.py -> schema.py, and update the
+# `canary_settings`/`canary_schema` imports in app.py, worker.py and migrations/env.py.
 # Declare infra2-sdk[...] (the released wheel URL), alembic and sqlalchemy in
 # [project.dependencies] of pyproject.toml, so `uv sync` below installs them. (canary/todo keeps
 # them in the `canary` dependency group only because it lives in the SDK repository.)
@@ -22,7 +22,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
 
-COPY app.py settings.py schema.py worker.py gate.py alembic.ini runtime-hooks.manifest.json env.manifest.json ./
+COPY app.py ui.py settings.py schema.py worker.py gate.py alembic.ini runtime-hooks.manifest.json env.manifest.json ./
 COPY migrations ./migrations
 
 RUN chown -R 65532:65532 /app

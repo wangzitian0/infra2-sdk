@@ -780,11 +780,14 @@ def test_a_hung_sync_probe_fails_at_the_deadline_and_does_not_hold_the_run(monke
     try:
         verdict = todo_mod.run_all_checks()
         elapsed = time.monotonic() - started
+        second = todo_mod.run_all_checks()
     finally:
         release.set()
     assert elapsed < 2.0, elapsed
     assert verdict["ok"] is False and verdict["failed"] == ["postgres"]
     assert "timed out" in verdict["checks"]["postgres"]["detail"]
+    assert second["ok"] is False and second["failed"] == ["postgres"]
+    assert "previous probe thread" in second["checks"]["postgres"]["detail"]
 
 
 def test_the_app_does_not_start_without_database_url(monkeypatch) -> None:
