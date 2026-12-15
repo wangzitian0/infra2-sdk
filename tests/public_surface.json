@@ -1,5 +1,5 @@
 {
-  "version": "4.16.1",
+  "version": "4.16.2",
   "names": [
     "config.EnvironmentField",
     "config.EnvironmentManifest",
