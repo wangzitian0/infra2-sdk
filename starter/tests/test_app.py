@@ -16,9 +16,9 @@ if str(ROOT) not in sys.path:
 
 os.environ.setdefault("ENVIRONMENT", "local_dev")
 
-import app as starter_app  # noqa: E402
-
 from infra2_sdk.service import ProbeResult  # noqa: E402
+
+import app as starter_app  # noqa: E402
 
 
 def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
