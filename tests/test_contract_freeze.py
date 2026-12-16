@@ -75,11 +75,8 @@ def test_contract_freeze_baseline_matches_live_contract() -> None:
     )
     baseline = {k: v for k, v in raw_baseline.items() if k != "version"}
     live = _live_contract()
-    assert len(live["stages_cells"]) == 10
-    assert live == baseline
-    _assert_contract_freeze(version, live, baseline)
 
-    # Changelog parity check for unreleased public surface edits.
+    # Changelog parity check for unreleased public surface edits before freeze comparison.
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     unreleased = (
         changelog.split("## Unreleased", 1)[1].split("\n## ", 1)[0]
@@ -89,6 +86,10 @@ def test_contract_freeze_baseline_matches_live_contract() -> None:
     delta = sorted(set(raw_baseline["public_surface_names"]) ^ set(live["public_surface_names"]))
     missing = [n for n in delta if f"`{n}`" not in unreleased]
     assert not missing, f"name public surface edits under ## Unreleased in CHANGELOG.md: {missing}"
+
+    assert len(live["stages_cells"]) == 10
+    assert live == baseline
+    _assert_contract_freeze(version, live, baseline)
 
 
 def test_public_cli_modules_respond_to_help() -> None:

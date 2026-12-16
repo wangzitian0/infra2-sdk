@@ -156,10 +156,10 @@ def _normalize_pg_sql_type(raw: str) -> str:
         arr_suffix += "[]"
         text = text[:-2].strip() if text.endswith("[]") else text[:-6].strip()
     mod = ""
-    if m := re.search(r"\(\s*([^)]+?)\s*\)\Z", text):
+    if m := re.search(r"\(\s*([^)]+?)\s*\)", text):
         inner = ",".join(part.strip() for part in m.group(1).split(","))
         mod = f"({inner})"
-        text = text[: m.start()].strip()
+        text = " ".join(f"{text[: m.start()]} {text[m.end() :]}".split())
     base = _SQL_TYPE_ALIASES.get(text, text)
     return f"{base}{mod}{arr_suffix}"
 

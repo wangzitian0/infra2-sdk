@@ -524,11 +524,16 @@ class Redis(ContractModel):
         if kwargs:
             return redis_mod.Redis.from_url(self.url, **self._client_kwargs(kwargs))
         factory = redis_mod.Redis.from_url
+        stale_client: Any | None = None
         with self._box.lock:
             if self._box.sync_client is None or self._box.sync_factory != factory:
+                stale_client = self._box.sync_client
                 self._box.sync_client = factory(self.url, **self._client_kwargs({}))
                 self._box.sync_factory = factory
-            return self._box.sync_client
+            cached = self._box.sync_client
+        if stale_client is not None:
+            _close_sync_client(stale_client)
+        return cached
 
     def async_client(self, **kwargs: Any) -> Any:
         """Return a loop-scoped cached ``redis.asyncio.Redis`` client, or uncached on overrides."""
@@ -543,8 +548,16 @@ class Redis(ContractModel):
         if running_loop is not None and running_loop.is_closed():
             running_loop = None
         loop_key = id(running_loop) if running_loop is not None else None
-        stale_client: Any | None = None
+        stale_clients: list[Any] = []
         with self._box.lock:
+            dead_keys = [
+                k
+                for k, (ref, _cli, _fac) in self._box.async_clients.items()
+                if k != loop_key and ref is not None and ref() is None
+            ]
+            for dk in dead_keys:
+                _, dead_cli, _ = self._box.async_clients.pop(dk)
+                stale_clients.append(dead_cli)
             entry = self._box.async_clients.get(loop_key)
             if entry is not None:
                 ref, client, cached_factory = entry
@@ -553,12 +566,12 @@ class Redis(ContractModel):
                 )
                 if same_loop and cached_factory == factory:
                     return client
-                stale_client = client
+                stale_clients.append(client)
             new_ref = weakref.ref(running_loop) if running_loop is not None else None
             new_client = factory(self.url, **self._client_kwargs({}))
             self._box.async_clients[loop_key] = (new_ref, new_client, factory)
-        if stale_client is not None:
-            _close_async_client(stale_client)
+        for stale in stale_clients:
+            _close_async_client(stale)
         return new_client
 
     def close(self) -> None:
@@ -587,14 +600,19 @@ class Redis(ContractModel):
             factory = redis_mod.Redis.from_url
             if not pooled:
                 return factory(self.url, **self._client_kwargs({"decode_responses": True}))
+            stale_probe: Any | None = None
             with self._box.lock:
                 if self._box.probe_client is None or self._box.probe_factory != factory:
+                    stale_probe = self._box.probe_client
                     self._box.probe_client = factory(
                         self.url,
                         **self._client_kwargs({"decode_responses": True}),
                     )
                     self._box.probe_factory = factory
-                return self._box.probe_client
+                cached_probe = self._box.probe_client
+            if stale_probe is not None:
+                _close_sync_client(stale_probe)
+            return cached_probe
 
         def _drop_probe_client(client: Any) -> None:
             with self._box.lock:

@@ -1271,7 +1271,7 @@ def _evaluate_surface_health(
             status_code, body = raw_resp
             headers = {}
         last_status, last_body, last_headers = status_code, body, headers
-        if idx == 0 and len(candidates) > 1 and status_code in (404, 405):
+        if idx + 1 < len(candidates) and status_code in (404, 405):
             continue
         break
 
@@ -1311,7 +1311,8 @@ def _evaluate_surface_health(
             and "ok" not in payload
             and not status_val
             and (
-                bool(expected_version or expected_digest or expected_sha)
+                bool(expected_version or expected_sha)
+                or (not has_base and bool(expected_digest))
                 or any(sf in payload for sf in sha_fields)
             )
             and bool(

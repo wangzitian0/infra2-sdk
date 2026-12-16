@@ -2002,7 +2002,7 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
                 )
             elif self.path == "/comp/api/health":
                 code, body = 200, state["comp_payload"]
-            elif self.path == "/frontend-version.json":
+            elif self.path in ("/frontend-version.json", "/custom-meta"):
                 code, body = (
                     200,
                     {"version": "v4.16.4", "git_sha": "abc1234def"},
@@ -2057,6 +2057,8 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
                 f"engine={base_url}/comp",
                 "--component",
                 f"frontend={base_url}/frontend-version.json",
+                "--component",
+                f"custom={base_url}/custom-meta",
                 "--expected-version",
                 "v4.16.4",
                 "--expected-sha",
@@ -2083,8 +2085,36 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
         assert payload_ok["targets"]["engine"]["ok"] is True
         assert payload_ok["targets"]["frontend"]["ok"] is True
         assert payload_ok["targets"]["frontend"]["url"].endswith("/frontend-version.json")
+        assert payload_ok["targets"]["custom"]["ok"] is True
+        assert payload_ok["targets"]["custom"]["url"].endswith("/custom-meta")
         assert payload_ok["status_checks"][0]["ok"] is True
         assert payload_ok["status_checks"][0]["status_code"] == 401
+
+        # Digest-only surface check rejects component without ok/status/image_digest.
+        assert (
+            _run_delivery_cli(
+                monkeypatch,
+                [
+                    "surface",
+                    "--url",
+                    base_url,
+                    "--component",
+                    f"frontend={base_url}/frontend-version.json",
+                    "--expected-digest",
+                    "sha256:deadbeef",
+                    "--json",
+                    "--timeout-seconds",
+                    "0.06",
+                    "--interval-seconds",
+                    "0.02",
+                ],
+            )
+            == 1
+        )
+        assert (
+            "missing positive health indicator"
+            in json.loads(capsys.readouterr().out)["targets"]["frontend"]["detail"]
+        )
 
         # Base /health rejects JSON without ok/status even when component version JSON passes.
         state["base_payloads"] = [(200, {"version": "v4.16.4"})] * 5
