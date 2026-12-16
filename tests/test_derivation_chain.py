@@ -1,4 +1,4 @@
-"""End-to-end single-direction derivation tests across all seven `infra2_sdk` modules."""
+"""End-to-end single-direction derivation tests across all eight `infra2_sdk` modules."""
 
 from __future__ import annotations
 

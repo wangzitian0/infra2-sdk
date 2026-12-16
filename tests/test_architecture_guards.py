@@ -1,4 +1,4 @@
-"""Architecture and public-API contract guards for `infra2_sdk` (7 MECE modules)."""
+"""Architecture and public-API contract guards for `infra2_sdk` (8 MECE modules)."""
 
 from __future__ import annotations
 

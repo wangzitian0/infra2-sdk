@@ -244,7 +244,7 @@ def _changed_sql_files_offline(sql_dir: Path) -> list[Path]:
         if changed:
             return sorted(dict.fromkeys(changed))
         if proc.stdout == "":
-            # Clean working tree: compare diff against HEAD~1 when available, else scan none.
+            # Compare diff against HEAD~1 when available; shallow clones fall back to full scan.
             diff = subprocess.run(
                 ["git", "diff", "--name-only", "HEAD~1", "HEAD", "--", str(resolved)],
                 cwd=resolved.parent,
@@ -252,14 +252,15 @@ def _changed_sql_files_offline(sql_dir: Path) -> list[Path]:
                 text=True,
                 check=False,
             )
-            if diff.returncode == 0 and diff.stdout.strip():
-                return sorted(
-                    (root / p.strip()).resolve()
-                    for p in diff.stdout.splitlines()
-                    if p.strip().endswith(".sql") and (root / p.strip()).is_file()
-                )
-            return []
-    return sorted(p for p in resolved.glob("*.sql") if p.is_file())
+            if diff.returncode == 0:
+                if diff.stdout.strip():
+                    return sorted(
+                        (root / p.strip()).resolve()
+                        for p in diff.stdout.splitlines()
+                        if p.strip().endswith(".sql") and (root / p.strip()).is_file()
+                    )
+                return []
+    return sorted(p for p in resolved.rglob("*.sql") if p.is_file())
 
 
 def _scan_sql_migrations(
@@ -275,7 +276,7 @@ def _scan_sql_migrations(
     files = (
         _changed_sql_files_offline(sql_dir)
         if live_tables is None
-        else sorted(p for p in sql_dir.glob("*.sql") if p.is_file())
+        else sorted(p for p in sql_dir.rglob("*.sql") if p.is_file())
     )
     ignored = {(str(s), str(t)) for s, t in ignore_tables}
     findings: list[str] = []

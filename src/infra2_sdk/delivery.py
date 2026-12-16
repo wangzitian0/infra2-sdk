@@ -1214,12 +1214,15 @@ def _health_probe_urls(target_url: str) -> tuple[str, ...]:
 
 
 def _surface_root_url(base_url: str) -> str:
-    stripped = base_url.rstrip("/")
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(base_url)
+    cleaned_path = parts.path.rstrip("/")
     for suffix in ("/api/health", "/health"):
-        if stripped.endswith(suffix):
-            stripped = stripped[: -len(suffix)]
+        if cleaned_path.endswith(suffix):
+            cleaned_path = cleaned_path[: -len(suffix)]
             break
-    return stripped.rstrip("/")
+    return urlunsplit((parts.scheme, parts.netloc, cleaned_path.rstrip("/"), "", "")).rstrip("/")
 
 
 def _sha_field_value(payload: Mapping[str, Any], field: str) -> str:

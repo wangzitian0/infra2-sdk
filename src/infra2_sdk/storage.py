@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import contextlib
+import inspect
 import math
 import os
 import re
@@ -483,17 +485,37 @@ class Redis(ContractModel):
     def close(self) -> None:
         """Close cached synchronous and asynchronous Redis clients cleanly."""
         with self._lock:
+            sync_clients: list[Any] = []
             for attr, f_attr in (
                 ("_sync_client", "_sync_factory"),
                 ("_probe_client", "_probe_factory"),
-                ("_async_client", "_async_factory"),
             ):
-                client = getattr(self, attr)
-                if client is not None and hasattr(client, "close") and callable(client.close):
-                    with contextlib.suppress(Exception):
-                        client.close()
+                if (client := getattr(self, attr)) is not None:
+                    sync_clients.append(client)
                 setattr(self, attr, None)
                 setattr(self, f_attr, None)
+            async_client = self._async_client
+            self._async_client = None
+            self._async_factory = None
+        for client in sync_clients:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+        if async_client is not None:
+            async_close = getattr(async_client, "aclose", None) or getattr(
+                async_client, "close", None
+            )
+            if callable(async_close):
+                with contextlib.suppress(Exception):
+                    res = async_close()
+                    if inspect.isawaitable(res):
+                        try:
+                            loop = asyncio.get_running_loop()
+                        except RuntimeError:
+                            asyncio.run(res)
+                        else:
+                            loop.create_task(res)
 
     def __enter__(self) -> Self:
         return self

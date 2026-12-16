@@ -420,6 +420,12 @@ def _scrub_metric_attrs(attributes: Mapping[str, Any] | None) -> Mapping[str, An
             clean[key] = red
             if red != v:
                 changed = True
+        elif isinstance(v, (tuple, list)):
+            seq = [redact_value(item) if isinstance(item, str) else item for item in v]
+            out_seq: Any = tuple(seq) if isinstance(v, tuple) else seq
+            clean[key] = out_seq
+            if out_seq != v:
+                changed = True
         else:
             clean[key] = v
     return clean if changed else attributes
