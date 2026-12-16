@@ -2612,6 +2612,65 @@ def test_surface_cli_rejects_unknown_sha_field(
         assert (
             out_expected["targets"]["base"]["detail"] == "missing sha field 'data_engine_git_sha'"
         )
+
+        # With --expected-version (and no --expected-sha), --sha-field requires exact equality.
+        payload_ref["body"] = {
+            "status": "ok",
+            "version": "v0.3.62",
+            "data_engine_git_sha": "v0.3.62",
+        }
+        rc_ver_match = _run_delivery_cli(
+            monkeypatch,
+            [
+                "surface",
+                "--url",
+                base_url,
+                "--expected-version",
+                "v0.3.62",
+                "--sha-field",
+                "data_engine_git_sha",
+                "--json",
+                "--timeout-seconds",
+                "0.2",
+                "--interval-seconds",
+                "0.01",
+            ],
+        )
+        assert rc_ver_match == 0
+        out_ver_match = json.loads(capsys.readouterr().out)
+        assert out_ver_match["ok"] is True
+        assert out_ver_match["targets"]["base"]["ok"] is True
+
+        payload_ref["body"] = {
+            "status": "ok",
+            "version": "v0.3.62",
+            "data_engine_git_sha": "v0.3.61",
+        }
+        rc_ver_mismatch = _run_delivery_cli(
+            monkeypatch,
+            [
+                "surface",
+                "--url",
+                base_url,
+                "--expected-version",
+                "v0.3.62",
+                "--sha-field",
+                "data_engine_git_sha",
+                "--json",
+                "--timeout-seconds",
+                "0.05",
+                "--interval-seconds",
+                "0.01",
+            ],
+        )
+        assert rc_ver_mismatch == 1
+        out_ver_mismatch = json.loads(capsys.readouterr().out)
+        assert out_ver_mismatch["ok"] is False
+        assert out_ver_mismatch["targets"]["base"]["ok"] is False
+        assert (
+            out_ver_mismatch["targets"]["base"]["detail"]
+            == "sha field 'data_engine_git_sha' mismatch: expected 'v0.3.62', got 'v0.3.61'"
+        )
     finally:
         srv.shutdown()
         srv.server_close()

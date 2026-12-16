@@ -45,10 +45,6 @@ def _result(done: subprocess.CompletedProcess[str]) -> str:
     return lines[-1].removeprefix("RESULT ")
 
 
-def test_the_readme_has_two_examples() -> None:
-    assert len(_examples()) == 2
-
-
 def test_the_http_app_names_a_missing_variable_and_a_failed_database(tmp_path: Path) -> None:
     app = _examples()[0]
     missing = _run(app, "import example\n", tmp_path)

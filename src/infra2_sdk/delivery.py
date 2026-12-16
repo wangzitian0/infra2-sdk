@@ -1367,9 +1367,14 @@ def _evaluate_surface_health(
                     ok = True
                     detail = "ok"
         elif sha_fields and (is_base or not has_base):
+            expected_ver = expected_version.strip() if expected_version else ""
             for sf in sha_fields:
-                if not _sha_field_value(payload, sf):
+                sf_val = _sha_field_value(payload, sf)
+                if not sf_val:
                     detail = f"missing sha field {sf!r}"
+                    break
+                if expected_ver and sf_val != expected_ver:
+                    detail = f"sha field {sf!r} mismatch: expected {expected_ver!r}, got {sf_val!r}"
                     break
             else:
                 ok = True

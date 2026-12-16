@@ -4,6 +4,12 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.8] - 2026-12-16
+
+### Fixed
+
+- **`delivery`**: Enforce exact equality against `--expected-version` for `--sha-field` values in `delivery surface` when `--expected-sha` is omitted (`#403`).
+
 ## [4.16.7] - 2026-12-16
 
 ### Changed
