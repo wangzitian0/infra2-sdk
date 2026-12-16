@@ -4,7 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
     "alembic>=1.13,<2",
-    "infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.16.6/infra2_sdk-4.16.6-py3-none-any.whl",
+    "infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.16.7/infra2_sdk-4.16.7-py3-none-any.whl",
     "sqlalchemy>=2.0,<3",
 ]
 

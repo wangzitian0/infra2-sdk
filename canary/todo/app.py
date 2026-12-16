@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -88,6 +88,8 @@ _STATUS_LOCK = threading.Lock()
 _STATUS_CACHE: tuple[float, dict[str, Any]] | None = None
 _METER_LOCK = threading.Lock()
 _METER_INSTRUMENTS: tuple[Any, Any, Any] | None = None
+_STORAGE_LOCK = threading.Lock()
+_STORAGE_CACHE: dict[str, tuple[type[Any], str, Any]] = {}
 SERVER_START_TIME = time.time()
 
 
@@ -122,15 +124,85 @@ def _unconfigured(start: float, detail: str) -> dict[str, Any]:
 _MISSING_TABLE = "the todos table is missing: run `alembic -c alembic.ini upgrade head`"
 
 
+def _close_adapter(adapter: Any) -> None:
+    if adapter is None:
+        return
+    close_fn = getattr(adapter, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+
+
+def _get_cached_adapter(
+    slot: str,
+    adapter_cls: type[Any],
+    raw_url: str,
+    **kwargs: Any,
+) -> Any:
+    """Return a thread-safe module-level adapter singleton keyed by class and URL."""
+    cleaned = raw_url.strip()
+    stale: Any | None = None
+    with _STORAGE_LOCK:
+        entry = _STORAGE_CACHE.get(slot)
+        if entry is not None:
+            cached_cls, cached_url, cached_obj = entry
+            if cached_cls is adapter_cls and cached_url == cleaned:
+                return cached_obj
+            stale = _STORAGE_CACHE.pop(slot)[2]
+        try:
+            created = adapter_cls(url=cleaned, **kwargs)
+        except Exception:
+            if stale is not None:
+                _close_adapter(stale)
+            raise
+        _STORAGE_CACHE[slot] = (adapter_cls, cleaned, created)
+    if stale is not None:
+        _close_adapter(stale)
+    return created
+
+
+def _get_postgres(raw_url: str) -> Any:
+    return _get_cached_adapter(
+        "postgres",
+        Postgres,
+        raw_url,
+        connect_timeout=5.0,
+        statement_timeout=5.0,
+    )
+
+
+def _get_redis(raw_url: str) -> Any:
+    return _get_cached_adapter(
+        "redis",
+        Redis,
+        raw_url,
+        connect_timeout=2.0,
+        socket_timeout=2.0,
+    )
+
+
+def _close_storage_clients() -> None:
+    """Close cached PostgreSQL and Redis singletons and all active Postgres pools."""
+    with _STORAGE_LOCK:
+        adapters = [entry[2] for entry in _STORAGE_CACHE.values()]
+        _STORAGE_CACHE.clear()
+    for adapter in adapters:
+        _close_adapter(adapter)
+    close_pools = getattr(Postgres, "close_pools", None)
+    if callable(close_pools):
+        with contextlib.suppress(Exception):
+            close_pools()
+
+
 def _with_todo_conn(fn: Callable[[Any], Any]) -> Any:
     raw = CanarySettings.read(os.environ, "database_url").strip()
     if not raw:
         raise _TodoStoreUnavailable("Missing PostgreSQL todo storage configuration")
     try:
-        conn = Postgres(url=raw, connect_timeout=5.0, statement_timeout=5.0).connect()
+        pg = _get_postgres(raw)
     except ValueError as exc:
         raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
-    with conn:
+    with pg.connection() as conn:
         exists_row = conn.execute("SELECT to_regclass('public.todos')").fetchone()
         if not exists_row or not exists_row[0]:
             # The app makes no table: a request has no right to, and two would race.
@@ -281,11 +353,11 @@ def _check_postgres(raw_url: str) -> dict[str, Any]:
     if not cleaned:
         return _unconfigured(started, "DATABASE_URL is not configured")
     try:
-        pg = Postgres(url=cleaned, connect_timeout=2.0)
-        res = pg.probe(write=True)
+        pg = _get_postgres(cleaned)
+        res = pg.probe(write=True, pooled=True)
         if not res.ok:
             return _to_outcome(res)
-        with pg.connect(autocommit=True) as conn:
+        with pg.connection() as conn:
             exists_row = conn.execute("SELECT to_regclass('public.todos')").fetchone()
             if not exists_row or not exists_row[0]:
                 return _outcome(FAIL, _MISSING_TABLE, latency_ms=_elapsed_ms(started))
@@ -310,7 +382,7 @@ def _check_redis(raw_url: str) -> dict[str, Any]:
     if not cleaned:
         return _unconfigured(started, "REDIS_URL is not configured")
     try:
-        rds = Redis(url=cleaned, connect_timeout=2.0, socket_timeout=2.0)
+        rds = _get_redis(cleaned)
     except ValueError as exc:
         return _outcome(
             FAIL, redact(exc, extra_secrets=(cleaned,)), latency_ms=_elapsed_ms(started)
@@ -319,7 +391,7 @@ def _check_redis(raw_url: str) -> dict[str, Any]:
         return _unconfigured(
             started, "REDIS_URL has no password; the canary cannot prove an authenticated write"
         )
-    return _to_outcome(rds.probe(write=True, key_prefix=_settings().redis_key_prefix))
+    return _to_outcome(rds.probe(write=True, key_prefix=_settings().redis_key_prefix, pooled=True))
 
 
 def _check_s3(cfg: CanarySettings) -> dict[str, Any]:
@@ -441,10 +513,73 @@ def _record_probe_telemetry(
         )
 
 
-def _call_sync_timed(fn: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], float]:
-    cpu_start = time.thread_time()
-    result = fn()
-    return result, round((time.thread_time() - cpu_start) * 1000.0, 2)
+class _TimedCoroutine:
+    """Measure only the event-loop thread CPU time spent inside one coroutine (#374)."""
+
+    def __init__(self, coro: Any) -> None:
+        self._coro = coro
+        self.cpu_seconds = 0.0
+
+    def __await__(self) -> Iterator[Any]:
+        method: Callable[[Any], Any] = self._coro.send
+        arg: Any = None
+        while True:
+            t0 = time.thread_time()
+            try:
+                yielded = method(arg)
+            except StopIteration as stop:
+                self.cpu_seconds += time.thread_time() - t0
+                return stop.value
+            except BaseException:
+                self.cpu_seconds += time.thread_time() - t0
+                raise
+            self.cpu_seconds += time.thread_time() - t0
+            try:
+                arg = yield yielded
+                method = self._coro.send
+            except GeneratorExit:
+                t1 = time.thread_time()
+                try:
+                    self._coro.close()
+                finally:
+                    self.cpu_seconds += time.thread_time() - t1
+                raise
+            except BaseException as exc:
+                arg = exc
+                method = self._coro.throw
+
+
+class _SyncProbeHandle:
+    """Track a daemon probe thread's future and live/final thread CPU time (#374)."""
+
+    def __init__(self, future: asyncio.Future[dict[str, Any]]) -> None:
+        self.future = future
+        self._lock = threading.Lock()
+        self._finished = False
+        self._thread_id: int | None = None
+        self._cpu_start: float | None = None
+        self._cpu_ms: float = 0.0
+
+    def start(self, cpu_start: float) -> None:
+        with self._lock:
+            self._thread_id = threading.get_ident()
+            self._cpu_start = cpu_start
+
+    def finish(self, cpu_end: float) -> None:
+        with self._lock:
+            self._finished = True
+            if self._cpu_start is not None:
+                self._cpu_ms = round(max(0.0, (cpu_end - self._cpu_start) * 1000.0), 2)
+
+    def cpu_ms(self) -> float:
+        with self._lock:
+            if self._finished or self._cpu_start is None or self._thread_id is None:
+                return self._cpu_ms
+            if hasattr(time, "pthread_getcpuclockid"):
+                with contextlib.suppress(OSError):
+                    now = time.clock_gettime(time.pthread_getcpuclockid(self._thread_id))
+                    return round(max(0.0, (now - self._cpu_start) * 1000.0), 2)
+            return self._cpu_ms
 
 
 _IN_FLIGHT_SYNC_LOCK = threading.Lock()
@@ -454,7 +589,7 @@ _IN_FLIGHT_SYNC_PROBES: set[str] = set()
 def _run_sync_in_daemon_thread(
     name: str,
     fn: Callable[[], dict[str, Any]],
-) -> asyncio.Future[tuple[dict[str, Any], float]]:
+) -> _SyncProbeHandle:
     """Run a blocking probe in its own daemon thread (#374).
 
     `asyncio.to_thread` uses the default executor, and `asyncio.run()` joins that executor when
@@ -463,16 +598,17 @@ def _run_sync_in_daemon_thread(
     probe name runs at a time.
     """
     loop = asyncio.get_running_loop()
-    future: asyncio.Future[tuple[dict[str, Any], float]] = loop.create_future()
+    future: asyncio.Future[dict[str, Any]] = loop.create_future()
+    handle = _SyncProbeHandle(future)
     with _IN_FLIGHT_SYNC_LOCK:
         if name in _IN_FLIGHT_SYNC_PROBES:
             future.set_result(
-                (_outcome(FAIL, "previous probe thread is still blocked", latency_ms=0.0), 0.0)
+                _outcome(FAIL, "previous probe thread is still blocked", latency_ms=0.0)
             )
-            return future
+            return handle
         _IN_FLIGHT_SYNC_PROBES.add(name)
 
-    def _settle(result: tuple[dict[str, Any], float] | None, exc: BaseException | None) -> None:
+    def _settle(result: dict[str, Any] | None, exc: BaseException | None) -> None:
         if future.done():
             return
         if exc is not None:
@@ -481,13 +617,15 @@ def _run_sync_in_daemon_thread(
             future.set_result(result)  # type: ignore[arg-type]
 
     def _target() -> None:
-        result: tuple[dict[str, Any], float] | None = None
+        result: dict[str, Any] | None = None
         error: BaseException | None = None
+        handle.start(time.thread_time())
         try:
-            result = _call_sync_timed(fn)
+            result = fn()
         except BaseException as exc:  # noqa: BLE001
             error = exc
         finally:
+            handle.finish(time.thread_time())
             with _IN_FLIGHT_SYNC_LOCK:
                 _IN_FLIGHT_SYNC_PROBES.discard(name)
         # The loop is closed when the probe answers after the deadline: drop the answer.
@@ -498,7 +636,7 @@ def _run_sync_in_daemon_thread(
     threading.Thread(
         target=ctx.run, args=(_target,), name=f"canary-probe-{name}", daemon=True
     ).start()
-    return future
+    return handle
 
 
 async def _sample_loop_lag(stop: asyncio.Event, interval: float = 0.05) -> float:
@@ -530,14 +668,25 @@ def run_all_checks() -> dict[str, Any]:
         ) as span:
             try:
                 if is_async:
-                    cpu_start = time.thread_time()
-                    res = await asyncio.wait_for(fn(), timeout=CHECK_DEADLINE_SECONDS)
-                    cpu_ms = round((time.thread_time() - cpu_start) * 1000.0, 2)
+                    awaitable = fn()
+                    if hasattr(awaitable, "send") and hasattr(awaitable, "throw"):
+                        timed = _TimedCoroutine(awaitable)
+                        try:
+                            res = await asyncio.wait_for(timed, timeout=CHECK_DEADLINE_SECONDS)
+                        finally:
+                            cpu_ms = round(timed.cpu_seconds * 1000.0, 2)
+                    else:
+                        cpu_start = time.thread_time()
+                        try:
+                            res = await asyncio.wait_for(awaitable, timeout=CHECK_DEADLINE_SECONDS)
+                        finally:
+                            cpu_ms = round((time.thread_time() - cpu_start) * 1000.0, 2)
                 else:
-                    res, cpu_ms = await asyncio.wait_for(
-                        _run_sync_in_daemon_thread(name, fn),
-                        timeout=CHECK_DEADLINE_SECONDS,
-                    )
+                    handle = _run_sync_in_daemon_thread(name, fn)
+                    try:
+                        res = await asyncio.wait_for(handle.future, timeout=CHECK_DEADLINE_SECONDS)
+                    finally:
+                        cpu_ms = handle.cpu_ms()
             except TimeoutError:
                 res = _outcome(
                     FAIL,
@@ -722,6 +871,7 @@ async def _canary_lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         await asyncio.to_thread(flush_analytics, 1.0)
+        await asyncio.to_thread(_close_storage_clients)
 
 
 CANARY_ENV_MANIFEST = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
