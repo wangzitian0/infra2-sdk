@@ -19,6 +19,7 @@ from pydantic import field_validator
 from infra2_sdk._core import (
     ContractModel,
     load_dotted_symbol,
+    merge_postgres_options,
     normalize_postgres_dsn,
     redact_value,
     require_optional,
@@ -100,9 +101,73 @@ _SQL_DROP_COL_RE = re.compile(
     re.I | re.S,
 )
 _SQL_ALTER_TYPE_RE = re.compile(
-    r"\AALTER\s+(?:COLUMN\s+)?(?P<col>[A-Za-z0-9_\"]+)\s+(?:SET\s+DATA\s+)?TYPE\b",
-    re.I,
+    r"\AALTER\s+(?:COLUMN\s+)?(?P<col>[A-Za-z0-9_\"]+)\s+(?:SET\s+DATA\s+)?TYPE\s+(?P<target_type>.+?)(?:\s+USING\b.*|\Z)",
+    re.I | re.S,
 )
+_SQL_TYPE_ALIASES = {
+    "bigint": "int8",
+    "int8": "int8",
+    "bigserial": "int8",
+    "serial8": "int8",
+    "integer": "int4",
+    "int": "int4",
+    "int4": "int4",
+    "serial": "int4",
+    "serial4": "int4",
+    "smallint": "int2",
+    "int2": "int2",
+    "smallserial": "int2",
+    "serial2": "int2",
+    "boolean": "bool",
+    "bool": "bool",
+    "character varying": "varchar",
+    "varchar": "varchar",
+    "character": "bpchar",
+    "char": "bpchar",
+    "bpchar": "bpchar",
+    "text": "text",
+    "timestamp with time zone": "timestamptz",
+    "timestamptz": "timestamptz",
+    "timestamp without time zone": "timestamp",
+    "timestamp": "timestamp",
+    "time with time zone": "timetz",
+    "timetz": "timetz",
+    "time without time zone": "time",
+    "time": "time",
+    "double precision": "float8",
+    "float8": "float8",
+    "real": "float4",
+    "float4": "float4",
+    "numeric": "numeric",
+    "decimal": "numeric",
+    "jsonb": "jsonb",
+    "json": "json",
+    "uuid": "uuid",
+    "bytea": "bytea",
+    "date": "date",
+}
+
+
+def _normalize_pg_sql_type(raw: str) -> str:
+    text = " ".join(raw.split()).lower()
+    text = re.sub(r"\s+collate\s+\S+", "", text)
+    arr_suffix = ""
+    while text.endswith("[]") or text.endswith(" array"):
+        arr_suffix += "[]"
+        text = text[:-2].strip() if text.endswith("[]") else text[:-6].strip()
+    mod = ""
+    if m := re.search(r"\(\s*([^)]+?)\s*\)\Z", text):
+        inner = ",".join(part.strip() for part in m.group(1).split(","))
+        mod = f"({inner})"
+        text = text[: m.start()].strip()
+    base = _SQL_TYPE_ALIASES.get(text, text)
+    return f"{base}{mod}{arr_suffix}"
+
+
+def _sql_type_matches_udt(target_sql_type: str, live_udt: str) -> bool:
+    return _normalize_pg_sql_type(target_sql_type) == _normalize_pg_sql_type(live_udt)
+
+
 _SQL_NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b", re.I)
 _SQL_SAFE_DEFAULT_RE = re.compile(r"\b(?:DEFAULT|GENERATED|IDENTITY)\b", re.I)
 
@@ -328,7 +393,12 @@ def _scan_sql_migrations(
                             )
                     elif at := _SQL_ALTER_TYPE_RE.match(clause):
                         col = _unquote_ident(at.group("col"))
-                        if live_tables is None or (key in live_tables and col in live_tables[key]):
+                        target_type = at.group("target_type")
+                        if live_tables is None or (
+                            key in live_tables
+                            and col in live_tables[key]
+                            and not _sql_type_matches_udt(target_type, live_tables[key][col])
+                        ):
                             findings.append(
                                 f"{path.name}: ALTER COLUMN TYPE {schema_name}.{tbl_name}.{col}"
                             )
@@ -775,9 +845,13 @@ def check_schema(
         merged_enums = list(by_key.values())
 
     timeout_arg = max(1, int(math.ceil(connect_timeout)))
-    opts = f"-c statement_timeout={timeout_arg * 1000} -c default_transaction_read_only=on"
+    target_dsn, opts = merge_postgres_options(
+        dsn,
+        f"-c statement_timeout={timeout_arg * 1000}",
+        "-c default_transaction_read_only=on",
+    )
     try:
-        conn = psycopg.connect(dsn, connect_timeout=timeout_arg, options=opts)
+        conn = psycopg.connect(target_dsn, connect_timeout=timeout_arg, options=opts)
     except Exception as exc:  # noqa: BLE001
         raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from None
 

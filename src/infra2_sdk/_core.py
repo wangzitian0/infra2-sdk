@@ -33,7 +33,7 @@ _UNDERSCORE_PREVIEW_RE = re.compile(
 
 _SENSITIVE_WORD_STEMS = (
     r"secret|token|password|passwd|apikey|api[_-]?key|access[_-]?key|"
-    r"secret[_-]?key|private[_-]?key|credential|authorization|auth|cookie|"
+    r"secret[_-]?key|private[_-]?key|credential|authorization|auth|cookies?|"
     r"set[_-]?cookie|dsn|webhook|signature|sig"
 )
 _SECRET_ENV_RE = re.compile(
@@ -44,12 +44,12 @@ _EMAIL_RE = re.compile(r"\b[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 _SECRET_VAL_RE = re.compile(
     r"(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+"
     r"|eyJ[\w-]{8,}\.[\w-]+\.[\w-]*"
-    r"|(?:gh[opusr]_|github_pat_|sk-|ops_|op_)[\w-]{8,}"
+    r"|(?:gh[opusr]_|github_pat_|sk[-_]|ops_|op_)[\w-]{8,}"
     r"|AKIA[0-9A-Z]{16}",
     re.I,
 )
 _SECRET_KV_RE = re.compile(
-    r"""(["']?(?:[A-Za-z0-9_.-]+[_-])?(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|private[_-]?key|authorization|cookie|dsn|token|secret|password|passwd|credential)["']?\s*[=:]\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^\s,;'"&)}\]]+))""",
+    r"""(["']?(?:[A-Za-z0-9_.-]+[_-])?(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|private[_-]?key|authorization|cookies?|dsn|token|secret|password|passwd|credential|raw_prompt|raw_response|response_body|error_body|prompt|provider_body|provider_response)["']?\s*[=:]\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^\s,;'"&)}\]]+))""",
     re.I,
 )
 _INLINE_CRED_URL_RE = re.compile(
@@ -65,7 +65,7 @@ _SENSITIVE_HEADER_RE = re.compile(r"(?:secret|token|key|password|auth|cookie|cre
 
 SECRET_LOG_KEY_RE = re.compile(
     rf"^(?:.*[_-])?(?:{_SENSITIVE_WORD_STEMS}|database_url|redis_url|set-cookie)$|"
-    r"^(?:raw_prompt|raw_response|response_body|error_body)$",
+    r"^(?:raw_prompt|raw_response|response_body|error_body|prompt|provider_body|provider_response)$",
     re.I,
 )
 
@@ -412,6 +412,19 @@ def normalize_postgres_dsn(dsn: str) -> str:
     if parsed.fragment:
         rebuilt += f"#{parsed.fragment}"
     return rebuilt
+
+
+def merge_postgres_options(dsn: str, *extra_options: str) -> tuple[str, str]:
+    """Merge URL ``?options=...`` entries with ``extra_options`` and return the cleaned DSN."""
+    parts = urlsplit(dsn)
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    url_opts = [v.strip() for k, v in pairs if k == "options" and v.strip()]
+    cleaned_dsn = dsn
+    if url_opts:
+        kept = [(k, v) for k, v in pairs if k != "options"]
+        cleaned_dsn = urlunsplit(parts._replace(query=urlencode(kept)))
+    merged = " ".join([*url_opts, *(opt.strip() for opt in extra_options if opt.strip())])
+    return cleaned_dsn, merged
 
 
 TRANSIENT_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})

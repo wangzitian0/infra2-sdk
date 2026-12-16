@@ -15,7 +15,7 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra wh
 | `CELL_POLICIES` | The 10 active cells of `stages.yaml`, read only: `local.pre`, `ci.pre`, `preview.post`, `staging.{pre,operation,post}`, `prod.{pre,operation,post}`, and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
 | `STAGE_METADATA` | `policy_version`, `bootstrap_cap_seconds`, 5 linear `stages` (`0..4`), and `operational_flows` (`staging.provider_regression`) of `stages.yaml`, read only. The infra2 runner reads it. An App does not import it. |
-| `run_hook_process` | Executes one hook command in its own session (`start_new_session=True`), enforcing timeout/stall bounds and killing the process group unconditionally on exit. An App does not import it. |
+| `run_hook_process` | Executes one hook command in its own session (`start_new_session=True`), enforcing timeout/stall bounds and killing the process group on exit; returns `(exit_code, stdout, stderr, timeout_kind)`. An App does not import it. |
 
 Checks can declare an explicit `cells: [...]` list (which validates ownership, `writes` in `prod`,
 and cell capabilities directly) or `{add, remove}` overrides. Retired cell names
@@ -45,4 +45,8 @@ against changed `git diff` `.sql` files when `--sql-migrations-dir` runs offline
   parses `ADD COLUMN ... NOT NULL` alongside `DEFAULT`/`GENERATED`/`IDENTITY` in any clause order.
 - Cross-checks `DROP TABLE [IF EXISTS]` and `ALTER TABLE ... DROP [COLUMN] [IF EXISTS]` against
   live DB catalogs: missing objects from an already-applied historical cleanup file return Class `A`,
-  while dropping a live table/column or truncating/altering a live column type returns Class `C`.
+  while dropping a live table/column or truncating a live table returns Class `C` (and `ALTER COLUMN TYPE`
+  clears automatically once the live column already matches the target SQL type).
+- Component targets (`--component name=https://.../version.json`) ending in `.json` are probed directly
+  and accept pure version manifests containing expected identity fields (`version`, `git_sha`, `image_digest`)
+  when no unhealthy indicator is present.

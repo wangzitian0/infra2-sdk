@@ -433,11 +433,32 @@ def _scrub_metric_attrs(attributes: Mapping[str, Any] | None) -> Mapping[str, An
 
 def _redacting_metric_exporter(exporter: Any) -> Any:
     from opentelemetry.sdk.metrics.export import MetricExporter
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+
+    def _scrub_exemplar(ex: Any) -> Any:
+        attrs = getattr(ex, "filtered_attributes", None)
+        cleaned = _scrub_metric_attrs(attrs)
+        return ex if cleaned is attrs else _dc_replace(ex, filtered_attributes=cleaned)
 
     def _scrub_point(pt: Any) -> Any:
         attrs = getattr(pt, "attributes", None)
         cleaned = _scrub_metric_attrs(attrs)
-        return pt if cleaned is attrs else _dc_replace(pt, attributes=cleaned)
+        exemplars = getattr(pt, "exemplars", ()) or ()
+        if exemplars:
+            new_ex = [_scrub_exemplar(ex) for ex in exemplars]
+            ex_changed = any(a is not b for a, b in zip(new_ex, exemplars, strict=True))
+        else:
+            new_ex = exemplars
+            ex_changed = False
+        if cleaned is attrs and not ex_changed:
+            return pt
+        updates: dict[str, Any] = {}
+        if cleaned is not attrs:
+            updates["attributes"] = cleaned
+        if ex_changed:
+            updates["exemplars"] = tuple(new_ex) if isinstance(exemplars, tuple) else new_ex
+        return _dc_replace(pt, **updates)
 
     def _scrub_metric(metric: Any) -> Any:
         data = metric.data
@@ -450,16 +471,44 @@ def _redacting_metric_exporter(exporter: Any) -> Any:
         return _dc_replace(metric, data=_dc_replace(data, data_points=new_pts))
 
     def _scrub_scope(sm: Any) -> Any:
+        scope = getattr(sm, "scope", None)
+        scope_attrs = getattr(scope, "attributes", None)
+        cleaned_scope_attrs = _scrub_metric_attrs(scope_attrs)
         new_metrics = [_scrub_metric(m) for m in sm.metrics]
-        if all(a is b for a, b in zip(new_metrics, sm.metrics, strict=True)):
+        metrics_changed = any(a is not b for a, b in zip(new_metrics, sm.metrics, strict=True))
+        scope_changed = cleaned_scope_attrs is not scope_attrs
+        if not metrics_changed and not scope_changed:
             return sm
-        return _dc_replace(sm, metrics=new_metrics)
+        updates: dict[str, Any] = {}
+        if metrics_changed:
+            updates["metrics"] = new_metrics
+        if scope_changed and scope is not None:
+            updates["scope"] = InstrumentationScope(
+                scope.name,
+                version=scope.version,
+                schema_url=scope.schema_url,
+                attributes=cleaned_scope_attrs,
+            )
+        return _dc_replace(sm, **updates)
 
     def _scrub_resource(rm: Any) -> Any:
+        resource = getattr(rm, "resource", None)
+        res_attrs = getattr(resource, "attributes", None)
+        cleaned_res_attrs = _scrub_metric_attrs(res_attrs)
         new_scopes = [_scrub_scope(sm) for sm in rm.scope_metrics]
-        if all(a is b for a, b in zip(new_scopes, rm.scope_metrics, strict=True)):
+        scopes_changed = any(a is not b for a, b in zip(new_scopes, rm.scope_metrics, strict=True))
+        res_changed = cleaned_res_attrs is not res_attrs
+        if not scopes_changed and not res_changed:
             return rm
-        return _dc_replace(rm, scope_metrics=new_scopes)
+        updates: dict[str, Any] = {}
+        if scopes_changed:
+            updates["scope_metrics"] = new_scopes
+        if res_changed and resource is not None:
+            updates["resource"] = Resource(
+                dict(cleaned_res_attrs or {}),
+                schema_url=getattr(resource, "schema_url", None),
+            )
+        return _dc_replace(rm, **updates)
 
     class _RedactingMetricExporter(MetricExporter):
         def __init__(self) -> None:

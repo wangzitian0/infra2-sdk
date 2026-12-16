@@ -722,7 +722,7 @@ _INHERIT_ONLY = {"schema_version": 3, "service": "demo/app", "inherit": "sdk"}
 
 
 def test_a_manifest_inherits_the_default_checks_with_one_line() -> None:
-    """`inherit: "sdk"` (#324): the default checks of the SDK fill the seven train cells. A check
+    """`inherit: "sdk"` (#324): the default checks of the SDK fill the six train cells. A check
     of the App with the id of a default check replaces it; each other check of the App follows."""
     only_line = RuntimeHooksManifest.from_dict(_INHERIT_ONLY)
     assert only_line.inherit == "sdk"
@@ -1692,17 +1692,16 @@ def test_explicit_cells_list_and_deprecated_phantom_cell_stripping() -> None:
     explicit = CheckRow(id="unit", argv=("true",), needs=("code",), cells=["ci.pre", "local.pre"])
     assert explicit.resolve_cells() == ("local.pre", "ci.pre")
 
-    # Explicit cells rejects retired phantom cells cleanly while legacy _CellOverrides strips them.
+    # Explicit list rejects retired phantom cells, and CheckRow(cells={...}) also fails closed.
     with pytest.raises(ValueError, match="unknown cells"):
         CheckRow(id="unit", argv=("true",), cells=["ci.pre", "local.post"])
-
-    migrated_override = CheckRow(
-        id="unit",
-        argv=("true",),
-        needs=("code",),
-        cells={"remove": {"local.post": {"reason": "retired phantom cell"}}},
-    )
-    assert migrated_override.resolve_cells() == ("local.pre", "ci.pre")
+    with pytest.raises(ValueError, match="unknown cells"):
+        CheckRow(
+            id="unit",
+            argv=("true",),
+            needs=("code",),
+            cells={"remove": {"local.post": {"reason": "retired phantom cell"}}},
+        )
 
     # Smoke check with explicit *.operation cells is allowed.
     explicit_smoke = CheckRow(
@@ -1827,17 +1826,26 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
     with pytest.raises(ValueError):
         RuntimeHooksManifest.from_dict(retired_list_manifest, strict=True)
 
-    # Legacy _CellOverrides strips retired phantom cells while still rejecting unknown cells.
-    legacy = CheckRow(
-        id="unit",
-        argv=("true",),
-        needs=("code",),
-        cells={
-            "add": {"local.post": {"reason": "legacy"}},
-            "remove": {"ci.post": {"reason": "legacy"}},
-        },
-    )
-    assert legacy.resolve_cells() == ("local.pre", "ci.pre")
+    # Legacy strict=False strips retired cells in dict & list forms; strict=True rejects both.
+    retired_dict_manifest = {
+        "schema_version": 3,
+        "service": "demo/app",
+        "checks": [
+            {
+                "id": "unit",
+                "argv": ["true"],
+                "needs": ["code"],
+                "cells": {
+                    "add": {"local.post": {"reason": "legacy"}},
+                    "remove": {"ci.post": {"reason": "legacy"}},
+                },
+            }
+        ],
+    }
+    stripped_dict = RuntimeHooksManifest.from_dict(retired_dict_manifest, strict=False)
+    assert stripped_dict.checks[0].resolve_cells() == ("local.pre", "ci.pre")
+    with pytest.raises(ValueError, match="unknown cells"):
+        RuntimeHooksManifest.from_dict(retired_dict_manifest, strict=True)
     with pytest.raises(ValueError, match="unknown cells"):
         CheckRow(
             id="unit",
@@ -1994,6 +2002,11 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
                 )
             elif self.path == "/comp/api/health":
                 code, body = 200, state["comp_payload"]
+            elif self.path == "/frontend-version.json":
+                code, body = (
+                    200,
+                    {"version": "v4.16.4", "git_sha": "abc1234def"},
+                )
             else:
                 code, body = 404, {"error": "not found"}
             raw = json.dumps(body).encode()
@@ -2042,6 +2055,8 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
                 base_url,
                 "--component",
                 f"engine={base_url}/comp",
+                "--component",
+                f"frontend={base_url}/frontend-version.json",
                 "--expected-version",
                 "v4.16.4",
                 "--expected-sha",
@@ -2066,8 +2081,33 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
         assert payload_ok["ok"] is True
         assert payload_ok["targets"]["base"]["ok"] is True
         assert payload_ok["targets"]["engine"]["ok"] is True
+        assert payload_ok["targets"]["frontend"]["ok"] is True
+        assert payload_ok["targets"]["frontend"]["url"].endswith("/frontend-version.json")
         assert payload_ok["status_checks"][0]["ok"] is True
         assert payload_ok["status_checks"][0]["status_code"] == 401
+
+        # Base /health rejects JSON without ok/status even when component version JSON passes.
+        state["base_payloads"] = [(200, {"version": "v4.16.4"})] * 5
+        assert (
+            _run_delivery_cli(
+                monkeypatch,
+                [
+                    "surface",
+                    "--url",
+                    base_url,
+                    "--expected-version",
+                    "v4.16.4",
+                    "--json",
+                    "--timeout-seconds",
+                    "0.06",
+                    "--interval-seconds",
+                    "0.02",
+                ],
+            )
+            == 1
+        )
+        assert "missing positive health indicator" in json.loads(capsys.readouterr().out)["detail"]
+        state["base_payloads"] = []
 
         # Mismatched --expected-digest fails closed.
         state["base_payloads"] = []
@@ -2617,4 +2657,70 @@ def test_schema_gate_sql_migrations_dir_live_catalog_and_offline(
         ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
     )
     assert rc_trunc == 1
+    assert json.loads(capsys.readouterr().out)["rollback_class"] == "C"
+
+    # Live-DB SQL scan clears already-applied historical ALTER COLUMN TYPE, blocks mismatches.
+    alter_sql = migrations / "003_alter.sql"
+    alter_sql.write_text("ALTER TABLE orders ALTER COLUMN id TYPE BIGINT;\n", encoding="utf-8")
+    bad_sql.unlink()
+
+    class _LiveCatalogCursor(AbstractContextManager["_LiveCatalogCursor"]):
+        def __init__(self, col_type: str) -> None:
+            self._rows: list[Any] = []
+            self._col_type = col_type
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execute(self, sql: str, *_a: Any) -> None:
+            if "FROM pg_type t" in sql:
+                self._rows = []
+            elif "FROM pg_class c" in sql:
+                self._rows = [("public", "orders", "id", self._col_type, False, False)]
+            else:
+                self._rows = []
+
+        def fetchall(self) -> list[Any]:
+            return self._rows
+
+    class _LiveCatalogConn(AbstractContextManager["_LiveCatalogConn"]):
+        def __init__(self, col_type: str) -> None:
+            self._col_type = col_type
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def cursor(self) -> _LiveCatalogCursor:
+            return _LiveCatalogCursor(self._col_type)
+
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql://u:pw@db:5432/appdb?options=-c%20work_mem%3D4MB"
+    )
+    live_connect_opts: list[str] = []
+
+    def _connect_applied(_dsn: str, **kw: Any) -> _LiveCatalogConn:
+        live_connect_opts.append(kw.get("options", ""))
+        return _LiveCatalogConn("bigint")
+
+    monkeypatch.setattr(psycopg, "connect", _connect_applied)
+    assert (
+        _run_delivery_cli(
+            monkeypatch,
+            ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["rollback_class"] == "A"
+    assert "-c work_mem=4MB" in live_connect_opts[-1]
+    assert "-c default_transaction_read_only=on" in live_connect_opts[-1]
+
+    # When live DB still has 'integer', ALTER COLUMN TYPE BIGINT remains Class C (exit 1).
+    monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: _LiveCatalogConn("integer"))
+    assert (
+        _run_delivery_cli(
+            monkeypatch,
+            ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
+        )
+        == 1
+    )
     assert json.loads(capsys.readouterr().out)["rollback_class"] == "C"

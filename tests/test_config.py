@@ -773,3 +773,59 @@ def test_config_cli_check_manifest_and_against_parity(
         encoding="utf-8",
     )
     assert _run_config_cli(monkeypatch, ["check-manifest", str(frontend_extra)]) == 1
+
+
+def test_assert_env_exclude_envs_and_cli_fail_closed_on_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "multi-role-app",
+            "fields": [
+                {
+                    "field": "database_url",
+                    "env": "DATABASE_URL",
+                    "required": True,
+                    "has_default": False,
+                    "sensitive": True,
+                    "empty_ok": False,
+                },
+                {
+                    "field": "web_port",
+                    "env": "WEB_PORT",
+                    "required": False,
+                    "has_default": True,
+                    "sensitive": False,
+                    "empty_ok": False,
+                    "required_in": ["production"],
+                },
+            ],
+        }
+    )
+    mpath = tmp_path / "env.manifest.json"
+    mpath.write_text(manifest.to_json(), encoding="utf-8")
+
+    # Without WEB_PORT in production, assert fails; with exclude_envs={"WEB_PORT"} it passes.
+    prod_env = {"ENVIRONMENT": "production", "DATABASE_URL": "postgresql://u:SecretDbPw@h/db"}
+    with pytest.raises(ValueError, match="WEB_PORT"):
+        assert_env(manifest, prod_env)
+    assert_env(manifest, prod_env, exclude_envs={"WEB_PORT"})
+    assert "SecretDbPw" not in redact(f"leaked {prod_env['DATABASE_URL']}")
+
+    # Typo in exclude_envs fails closed immediately.
+    with pytest.raises(ValueError, match="unknown excluded variable"):
+        assert_env(manifest, prod_env, exclude_envs={"TYPO_VAR"})
+
+    # CLI --deployed --exclude-env WEB_PORT works cleanly without bash shims.
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:SecretDbPw@h/db")
+    monkeypatch.delenv("WEB_PORT", raising=False)
+    assert _run_config_cli(monkeypatch, ["assert", str(mpath), "--deployed"]) == 1
+    capsys.readouterr()
+    assert (
+        _run_config_cli(
+            monkeypatch,
+            ["assert", str(mpath), "--deployed", "--exclude-env", "WEB_PORT"],
+        )
+        == 0
+    )

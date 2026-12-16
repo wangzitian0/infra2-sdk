@@ -556,4 +556,101 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
         assert isinstance(conn, _FakeDirectConn)
     assert len(direct_calls) == 2
     assert len(pool_inits) == 2
+
+    # Unpooled Postgres.probe merges existing ?options=... instead of overwriting it.
+    pg_opts = Postgres(
+        url="postgresql://user:pw@db.internal:5432/appdb?options=-c%20search_path%3Danalytics",
+        connect_timeout=2.0,
+        statement_timeout=1.5,
+    )
+    probe_res = pg_opts.probe(pooled=False)
+    assert probe_res.ok is True
+    assert "-c search_path=analytics" in direct_calls[-1][1]["options"]
+    assert "-c statement_timeout=1500" in direct_calls[-1][1]["options"]
+    assert "options=" not in direct_calls[-1][0]
     Postgres.close_pools()
+
+
+def test_storage_adapter_symmetry_redis_unpooled_loop_and_s3_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import gc
+
+    import boto3
+    import redis
+    import redis.asyncio as redis_async
+
+    closed_sync: list[str] = []
+    closed_async: list[str] = []
+
+    class _SyncClient:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def ping(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            closed_sync.append(self.tag)
+
+    class _AsyncClient:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        async def aclose(self) -> None:
+            closed_async.append(self.tag)
+
+    counter = {"n": 0}
+    monkeypatch.setattr(
+        redis.Redis,
+        "from_url",
+        staticmethod(
+            lambda *_a, **_k: (
+                counter.__setitem__("n", counter["n"] + 1),
+                _SyncClient(f"r{counter['n']}"),
+            )[1]
+        ),
+    )
+    monkeypatch.setattr(
+        redis_async.Redis,
+        "from_url",
+        staticmethod(
+            lambda *_a, **_k: (
+                counter.__setitem__("n", counter["n"] + 1),
+                _AsyncClient(f"a{counter['n']}"),
+            )[1]
+        ),
+    )
+
+    # 1. Redis.probe(pooled=False) closes single-use client immediately without waiting for close().
+    rds = Redis(url="redis://127.0.0.1:6379/0")
+    assert rds.probe(pooled=False).ok is True
+    assert len(closed_sync) == 1
+
+    # 2. Redis.async_client() isolates clients across separate running event loops & closes on GC.
+    async def _get_in_loop() -> Any:
+        return rds.async_client()
+
+    a1 = asyncio.run(_get_in_loop())
+    a2 = asyncio.run(_get_in_loop())
+    assert a1 is not a2
+    rds.close()
+    assert {a1.tag, a2.tag} <= set(closed_async)
+
+    # Throwaway Redis/S3 instances close cached clients automatically upon garbage collection.
+    short_rds = Redis(url="redis://127.0.0.1:6379/1")
+    _ = short_rds.probe(pooled=True)
+    del short_rds
+    gc.collect()
+    assert len(closed_sync) >= 2
+
+    # 3. S3.client() rebuilds when boto3.client is monkeypatched (symmetry with Postgres/Redis).
+    s3_clients: list[str] = []
+    s3 = S3(bucket="b", access_key_id="ak", secret_access_key="sk")
+    monkeypatch.setattr(boto3, "client", lambda *_a, **_k: ("s3-v1", s3_clients.append("v1"))[0])
+    assert s3.client() == "s3-v1"
+    monkeypatch.setattr(boto3, "client", lambda *_a, **_k: ("s3-v2", s3_clients.append("v2"))[0])
+    assert s3.client() == "s3-v2"
+    assert s3_clients == ["v1", "v2"]
+    s3.close()

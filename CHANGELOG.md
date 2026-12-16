@@ -4,6 +4,20 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.6] - 2026-12-16
+
+### Added
+
+- **`config`**: Support `exclude_envs` on `assert_env(...)` and repeatable `--exclude-env VAR` on `python -m infra2_sdk.config assert` for multi-role worker containers (failing closed if an excluded env name is unknown to the manifest) (`#406`).
+- **`storage`**: Support `Redis.probe(..., pooled=True)` (`pooled=False` closes single-use connections immediately in `finally`) (`#406`).
+
+### Changed
+
+- **`analytics` & `telemetry`**: Sanitize `profile_id` in `analytics.track_event` against PII/registered secrets; extend log key redaction (`cookies`, `prompt`, `provider_body`, `provider_response`) and `sk_` secret token prefixes; scrub `resource.attributes`, `scope.attributes`, and exemplar attributes in metric export (`#406`).
+- **`storage`**: Unify `?options=...` merging in `merge_postgres_options` across `Postgres._connect_target`, `Postgres.probe(pooled=False)`, and `_schema_gate`; add `weakref.finalize` cleanup and running-loop keying to `Redis`, and `boto3.client` factory-identity invalidation + `weakref.finalize` to `S3` (`#406`).
+- **`delivery`**: Support direct `.json` component version endpoints (e.g. `/frontend-version.json`) and forward `http_get` across all targets in `delivery surface`; compare live PostgreSQL column types in `check-schema --sql-migrations-dir` so already-applied historical `ALTER COLUMN TYPE` migrations clear cleanly; enforce fail-closed rejection of retired cells in both list and dict `cells` under `strict=True` (while preserving `strict=False` rollback stripping) (`#406`).
+- **Surface SSOT & docs cleanup**: Merge `tests/public_surface.json` and `tests/test_contract_coverage.py` into `tests/contract_freeze_baseline.json` + `tests/test_contract_freeze.py`, share identity CLI flags between `poll` and `surface`, and fix stale 7-module/7-cell documentation references across `CONTRIBUTING.md`, `README.md`, `docs/`, and `canary/todo/README.md` (`#406`).
+
 ## [4.16.5] - 2026-12-16
 
 ### Added

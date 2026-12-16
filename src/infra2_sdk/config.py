@@ -9,7 +9,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -309,8 +309,11 @@ def assert_env(
     environ: Mapping[str, str] | None = None,
     *,
     tier: EnvironmentTier | str | None = None,
+    exclude_envs: Collection[str] = (),
 ) -> EnvironmentManifest:
     """Fail closed when ``environ`` misses required variables and register sensitive keys."""
+    if isinstance(exclude_envs, (str, bytes)):
+        raise TypeError("exclude_envs must be a collection of environment variable names")
     if isinstance(manifest, EnvironmentManifest):
         loaded = manifest
         label = loaded.source
@@ -322,6 +325,10 @@ def assert_env(
         label = str(path)
     if offline_errors := loaded.validate_offline():
         raise ValueError(f"{label}: invalid manifest: {'; '.join(offline_errors)}")
+    excluded = {str(name).strip() for name in exclude_envs if str(name).strip()}
+    known_envs = {fld.env for fld in loaded.fields}
+    if unknown_excluded := sorted(excluded - known_envs):
+        raise ValueError(f"{label}: unknown excluded variable(s): {', '.join(unknown_excluded)}")
     env = os.environ if environ is None else environ
     refresh_redaction(env, extra_sensitive_keys=loaded._sensitive_env_names())
     effective_tier: EnvironmentTier | None
@@ -345,9 +352,10 @@ def assert_env(
         EnvironmentTier.LOCAL_TEST,
     }
     missing: list[str] = []
-    if effective_tier is None and any(fld.required_in for fld in loaded.fields):
+    checked_fields = [fld for fld in loaded.fields if fld.env not in excluded]
+    if effective_tier is None and any(fld.required_in for fld in checked_fields):
         missing.append(RuntimeEnvKey.ENVIRONMENT.value)
-    for fld in loaded.fields:
+    for fld in checked_fields:
         tier_required = effective_tier is not None and effective_tier in fld.required_in
         if not (fld.required or tier_required):
             continue
@@ -416,7 +424,7 @@ def _handle_assert(args: argparse.Namespace) -> int:
             else:
                 resolved = EnvironmentTier.PRODUCTION
         tier_arg = resolved if resolved in _DEPLOYED_TIERS else EnvironmentTier.PRODUCTION
-    assert_env(args.manifest, tier=tier_arg)
+    assert_env(args.manifest, tier=tier_arg, exclude_envs=args.exclude_envs)
     return 0
 
 
@@ -474,6 +482,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
         "--deployed",
         action="store_true",
         help="clamp unset, unrecognized, or non-deployed ENVIRONMENT tiers to production",
+    )
+    assert_sp.add_argument(
+        "--exclude-env",
+        action="append",
+        dest="exclude_envs",
+        default=[],
+        metavar="VAR",
+        help="skip checking a manifest env var needed only by sibling container roles (repeatable)",
     )
 
     cm_sp = sub.add_parser("check-manifest")

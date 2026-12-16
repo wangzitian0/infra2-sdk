@@ -4,8 +4,8 @@
 
 ## Layout
 
-- Seven public modules, one file each: `config`, `telemetry`, `http`, `service`, `storage`,
-  `llm`, `delivery`. Four private modules: `_core`, `_runner`, `_schema_gate`, `_telemetry_runtime`.
+- Eight public modules, one file each: `config`, `telemetry`, `analytics`, `http`, `service`,
+  `storage`, `llm`, `delivery`. Four private modules: `_core`, `_runner`, `_schema_gate`, `_telemetry_runtime`.
 - The SDK has no deploy logic: Vault, Traefik, Compose files and the release train stay in
   infra2.
 - A module imports only these modules of the SDK (`tests/test_architecture_guards.py`):
@@ -13,10 +13,10 @@
 | Module | May import |
 |---|---|
 | `_core` | — |
-| `_runner`, `_schema_gate`, `_telemetry_runtime`, `config`, `storage` | `_core` |
+| `_runner`, `_schema_gate`, `_telemetry_runtime`, `analytics`, `config`, `storage` | `_core` |
 | `telemetry` | `_core`, `_telemetry_runtime`, `config` |
 | `http`, `llm` | `_core`, `telemetry` |
-| `service` | `_core`, `_telemetry_runtime`, `config`, `telemetry` |
+| `service` | `_core`, `_telemetry_runtime`, `analytics`, `config`, `telemetry` |
 | `delivery` | `_core`, `_runner`, `_schema_gate`, `config` |
 
 - The core needs `pydantic`, `pyyaml` and `opentelemetry-api` only. A module imports an optional
@@ -27,7 +27,7 @@
 ## Public names
 
 - A name in the `__all__` of a public module is public; prefix each other name with `_`.
-  `tests/public_surface.json` lists the public names of the newest release.
+  `tests/contract_freeze_baseline.json` lists the public names of the newest release.
 - A new public name needs a real caller. A removed one needs its callers changed in the same
   change, or a release note that names the replacement. [#338](https://github.com/wangzitian0/infra2-sdk/issues/338)
   shows which names the Canary uses.
@@ -75,9 +75,9 @@ is a new Canary image and an infra2 pin PR, so fewer releases mean fewer Staging
    image that exist: `scripts/registry_tag_digest.sh` reads the registry before the build,
    and the job fails when the registry gives no clear answer.
 7. **Staging** — infra2 opens the pull request that pins its Canary slot to the release. The
-   same pull request moves the SDK lock of infra2 to the release: infra2 reads the Canary
-   manifest with its own SDK, which refuses a field that it does not know. Merge
-   it through the infra2 merge gate; after the Staging train,
+   same pull request moves the SDK lock of infra2 to the release (`from_dict(..., strict=False)`
+   strips legacy unknown/retired keys during rollback while `strict=True` / `delivery doctor`
+   validates authored manifests strictly). Merge it through the infra2 merge gate; after the Staging train,
    `python -m tools.canary_verify --env staging --require-llm` must pass. infra2 holds the App
    pins until then. A failure is fixed in a new patch release.
 
