@@ -737,7 +737,6 @@ def classify_rollback(
     missing_columns: Sequence[str] = (),
     missing_enums: Sequence[str] = (),
     additive_breaks_rollback: Sequence[str] = (),
-    additive_not_null_no_default: Sequence[str] = (),
     migrations_pending: bool = False,
     migrations_managed: bool = False,
 ) -> tuple[Literal["A", "C"], str]:
@@ -747,9 +746,8 @@ def classify_rollback(
     and the code does not know. ``extra_breaks_code`` is the part of ``extra`` that fails
     the code with no migration: a column that needs a value, an enum type, an enum label.
     ``missing_tables``, ``missing_columns`` and ``missing_enums`` name what the code needs
-    and the database lacks. ``additive_breaks_rollback`` (or ``additive_not_null_no_default``)
-    names new NOT NULL columns on existing tables with no server_default or identity (N-1 code
-    cannot insert).
+    and the database lacks. ``additive_breaks_rollback`` names new NOT NULL columns on
+    existing tables with no server_default or identity (N-1 code cannot insert).
 
     - No Alembic configuration: the gate does not know if the release migrates.
       ``extra`` blocks with class C. ``missing_enums`` blocks.
@@ -765,15 +763,14 @@ def classify_rollback(
         if missing_enums:
             return ROLLBACK_CLASS_A, f"the database lacks {_name_list(missing_enums)}"
         return ROLLBACK_CLASS_A, ""
-    unsafe_additive = list(additive_breaks_rollback) or list(additive_not_null_no_default)
     if migrations_pending:
         if extra:
             return ROLLBACK_CLASS_C, f"a pending migration can remove {_name_list(extra)}"
-        if unsafe_additive:
+        if additive_breaks_rollback:
             return (
                 ROLLBACK_CLASS_C,
                 "a pending migration adds non-null column(s) without server_default: "
-                f"{_name_list(unsafe_additive)}",
+                f"{_name_list(additive_breaks_rollback)}",
             )
         return ROLLBACK_CLASS_A, ""
     drift = [*missing_tables, *missing_enums, *missing_columns, *extra_breaks_code]
@@ -959,7 +956,7 @@ def check_schema(
         missing_tables=[f"{schema}.{table}" for schema, table in new_tables],
         missing_columns=[column_name(col) for col in additive_cols],
         missing_enums=missing_enums,
-        additive_not_null_no_default=additive_not_null,
+        additive_breaks_rollback=additive_not_null,
         migrations_pending=pending,
         migrations_managed=managed,
     )

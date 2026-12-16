@@ -28,6 +28,7 @@ def _build() -> dict[str, Any]:
         Column,
         DateTime,
         Enum,
+        Index,
         Integer,
         MetaData,
         Table,
@@ -49,6 +50,7 @@ def _build() -> dict[str, Any]:
         Column("capability", capability, nullable=False, server_default="general"),
         Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     )
+    Index("ix_todos_completed_created_at", todos.c.completed, todos.c.created_at)
     return {"METADATA": metadata, "TODOS": todos, "CAPABILITY": capability}
 
 

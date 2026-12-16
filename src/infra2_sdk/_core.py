@@ -8,6 +8,7 @@ import importlib
 import json
 import math
 import os
+import random
 import re
 import ssl
 import sys
@@ -17,6 +18,7 @@ from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
@@ -460,6 +462,49 @@ def is_transient_http_transport_error(exc: BaseException) -> bool:
         if isinstance(exc, transient):
             return True
     return False
+
+
+def parse_retry_after(headers: Any) -> float | None:
+    """Parse an HTTP ``Retry-After`` header (seconds or HTTP-date) into non-negative seconds."""
+    if headers is None:
+        return None
+    if isinstance(headers, Mapping):
+        raw = next(
+            (str(v or "").strip() for k, v in headers.items() if str(k).lower() == "retry-after"),
+            "",
+        )
+    else:
+        raw = str(headers.get("retry-after") or headers.get("Retry-After") or "").strip()
+    if not raw:
+        return None
+    try:
+        delay = float(raw)
+        return max(0.0, delay) if math.isfinite(delay) else None
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return max(0.0, (dt - datetime.now(UTC)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def compute_backoff_delay(
+    attempt: int,
+    *,
+    backoff_base: float,
+    max_backoff: float,
+    retry_after: float | None = None,
+    jitter: bool = False,
+) -> float:
+    """Compute bounded exponential backoff (honoring ``retry_after`` when present)."""
+    if retry_after is not None:
+        return min(max_backoff, max(0.0, retry_after))
+    delay = min(max_backoff, backoff_base * (2 ** min(max(0, attempt), 60)))
+    if jitter:
+        delay *= random.uniform(0.5, 1.0)
+    return delay
 
 
 def _extract_url_secrets(raw_url: str) -> set[str]:

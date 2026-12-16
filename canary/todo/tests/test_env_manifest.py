@@ -34,10 +34,6 @@ def test_the_canary_reads_each_shared_variable_by_its_sdk_name() -> None:
         "configuration_sha256",
         "llm_api_key",
         "infra_service_id",
-        "openpanel_script_url",
-        "next_public_otel_exporter_otlp_endpoint",
-        "next_public_deployment_environment",
-        "next_public_git_sha",
         "git_commit_sha",
         "service_version",
         "otel_service_name",
@@ -49,6 +45,15 @@ def test_the_canary_reads_each_shared_variable_by_its_sdk_name() -> None:
     }
     for field in shared:
         assert CanarySettings.env_name(field) in set(RuntimeEnvKey), field
+    for browser_only in (
+        "openpanel_client_id",
+        "openpanel_environment",
+        "openpanel_script_url",
+        "next_public_otel_exporter_otlp_endpoint",
+        "next_public_deployment_environment",
+        "next_public_git_sha",
+    ):
+        assert browser_only not in CanarySettings.model_fields, browser_only
     cfg = CanarySettings.from_environ(
         {
             "PORT": "9001",

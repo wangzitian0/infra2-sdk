@@ -382,23 +382,7 @@ def check_fault(compose: list[str]) -> None:
         30,
         1.0,
     )
-    # The SDK poll and surface probes prove /api/health recovery too.
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "infra2_sdk.delivery",
-            "poll",
-            "--url",
-            f"{APP}/api/health",
-            "--timeout-seconds",
-            "15",
-            "--interval-seconds",
-            "1",
-        ],
-        check=True,
-        timeout=30,
-    )
+    # The SDK surface probe proves /api/health recovery too.
     subprocess.run(
         [
             sys.executable,

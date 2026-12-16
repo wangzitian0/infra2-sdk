@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -55,14 +55,24 @@ from infra2_sdk.telemetry import (
 try:
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME
     from canary_settings import CanarySettings
-    from ui import HTML_TEMPLATE, render_browser_otel_script, render_openpanel_script
+    from ui import (
+        HTML_TEMPLATE,
+        browser_telemetry_env,
+        render_browser_otel_script,
+        render_openpanel_script,
+    )
 except ImportError:
     _todo_dir = str(Path(__file__).resolve().parent)
     if _todo_dir not in sys.path:
         sys.path.insert(0, _todo_dir)
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME
     from canary_settings import CanarySettings
-    from ui import HTML_TEMPLATE, render_browser_otel_script, render_openpanel_script
+    from ui import (
+        HTML_TEMPLATE,
+        browser_telemetry_env,
+        render_browser_otel_script,
+        render_openpanel_script,
+    )
 
 _BOOT_CFG = CanarySettings.from_environ(os.environ)
 LOGGER = logging.getLogger(_BOOT_CFG.canary_service_name)
@@ -487,7 +497,6 @@ def _record_probe_telemetry(
     result: dict[str, Any],
     *,
     wall_ms: float | None = None,
-    cpu_ms: float | None = None,
 ) -> None:
     global _METER_INSTRUMENTS
     meter = otel_metrics.get_meter(SERVICE_TRACER_NAME)
@@ -503,83 +512,10 @@ def _record_probe_telemetry(
     hist.record(float(result.get("latency_ms") or 0.0), attrs)
     counter.add(1, attrs)
     if result["status"] != PASS:
-        timing = (
-            f" (wall_ms={wall_ms:.2f} cpu_ms={cpu_ms:.2f})"
-            if wall_ms is not None and cpu_ms is not None
-            else ""
-        )
+        timing = f" (wall_ms={wall_ms:.2f})" if wall_ms is not None else ""
         LOGGER.warning(
             "canary check %s is %s: %s%s", name, result["status"], result["detail"], timing
         )
-
-
-class _TimedCoroutine:
-    """Measure only the event-loop thread CPU time spent inside one coroutine (#374)."""
-
-    def __init__(self, coro: Any) -> None:
-        self._coro = coro
-        self.cpu_seconds = 0.0
-
-    def __await__(self) -> Iterator[Any]:
-        method: Callable[[Any], Any] = self._coro.send
-        arg: Any = None
-        while True:
-            t0 = time.thread_time()
-            try:
-                yielded = method(arg)
-            except StopIteration as stop:
-                self.cpu_seconds += time.thread_time() - t0
-                return stop.value
-            except BaseException:
-                self.cpu_seconds += time.thread_time() - t0
-                raise
-            self.cpu_seconds += time.thread_time() - t0
-            try:
-                arg = yield yielded
-                method = self._coro.send
-            except GeneratorExit:
-                t1 = time.thread_time()
-                try:
-                    self._coro.close()
-                finally:
-                    self.cpu_seconds += time.thread_time() - t1
-                raise
-            except BaseException as exc:
-                arg = exc
-                method = self._coro.throw
-
-
-class _SyncProbeHandle:
-    """Track a daemon probe thread's future and live/final thread CPU time (#374)."""
-
-    def __init__(self, future: asyncio.Future[dict[str, Any]]) -> None:
-        self.future = future
-        self._lock = threading.Lock()
-        self._finished = False
-        self._thread_id: int | None = None
-        self._cpu_start: float | None = None
-        self._cpu_ms: float = 0.0
-
-    def start(self, cpu_start: float) -> None:
-        with self._lock:
-            self._thread_id = threading.get_ident()
-            self._cpu_start = cpu_start
-
-    def finish(self, cpu_end: float) -> None:
-        with self._lock:
-            self._finished = True
-            if self._cpu_start is not None:
-                self._cpu_ms = round(max(0.0, (cpu_end - self._cpu_start) * 1000.0), 2)
-
-    def cpu_ms(self) -> float:
-        with self._lock:
-            if self._finished or self._cpu_start is None or self._thread_id is None:
-                return self._cpu_ms
-            if hasattr(time, "pthread_getcpuclockid"):
-                with contextlib.suppress(OSError):
-                    now = time.clock_gettime(time.pthread_getcpuclockid(self._thread_id))
-                    return round(max(0.0, (now - self._cpu_start) * 1000.0), 2)
-            return self._cpu_ms
 
 
 _IN_FLIGHT_SYNC_LOCK = threading.Lock()
@@ -589,7 +525,7 @@ _IN_FLIGHT_SYNC_PROBES: set[str] = set()
 def _run_sync_in_daemon_thread(
     name: str,
     fn: Callable[[], dict[str, Any]],
-) -> _SyncProbeHandle:
+) -> asyncio.Future[dict[str, Any]]:
     """Run a blocking probe in its own daemon thread (#374).
 
     `asyncio.to_thread` uses the default executor, and `asyncio.run()` joins that executor when
@@ -599,13 +535,12 @@ def _run_sync_in_daemon_thread(
     """
     loop = asyncio.get_running_loop()
     future: asyncio.Future[dict[str, Any]] = loop.create_future()
-    handle = _SyncProbeHandle(future)
     with _IN_FLIGHT_SYNC_LOCK:
         if name in _IN_FLIGHT_SYNC_PROBES:
             future.set_result(
                 _outcome(FAIL, "previous probe thread is still blocked", latency_ms=0.0)
             )
-            return handle
+            return future
         _IN_FLIGHT_SYNC_PROBES.add(name)
 
     def _settle(result: dict[str, Any] | None, exc: BaseException | None) -> None:
@@ -619,13 +554,11 @@ def _run_sync_in_daemon_thread(
     def _target() -> None:
         result: dict[str, Any] | None = None
         error: BaseException | None = None
-        handle.start(time.thread_time())
         try:
             result = fn()
         except BaseException as exc:  # noqa: BLE001
             error = exc
         finally:
-            handle.finish(time.thread_time())
             with _IN_FLIGHT_SYNC_LOCK:
                 _IN_FLIGHT_SYNC_PROBES.discard(name)
         # The loop is closed when the probe answers after the deadline: drop the answer.
@@ -636,7 +569,7 @@ def _run_sync_in_daemon_thread(
     threading.Thread(
         target=ctx.run, args=(_target,), name=f"canary-probe-{name}", daemon=True
     ).start()
-    return handle
+    return future
 
 
 async def _sample_loop_lag(stop: asyncio.Event, interval: float = 0.05) -> float:
@@ -656,37 +589,19 @@ async def _sample_loop_lag(stop: asyncio.Event, interval: float = 0.05) -> float
 def run_all_checks() -> dict[str, Any]:
     """Execute all gating and informational dependency probes concurrently with bounded timeouts."""
     cfg = _settings()
+    browser_env = browser_telemetry_env()
     tracer = otel_trace.get_tracer(SERVICE_TRACER_NAME)
 
     async def _run_one(
         name: str, fn: Callable[[], Any], *, is_async: bool = False
     ) -> tuple[str, dict[str, Any]]:
         started = time.perf_counter()
-        cpu_ms = 0.0
         with tracer.start_as_current_span(
             f"canary.check.{name}", attributes={"canary.check": name}
         ) as span:
             try:
-                if is_async:
-                    awaitable = fn()
-                    if hasattr(awaitable, "send") and hasattr(awaitable, "throw"):
-                        timed = _TimedCoroutine(awaitable)
-                        try:
-                            res = await asyncio.wait_for(timed, timeout=CHECK_DEADLINE_SECONDS)
-                        finally:
-                            cpu_ms = round(timed.cpu_seconds * 1000.0, 2)
-                    else:
-                        cpu_start = time.thread_time()
-                        try:
-                            res = await asyncio.wait_for(awaitable, timeout=CHECK_DEADLINE_SECONDS)
-                        finally:
-                            cpu_ms = round((time.thread_time() - cpu_start) * 1000.0, 2)
-                else:
-                    handle = _run_sync_in_daemon_thread(name, fn)
-                    try:
-                        res = await asyncio.wait_for(handle.future, timeout=CHECK_DEADLINE_SECONDS)
-                    finally:
-                        cpu_ms = handle.cpu_ms()
+                awaitable = fn() if is_async else _run_sync_in_daemon_thread(name, fn)
+                res = await asyncio.wait_for(awaitable, timeout=CHECK_DEADLINE_SECONDS)
             except TimeoutError:
                 res = _outcome(
                     FAIL,
@@ -699,8 +614,7 @@ def run_all_checks() -> dict[str, Any]:
             span.set_attribute("canary.status", res["status"])
             span.set_attribute("canary.latency_ms", res["latency_ms"])
             span.set_attribute("canary.wall_ms", wall_ms)
-            span.set_attribute("canary.cpu_ms", cpu_ms)
-            _record_probe_telemetry(name, res, wall_ms=wall_ms, cpu_ms=cpu_ms)
+            _record_probe_telemetry(name, res, wall_ms=wall_ms)
             return name, res
 
     async def _gather_all() -> tuple[dict[str, dict[str, Any]], float, float]:
@@ -784,12 +698,14 @@ def run_all_checks() -> dict[str, Any]:
         "informational": list(INFORMATIONAL_CHECKS),
         "checks": final_checks,
         "capabilities": {
-            "openpanel_configured": bool(cfg.openpanel_client_id),
+            "openpanel_configured": bool(browser_env["OPENPANEL_CLIENT_ID"]),
             "openpanel_api_url_set": bool(cfg.openpanel_api_url),
-            "openpanel_script_url_set": bool(cfg.openpanel_script_url),
-            "browser_otel_configured": bool(cfg.next_public_otel_exporter_otlp_endpoint),
-            "browser_deployment_environment": cfg.next_public_deployment_environment or None,
-            "browser_git_sha": cfg.next_public_git_sha or None,
+            "openpanel_script_url_set": bool(browser_env["OPENPANEL_SCRIPT_URL"]),
+            "browser_otel_configured": bool(browser_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"]),
+            "browser_deployment_environment": (
+                browser_env["NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT"] or None
+            ),
+            "browser_git_sha": browser_env["NEXT_PUBLIC_GIT_SHA"] or None,
             "llm_configured": bool(cfg.llm_api_key),
             "s3_public_endpoint_set": bool(cfg.s3_public_endpoint),
             "schema_enum": CANARY_CAPABILITY_ENUM_NAME,
@@ -1350,21 +1266,23 @@ def fastapi_auth_me(request: Request) -> Response:
 
 
 def _openpanel_init_script(cfg: CanarySettings) -> str:
+    browser_env = browser_telemetry_env()
     return render_openpanel_script(
-        client_id=cfg.openpanel_client_id,
+        client_id=browser_env["OPENPANEL_CLIENT_ID"],
         api_url=cfg.openpanel_api_url,
-        script_url=cfg.openpanel_script_url,
-        environment=cfg.openpanel_environment.strip() or cfg.environment.strip(),
+        script_url=browser_env["OPENPANEL_SCRIPT_URL"],
+        environment=browser_env["OPENPANEL_ENVIRONMENT"] or cfg.environment.strip(),
         service=cfg.canary_service_name,
     )
 
 
 def _browser_otel_init_script(cfg: CanarySettings, resolved_sha: str) -> str:
+    browser_env = browser_telemetry_env()
     return render_browser_otel_script(
-        endpoint=cfg.next_public_otel_exporter_otlp_endpoint,
+        endpoint=browser_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"],
         service=cfg.canary_service_name,
-        environment=cfg.next_public_deployment_environment.strip() or cfg.environment.strip(),
-        git_sha=cfg.next_public_git_sha.strip() or resolved_sha,
+        environment=browser_env["NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT"] or cfg.environment.strip(),
+        git_sha=browser_env["NEXT_PUBLIC_GIT_SHA"] or resolved_sha,
     )
 
 

@@ -9,7 +9,7 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 
 | Name | Reads | Gives |
 |---|---|---|
-| `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a direct `psycopg` connection; `.pool(row_factory=None)`: cached `psycopg_pool.ConnectionPool`; `.connection(row_factory=None, timeout=None, direct=False)`: pooled transaction context manager; `.close()` / `Postgres.close_pools()`; `.probe(write=False, pooled=False)` |
+| `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a direct `psycopg` connection; `.pool(row_factory=None)`: cached `psycopg_pool.ConnectionPool`; `.connection(row_factory=None, timeout=None, direct=False)`: pooled transaction context manager; `.read_connection(row_factory=None, timeout=None, direct=False)`: pooled autocommit context manager; `.close()` / `Postgres.close_pools()`; `.probe(write=False, pooled=False)` |
 | `Redis` | `REDIS_URL` | `.client(**kwargs)`: cached `redis.Redis` (uncached on overrides); `.async_client(**kwargs)` (loop-scoped cache); `.close()` / context manager; `.probe(write=False, pooled=True)` |
 | `S3` | `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION`, `S3_USE_PATH_STYLE` | `.client(public=False, **kwargs)`: a `boto3` client; `.ensure_bucket()`; `.presign_get(key, expires_in=3600, public=True)`; `.probe(write=False)` |
 
@@ -24,7 +24,8 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
   `statement_timeout`, `pool_min_size` (0), `pool_max_size` (8), and `pool_timeout`.
 - `with Postgres.from_env() as db:` and `db.close()` close cached pools for that `Postgres`
   configuration; `Postgres.close_pools()` closes all cached pools across the process.
-  `db.connection()` yields a pooled transactional connection (falling back to `.connect()` when
+  `db.connection()` yields a pooled transactional connection, and `db.read_connection()` yields a
+  pooled autocommit (non-transactional) connection (both falling back to `.connect()` when
   `direct=True` or `psycopg.connect` is monkeypatched).
 - `Redis.client()`, `Redis.async_client()`, and `Redis.probe()` lazily cache and reuse
   client instances (`with Redis.from_env() as rds:` / `rds.close()` closes cached clients cleanly).

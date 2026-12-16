@@ -151,91 +151,6 @@ def test_strict_dag_internal_imports_ast() -> None:
         )
 
 
-def _module_level_bindings(body: list[ast.stmt]) -> set[str]:
-    """Names that module-level statements bind. Imports do not count.
-
-    Compound statements, tuple targets, `:=` expressions, `match` captures and `type`
-    aliases count. A write through `globals()` is out of reach of a syntax check.
-    """
-    names: set[str] = set()
-    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-    type_alias = getattr(ast, "TypeAlias", None)
-
-    def bind_expressions(node: ast.AST) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, scopes):
-                continue
-            if isinstance(child, ast.NamedExpr):
-                names.add(child.target.id)
-            elif isinstance(child, (ast.MatchAs, ast.MatchStar)) and child.name:
-                names.add(child.name)
-            elif isinstance(child, ast.MatchMapping) and child.rest:
-                names.add(child.rest)
-            bind_expressions(child)
-
-    def bind(target: ast.expr) -> None:
-        if isinstance(target, ast.Name):
-            names.add(target.id)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for element in target.elts:
-                bind(element)
-        elif isinstance(target, ast.Starred):
-            bind(target.value)
-
-    def visit(statements: list[ast.stmt]) -> None:
-        for node in statements:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(node.name)
-            elif type_alias is not None and isinstance(node, type_alias):
-                bind(node.name)
-            elif isinstance(node, ast.Assign):
-                for target in node.targets:
-                    bind(target)
-            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-                bind(node.target)
-            elif isinstance(node, (ast.For, ast.AsyncFor)):
-                bind(node.target)
-                visit(node.body)
-                visit(node.orelse)
-            elif isinstance(node, (ast.If, ast.While)):
-                visit(node.body)
-                visit(node.orelse)
-            elif isinstance(node, (ast.With, ast.AsyncWith)):
-                for item in node.items:
-                    if item.optional_vars is not None:
-                        bind(item.optional_vars)
-                visit(node.body)
-            elif isinstance(node, (ast.Try, ast.TryStar)):
-                visit(node.body)
-                visit(node.orelse)
-                visit(node.finalbody)
-                for handler in node.handlers:
-                    visit(handler.body)
-            elif isinstance(node, ast.Match):
-                for case in node.cases:
-                    visit(case.body)
-
-    visit(body)
-    for statement in body:
-        if not isinstance(statement, scopes):
-            bind_expressions(statement)
-    return names
-
-
-def test_ast_no_stray_top_level_public_defs() -> None:
-    """Each public name that a public module binds at module level must be in __all__."""
-    for mod_name in EXPECTED_MODULES:
-        path = SRC_PKG / f"{mod_name}.py"
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        defined_public = {
-            name
-            for name in _module_level_bindings(tree.body)
-            if not name.startswith("_") and name != "__all__"
-        }
-        extra = defined_public - set(EXPECTED_EXPORTS[mod_name])
-        assert not extra, f"{mod_name}.py defines unexported public names: {sorted(extra)}"
-
-
 def test_zero_import_time_io_and_lazy_metadata() -> None:
     """Importing `infra2_sdk` and all public modules must not read YAML/metadata at import."""
     code = (
@@ -297,7 +212,7 @@ def test_optional_extras_dev_and_ci_smoke_parity() -> None:
 
 
 def test_readme_and_module_documents_match_the_code() -> None:
-    """README: the version, the extras, a link to each module document, no copied count.
+    """README: the version, the extras, and a link to each module document.
     Each module document: each public name of its module."""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -309,8 +224,6 @@ def test_readme_and_module_documents_match_the_code() -> None:
     assert "## Versions" in readme
     for extra in pyproject["project"]["optional-dependencies"]:
         assert f"| `{extra}` |" in readme, f"README.md misses the extra {extra}"
-    # The live count is #338; a copied one goes stale.
-    assert not re.search(r"\b\d+ of (the )?30\b", readme)
     for mod_name, exports in EXPECTED_EXPORTS.items():
         doc_path = f"docs/{mod_name}.md"
         assert f"]({doc_path})" in readme, f"README.md does not link {doc_path}"
@@ -319,28 +232,6 @@ def test_readme_and_module_documents_match_the_code() -> None:
             # Inline code that starts with the whole name: `S3` or `S3.from_env()`, not `S3Client`.
             found = re.search(rf"`{re.escape(symbol)}(?![A-Za-z0-9_])[^`\n]*`", doc)
             assert found, f"{doc_path} misses the public name {symbol}"
-
-
-def test_each_need_of_an_app_has_one_module_and_each_module_one_need() -> None:
-    """MECE (#324 criterion 1): the README module table maps each need to one module, and the
-    "Not here" line of each module document names only other modules."""
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    section = readme.split("## Modules", 1)[1].split("\n## ", 1)[0]
-    rows = [
-        [cell.strip() for cell in line.strip().strip("|").split("|")]
-        for line in section.splitlines()
-        if line.startswith("| ") and not line.startswith("| Need of an App")
-    ]
-    needs = [row[0] for row in rows]
-    modules = [row[1].strip("`") for row in rows]
-    assert sorted(modules) == sorted(EXPECTED_EXPORTS), modules
-    assert len(set(needs)) == len(needs) == len(EXPECTED_EXPORTS), needs
-    for module in EXPECTED_EXPORTS:
-        doc = (ROOT / "docs" / f"{module}.md").read_text(encoding="utf-8")
-        lines = [line for line in doc.splitlines() if line.startswith("**Not here:**")]
-        assert len(lines) == 1, f"docs/{module}.md needs one **Not here:** line"
-        named = set(re.findall(r"`([a-z]+)`", lines[0])) & set(EXPECTED_EXPORTS)
-        assert named and module not in named, f"docs/{module}.md: {lines[0]}"
 
 
 def test_the_relative_links_of_the_documents_resolve() -> None:

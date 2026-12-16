@@ -4,6 +4,24 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.9] - 2026-12-16
+
+### Added
+
+- **`storage`**: Add `Postgres.read_connection()` yielding a pooled autocommit (non-transactional) connection with monkeypatch-safe direct fallback (`#407`).
+- **`delivery`**: Default `delivery surface` `--url`, `--expected-version`, and `--expected-sha` from `APP_URL`, `APP_VERSION_REF`, and `APP_COMMIT_SHA` when omitted (explicit CLI flags win; fails closed when both `--url` and `APP_URL` are unset) (`#407`).
+- **`canary/todo`**: Add idempotent Class-A additive Alembic migration `0002_todo_worker_check_idx` (`ix_todos_completed_created_at`) and run `worker` by default in `canary/todo/compose.yaml` (`#407`).
+
+### Changed
+
+- **`_core` / `http` / `delivery`**: Extract stdlib-only `Retry-After` parsing and exponential backoff into `_core`, wire `httpx` retry transports and mounts via public constructor arguments without post-init private attribute mutation, and deduplicate retry loops (`#407`).
+- **`storage` / `telemetry` / `service` / `llm`**: Replace brittle `psycopg.connect` identity check and remove unnecessary private-attribute monkeypatches and helpers (`#407`).
+- **`canary/todo`**: Switch `stack_check.py` post-recovery check to `delivery surface`, move browser-only `NEXT_PUBLIC_*`/`OPENPANEL_*` env reads out of `CanarySettings` into `ui.py` (regenerating `env.manifest.json`), and replace VCR cassettes with an in-process Z.AI HTTP stub (`#407`).
+
+### Removed
+
+- **Bloat cleanup**: Remove `pytest-recording` / `vcrpy` and `canary/todo/tests/cassettes/`, unused `_TimedCoroutine` / `_SyncProbeHandle` CPU profilers in `canary/todo/app.py`, duplicate `additive_not_null_no_default` parameter in `_schema_gate.classify_rollback`, dead `#338` public-name census links, and custom AST/doc-prose regex guards in `tests/test_architecture_guards.py` (`#407`).
+
 ## [4.16.8] - 2026-12-16
 
 ### Fixed

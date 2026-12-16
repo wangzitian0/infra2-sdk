@@ -4,21 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import ipaddress
 import math
 import threading
 import time
+import urllib.request
 from collections import deque
 from collections.abc import Callable, Collection, Mapping
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from typing import Any
 
 from opentelemetry import propagate
 
 from infra2_sdk._core import (
     TRANSIENT_HTTP_STATUSES,
+    compute_backoff_delay,
     default_user_agent,
     is_transient_http_transport_error,
+    parse_retry_after,
     require_optional,
     validate_positive_float,
 )
@@ -33,17 +35,6 @@ def _inject_correlation_headers(headers: Any) -> None:
     propagate.inject(headers)
 
 
-def _header_retry_after(headers: Any) -> str:
-    if headers is None:
-        return ""
-    if isinstance(headers, Mapping):
-        for key, value in headers.items():
-            if str(key).lower() == "retry-after":
-                return str(value or "").strip()
-        return ""
-    return str(headers.get("retry-after") or headers.get("Retry-After") or "").strip()
-
-
 def _retry_delay(
     headers: Any,
     attempt: int,
@@ -51,21 +42,101 @@ def _retry_delay(
     backoff_base: float,
     max_backoff: float,
 ) -> float:
-    raw = _header_retry_after(headers)
-    if raw:
-        try:
-            delay_val = float(raw)
-            if math.isfinite(delay_val):
-                return min(max_backoff, max(0.0, delay_val))
-        except ValueError:
+    return compute_backoff_delay(
+        attempt,
+        backoff_base=backoff_base,
+        max_backoff=max_backoff,
+        retry_after=parse_retry_after(headers),
+    )
+
+
+class _RetryPolicy:
+    """Shared retry predicate and backoff state for transports and ``request_with_retry``."""
+
+    def __init__(
+        self,
+        *,
+        statuses: frozenset[int],
+        backoff_base: float,
+        max_backoff: float,
+        around_attempt: Callable[[int, Callable[[], Any]], Any] | None = None,
+        should_retry_response: Callable[[Any], Any] | None = None,
+    ) -> None:
+        self.statuses = statuses
+        self.backoff_base = backoff_base
+        self.max_backoff = max_backoff
+        self.around_attempt = around_attempt
+        self.should_retry_response = should_retry_response
+
+    def error_delay(self, exc: BaseException, attempt: int, attempts: int) -> float | None:
+        if not is_transient_http_transport_error(exc) or attempt + 1 >= attempts:
+            return None
+        return _retry_delay(
+            None, attempt, backoff_base=self.backoff_base, max_backoff=self.max_backoff
+        )
+
+    def response_delay(
+        self,
+        resp: Any,
+        attempt: int,
+        attempts: int,
+        *,
+        pred_result: bool = False,
+    ) -> float | None:
+        if attempt + 1 >= attempts:
+            return None
+        status = getattr(resp, "status_code", None)
+        should_retry = (status is not None and int(status) in self.statuses) or pred_result
+        if not should_retry:
+            return None
+        return _retry_delay(
+            getattr(resp, "headers", None),
+            attempt,
+            backoff_base=self.backoff_base,
+            max_backoff=self.max_backoff,
+        )
+
+    def invoke_sync(self, send_once: Callable[[], Any], attempt: int) -> Any:
+        if self.around_attempt is None:
+            return send_once()
+        return self.around_attempt(attempt + 1, send_once)
+
+    async def invoke_async(self, send_once: Callable[[], Any], attempt: int) -> Any:
+        raw = (
+            self.around_attempt(attempt + 1, send_once)
+            if self.around_attempt is not None
+            else send_once()
+        )
+        return await raw if inspect.isawaitable(raw) else raw
+
+    async def eval_predicate_async(self, resp: Any) -> bool:
+        if self.should_retry_response is None:
+            return False
+        res = self.should_retry_response(resp)
+        return bool(await res if inspect.isawaitable(res) else res)
+
+
+def _env_proxy_urls() -> dict[str, str | None]:
+    """Read HTTP(S)/NO_PROXY environment variables into httpx mount keys."""
+    proxies = urllib.request.getproxies()
+    mounts: dict[str, str | None] = {}
+    for scheme in ("http", "https", "all"):
+        if target := proxies.get(scheme):
+            mounts[f"{scheme}://"] = target if "://" in target else f"http://{target}"
+    for host in (h.strip() for h in proxies.get("no", "").split(",")):
+        if host == "*":
+            return {}
+        if not host:
+            continue
+        if "://" in host:
+            mounts[host] = None
+        else:
             try:
-                dt = parsedate_to_datetime(raw)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=UTC)
-                return min(max_backoff, max(0.0, (dt - datetime.now(UTC)).total_seconds()))
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return min(max_backoff, backoff_base * (2 ** min(attempt, 60)))
+                addr = ipaddress.ip_address(host.split("/", 1)[0])
+                mounts[f"all://[{host}]" if addr.version == 6 else f"all://{host}"] = None
+            except ValueError:
+                mounts[f"all://{host}" if host.lower() == "localhost" else f"all://*{host}"] = None
+    return mounts
 
 
 def _effective_attempts(
@@ -113,33 +184,11 @@ def _build_retry_transport(
     *,
     async_client: bool,
     max_attempts: int,
-    retry_statuses: Collection[int],
-    backoff_base: float,
-    max_backoff: float,
     retry_non_idempotent: bool,
-    around_attempt: Callable[[int, Callable[[], Any]], Any] | None = None,
-    should_retry_response: Callable[[Any], bool] | None = None,
+    policy: _RetryPolicy,
     sleep: Callable[[float], Any] | None = None,
 ) -> Any:
-    statuses = frozenset(int(code) for code in retry_statuses)
-    needs_read = around_attempt is not None or should_retry_response is not None
-
-    def _exc_delay(exc: Exception, attempt: int, attempts: int) -> float | None:
-        if not is_transient_http_transport_error(exc) or attempt + 1 >= attempts:
-            return None
-        return _retry_delay(None, attempt, backoff_base=backoff_base, max_backoff=max_backoff)
-
-    def _resp_delay(resp: Any, attempt: int, attempts: int) -> float | None:
-        if attempt + 1 >= attempts:
-            return None
-        should_retry = int(resp.status_code) in statuses or (
-            should_retry_response is not None and bool(should_retry_response(resp))
-        )
-        if not should_retry:
-            return None
-        return _retry_delay(
-            resp.headers, attempt, backoff_base=backoff_base, max_backoff=max_backoff
-        )
+    needs_read = policy.around_attempt is not None or policy.should_retry_response is not None
 
     if async_client:
 
@@ -160,17 +209,15 @@ def _build_retry_transport(
                         return resp
 
                     try:
-                        resp = (
-                            await around_attempt(attempt + 1, _send_once)
-                            if around_attempt is not None
-                            else await _send_once()
-                        )
+                        resp = await policy.invoke_async(_send_once, attempt)
                     except Exception as exc:
-                        if (wait := _exc_delay(exc, attempt, attempts)) is None:
+                        if (wait := policy.error_delay(exc, attempt, attempts)) is None:
                             raise
                         await sleep_fn(wait)
                         continue
-                    if (wait := _resp_delay(resp, attempt, attempts)) is None:
+                    pred = await policy.eval_predicate_async(resp)
+                    wait = policy.response_delay(resp, attempt, attempts, pred_result=pred)
+                    if wait is None:
                         return resp
                     await resp.aclose()
                     await sleep_fn(wait)
@@ -198,17 +245,19 @@ def _build_retry_transport(
                     return resp
 
                 try:
-                    resp = (
-                        around_attempt(attempt + 1, _send_once)
-                        if around_attempt is not None
-                        else _send_once()
-                    )
+                    resp = policy.invoke_sync(_send_once, attempt)
                 except Exception as exc:
-                    if (wait := _exc_delay(exc, attempt, attempts)) is None:
+                    if (wait := policy.error_delay(exc, attempt, attempts)) is None:
                         raise
                     sleep_fn(wait)
                     continue
-                if (wait := _resp_delay(resp, attempt, attempts)) is None:
+                pred = (
+                    bool(policy.should_retry_response(resp))
+                    if policy.should_retry_response is not None
+                    else False
+                )
+                wait = policy.response_delay(resp, attempt, attempts, pred_result=pred)
+                if wait is None:
                     return resp
                 resp.close()
                 sleep_fn(wait)
@@ -309,10 +358,15 @@ def _build_httpx_client(
         client_kw["event_hooks"] = merged_hooks
     if transport is not None:
         client_kw["transport"] = transport
-    client_kw.update(extra)
 
-    client = client_cls(**client_kw)
     if max_attempts > 1 or around_attempt is not None or should_retry_response is not None:
+        policy = _RetryPolicy(
+            statuses=frozenset(int(code) for code in retry_statuses),
+            backoff_base=backoff_base,
+            max_backoff=max_backoff,
+            around_attempt=around_attempt,
+            should_retry_response=should_retry_response,
+        )
 
         def _wrap(tr: Any) -> Any:
             return _build_retry_transport(
@@ -320,23 +374,47 @@ def _build_httpx_client(
                 tr,
                 async_client=async_client,
                 max_attempts=max_attempts,
-                retry_statuses=retry_statuses,
-                backoff_base=backoff_base,
-                max_backoff=max_backoff,
                 retry_non_idempotent=retry_non_idempotent,
-                around_attempt=around_attempt,
-                should_retry_response=should_retry_response,
+                policy=policy,
                 sleep=sleep,
             )
 
-        if getattr(client, "_transport", None) is not None:
-            client._transport = _wrap(client._transport)
-        mounts = getattr(client, "_mounts", None)
-        if isinstance(mounts, dict):
-            for pattern, tr in list(mounts.items()):
-                if tr is not None:
-                    mounts[pattern] = _wrap(tr)
-    return client
+        transport_cls = httpx.AsyncHTTPTransport if async_client else httpx.HTTPTransport
+        trust_env = bool(extra.get("trust_env", True))
+        transport_kw = {
+            "verify": verify,
+            "cert": extra.get("cert"),
+            "trust_env": trust_env,
+            "http1": extra.get("http1", True),
+            "http2": extra.get("http2", False),
+            "limits": limits,
+        }
+        base_transport = transport if transport is not None else transport_cls(**transport_kw)
+        client_kw["transport"] = _wrap(base_transport)
+
+        proxy = extra.pop("proxy", None)
+        caller_mounts = extra.pop("mounts", None)
+        raw_mounts: dict[str, Any] = {}
+        if proxy is not None:
+            proxy_obj = httpx.Proxy(url=proxy) if isinstance(proxy, (str, httpx.URL)) else proxy
+            raw_mounts["all://"] = transport_cls(**transport_kw, proxy=proxy_obj)
+        elif trust_env and transport is None:
+            for key, proxy_url in _env_proxy_urls().items():
+                raw_mounts[key] = (
+                    None
+                    if proxy_url is None
+                    else transport_cls(**transport_kw, proxy=httpx.Proxy(url=proxy_url))
+                )
+        if isinstance(caller_mounts, Mapping):
+            raw_mounts.update(caller_mounts)
+        if raw_mounts:
+            client_kw["mounts"] = {
+                pattern: (_wrap(tr) if tr is not None else None)
+                for pattern, tr in raw_mounts.items()
+            }
+
+    client_kw.update(extra)
+    return client_cls(**client_kw)
 
 
 def create_http_client(
@@ -437,6 +515,30 @@ def create_async_http_client(
     )
 
 
+def _call_client(
+    req_fn: Any,
+    method_fn: Any,
+    upper_method: str,
+    url: str,
+    request_kwargs: Mapping[str, Any],
+) -> Any:
+    if callable(req_fn):
+        return req_fn(upper_method, url, **request_kwargs)
+    return method_fn(url, **request_kwargs)
+
+
+async def _close_response_async(resp: Any) -> None:
+    aclose_fn = getattr(resp, "aclose", None)
+    if callable(aclose_fn):
+        closed = aclose_fn()
+        if inspect.isawaitable(closed):
+            await closed
+        return
+    close_fn = getattr(resp, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
 async def _request_with_retry_async(
     req_fn: Any,
     method_fn: Any,
@@ -444,67 +546,67 @@ async def _request_with_retry_async(
     url: str,
     *,
     attempts: int,
-    statuses: frozenset[int],
-    backoff_base: float,
-    max_backoff: float,
-    around_attempt: Callable[[int, Callable[[], Any]], Any] | None,
-    should_retry_response: Callable[[Any], Any] | None,
+    policy: _RetryPolicy,
     sleep_fn: Callable[[float], Any],
     request_kwargs: Mapping[str, Any],
 ) -> Any:
+    async def _send_once() -> Any:
+        call = _call_client(req_fn, method_fn, upper_method, url, request_kwargs)
+        return await call if inspect.isawaitable(call) else call
+
     for attempt_idx in range(attempts):
-
-        async def _send_once() -> Any:
-            call = (
-                req_fn(upper_method, url, **request_kwargs)
-                if callable(req_fn)
-                else method_fn(url, **request_kwargs)
-            )
-            return await call if inspect.isawaitable(call) else call
-
         try:
-            raw_resp = (
-                around_attempt(attempt_idx + 1, _send_once)
-                if around_attempt is not None
-                else _send_once()
-            )
-            resp = await raw_resp if inspect.isawaitable(raw_resp) else raw_resp
+            resp = await policy.invoke_async(_send_once, attempt_idx)
         except Exception as exc:
-            if not is_transient_http_transport_error(exc) or attempt_idx + 1 >= attempts:
+            if (delay := policy.error_delay(exc, attempt_idx, attempts)) is None:
                 raise
-            delay = _retry_delay(
-                None, attempt_idx, backoff_base=backoff_base, max_backoff=max_backoff
-            )
             slept = sleep_fn(delay)
             if inspect.isawaitable(slept):
                 await slept
             continue
-
-        status = getattr(resp, "status_code", None)
-        pred_result = should_retry_response(resp) if should_retry_response is not None else False
-        if inspect.isawaitable(pred_result):
-            pred_result = await pred_result
-        should_retry = (status is not None and int(status) in statuses) or bool(pred_result)
-        if not should_retry or attempt_idx + 1 >= attempts:
+        pred = await policy.eval_predicate_async(resp)
+        if (delay := policy.response_delay(resp, attempt_idx, attempts, pred_result=pred)) is None:
             return resp
-        aclose_fn = getattr(resp, "aclose", None)
-        if callable(aclose_fn):
-            closed = aclose_fn()
-            if inspect.isawaitable(closed):
-                await closed
-        else:
-            close_fn = getattr(resp, "close", None)
-            if callable(close_fn):
-                close_fn()
-        delay = _retry_delay(
-            getattr(resp, "headers", None),
-            attempt_idx,
-            backoff_base=backoff_base,
-            max_backoff=max_backoff,
-        )
+        await _close_response_async(resp)
         slept = sleep_fn(delay)
         if inspect.isawaitable(slept):
             await slept
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _request_with_retry_sync(
+    req_fn: Any,
+    method_fn: Any,
+    upper_method: str,
+    url: str,
+    *,
+    attempts: int,
+    policy: _RetryPolicy,
+    sleep_fn: Callable[[float], Any],
+    request_kwargs: Mapping[str, Any],
+) -> Any:
+    def _send_once() -> Any:
+        return _call_client(req_fn, method_fn, upper_method, url, request_kwargs)
+
+    for attempt_idx in range(attempts):
+        try:
+            resp = policy.invoke_sync(_send_once, attempt_idx)
+        except Exception as exc:
+            if (delay := policy.error_delay(exc, attempt_idx, attempts)) is None:
+                raise
+            sleep_fn(delay)
+            continue
+        pred = (
+            bool(policy.should_retry_response(resp))
+            if policy.should_retry_response is not None
+            else False
+        )
+        if (delay := policy.response_delay(resp, attempt_idx, attempts, pred_result=pred)) is None:
+            return resp
+        close_fn = getattr(resp, "close", None)
+        if callable(close_fn):
+            close_fn()
+        sleep_fn(delay)
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -536,12 +638,18 @@ def request_with_retry(
     )
     upper_method = method.strip().upper()
     attempts = max_attempts if (retry_non_idempotent or upper_method in _IDEMPOTENT_METHODS) else 1
-    statuses = frozenset(int(code) for code in retry_statuses)
     req_fn = getattr(client, "request", None)
     method_fn = getattr(client, upper_method.lower(), None)
     if not callable(req_fn) and not callable(method_fn):
         raise TypeError("client must expose .request(...) or a matching HTTP method callable")
 
+    policy = _RetryPolicy(
+        statuses=frozenset(int(code) for code in retry_statuses),
+        backoff_base=backoff_base,
+        max_backoff=max_backoff,
+        around_attempt=around_attempt,
+        should_retry_response=should_retry_response,
+    )
     httpx = require_optional("httpx", extra="http")
     is_async = isinstance(client, httpx.AsyncClient) or inspect.iscoroutinefunction(
         req_fn if callable(req_fn) else method_fn
@@ -553,56 +661,20 @@ def request_with_retry(
             upper_method,
             url,
             attempts=attempts,
-            statuses=statuses,
-            backoff_base=backoff_base,
-            max_backoff=max_backoff,
-            around_attempt=around_attempt,
-            should_retry_response=should_retry_response,
+            policy=policy,
             sleep_fn=sleep or asyncio.sleep,
             request_kwargs=request_kwargs,
         )
-
-    sleep_fn = sleep or time.sleep
-    for attempt_idx in range(attempts):
-
-        def _send_once() -> Any:
-            if callable(req_fn):
-                return req_fn(upper_method, url, **request_kwargs)
-            return method_fn(url, **request_kwargs)
-
-        try:
-            resp = (
-                around_attempt(attempt_idx + 1, _send_once)
-                if around_attempt is not None
-                else _send_once()
-            )
-        except Exception as exc:
-            if not is_transient_http_transport_error(exc) or attempt_idx + 1 >= attempts:
-                raise
-            delay = _retry_delay(
-                None, attempt_idx, backoff_base=backoff_base, max_backoff=max_backoff
-            )
-            sleep_fn(delay)
-            continue
-
-        status = getattr(resp, "status_code", None)
-        should_retry = (status is not None and int(status) in statuses) or (
-            should_retry_response is not None and bool(should_retry_response(resp))
-        )
-        if not should_retry or attempt_idx + 1 >= attempts:
-            return resp
-        close_fn = getattr(resp, "close", None)
-        if callable(close_fn):
-            close_fn()
-        sleep_fn(
-            _retry_delay(
-                getattr(resp, "headers", None),
-                attempt_idx,
-                backoff_base=backoff_base,
-                max_backoff=max_backoff,
-            )
-        )
-    raise AssertionError("unreachable")  # pragma: no cover
+    return _request_with_retry_sync(
+        req_fn,
+        method_fn,
+        upper_method,
+        url,
+        attempts=attempts,
+        policy=policy,
+        sleep_fn=sleep or time.sleep,
+        request_kwargs=request_kwargs,
+    )
 
 
 class RateLimitWindow:

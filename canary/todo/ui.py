@@ -4,7 +4,23 @@ from __future__ import annotations
 
 import html
 import json
+import os
+from collections.abc import Mapping
 from urllib.parse import urlsplit
+
+
+def browser_telemetry_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Read optional browser-only OpenPanel and OTLP env vars outside CanarySettings."""
+    env = os.environ if environ is None else environ
+    keys = (
+        "OPENPANEL_CLIENT_ID",
+        "OPENPANEL_ENVIRONMENT",
+        "OPENPANEL_SCRIPT_URL",
+        "NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT",
+        "NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT",
+        "NEXT_PUBLIC_GIT_SHA",
+    )
+    return {k: env.get(k, "").strip() for k in keys}
 
 
 def _safe_http_url(value: str) -> str:

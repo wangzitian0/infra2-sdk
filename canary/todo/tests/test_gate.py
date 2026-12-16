@@ -29,7 +29,7 @@ OWN_ROWS = tuple(c["id"] for c in json.loads(MANIFEST.read_text(encoding="utf-8"
 # service key.
 SERVICE_ROWS = tuple(i for i in OWN_ROWS if "running_service" in ROWS[i].needs)
 # The service key that the platform sets in the App and in the hook (`INFRA_SERVICE_ID`).
-KEY = "todo_v4_15/app"
+KEY = "todo_v4_16/app"
 
 
 def _run_row(row_id: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -61,9 +61,9 @@ def _slot(
         "ok": True,
         "status": "healthy",
         "service": KEY,
-        "version": "v4.15.4",
+        "version": "v4.16.9",
         "git_sha": "abc1234",
-        "sdk_version": "4.15.4",
+        "sdk_version": "4.16.9",
         "canary": {"ok": True, "checked_at": _now()},
         **(health or {}),
     }
@@ -108,7 +108,7 @@ def _slot(
 def test_a_healthy_slot_passes_each_gate() -> None:
     with _slot() as url:
         assert gate.check(url, service=KEY) == []
-        assert gate.check(url, service=KEY, sso=True, expected_version="v4.15.4") == []
+        assert gate.check(url, service=KEY, sso=True, expected_version="v4.16.9") == []
         assert gate.check(url, service=KEY, expected_version="local") == [
             "--expected-version 'local' is not a release tag vX.Y.Z"
         ], "a release gate needs a release"
@@ -129,11 +129,11 @@ def test_a_healthy_slot_passes_each_gate() -> None:
         ({"canary": {"ok": True, "checked_at": "2020-01-01T00:00:00Z"}}, {}, "verdict is"),
         ({"canary": {"ok": True}}, {}, "verdict is None"),
         ({"canary": {"ok": True, "checked_at": "2099-01-01T00:00:00Z"}}, {}, "verdict is -"),
-        ({}, {"service": "todo_v4_14/app"}, "service is 'todo_v4_15/app', not 'todo_v4_14/app'"),
-        ({}, {"service": ""}, "service is 'todo_v4_15/app', not ''"),
-        ({}, {"expected_version": "v9.9.9"}, "version is 'v4.15.4', not 'v9.9.9'"),
-        ({"sdk_version": "4.15.3"}, {"expected_version": "v4.15.4"}, "sdk_version is '4.15.3'"),
-        ({"sdk_version": None}, {"expected_version": "v4.15.4"}, "sdk_version is None"),
+        ({}, {"service": "todo_v4_15/app"}, "service is 'todo_v4_16/app', not 'todo_v4_15/app'"),
+        ({}, {"service": ""}, "service is 'todo_v4_16/app', not ''"),
+        ({}, {"expected_version": "v9.9.9"}, "version is 'v4.16.9', not 'v9.9.9'"),
+        ({"sdk_version": "4.16.8"}, {"expected_version": "v4.16.9"}, "sdk_version is '4.16.8'"),
+        ({"sdk_version": None}, {"expected_version": "v4.16.9"}, "sdk_version is None"),
     ],
 )
 def test_each_failed_check_is_named(health: dict, kwargs: dict, problem: str) -> None:
@@ -245,7 +245,7 @@ def test_a_row_of_a_running_service_stops_without_infra_service_id(row_id: str) 
     # The runner gives a row only the names that it lists (`hook_env`).
     assert "INFRA_SERVICE_ID" in ROWS[row_id].required_env, row_id
     with _slot() as url:
-        proc = _run_row(row_id, {"APP_URL": url, "APP_VERSION_REF": "v4.15.4"})
+        proc = _run_row(row_id, {"APP_URL": url, "APP_VERSION_REF": "v4.16.9"})
     assert proc.returncode != 0
     assert "INFRA_SERVICE_ID" in proc.stderr, proc.stderr
 
@@ -254,9 +254,9 @@ def test_a_gate_row_checks_the_service_key_of_the_hook() -> None:
     with _slot() as url:
         passed = _run_row("preview_gate", {"APP_URL": url, "INFRA_SERVICE_ID": KEY})
         assert passed.returncode == 0, (passed.stdout, passed.stderr)
-        other = _run_row("preview_gate", {"APP_URL": url, "INFRA_SERVICE_ID": "todo_v4_14/app"})
+        other = _run_row("preview_gate", {"APP_URL": url, "INFRA_SERVICE_ID": "todo_v4_15/app"})
     assert other.returncode == 1
-    assert "service is 'todo_v4_15/app', not 'todo_v4_14/app'" in other.stderr, other.stderr
+    assert "service is 'todo_v4_16/app', not 'todo_v4_15/app'" in other.stderr, other.stderr
 
 
 def test_cold_start_polling_waits_until_checked_at_populates(

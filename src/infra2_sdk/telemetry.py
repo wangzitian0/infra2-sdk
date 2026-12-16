@@ -44,7 +44,9 @@ class Telemetry:
         ``opentelemetry`` API for spans and metrics. ``log_level=None`` leaves the logging
         configuration as it is. ``manifest`` names more variables to redact.
         """
-        keys = manifest._sensitive_env_names() if manifest is not None else ()
+        keys = (
+            frozenset(f.env for f in manifest.fields if f.sensitive) if manifest is not None else ()
+        )
         enabled = _telemetry_runtime.start_process(name, sensitive_keys=keys, log_level=log_level)
         return cls(enabled=enabled, on_sigterm=on_sigterm)
 

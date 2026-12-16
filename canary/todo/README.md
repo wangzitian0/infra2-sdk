@@ -4,8 +4,6 @@ The reference App of the SDK. Each release of the SDK publishes its image,
 `ghcr.io/wangzitian0/infra2-canary-todo:vX.Y.Z`, which runs that SDK version. infra2 runs it on
 Staging, with a real LLM call, before an App moves to the release.
 
-Which public names of the SDK it uses: [#338](https://github.com/wangzitian0/infra2-sdk/issues/338), updated by CI.
-
 ## What each file shows
 
 | File | Shows |
@@ -41,7 +39,7 @@ For a minimal new FastAPI App template with zero Canary probes or file renames, 
   Without it the app and the worker do not start, and each gate row stops. `/api/canary/status` and `/api/health` report it as `service`; `/health`
   of the SDK reports the telemetry name (`CANARY_SERVICE_NAME`), which the platform also sets
   for each instance. The image
-  holds no key, so one image runs as each service of its SDK line, for example `todo_v4_15/app`.
+  holds no key, so one image runs as each service of its SDK line, for example `todo_v4_16/app`.
   The manifest `service` is `todo/app`. The local stack sets the key to that value.
 - **CORS only for a local run.** It is on only when `ENVIRONMENT` is `local_dev` or
   `local_test`; a deployed slot serves its page and API from one origin.
@@ -69,7 +67,7 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
   (in `canary/todo`) fails when `env.manifest.json` is not the manifest of `CanarySettings`. To
   update it, run the same command with `export`.
 - `unit`: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
-  are recorded (`tests/cassettes/`).
+  are stubbed by an in-process HTTP stub.
 - `stack`: `stack_check.py` sets `INFRA_SERVICE_ID` to the manifest `service` (`todo/app`) and
   starts `compose.yaml` with `docker compose` or `podman compose`:
   PostgreSQL 16, Redis 7, an S3 store (RustFS), an OTLP stub and an LLM stub. It checks the
@@ -87,5 +85,5 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
 
 ## Not covered here
 
-- `STAGE_METADATA` of `delivery`: the infra2 runner reads it; an App does not (#338).
+- `STAGE_METADATA` of `delivery`: the infra2 runner reads it; an App does not.
 - A real LLM: only infra2 Staging calls one.
