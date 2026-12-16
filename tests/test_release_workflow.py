@@ -497,7 +497,7 @@ def test_the_image_job_promotes_only_when_the_registry_has_no_such_tag(
     )
 
 
-def test_ci_write_once_short_sha_matrix_and_census_schedule() -> None:
+def test_ci_write_once_short_sha_matrix() -> None:
     ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
     matrix_versions = ci["jobs"]["test"]["strategy"]["matrix"]["python-version"]
     assert matrix_versions == ["3.11", "3.12", "3.13"]
@@ -507,6 +507,3 @@ def test_ci_write_once_short_sha_matrix_and_census_schedule() -> None:
     assert "scripts/registry_tag_digest.sh" in push_step["run"]
     assert push_step["env"]["REGISTRY_USER"] == "${{ github.actor }}"
     assert push_step["env"]["REGISTRY_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
-
-    census = yaml.safe_load((WORKFLOWS / "public-name-census.yml").read_text(encoding="utf-8"))
-    assert "schedule" not in census[True]

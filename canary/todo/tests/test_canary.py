@@ -403,11 +403,15 @@ def test_the_postgres_check_fails_without_the_table_and_runs_no_ddl(monkeypatch)
         def __init__(self, **_kwargs: object) -> None:
             return None
 
-        def probe(self, *, write: bool = False) -> ProbeResult:
+        def probe(self, *, write: bool = False, pooled: bool = False) -> ProbeResult:
+            assert write is True and pooled is True
             return ProbeResult(name="postgres", ok=True, detail="ok")
 
-        def connect(self, **_kwargs: object) -> _Conn:
+        def connection(self, **_kwargs: object) -> _Conn:
             return _Conn()
+
+        def close(self) -> None:
+            return None
 
     monkeypatch.setattr(todo_mod, "Postgres", _Postgres)
     outcome = todo_mod._check_postgres("postgresql://u:p@db:5432/todo")
@@ -817,3 +821,208 @@ def test_the_worker_validates_its_environment_only_with_validate_env(monkeypatch
         worker.main([*args, "--validate-env"])
     monkeypatch.setenv("DATABASE_URL", "postgresql://todo:pw@db:5432/todo")
     assert worker.main([*args, "--validate-env"]) == 0
+
+
+def test_storage_singletons_reuse_pooled_adapters_and_close_on_lifespan_shutdown(
+    monkeypatch,
+) -> None:
+    """#374: Postgres and Redis checks/queries reuse module singletons and close on shutdown."""
+    todo_mod = load_todo_module("todo_app_pooled_storage")
+    pg_created: list[Any] = []
+    pg_closed: list[Any] = []
+    pg_pools_closed = 0
+    rds_created: list[Any] = []
+    rds_closed: list[Any] = []
+    probe_calls: list[tuple[str, bool]] = []
+
+    class _FakeRows:
+        def __init__(self, row: tuple[Any, ...] | None) -> None:
+            self._row = row
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            return self._row
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return []
+
+    class _FakeConn:
+        def __enter__(self) -> _FakeConn:
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+        def execute(self, sql: str, *_args: object) -> _FakeRows:
+            if "to_regclass" in sql:
+                return _FakeRows(("todos",))
+            if "::text" in sql:
+                return _FakeRows(("postgres",))
+            if "count(*)" in sql:
+                return _FakeRows((0,))
+            return _FakeRows(None)
+
+    class _FakePostgres:
+        def __init__(self, *, url: str, **_kwargs: object) -> None:
+            self.url = url
+            pg_created.append(self)
+
+        def probe(self, *, write: bool = False, pooled: bool = False) -> ProbeResult:
+            probe_calls.append(("postgres", write and pooled))
+            return ProbeResult(name="postgres", ok=True, detail="ok")
+
+        def connection(self, **_kwargs: object) -> _FakeConn:
+            return _FakeConn()
+
+        def close(self) -> None:
+            pg_closed.append(self)
+
+        @classmethod
+        def close_pools(cls) -> None:
+            nonlocal pg_pools_closed
+            pg_pools_closed += 1
+
+    class _FakeRedis:
+        def __init__(self, *, url: str, **_kwargs: object) -> None:
+            self.url = url
+            rds_created.append(self)
+
+        def probe(
+            self, *, write: bool = False, key_prefix: str = "", pooled: bool = False
+        ) -> ProbeResult:
+            del key_prefix
+            probe_calls.append(("redis", write and pooled))
+            return ProbeResult(name="redis", ok=True, detail="ok")
+
+        def close(self) -> None:
+            rds_closed.append(self)
+
+    monkeypatch.setattr(todo_mod, "Postgres", _FakePostgres)
+    monkeypatch.setattr(todo_mod, "Redis", _FakeRedis)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://todo:pw@db:5432/todo")
+
+    with TestClient(todo_mod.fastapi_app) as client:
+        assert todo_mod._check_postgres("postgresql://todo:pw@db:5432/todo")["status"] == "pass"
+        assert client.get("/api/todos").status_code == 200
+        assert todo_mod._check_postgres("postgresql://todo:pw@db:5432/todo")["status"] == "pass"
+        assert todo_mod._check_redis("redis://:pw@redis:6379/0")["status"] == "pass"
+        assert todo_mod._check_redis("redis://:pw@redis:6379/0")["status"] == "pass"
+
+    assert len(pg_created) == 1
+    assert len(rds_created) == 1
+    assert probe_calls == [
+        ("postgres", True),
+        ("postgres", True),
+        ("redis", True),
+        ("redis", True),
+    ]
+    assert pg_closed == pg_created
+    assert rds_closed == rds_created
+    assert pg_pools_closed == 1
+
+
+def test_concurrent_async_cpu_ms_does_not_double_count_or_drop_on_error(monkeypatch) -> None:
+    """#374: async cpu_ms isolates each coroutine and preserves CPU time on timeout/error."""
+    import asyncio as _asyncio
+
+    todo_mod = load_todo_module("todo_app_async_cpu_isolation")
+    monkeypatch.setattr(todo_mod, "CHECK_DEADLINE_SECONDS", 0.15)
+    monkeypatch.setattr(
+        todo_mod,
+        "_check_postgres",
+        lambda _u: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
+    )
+    monkeypatch.setattr(
+        todo_mod,
+        "_check_redis",
+        lambda _u: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
+    )
+    monkeypatch.setattr(
+        todo_mod,
+        "_check_s3",
+        lambda _c: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
+    )
+    monkeypatch.setenv("SIGNOZ_OTEL_COLLECTOR", "http://signoz.invalid")
+    monkeypatch.setenv("OPENPANEL_HEALTH_URL", "http://openpanel.invalid")
+    monkeypatch.setenv("AUTHENTIK_ENDPOINT", "http://authentik.invalid")
+
+    def _burn_cpu(target_seconds: float) -> None:
+        end = time.thread_time() + target_seconds
+        while time.thread_time() < end:
+            pass
+
+    async def _fake_check_http(
+        label: str, _url: str, *, client: Any | None = None
+    ) -> dict[str, Any]:
+        del client
+        if label == "SIGNOZ_OTEL_COLLECTOR":
+            # Burn CPU while OPENPANEL sleeps, then return normally.
+            _burn_cpu(0.03)
+            return {"status": "pass", "latency_ms": 30.0, "detail": "HTTP 200"}
+        if label == "OPENPANEL_API_URL":
+            # Sleeps across SIGNOZ's CPU burn without doing CPU work itself.
+            await _asyncio.sleep(0.06)
+            return {"status": "pass", "latency_ms": 60.0, "detail": "HTTP 200"}
+        # Burn CPU, then time out past CHECK_DEADLINE_SECONDS.
+        _burn_cpu(0.02)
+        await _asyncio.sleep(1.0)
+        return {"status": "pass", "latency_ms": 1000.0, "detail": "HTTP 200"}
+
+    monkeypatch.setattr(todo_mod, "_check_http", _fake_check_http)
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(todo_mod.otel_trace, "get_tracer", provider.get_tracer)
+
+    verdict = todo_mod.run_all_checks()
+    assert verdict["checks"]["authentik"]["status"] == "fail"
+    assert "timed out" in verdict["checks"]["authentik"]["detail"]
+
+    spans = {s.name: dict(s.attributes or {}) for s in exporter.get_finished_spans()}
+    signoz_cpu = spans["canary.check.signoz"]["canary.cpu_ms"]
+    openpanel_cpu = spans["canary.check.openpanel"]["canary.cpu_ms"]
+    authentik_cpu = spans["canary.check.authentik"]["canary.cpu_ms"]
+
+    assert signoz_cpu >= 20.0
+    assert openpanel_cpu < 10.0, f"sleeping coroutine double-counted sibling CPU: {openpanel_cpu}"
+    assert authentik_cpu >= 12.0, f"timed-out coroutine lost CPU time: {authentik_cpu}"
+
+
+def test_sync_probe_exception_preserves_thread_cpu_ms(monkeypatch) -> None:
+    """#374: a sync probe raising after CPU work still records non-zero canary.cpu_ms."""
+    todo_mod = load_todo_module("todo_app_sync_cpu_on_error")
+    monkeypatch.setattr(
+        todo_mod,
+        "_check_redis",
+        lambda _u: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
+    )
+    monkeypatch.setattr(
+        todo_mod,
+        "_check_s3",
+        lambda _c: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
+    )
+    monkeypatch.setattr(
+        todo_mod,
+        "create_async_http_client",
+        lambda **_k: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200))
+        ),
+    )
+
+    def _burn_then_raise(_url: str) -> dict[str, Any]:
+        end = time.thread_time() + 0.025
+        while time.thread_time() < end:
+            pass
+        raise RuntimeError("sync probe exploded")
+
+    monkeypatch.setattr(todo_mod, "_check_postgres", _burn_then_raise)
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(todo_mod.otel_trace, "get_tracer", provider.get_tracer)
+
+    verdict = todo_mod.run_all_checks()
+    assert verdict["checks"]["postgres"]["status"] == "fail"
+    spans = {s.name: dict(s.attributes or {}) for s in exporter.get_finished_spans()}
+    assert spans["canary.check.postgres"]["canary.cpu_ms"] >= 15.0

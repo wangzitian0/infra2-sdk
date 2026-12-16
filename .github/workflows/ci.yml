@@ -72,7 +72,7 @@ jobs:
       - if: needs.changes.outputs.code == 'true' && matrix.python-version != '3.12'
         run: uv run --no-sync pytest
       - if: needs.changes.outputs.code != 'true' && matrix.python-version == '3.12'
-        run: uv run --no-sync pytest tests/test_architecture_guards.py tests/test_readme_examples.py tests/test_public_name_census.py -x
+        run: uv run --no-sync pytest tests/test_architecture_guards.py tests/test_readme_examples.py -x
 
   package:
     needs: changes

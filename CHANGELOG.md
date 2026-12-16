@@ -4,6 +4,16 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.7] - 2026-12-16
+
+### Changed
+
+- **`canary/todo`**: Reuse module-level pooled `Postgres` (`pooled=True`) and `Redis` (`pooled=True`) singletons across checks and todo queries, closing them cleanly on FastAPI lifespan shutdown; isolate concurrent async coroutine `cpu_ms` measurement and preserve thread CPU time on probe timeouts and exceptions (`#374`).
+
+### Removed
+
+- **Census cleanup**: Remove redundant `scripts/public_name_census.py`, `.github/workflows/public-name-census.yml`, and `tests/test_public_name_census.py` now superseded by `tests/test_contract_freeze.py` (`#403`).
+
 ## [4.16.6] - 2026-12-16
 
 ### Added
