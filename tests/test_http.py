@@ -17,7 +17,12 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from infra2_sdk.http import RateLimitWindow, create_async_http_client, create_http_client
+from infra2_sdk.http import (
+    RateLimitWindow,
+    create_async_http_client,
+    create_http_client,
+    request_with_retry,
+)
 from infra2_sdk.service import init_service
 
 
@@ -302,3 +307,69 @@ def test_only_a_transient_transport_error_is_tried_again(error: Exception, attem
     ):
         client.get("https://api.example.test/x")
     assert len(calls) == attempts
+
+
+async def test_request_with_retry_sync_async_hooks_and_validation() -> None:
+    """request_with_retry handles sync/async retries, hooks, body read, and trace default."""
+    with create_http_client(timeout=2.0) as default_sync:
+        assert default_sync.event_hooks["request"] == []
+
+    # Transport pre-reads response body so should_retry_response sees content without ReadError.
+    seen_bodies: list[bytes] = []
+    calls = {"sync": 0}
+
+    def _sync_transport(req: httpx.Request) -> httpx.Response:
+        calls["sync"] += 1
+        if calls["sync"] == 1:
+            return httpx.Response(200, content=b'{"retry": true}', request=req)
+        return httpx.Response(200, content=b'{"ok": true}', request=req)
+
+    hooks_log: list[int] = []
+    sleeps: list[float] = []
+    with create_http_client(transport=httpx.MockTransport(_sync_transport)) as client:
+        resp = request_with_retry(
+            client,
+            "POST",
+            "https://api.example.test/jobs",
+            max_attempts=3,
+            backoff_base=0.5,
+            max_backoff=1.0,
+            retry_non_idempotent=True,
+            sleep=sleeps.append,
+            around_attempt=lambda attempt, fn: (hooks_log.append(attempt), fn())[1],
+            should_retry_response=lambda r: (
+                seen_bodies.append(r.content) is None and b'"retry": true' in r.content
+            ),
+        )
+        assert resp.status_code == 200 and resp.json() == {"ok": True}
+    assert hooks_log == [1, 2] and seen_bodies == [b'{"retry": true}', b'{"ok": true}']
+    assert sleeps == [0.5]
+
+    # Async request_with_retry honors Retry-After clamped to max_backoff and async sleep.
+    async_calls = {"n": 0}
+    async_sleeps: list[float] = []
+
+    def _async_transport(req: httpx.Request) -> httpx.Response:
+        async_calls["n"] += 1
+        if async_calls["n"] == 1:
+            return httpx.Response(503, headers={"Retry-After": "99"}, request=req)
+        return httpx.Response(200, content=b"done", request=req)
+
+    async def _fake_async_sleep(delay: float) -> None:
+        async_sleeps.append(delay)
+
+    async with create_async_http_client(transport=httpx.MockTransport(_async_transport)) as aclient:
+        aresp = await request_with_retry(
+            aclient,
+            "GET",
+            "https://api.example.test/async",
+            max_attempts=2,
+            backoff_base=0.1,
+            max_backoff=2.5,
+            sleep=_fake_async_sleep,
+        )
+        assert aresp.status_code == 200 and aresp.content == b"done"
+    assert async_sleeps == [2.5]
+
+    with create_http_client() as c, pytest.raises(ValueError, match="max_attempts"):
+        request_with_retry(c, "GET", "https://api.example.test", max_attempts=0)

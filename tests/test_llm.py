@@ -505,3 +505,31 @@ async def test_closing_a_text_stream_stops_its_run() -> None:
     assert await anext(stream) == "x"
     await stream.aclose()
     assert stopped.is_set()
+
+
+async def test_provider_error_preserves_hashed_body_fingerprint_and_type() -> None:
+    """ModelAPIError keeps error code/type and sha256/byte_length without raw secret text."""
+    import hashlib
+
+    raw_body = {
+        "error": {
+            "code": "rate_limit_exceeded",
+            "type": "tokens",
+            "message": f"bad secret {BODY_SECRET}",
+        }
+    }
+
+    def _fail_rich(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(status_code=429, model_name="m", body=raw_body)
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await create_llm_agent("unit.hash", model=FunctionModel(_fail_rich), max_attempts=1).run(
+            "hi"
+        )
+    err = exc_info.value
+    assert _secrets_in(err) == [] and err.body is None
+    assert err.provider_error_code == "rate_limit_exceeded"
+    assert err.provider_error_type == "tokens"
+    canonical = json.dumps(raw_body, ensure_ascii=False).encode("utf-8")
+    assert err.response_byte_length == len(canonical)
+    assert err.response_sha256 == hashlib.sha256(canonical).hexdigest()

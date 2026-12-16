@@ -43,9 +43,10 @@ retries, and provider errors without provider text. Install the `llm` extra.
 ## Errors
 
 - A failed request raises the provider error class of `pydantic_ai` (`ModelAPIError` and its
-  subclasses). The SDK removes the provider text from it: the message is the class name, the
-  HTTP status and the provider code, for example
-  `ModelHTTPError (http=500, provider_code=redacted)`.
+  subclasses). Before scrubbing raw provider text, the SDK extracts structured metadata onto
+  the exception (`provider_error_code`, `provider_error_type`, `response_sha256`,
+  `response_byte_length`); the message is the class name, the HTTP status and the provider code,
+  for example `ModelHTTPError (http=500, provider_code=redacted)`.
 - Each other exception passes unchanged, also through `stream_text()`: `UsageLimitExceeded`,
   `UnexpectedModelBehavior`, a `ValidationError` of a malformed answer, an exception of the App
   or of a tool. It can hold text of the model or of the provider, and `telemetry.redact()`

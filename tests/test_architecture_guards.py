@@ -54,6 +54,7 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
         "RateLimitWindow",
         "create_async_http_client",
         "create_http_client",
+        "request_with_retry",
     ),
     "service": (
         "ProbeResult",

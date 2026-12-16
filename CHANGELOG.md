@@ -4,6 +4,18 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.5] - 2026-12-16
+
+### Added
+
+- **`http`**: Add `http.request_with_retry` supporting sync and async `httpx` clients, `around_attempt`, `should_retry_response`, `sleep` override, `Retry-After` capping, and explicit option validation (`#404`).
+
+### Changed
+
+- **`http`**: Pre-read transport responses (`resp.read()` / `await resp.aread()`) before `around_attempt` or `should_retry_response` inspect response content (`#404`).
+- **`llm`**: Extract nested `error.code` / `error.type` into `provider_error_code` / `provider_error_type` and compute `response_sha256` + `response_byte_length` onto `ModelAPIError` before scrubbing raw provider text (`#404`).
+- **`canary/todo`**: Wire `request_with_retry` in `canary/todo/worker.py` (`#404`).
+
 ## [4.16.4] - 2026-12-15
 
 Final, zero-dead-symbol consolidation of the `4.16` contract across all 8 MECE modules (31 public symbols) verified across the 4-repository consumer set (`infra2-sdk`, `infra2`, `finance_report`, `truealpha`) (#398).
