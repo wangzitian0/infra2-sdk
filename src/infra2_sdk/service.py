@@ -29,6 +29,7 @@ from infra2_sdk._core import (
     validate_positive_float,
 )
 from infra2_sdk._telemetry_runtime import flush_pipeline, process_identity, start_process
+from infra2_sdk.analytics import flush_analytics
 from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.telemetry import redact
 
@@ -279,6 +280,7 @@ _HealthResponse = create_model(
     service=(str, ...),
     version=(str, ...),
     git_sha=(str, ...),
+    image_digest=(str | None, None),
     checks=(dict[str, _CheckDetail], ...),
     reasons=(list[str], ...),
 )
@@ -388,7 +390,10 @@ def init_service(
             async with app_lifespan(scope_app) as state:
                 yield state
         finally:
-            await asyncio.to_thread(flush_pipeline)
+            await asyncio.gather(
+                asyncio.to_thread(flush_pipeline),
+                asyncio.to_thread(flush_analytics),
+            )
 
     app.router.lifespan_context = _lifespan
 

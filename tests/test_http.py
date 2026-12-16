@@ -52,7 +52,20 @@ async def test_http_client_factories_correlation_and_retry_transports(
     with pytest.raises(ValueError, match="backoff_base"):
         create_http_client(backoff_base=-0.1)
 
-    async with create_async_http_client(timeout=3.0, propagate_trace=False) as no_trace_client:
+    # Default propagate_trace=False does NOT inject traceparent or x-request-id.
+    default_captured: list[httpx.Headers] = []
+    with create_http_client(
+        timeout=3.0,
+        transport=httpx.MockTransport(
+            lambda req: (default_captured.append(req.headers), httpx.Response(200, request=req))[1]
+        ),
+    ) as default_client:
+        assert default_client.event_hooks["request"] == []
+        default_client.get("https://thirdparty.example.test/ping")
+        assert "traceparent" not in default_captured[0]
+        assert "x-request-id" not in default_captured[0]
+
+    async with create_async_http_client(timeout=3.0) as no_trace_client:
         assert no_trace_client.headers["user-agent"].startswith("infra2-sdk/")
         assert no_trace_client.event_hooks["request"] == []
 

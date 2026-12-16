@@ -43,7 +43,9 @@ COPY canary/todo/app.py canary/todo/ui.py canary/todo/canary_settings.py \
      canary/todo/runtime-hooks.manifest.json canary/todo/alembic.ini /app/
 COPY canary/todo/migrations /app/migrations
 
-ENV PYTHONPATH=/app
+ARG GIT_COMMIT_SHA=unknown
+ENV PYTHONPATH=/app \
+    GIT_COMMIT_SHA=${GIT_COMMIT_SHA}
 EXPOSE 8000
 
 CMD ["python", "app.py"]

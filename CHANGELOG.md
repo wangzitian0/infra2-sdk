@@ -4,6 +4,33 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.4] - 2026-12-15
+
+Final, zero-dead-symbol consolidation of the `4.16` contract across all 8 MECE modules (31 public symbols) verified across the 4-repository consumer set (`infra2-sdk`, `infra2`, `finance_report`, `truealpha`) (#398).
+
+### Added
+
+- **`analytics` (new stdlib-only module)**: Split product analytics out of `telemetry` into `infra2_sdk.analytics` exporting `track_event` and `flush_analytics`, backed by a lazily started bounded queue (`maxsize=1024`), `atexit` drain, and `groups.analytics` in `shared_env.yaml`.
+- **`config`**: Add `python -m infra2_sdk.config check-manifest <manifest_json> [--against <other.json>...]` for strict handwritten manifest validation and cross-manifest attribute parity.
+- **`delivery`**: Export `run_hook_process` with session-isolated `pgid` cleanup; add `--expected-digest` and repeatable `--expect-status METHOD:/path=CODE[,CODE2]` to `delivery surface`; add live-catalog and offline git-diff `sql_migrations_dir` scanning in `delivery check-schema`.
+- **`service`**: Add optional `image_digest: str | None = None` to `_HealthResponse` OpenAPI schema (`canary/todo/app.py` forwards `image_digest` on `/api/health`) and flush analytics alongside OTLP on FastAPI shutdown.
+
+### Changed
+
+- **`delivery`**: Unify `poll` and `surface` onto one engine enforcing exact `==` `--expected-version` and hex-only `--expected-sha`. Refactor `stages.yaml` to strictly 5 linear `stages` (`0..4`) plus top-level `operational_flows.staging.provider_regression` and 10 active `cells` (`preview.pre` and `preview.operation` moved to `_RETIRED_CELLS` and stripped on `strict=False` rollback reads).
+- **`config`**: Make `assert_env(..., tier=None)` fail closed on unrecognized `ENVIRONMENT` values or unset `ENVIRONMENT` when `required_in` constraints exist; strip legacy `preview_exclude` on `strict=False` rollback reads via internal `_EnvironmentField` (removed from `__all__`).
+- **`telemetry`**: Single-pass `LogRecord` scrubbing shared between JSON stdout and OTLP logs while preserving native `exc_info` (`exception.type`/`message`/`stacktrace`); add sensitive metric attribute redaction on OTLP metric export.
+- **`http` & `storage`**: Default `propagate_trace=False` in `create_http_client` / `create_async_http_client`; lazily cache reusable clients on `Redis` with `.close()` and context-manager cleanup.
+- **`starter/` & `canary/todo/`**: Bake and verify 40-hex `GIT_COMMIT_SHA` in Dockerfiles and `starter/ci.yml`, reuse pooled `Postgres` in `starter/app.py`, and add multi-repo `--consumer-repo` + `--require-zero-unused` AST verification to `scripts/public_name_census.py`.
+
+### Removed
+
+Verified zero external callers before direct removal (`v4.16.4` is final on `4.16.Z`):
+
+- **`config`**: `config.EnvironmentField` (now private `_EnvironmentField`; construct manifests via `EnvironmentManifest.from_model` or `EnvironmentManifest.from_dict`) and `preview_exclude` attribute.
+- **`telemetry`**: `telemetry.track_event` (moved to `analytics.track_event`), `telemetry.openpanel_script_snippet` & `telemetry.browser_otel_script_snippet` (application SSR UI), and `Telemetry.set_log_context` / `Telemetry.get_log_context` / `Telemetry.clear_log_context` (use `bind_log_context`).
+- **`delivery`**: `delivery.BOARD_METRICS`, `delivery.BoardMetric`, `src/infra2_sdk/data/board.yaml`, `--check-mcp-unauth` (use `--expect-status POST:/api/mcp/=401`), and retired preview aliases (`"pr"`, `pr-N`, `pr_N`) in `_core` / `docs/frontend.md`.
+
 ## [4.16.3] - 2026-12-15
 
 ### Fixed

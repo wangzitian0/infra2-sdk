@@ -37,21 +37,26 @@ def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
         def from_env(cls) -> _Postgres:
             return cls()
 
-        def probe(self) -> ProbeResult:
+        def probe(self, *, pooled: bool = False) -> ProbeResult:
+            assert pooled is True
             return ProbeResult(name="postgres", ok=True, detail="ok")
 
-        def connect(self) -> _Conn:
+        def connection(self) -> _Conn:
             return _Conn()
 
+    starter_app.get_db.cache_clear()
     monkeypatch.setattr(starter_app, "Postgres", _Postgres)
-    client = TestClient(starter_app.app)
-    for route in ("/health", "/api/health"):
-        resp = client.get(route)
-        assert resp.status_code == 200, route
-        assert resp.json()["status"] == "healthy"
-    items = client.get("/api/items")
-    assert items.status_code == 200
-    assert items.json() == [{"id": 1, "title": "hello"}]
+    try:
+        client = TestClient(starter_app.app)
+        for route in ("/health", "/api/health"):
+            resp = client.get(route)
+            assert resp.status_code == 200, route
+            assert resp.json()["status"] == "healthy"
+        items = client.get("/api/items")
+        assert items.status_code == 200
+        assert items.json() == [{"id": 1, "title": "hello"}]
+    finally:
+        starter_app.get_db.cache_clear()
 
 
 def test_startup_environment_enforces_required_and_required_in() -> None:

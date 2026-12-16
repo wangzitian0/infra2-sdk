@@ -28,8 +28,8 @@ class _Ok200Handler(BaseHTTPRequestHandler):
 
 def _check_core() -> None:
     import infra2_sdk
+    from infra2_sdk.analytics import flush_analytics, track_event
     from infra2_sdk.config import (
-        EnvironmentField,
         EnvironmentManifest,
         EnvironmentTier,
         RuntimeEnvKey,
@@ -47,27 +47,38 @@ def _check_core() -> None:
 
     assert resolve_tier("staging") is EnvironmentTier.STAGING
     # The packaged shared_env.yaml has content: offline validation knows the canonical spelling.
-    spelled = EnvironmentManifest(
-        source="wheel-smoke",
-        fields=[EnvironmentField(field="db", env="database_url", sensitive=False)],
+    spelled = EnvironmentManifest.from_dict(
+        {
+            "source": "wheel-smoke",
+            "fields": [{"field": "db", "env": "database_url", "sensitive": False}],
+        }
     ).validate_offline()
     assert any("DATABASE_URL" in issue for issue in spelled), spelled
-    manifest = EnvironmentManifest(
-        source="wheel-smoke",
-        fields=[
-            EnvironmentField(
-                field="service_name",
-                env=RuntimeEnvKey.OTEL_SERVICE_NAME.value,
-                required=True,
-                empty_ok=False,
-            ),
-            EnvironmentField(field="api_secret", env="API_SECRET", sensitive=True, required=True),
-        ],
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "wheel-smoke",
+            "fields": [
+                {
+                    "field": "service_name",
+                    "env": RuntimeEnvKey.OTEL_SERVICE_NAME.value,
+                    "required": True,
+                    "empty_ok": False,
+                },
+                {
+                    "field": "api_secret",
+                    "env": "API_SECRET",
+                    "sensitive": True,
+                    "required": True,
+                },
+            ],
+        }
     )
     assert_env(
         manifest,
         {RuntimeEnvKey.OTEL_SERVICE_NAME.value: "wheel-smoke", "API_SECRET": "wheel-secret-1"},
     )
+    assert track_event("smoke_noop", client_id="", api_url="") is False
+    assert flush_analytics(timeout_seconds=1.0) is True
     from infra2_sdk.telemetry import redact
 
     assert "wheel-secret-1" not in redact("leaked: wheel-secret-1")

@@ -3,7 +3,7 @@
 A FastAPI App gets one health route, request IDs, logs and telemetry with one call, and streams
 text as SSE. Install the `fastapi` extra.
 
-**Not here:** the clients and probes of stores (`storage`), outbound calls (`http`), the setup of logs and OTLP (`telemetry`; `init_service` runs the same setup).
+**Not here:** the clients and probes of stores (`storage`), outbound calls (`http`), product analytics (`analytics`; flushed alongside telemetry on shutdown), and the setup of logs and OTLP (`telemetry`; `init_service` runs the same setup).
 
 ## Public names
 
@@ -24,9 +24,9 @@ text as SSE. Install the `fastapi` extra.
   and write no access log.
 - When `include_api_health=True`, `init_service` also mounts `GET /api/health` (hidden from
   OpenAPI via `include_in_schema=False`) serving the same health handler alongside `/health`.
-- The shutdown of the App sends the buffered telemetry, 5 s at most.
+- The shutdown of the App sends buffered telemetry and flushes queued `analytics` events, 5 s at most.
 - `app.state.service_release` holds `version`, `git_sha` and, when they are set,
-  `configuration_sha256`, `image_digest` and `release_id`.
+  `configuration_sha256`, `image_digest` (`HealthResponse.image_digest` optional schema field) and `release_id`.
 
 ## `/health`
 

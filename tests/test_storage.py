@@ -150,10 +150,13 @@ def test_redis_from_env_clients_and_probe(monkeypatch: pytest.MonkeyPatch) -> No
         staticmethod(lambda url, **kw: (sync_calls.append((url, kw)), _FakeRedis())[1]),
     )
 
+    c1 = rds.client()
+    c2 = rds.client()
+    assert c1 is c2
     rds.client(decode_responses=True)
-    assert sync_calls[0][1]["ssl_cert_reqs"] == "none"
-    assert sync_calls[0][1]["socket_timeout"] == 4.0
-    assert sync_calls[0][1]["socket_connect_timeout"] == 2.0
+    assert sync_calls[1][1]["ssl_cert_reqs"] == "none"
+    assert sync_calls[1][1]["socket_timeout"] == 4.0
+    assert sync_calls[1][1]["socket_connect_timeout"] == 2.0
 
     import redis.asyncio as aioredis
 
@@ -168,9 +171,15 @@ def test_redis_from_env_clients_and_probe(monkeypatch: pytest.MonkeyPatch) -> No
     assert async_calls[0][1]["socket_timeout"] == 4.0
     assert async_calls[0][1]["socket_connect_timeout"] == 2.0
 
+    probe_calls_before = len(sync_calls)
     probe_ok = rds.probe(write=True, key_prefix="canary:probe:")
+    probe_ok_2 = rds.probe()
     assert probe_ok.ok is True and probe_ok.detail == "ok (write verified)"
+    assert probe_ok_2.ok is True
+    assert len(sync_calls) == probe_calls_before + 1, "Redis.probe() reuses cached probe client"
     assert store == {}
+    rds.close()
+    assert rds.client() is not c1
 
     monkeypatch.setattr(
         redis.Redis,

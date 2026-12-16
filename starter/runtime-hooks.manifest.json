@@ -58,7 +58,7 @@
       "argv": [
         "sh",
         "-c",
-        "set -- --url \"${APP_URL%/}\"; case \"${APP_VERSION_REF:-}\" in \"\"|local) ;; *) set -- \"$@\" --expected-version \"$APP_VERSION_REF\" ;; esac; exec python3 -m infra2_sdk.delivery surface \"$@\""
+        "set -- --url \"${APP_URL%/}\"; case \"${APP_VERSION_REF:-}\" in \"\"|local) ;; *) set -- \"$@\" --expected-version \"$APP_VERSION_REF\" ;; esac; case \"${APP_COMMIT_SHA:-}\" in \"\"|local|unknown) ;; *) set -- \"$@\" --expected-sha \"$APP_COMMIT_SHA\" ;; esac; exec python3 -m infra2_sdk.delivery surface \"$@\""
       ],
       "needs": [
         "running_service"

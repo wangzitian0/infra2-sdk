@@ -64,7 +64,7 @@ def _check_shared_env(manifest: EnvironmentManifest) -> list[str]:
     return issues
 
 
-class EnvironmentField(ContractModel):
+class _EnvironmentField(ContractModel):
     """One environment variable declared by an application settings model."""
 
     field: str
@@ -74,8 +74,6 @@ class EnvironmentField(ContractModel):
     has_default: bool = True
     sensitive: bool = False
     empty_ok: bool = False
-    # Deprecated on 4.15.x: kept for v4.15.15 consumer compatibility; removal deferred to 4.16.0.
-    preview_exclude: bool = False
     group: str = "Application"
     description: str = ""
 
@@ -91,7 +89,7 @@ class EnvironmentField(ContractModel):
         return tuple(dict.fromkeys(value))
 
     @model_validator(mode="after")
-    def _validate_field(self) -> EnvironmentField:
+    def _validate_field(self) -> _EnvironmentField:
         if not self.field.strip() or not self.env.strip():
             raise ValueError("field and env must be non-empty")
         if self.required and self.empty_ok:
@@ -118,7 +116,7 @@ class EnvironmentManifest(ContractModel):
     """Versioned application configuration contract."""
 
     source: str
-    fields: tuple[EnvironmentField, ...]
+    fields: tuple[_EnvironmentField, ...]
     contract_version: int = _MANIFEST_CONTRACT_VERSION
 
     @field_validator("contract_version", mode="before")
@@ -169,7 +167,7 @@ class EnvironmentManifest(ContractModel):
         top = {k: v for k, v in raw.items() if k in cls.model_fields}
         raw_fields = top.get("fields")
         if isinstance(raw_fields, Sequence) and not isinstance(raw_fields, str | bytes):
-            allowed = set(EnvironmentField.model_fields)
+            allowed = set(_EnvironmentField.model_fields)
             top["fields"] = [
                 {fk: fv for fk, fv in item.items() if fk in allowed}
                 if isinstance(item, Mapping)
@@ -205,7 +203,7 @@ class EnvironmentManifest(ContractModel):
         cfg = model.model_config
         prefix = cfg.get("env_prefix", "")
         prefix = prefix if isinstance(prefix, str) else ""
-        fields: list[EnvironmentField] = []
+        fields: list[_EnvironmentField] = []
         for name, info in model.model_fields.items():
             raw_alias = info.validation_alias
             val_aliases = (
@@ -234,7 +232,7 @@ class EnvironmentManifest(ContractModel):
             ) or not isinstance(raw_required_in, Sequence):
                 raise ValueError(f"{name}: required_in must be a sequence of EnvironmentTier")
             fields.append(
-                EnvironmentField(
+                _EnvironmentField(
                     field=str(name),
                     env=str(canonical),
                     required=required,
@@ -244,7 +242,6 @@ class EnvironmentManifest(ContractModel):
                         bool(extra.get("sensitive")) or _is_secret_annotation(info.annotation)
                     ),
                     empty_ok=bool(extra.get("empty_ok", False)),
-                    preview_exclude=bool(extra.get("preview_exclude", False)),
                     group=str(extra.get("group", "Application")),
                     description=str(info.description or ""),
                 )
@@ -255,7 +252,7 @@ class EnvironmentManifest(ContractModel):
                 raise ValueError(f"overrides name unknown settings fields: {unknown}")
             for name, override in overrides.items():
                 changes = dict(override)
-                if bad_keys := sorted(set(changes) - set(EnvironmentField.model_fields)):
+                if bad_keys := sorted(set(changes) - set(_EnvironmentField.model_fields)):
                     raise ValueError(
                         f"overrides for {name!r} contain unknown field attributes: {bad_keys}"
                     )
@@ -263,7 +260,7 @@ class EnvironmentManifest(ContractModel):
                 if "required" in changes and "has_default" not in changes:
                     changes["has_default"] = not bool(changes["required"])
                 merged_field = {**base_data, **changes}
-                fields[by_name[name]] = EnvironmentField.model_validate(merged_field)
+                fields[by_name[name]] = _EnvironmentField.model_validate(merged_field)
         if include_shared_env:
             if isinstance(include_shared_env, (str, bytes)):
                 raise TypeError("include_shared_env must be a sequence of group names")
@@ -286,7 +283,7 @@ class EnvironmentManifest(ContractModel):
                         candidate_field = f"shared_{candidate_field}"
                     declared_fields.add(candidate_field)
                     fields.append(
-                        EnvironmentField(
+                        _EnvironmentField(
                             field=candidate_field,
                             env=env_name,
                             required=False,
@@ -302,8 +299,8 @@ class EnvironmentManifest(ContractModel):
         )
 
 
-_CONFIG_NS = {"EnvironmentField": EnvironmentField, "EnvironmentTier": EnvironmentTier}
-EnvironmentField.model_rebuild(_types_namespace=_CONFIG_NS)
+_CONFIG_NS = {"_EnvironmentField": _EnvironmentField, "EnvironmentTier": EnvironmentTier}
+_EnvironmentField.model_rebuild(_types_namespace=_CONFIG_NS)
 EnvironmentManifest.model_rebuild(_types_namespace=_CONFIG_NS)
 
 
@@ -340,10 +337,7 @@ def assert_env(
                 "true",
                 "yes",
             }
-            try:
-                effective_tier = resolve_tier(raw_tier, github_actions=github_actions)
-            except ValueError:
-                effective_tier = None
+            effective_tier = resolve_tier(raw_tier, github_actions=github_actions)
         else:
             effective_tier = None
     allow_code_default = effective_tier in {
@@ -351,6 +345,8 @@ def assert_env(
         EnvironmentTier.LOCAL_TEST,
     }
     missing: list[str] = []
+    if effective_tier is None and any(fld.required_in for fld in loaded.fields):
+        missing.append(RuntimeEnvKey.ENVIRONMENT.value)
     for fld in loaded.fields:
         tier_required = effective_tier is not None and effective_tier in fld.required_in
         if not (fld.required or tier_required):
@@ -424,8 +420,36 @@ def _handle_assert(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_check_manifest(args: argparse.Namespace) -> int:
+    target = EnvironmentManifest.from_file(args.manifest, strict=True)
+    if offline_errors := target.validate_offline():
+        for err in offline_errors:
+            print(err, file=sys.stderr)
+        return 1
+    by_env = {fld.env: fld for fld in target.fields}
+    for other_path in args.against:
+        other = EnvironmentManifest.from_file(other_path, strict=True)
+        if other_errors := other.validate_offline():
+            for err in other_errors:
+                print(f"{other_path}: {err}", file=sys.stderr)
+            return 1
+        for other_fld in other.fields:
+            if (cur_fld := by_env.get(other_fld.env)) is None:
+                continue
+            cur_attrs = (cur_fld.sensitive, cur_fld.empty_ok, cur_fld.required)
+            oth_attrs = (other_fld.sensitive, other_fld.empty_ok, other_fld.required)
+            if cur_attrs != oth_attrs:
+                print(
+                    f"{other_fld.env}: mismatch between {args.manifest} {cur_attrs} and "
+                    f"{other_path} {oth_attrs}",
+                    file=sys.stderr,
+                )
+                return 1
+    return 0
+
+
 def _main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint: ``python -m infra2_sdk.config {export|check|assert} ...``."""
+    """CLI entrypoint: ``python -m infra2_sdk.config {export|check|assert|check-manifest} ...``."""
     parser = argparse.ArgumentParser(prog="python -m infra2_sdk.config")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -452,10 +476,23 @@ def _main(argv: Sequence[str] | None = None) -> int:
         help="clamp unset, unrecognized, or non-deployed ENVIRONMENT tiers to production",
     )
 
+    cm_sp = sub.add_parser("check-manifest")
+    cm_sp.add_argument("manifest", type=Path, help="manifest JSON path (strict v3 validation)")
+    cm_sp.add_argument(
+        "--against",
+        action="append",
+        type=Path,
+        default=[],
+        metavar="OTHER_JSON",
+        help="compare shared env var attributes against another strict manifest (repeatable)",
+    )
+
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         if args.command == "assert":
             return _handle_assert(args)
+        if args.command == "check-manifest":
+            return _handle_check_manifest(args)
         return _handle_export_or_check(args, check_only=(args.command == "check"))
     except (
         RuntimeError,
@@ -474,7 +511,6 @@ def __dir__() -> list[str]:
 
 
 __all__ = (
-    "EnvironmentField",
     "EnvironmentManifest",
     "EnvironmentTier",
     "RuntimeEnvKey",

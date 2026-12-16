@@ -12,6 +12,8 @@ import threading
 import time
 import weakref
 from collections.abc import Collection, Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import replace as _dc_replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -50,6 +52,11 @@ _FLUSH_LOCK = threading.Lock()
 _flusher: tuple[threading.Thread, tuple[Any, ...]] | None = None
 #: The providers that this module made. The exit shuts down only these.
 _OWN: weakref.WeakSet[Any] = weakref.WeakSet()
+_SCRUB_CACHE: weakref.WeakKeyDictionary[logging.LogRecord, dict[str, Any]] = (
+    weakref.WeakKeyDictionary()
+)
+_SCRUB_CACHE_LOCK = threading.Lock()
+_CURRENT_SCRUB: ContextVar[dict[str, Any] | None] = ContextVar("infra2_current_scrub", default=None)
 _exit_registered = False
 #: The longest wait for the shutdown at exit. The three providers stop at the same time.
 EXIT_SECONDS = 5.0
@@ -99,6 +106,49 @@ def scrub_context_extras(extra: Mapping[str, Any] | None = None) -> dict[str, An
     return out
 
 
+def _scrub_record_once(
+    record: logging.LogRecord,
+    *,
+    formatter: logging.Formatter | None = None,
+) -> dict[str, Any]:
+    """Scrub a stdlib LogRecord once and cache the result for both stdout and OTLP."""
+    with _SCRUB_CACHE_LOCK:
+        cached = _SCRUB_CACHE.get(record)
+    if cached is not None:
+        if formatter is not None:
+            if record.exc_info and cached["exc"] is None:
+                cached["exc"] = scrub_log_value(formatter.formatException(record.exc_info))
+            if record.stack_info and cached["stack"] is None:
+                cached["stack"] = scrub_log_value(formatter.formatStack(record.stack_info))
+        return cached
+
+    try:
+        raw_msg = record.getMessage()
+    except Exception as exc:  # noqa: BLE001
+        raw_msg = f"{record.msg!r} (format error: {type(exc).__name__})"
+
+    raw_extras = {k: v for k, v in record.__dict__.items() if k not in _STD_LOG_ATTRS}
+    entry: dict[str, Any] = {
+        "raw_msg": raw_msg,
+        "msg": scrub_log_value(raw_msg),
+        "ctx": scrub_context_extras(raw_extras),
+        "extra_keys": frozenset(raw_extras),
+        "exc": (
+            scrub_log_value(formatter.formatException(record.exc_info))
+            if formatter is not None and record.exc_info
+            else None
+        ),
+        "stack": (
+            scrub_log_value(formatter.formatStack(record.stack_info))
+            if formatter is not None and record.stack_info
+            else None
+        ),
+    }
+    with _SCRUB_CACHE_LOCK:
+        _SCRUB_CACHE[record] = entry
+    return entry
+
+
 class JsonLogFormatter(logging.Formatter):
     """Compact single-line JSON formatter with OTel trace ID and SSOT secret scrubbing."""
 
@@ -118,19 +168,13 @@ class JsonLogFormatter(logging.Formatter):
         else:
             tid_s = sid_s = None
 
-        try:
-            raw_msg = record.getMessage()
-        except Exception as exc:  # noqa: BLE001
-            raw_msg = f"{record.msg!r} (format error: {type(exc).__name__})"
-
-        ctx = scrub_context_extras(
-            {k: v for k, v in record.__dict__.items() if k not in _STD_LOG_ATTRS}
-        )
+        scrubbed = _scrub_record_once(record, formatter=self)
+        ctx = scrubbed["ctx"]
         out: dict[str, Any] = {
             "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": scrub_log_value(raw_msg),
+            "message": scrubbed["msg"],
             "trace_id": tid_s,
             "span_id": sid_s,
             "request_id": ctx.get("request_id"),
@@ -139,10 +183,10 @@ class JsonLogFormatter(logging.Formatter):
         for k, v in ctx.items():
             if k not in out:
                 out[k] = v
-        if record.exc_info:
-            out["exception"] = scrub_log_value(self.formatException(record.exc_info))
-        if record.stack_info:
-            out["stack_info"] = scrub_log_value(self.formatStack(record.stack_info))
+        if scrubbed["exc"] is not None:
+            out["exception"] = scrubbed["exc"]
+        if scrubbed["stack"] is not None:
+            out["stack_info"] = scrubbed["stack"]
         return json.dumps(_json_safe(out), separators=(",", ":"), allow_nan=False, default=str)
 
 
@@ -324,6 +368,28 @@ class _RedactingLogProcessor:
 
     def on_emit(self, record: Any) -> None:
         log_record = getattr(record, "log_record", record)
+        cached = _CURRENT_SCRUB.get()
+        if cached is not None:
+            if log_record.body is not None:
+                log_record.body = (
+                    cached["msg"]
+                    if log_record.body == cached["raw_msg"]
+                    else scrub_log_value(log_record.body)
+                )
+            merged = dict(cached["ctx"])
+            extra_keys = cached["extra_keys"]
+            for k, v in (log_record.attributes or {}).items():
+                key = str(k)
+                if key in extra_keys:
+                    continue
+                if key == "exception.type":
+                    merged[key] = str(v)
+                elif key == "exception.stacktrace" and cached["exc"] is not None:
+                    merged[key] = cached["exc"]
+                else:
+                    merged[key] = scrub_log_value(v, key)
+            log_record.attributes = merged
+            return
         if log_record.body is not None:
             log_record.body = scrub_log_value(log_record.body)
         log_record.attributes = scrub_context_extras(log_record.attributes or {})
@@ -337,6 +403,81 @@ class _RedactingLogProcessor:
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
         del timeout_millis
         return True
+
+
+def _scrub_metric_attrs(attributes: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    if not attributes:
+        return attributes
+    changed = False
+    clean: dict[str, Any] = {}
+    for k, v in attributes.items():
+        key = str(k)
+        if is_sensitive_log_key(key):
+            clean[key] = "[REDACTED]"
+            changed = True
+        elif isinstance(v, str):
+            red = redact_value(v)
+            clean[key] = red
+            if red != v:
+                changed = True
+        else:
+            clean[key] = v
+    return clean if changed else attributes
+
+
+def _redacting_metric_exporter(exporter: Any) -> Any:
+    from opentelemetry.sdk.metrics.export import MetricExporter
+
+    def _scrub_point(pt: Any) -> Any:
+        attrs = getattr(pt, "attributes", None)
+        cleaned = _scrub_metric_attrs(attrs)
+        return pt if cleaned is attrs else _dc_replace(pt, attributes=cleaned)
+
+    def _scrub_metric(metric: Any) -> Any:
+        data = metric.data
+        pts = getattr(data, "data_points", None)
+        if not pts:
+            return metric
+        new_pts = [_scrub_point(pt) for pt in pts]
+        if all(a is b for a, b in zip(new_pts, pts, strict=True)):
+            return metric
+        return _dc_replace(metric, data=_dc_replace(data, data_points=new_pts))
+
+    def _scrub_scope(sm: Any) -> Any:
+        new_metrics = [_scrub_metric(m) for m in sm.metrics]
+        if all(a is b for a, b in zip(new_metrics, sm.metrics, strict=True)):
+            return sm
+        return _dc_replace(sm, metrics=new_metrics)
+
+    def _scrub_resource(rm: Any) -> Any:
+        new_scopes = [_scrub_scope(sm) for sm in rm.scope_metrics]
+        if all(a is b for a, b in zip(new_scopes, rm.scope_metrics, strict=True)):
+            return rm
+        return _dc_replace(rm, scope_metrics=new_scopes)
+
+    class _RedactingMetricExporter(MetricExporter):
+        def __init__(self) -> None:
+            super().__init__(
+                preferred_temporality=getattr(exporter, "_preferred_temporality", None),
+                preferred_aggregation=getattr(exporter, "_preferred_aggregation", None),
+            )
+
+        def export(self, metrics_data: Any, timeout_millis: float = 10_000, **kwargs: Any) -> Any:
+            new_rms = [_scrub_resource(rm) for rm in metrics_data.resource_metrics]
+            payload = (
+                metrics_data
+                if all(a is b for a, b in zip(new_rms, metrics_data.resource_metrics, strict=True))
+                else _dc_replace(metrics_data, resource_metrics=new_rms)
+            )
+            return exporter.export(payload, timeout_millis=timeout_millis, **kwargs)
+
+        def force_flush(self, timeout_millis: float = 10_000) -> bool:
+            return exporter.force_flush(timeout_millis)
+
+        def shutdown(self, timeout_millis: float = 30_000, **kwargs: Any) -> None:
+            exporter.shutdown(timeout_millis=timeout_millis, **kwargs)
+
+    return _RedactingMetricExporter()
 
 
 def _start_traces(resource: Any) -> None:
@@ -355,7 +496,7 @@ def _start_metrics(resource: Any) -> None:
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 
-    reader = PeriodicExportingMetricReader(OTLPMetricExporter())
+    reader = PeriodicExportingMetricReader(_redacting_metric_exporter(OTLPMetricExporter()))
     meter_provider = MeterProvider(
         resource=resource, metric_readers=[reader], shutdown_on_exit=False
     )
@@ -378,10 +519,16 @@ def _start_logs(resource: Any) -> None:
 
     class _SafeHandler(LoggingHandler):
         def emit(self, record: logging.LogRecord) -> None:
+            with _SCRUB_CACHE_LOCK:
+                cached = _SCRUB_CACHE.get(record)
+            token = _CURRENT_SCRUB.set(cached) if cached is not None else None
             try:
                 super().emit(record)
             except Exception:  # noqa: BLE001 - a log call never fails its caller
                 self.handleError(record)
+            finally:
+                if token is not None:
+                    _CURRENT_SCRUB.reset(token)
 
     provider = LoggerProvider(resource=resource, shutdown_on_exit=False)
     _OWN.add(provider)

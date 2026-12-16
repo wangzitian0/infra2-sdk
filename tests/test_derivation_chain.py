@@ -19,7 +19,6 @@ from pydantic_ai import models
 
 import infra2_sdk
 from infra2_sdk.config import (
-    EnvironmentField,
     EnvironmentManifest,
     EnvironmentTier,
     RuntimeEnvKey,
@@ -76,37 +75,41 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
         "APP_URL": "https://chain.example.test",
     }
 
-    manifest = EnvironmentManifest(
-        source="chain-test",
-        fields=(
-            EnvironmentField(
-                field="service_name", env=RuntimeEnvKey.OTEL_SERVICE_NAME.value, required=True
-            ),
-            EnvironmentField(
-                field="database_url",
-                env=RuntimeEnvKey.DATABASE_URL.value,
-                sensitive=True,
-                required=True,
-            ),
-            EnvironmentField(
-                field="redis_url",
-                env=RuntimeEnvKey.REDIS_URL.value,
-                sensitive=True,
-                required=True,
-            ),
-            EnvironmentField(
-                field="s3_secret",
-                env=RuntimeEnvKey.S3_SECRET_KEY.value,
-                sensitive=True,
-                required=True,
-            ),
-            EnvironmentField(
-                field="llm_api_key",
-                env=RuntimeEnvKey.LLM_API_KEY.value,
-                sensitive=True,
-                required=True,
-            ),
-        ),
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "chain-test",
+            "fields": [
+                {
+                    "field": "service_name",
+                    "env": RuntimeEnvKey.OTEL_SERVICE_NAME.value,
+                    "required": True,
+                },
+                {
+                    "field": "database_url",
+                    "env": RuntimeEnvKey.DATABASE_URL.value,
+                    "sensitive": True,
+                    "required": True,
+                },
+                {
+                    "field": "redis_url",
+                    "env": RuntimeEnvKey.REDIS_URL.value,
+                    "sensitive": True,
+                    "required": True,
+                },
+                {
+                    "field": "s3_secret",
+                    "env": RuntimeEnvKey.S3_SECRET_KEY.value,
+                    "sensitive": True,
+                    "required": True,
+                },
+                {
+                    "field": "llm_api_key",
+                    "env": RuntimeEnvKey.LLM_API_KEY.value,
+                    "sensitive": True,
+                    "required": True,
+                },
+            ],
+        }
     )
 
     try:

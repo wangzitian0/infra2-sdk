@@ -408,6 +408,14 @@ class Redis(ContractModel):
     socket_timeout: float = _DEFAULT_CONNECT_TIMEOUT
     tls_verify: bool = True
 
+    _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+    _sync_client: Any | None = PrivateAttr(default=None)
+    _sync_factory: Any | None = PrivateAttr(default=None)
+    _probe_client: Any | None = PrivateAttr(default=None)
+    _probe_factory: Any | None = PrivateAttr(default=None)
+    _async_client: Any | None = PrivateAttr(default=None)
+    _async_factory: Any | None = PrivateAttr(default=None)
+
     @field_validator("url")
     @classmethod
     def _validate_url(cls, value: str) -> str:
@@ -449,14 +457,50 @@ class Redis(ContractModel):
         return kw
 
     def client(self, **kwargs: Any) -> Any:
-        """Create a synchronous ``redis.Redis`` client from ``REDIS_URL``."""
+        """Return a cached synchronous ``redis.Redis`` client, or build uncached on overrides."""
         redis_mod = require_optional("redis", extra="redis")
-        return redis_mod.Redis.from_url(self.url, **self._client_kwargs(kwargs))
+        if kwargs:
+            return redis_mod.Redis.from_url(self.url, **self._client_kwargs(kwargs))
+        factory = redis_mod.Redis.from_url
+        with self._lock:
+            if self._sync_client is None or self._sync_factory != factory:
+                self._sync_client = factory(self.url, **self._client_kwargs({}))
+                self._sync_factory = factory
+            return self._sync_client
 
     def async_client(self, **kwargs: Any) -> Any:
-        """Create an asynchronous ``redis.asyncio.Redis`` client from ``REDIS_URL``."""
+        """Return a cached ``redis.asyncio.Redis`` client, or build uncached on overrides."""
         redis_async = require_optional("redis.asyncio", extra="redis")
-        return redis_async.Redis.from_url(self.url, **self._client_kwargs(kwargs))
+        if kwargs:
+            return redis_async.Redis.from_url(self.url, **self._client_kwargs(kwargs))
+        factory = redis_async.Redis.from_url
+        with self._lock:
+            if self._async_client is None or self._async_factory != factory:
+                self._async_client = factory(self.url, **self._client_kwargs({}))
+                self._async_factory = factory
+            return self._async_client
+
+    def close(self) -> None:
+        """Close cached synchronous and asynchronous Redis clients cleanly."""
+        with self._lock:
+            for attr, f_attr in (
+                ("_sync_client", "_sync_factory"),
+                ("_probe_client", "_probe_factory"),
+                ("_async_client", "_async_factory"),
+            ):
+                client = getattr(self, attr)
+                if client is not None and hasattr(client, "close") and callable(client.close):
+                    with contextlib.suppress(Exception):
+                        client.close()
+                setattr(self, attr, None)
+                setattr(self, f_attr, None)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        self.close()
+        return False
 
     def probe(
         self,
@@ -468,11 +512,28 @@ class Redis(ContractModel):
         """Verify Redis connectivity with PING and optional SETEX/GET/DEL round-trip."""
         redis_mod = require_optional("redis", extra="redis")
 
+        def _get_probe_client() -> Any:
+            factory = redis_mod.Redis.from_url
+            with self._lock:
+                if self._probe_client is None or self._probe_factory != factory:
+                    self._probe_client = factory(
+                        self.url,
+                        **self._client_kwargs({"decode_responses": True}),
+                    )
+                    self._probe_factory = factory
+                return self._probe_client
+
+        def _drop_probe_client(client: Any) -> None:
+            with self._lock:
+                if self._probe_client is client:
+                    self._probe_client = None
+                    self._probe_factory = None
+            if hasattr(client, "close") and callable(client.close):
+                with contextlib.suppress(Exception):
+                    client.close()
+
         def _check() -> str:
-            client = redis_mod.Redis.from_url(
-                self.url,
-                **self._client_kwargs({"decode_responses": True}),
-            )
+            client = _get_probe_client()
             try:
                 if not client.ping():
                     raise RuntimeError("Redis PING did not return PONG")
@@ -490,10 +551,9 @@ class Redis(ContractModel):
                         with contextlib.suppress(Exception):
                             client.delete(key)
                 return "ok (write verified)" if write else "ok"
-            finally:
-                if hasattr(client, "close"):
-                    with contextlib.suppress(Exception):
-                        client.close()
+            except Exception:
+                _drop_probe_client(client)
+                raise
 
         return _run_probe(name, "redis.probe", {"db.system.name": "redis"}, (self.url,), _check)
 

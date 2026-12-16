@@ -28,7 +28,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 from pydantic import BaseModel, ConfigDict, model_validator
 
 _UNDERSCORE_PREVIEW_RE = re.compile(
-    r"\A(?P<prefix>branch|pr|commit|tag)_(?P<rest>[a-z0-9][a-z0-9._-]*)\Z"
+    r"\A(?P<prefix>branch|commit|tag)_(?P<rest>[a-z0-9][a-z0-9._-]*)\Z"
 )
 
 _SENSITIVE_WORD_STEMS = (
@@ -110,13 +110,13 @@ class RuntimeEnvKey(StrEnum):
     OTEL_TRACES_SAMPLER = "OTEL_TRACES_SAMPLER"
     OTEL_TRACES_SAMPLER_ARG = "OTEL_TRACES_SAMPLER_ARG"
     OTEL_METRIC_EXPORT_INTERVAL = "OTEL_METRIC_EXPORT_INTERVAL"
+    NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT = "NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"
+    NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT = "NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT"
+    NEXT_PUBLIC_GIT_SHA = "NEXT_PUBLIC_GIT_SHA"
     OPENPANEL_CLIENT_ID = "OPENPANEL_CLIENT_ID"
     OPENPANEL_API_URL = "OPENPANEL_API_URL"
     OPENPANEL_ENVIRONMENT = "OPENPANEL_ENVIRONMENT"
     OPENPANEL_SCRIPT_URL = "OPENPANEL_SCRIPT_URL"
-    NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT = "NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"
-    NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT = "NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT"
-    NEXT_PUBLIC_GIT_SHA = "NEXT_PUBLIC_GIT_SHA"
     DATABASE_URL = "DATABASE_URL"
     REDIS_URL = "REDIS_URL"
     S3_ENDPOINT = "S3_ENDPOINT"
@@ -138,7 +138,7 @@ _LOCAL_DEV_VALUES = frozenset({"dev", "development", "local", "local_dev"})
 _LOCAL_TEST_VALUES = frozenset({"test", "testing", "ci", "local_ci", "local_test"})
 _PRODUCTION_VALUES = frozenset({"prod", "production"})
 _PREVIEW_RE = re.compile(
-    r"\A(?:canary|branch-[a-z0-9][a-z0-9._-]*|pr-[1-9][0-9]*|commit-[0-9a-f]{7,40}|tag-v[0-9]+-[0-9]+-[0-9]+)\Z"
+    r"\A(?:canary|branch-[a-z0-9][a-z0-9._-]*|commit-[0-9a-f]{7,40}|tag-v[0-9]+-[0-9]+-[0-9]+)\Z"
 )
 
 
@@ -155,7 +155,7 @@ def canonicalize_preview_name(cleaned: str) -> str:
 def is_preview_alias(value: str) -> bool:
     """Return True when ``value`` names a canonical or shorthand preview slot."""
     cleaned = value.strip().lower()
-    if cleaned in ("pr", "canary"):
+    if cleaned == "canary":
         return True
     if cleaned.startswith("preview/"):
         stripped = cleaned.removeprefix("preview/")

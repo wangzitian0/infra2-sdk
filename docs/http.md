@@ -17,13 +17,12 @@ trace, and that can try a transient failure again. Install the `http` extra.
 
 The arguments and their defaults: `timeout=10.0`, `connect_timeout=None`, `max_connections=100`,
 `max_keepalive_connections=20`, `base_url=""`, `headers=None`, `user_agent=""`, `verify=True`,
-`follow_redirects=False`, `propagate_trace=True`, `max_attempts=1`,
+`follow_redirects=False`, `propagate_trace=False`, `max_attempts=1`,
 `retry_statuses={429, 502, 503, 504}`, `backoff_base=0.5`, `max_backoff=30.0`,
 `retry_non_idempotent=False`, `transport=None`. Each other keyword goes to `httpx`.
 
 - The `User-Agent` is `infra2-sdk/<version>` unless `user_agent` or `headers` names another.
-- With `propagate_trace=True`, each request gets `traceparent` from the current span, and
-  `X-Request-ID` when a request ID is bound (`telemetry.current_request_id()`).
+- With `propagate_trace=True` (opt-in for trusted internal services; default is `False` so internal IDs never leak to third-party origins), each request gets `traceparent` from the current span and `X-Request-ID` when bound (`telemetry.current_request_id()`).
 - The proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) work as in `httpx`.
 
 ## Retries

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import infra2_sdk
-from infra2_sdk.config import EnvironmentField
+from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.delivery import CELL_POLICIES, CheckRow, RuntimeHooksManifest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,9 +31,16 @@ def _live_contract() -> dict[str, list[str]]:
         for module in infra2_sdk.__all__
         for name in importlib.import_module(f"infra2_sdk.{module}").__all__
     )
+    field_cls = (
+        EnvironmentManifest.from_dict(
+            {"source": "freeze-probe", "fields": [{"field": "f", "env": "F"}]}
+        )
+        .fields[0]
+        .__class__
+    )
     return {
         "public_surface_names": public_names,
-        "environment_field_fields": sorted(EnvironmentField.model_fields.keys()),
+        "environment_field_fields": sorted(field_cls.model_fields.keys()),
         "runtime_hooks_manifest_fields": sorted(RuntimeHooksManifest.model_fields.keys()),
         "check_row_fields": sorted(CheckRow.model_fields.keys()),
         "stages_cells": sorted(CELL_POLICIES.keys()),
@@ -62,7 +69,7 @@ def test_contract_freeze_baseline_matches_live_4_16_0_contract() -> None:
     assert infra2_sdk.__version__ == version
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     live = _live_contract()
-    assert len(live["stages_cells"]) == 12
+    assert len(live["stages_cells"]) == 10
     assert live == baseline
     _assert_contract_freeze(version, live, baseline)
 

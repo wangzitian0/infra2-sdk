@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -74,6 +75,278 @@ ORDER BY n.nspname, c.relname, a.attnum;
 """
 
 _SQL_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_SQL_CREATE_TEMP_RE = re.compile(
+    r"\ACREATE\s+(?:TEMP|TEMPORARY)\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<table>[A-Za-z0-9_.\"]+)",
+    re.I,
+)
+_SQL_DROP_TABLE_RE = re.compile(
+    r"\ADROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<targets>.+?)(?:\s+CASCADE|\s+RESTRICT)?\Z",
+    re.I | re.S,
+)
+_SQL_TRUNCATE_RE = re.compile(
+    r"\ATRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?(?P<targets>.+?)(?:\s+(?:RESTART|CONTINUE)\s+IDENTITY|\s+CASCADE|\s+RESTRICT)*\Z",
+    re.I | re.S,
+)
+_SQL_ALTER_TABLE_RE = re.compile(
+    r"\AALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?P<table>[A-Za-z0-9_.\"]+)\s+(?P<body>.+)\Z",
+    re.I | re.S,
+)
+_SQL_ADD_COL_RE = re.compile(
+    r"\AADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?P<col>[A-Za-z0-9_\"]+)\s+(?P<spec>.+)\Z",
+    re.I | re.S,
+)
+_SQL_DROP_COL_RE = re.compile(
+    r"\ADROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?P<col>[A-Za-z0-9_\"]+)(?:\s+(?:CASCADE|RESTRICT))?\Z",
+    re.I | re.S,
+)
+_SQL_ALTER_TYPE_RE = re.compile(
+    r"\AALTER\s+(?:COLUMN\s+)?(?P<col>[A-Za-z0-9_\"]+)\s+(?:SET\s+DATA\s+)?TYPE\b",
+    re.I,
+)
+_SQL_NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b", re.I)
+_SQL_SAFE_DEFAULT_RE = re.compile(r"\b(?:DEFAULT|GENERATED|IDENTITY)\b", re.I)
+
+
+def _strip_sql_comments_and_split(sql_text: str) -> list[str]:
+    """Strip ``--`` and ``/* ... */`` comments (preserving quotes) and split statements on ``;``."""
+    statements: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        if ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
+            end = sql_text.find("\n", i + 2)
+            buf.append(" ")
+            i = n if end < 0 else end + 1
+            continue
+        if ch == "/" and i + 1 < n and sql_text[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql_text[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif sql_text[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            buf.append(" ")
+            continue
+        if ch == "'":
+            start = i
+            i += 1
+            while i < n:
+                if sql_text[i] == "'" and i + 1 < n and sql_text[i + 1] == "'":
+                    i += 2
+                    continue
+                if sql_text[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            buf.append(sql_text[start:i])
+            continue
+        if ch == "$":
+            tag_match = re.match(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$", sql_text[i:])
+            if tag_match:
+                tag = tag_match.group(0)
+                end = sql_text.find(tag, i + len(tag))
+                if end >= 0:
+                    buf.append(sql_text[i : end + len(tag)])
+                    i = end + len(tag)
+                    continue
+        if ch == ";":
+            stmt = " ".join("".join(buf).split())
+            if stmt:
+                statements.append(stmt)
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = " ".join("".join(buf).split())
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _unquote_ident(raw: str) -> str:
+    return raw.strip().strip('"').strip()
+
+
+def _parse_sql_table(raw: str, *, default_schema: str = "public") -> tuple[str, str]:
+    cleaned = raw.strip()
+    if "." in cleaned:
+        schema_part, table_part = cleaned.split(".", 1)
+        return _unquote_ident(schema_part), _unquote_ident(table_part)
+    return default_schema, _unquote_ident(cleaned)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_quote = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "'":
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+            elif ch == ")" and depth > 0:
+                depth -= 1
+            elif ch == "," and depth == 0:
+                part = "".join(buf).strip()
+                if part:
+                    parts.append(part)
+                buf.clear()
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _changed_sql_files_offline(sql_dir: Path) -> list[Path]:
+    """Return changed/untracked ``.sql`` files in ``sql_dir`` when inspecting offline."""
+    resolved = sql_dir.resolve()
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain", "--", str(resolved)],
+            cwd=resolved.parent,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        proc = None
+    if proc is not None and proc.returncode == 0:
+        changed: list[Path] = []
+        git_root_proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=resolved.parent,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        root = Path(git_root_proc.stdout.strip()) if git_root_proc.returncode == 0 else resolved
+        for line in proc.stdout.splitlines():
+            rel = line[3:].strip().split(" -> ")[-1]
+            cand = (root / rel).resolve()
+            if cand.suffix.lower() == ".sql" and cand.is_file() and cand.is_relative_to(resolved):
+                changed.append(cand)
+        if changed:
+            return sorted(dict.fromkeys(changed))
+        if proc.stdout == "":
+            # Clean working tree: compare diff against HEAD~1 when available, else scan none.
+            diff = subprocess.run(
+                ["git", "diff", "--name-only", "HEAD~1", "HEAD", "--", str(resolved)],
+                cwd=resolved.parent,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if diff.returncode == 0 and diff.stdout.strip():
+                return sorted(
+                    (root / p.strip()).resolve()
+                    for p in diff.stdout.splitlines()
+                    if p.strip().endswith(".sql") and (root / p.strip()).is_file()
+                )
+            return []
+    return sorted(p for p in resolved.glob("*.sql") if p.is_file())
+
+
+def _scan_sql_migrations(
+    sql_dir: Path,
+    *,
+    live_tables: Mapping[tuple[str, str], Mapping[str, str]] | None,
+    default_schema: str = "public",
+    ignore_tables: Collection[tuple[str, str]] = (),
+) -> list[str]:
+    """Scan raw ``.sql`` migrations for destructive DDL and unsafe ``NOT NULL`` additions."""
+    if not sql_dir.is_dir():
+        raise GateNotEvaluated(f"sql_migrations_dir {sql_dir} is not a directory")
+    files = (
+        _changed_sql_files_offline(sql_dir)
+        if live_tables is None
+        else sorted(p for p in sql_dir.glob("*.sql") if p.is_file())
+    )
+    ignored = {(str(s), str(t)) for s, t in ignore_tables}
+    findings: list[str] = []
+    temp_tables: set[str] = set()
+
+    def _is_temp(schema_name: str, table_name: str) -> bool:
+        return schema_name == "pg_temp" or table_name in temp_tables
+
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        for stmt in _strip_sql_comments_and_split(text):
+            if m := _SQL_CREATE_TEMP_RE.match(stmt):
+                _, tbl = _parse_sql_table(m.group("table"), default_schema=default_schema)
+                temp_tables.add(tbl)
+                continue
+            if m := _SQL_DROP_TABLE_RE.match(stmt):
+                for raw_target in _split_top_level_commas(m.group("targets")):
+                    tok = raw_target.split()[0]
+                    schema_name, tbl_name = _parse_sql_table(tok, default_schema=default_schema)
+                    key = (schema_name, tbl_name)
+                    if key in ignored or _is_temp(schema_name, tbl_name):
+                        continue
+                    if live_tables is None or key in live_tables:
+                        findings.append(f"{path.name}: DROP TABLE {schema_name}.{tbl_name}")
+                continue
+            if m := _SQL_TRUNCATE_RE.match(stmt):
+                for raw_target in _split_top_level_commas(m.group("targets")):
+                    tok = raw_target.split()[0]
+                    schema_name, tbl_name = _parse_sql_table(tok, default_schema=default_schema)
+                    key = (schema_name, tbl_name)
+                    if key in ignored or _is_temp(schema_name, tbl_name):
+                        continue
+                    if live_tables is None or key in live_tables:
+                        findings.append(f"{path.name}: TRUNCATE {schema_name}.{tbl_name}")
+                continue
+            if m := _SQL_ALTER_TABLE_RE.match(stmt):
+                schema_name, tbl_name = _parse_sql_table(
+                    m.group("table"), default_schema=default_schema
+                )
+                key = (schema_name, tbl_name)
+                if key in ignored or _is_temp(schema_name, tbl_name):
+                    continue
+                for clause in _split_top_level_commas(m.group("body")):
+                    if dc := _SQL_DROP_COL_RE.match(clause):
+                        col = _unquote_ident(dc.group("col"))
+                        if live_tables is None or (key in live_tables and col in live_tables[key]):
+                            findings.append(
+                                f"{path.name}: DROP COLUMN {schema_name}.{tbl_name}.{col}"
+                            )
+                    elif at := _SQL_ALTER_TYPE_RE.match(clause):
+                        col = _unquote_ident(at.group("col"))
+                        if live_tables is None or (key in live_tables and col in live_tables[key]):
+                            findings.append(
+                                f"{path.name}: ALTER COLUMN TYPE {schema_name}.{tbl_name}.{col}"
+                            )
+                    elif ac := _SQL_ADD_COL_RE.match(clause):
+                        col = _unquote_ident(ac.group("col"))
+                        spec = ac.group("spec")
+                        if (
+                            _SQL_NOT_NULL_RE.search(spec)
+                            and not _SQL_SAFE_DEFAULT_RE.search(spec)
+                            and (
+                                live_tables is None
+                                or (key in live_tables and col not in live_tables[key])
+                            )
+                        ):
+                            findings.append(
+                                f"{path.name}: ADD COLUMN NOT NULL without default "
+                                f"{schema_name}.{tbl_name}.{col}"
+                            )
+    return findings
 
 
 class GateNotEvaluated(RuntimeError):
@@ -442,20 +715,51 @@ def classify_rollback(
 
 
 def check_schema(
-    database_url: str,
+    database_url: str = "",
     *,
     metadata: Any = None,
     expected_tables: Mapping[tuple[str, str], Mapping[str, str]] | None = None,
     expected_enums: Sequence[EnumSchemaSpec] = (),
     alembic_config_path: str | None = None,
+    sql_migrations_dir: str | Path | None = None,
     default_schema: str = "public",
     connect_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
     ignore_tables: Collection[tuple[str, str]] = (),
 ) -> SchemaDiffReport:
     """Compare table names, column names and enum labels of the code with the database."""
     connect_timeout = validate_positive_float(connect_timeout, label="connect_timeout")
-    if metadata is None and not expected_tables and not expected_enums and not alembic_config_path:
-        raise GateNotEvaluated("nothing to compare: give --metadata or --alembic-config")
+    sql_dir_path = Path(sql_migrations_dir) if sql_migrations_dir is not None else None
+    if (
+        metadata is None
+        and not expected_tables
+        and not expected_enums
+        and not alembic_config_path
+        and sql_dir_path is None
+    ):
+        raise GateNotEvaluated(
+            "nothing to compare: give --metadata, --alembic-config, or --sql-migrations-dir"
+        )
+    if not database_url.strip():
+        if sql_dir_path is None:
+            raise GateNotEvaluated("DATABASE_URL is required")
+        ignored = {(str(schema), str(table)) for schema, table in ignore_tables}
+        sql_findings = _scan_sql_migrations(
+            sql_dir_path,
+            live_tables=None,
+            default_schema=default_schema,
+            ignore_tables=ignored,
+        )
+        reason = (
+            f"sql migrations violate zero-downtime policy: {_name_list(sql_findings)}"
+            if sql_findings
+            else ""
+        )
+        return SchemaDiffReport(
+            migrations_managed=True,
+            rollback_class=ROLLBACK_CLASS_C if sql_findings else ROLLBACK_CLASS_A,
+            blocking_reason=reason,
+            checked=("sql_migrations",),
+        )
     psycopg = require_optional("psycopg", extra="postgres")
     dsn = normalize_postgres_dsn(database_url)
     target_tables = _normalize_expected_tables(
@@ -585,6 +889,18 @@ def check_schema(
         migrations_managed=managed,
     )
     checked = ("tables", "columns", "enum_labels") if compares_schema else ()
+    if sql_dir_path is not None:
+        sql_findings = _scan_sql_migrations(
+            sql_dir_path,
+            live_tables=live_tables,
+            default_schema=default_schema,
+            ignore_tables=ignored,
+        )
+        checked = (*checked, "sql_migrations")
+        if sql_findings:
+            sql_reason = f"sql migrations violate zero-downtime policy: {_name_list(sql_findings)}"
+            rollback_class = ROLLBACK_CLASS_C
+            blocking_reason = f"{blocking_reason}; {sql_reason}" if blocking_reason else sql_reason
     return SchemaDiffReport(
         additive_columns=tuple(additive_cols),
         dropped_columns=tuple(dropped_cols),
@@ -592,7 +908,7 @@ def check_schema(
         dropped_tables=tuple(dropped_tables),
         enum_discrepancies=enum_diffs,
         migrations_pending=pending,
-        migrations_managed=managed,
+        migrations_managed=managed or sql_dir_path is not None,
         rollback_class=rollback_class,
         blocking_reason=blocking_reason,
         checked=checked + (("alembic_heads",) if managed else ()),
@@ -642,6 +958,11 @@ def run_check_schema_cli(
     parser.add_argument("--label", default="", help="Optional service label for output")
     parser.add_argument("--alembic-config")
     parser.add_argument(
+        "--sql-migrations-dir",
+        default=None,
+        help="Directory of raw .sql migrations to scan against live DB (or git diff if offline)",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=15.0,
@@ -658,9 +979,6 @@ def run_check_schema_cli(
     parser.add_argument("--json", action="store_true", dest="as_json")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if not args.database_url:
-        print("DATABASE_URL is required", file=sys.stderr)
-        return EXIT_NOT_EVALUATED
     try:
         schema_spec = None
         if args.manifest is not None:
@@ -675,9 +993,15 @@ def run_check_schema_cli(
                     ).RuntimeHooksManifest.from_file
                 )
                 schema_spec = getattr(loader(args.manifest), "schema_check", None)
-            if schema_spec is None and args.metadata is None and args.alembic_config is None:
+            if (
+                schema_spec is None
+                and args.metadata is None
+                and args.alembic_config is None
+                and args.sql_migrations_dir is None
+            ):
                 raise GateNotEvaluated(
-                    f"{args.manifest} has no schema_check; give --metadata or --alembic-config"
+                    f"{args.manifest} has no schema_check; "
+                    "give --metadata, --alembic-config, or --sql-migrations-dir"
                 )
         import_modules = list(args.import_modules)
         if not import_modules and schema_spec is not None:
@@ -702,6 +1026,26 @@ def run_check_schema_cli(
                 alembic_config = str(args.manifest.parent / cfg_path)
             else:
                 alembic_config = raw_cfg
+        sql_migrations_dir = args.sql_migrations_dir
+        if (
+            sql_migrations_dir is None
+            and schema_spec is not None
+            and getattr(schema_spec, "sql_migrations_dir", None)
+        ):
+            raw_sql = str(schema_spec.sql_migrations_dir)
+            sql_path = Path(raw_sql)
+            if (
+                not sql_path.is_absolute()
+                and not sql_path.exists()
+                and args.manifest is not None
+                and (args.manifest.parent / sql_path).is_dir()
+            ):
+                sql_migrations_dir = str(args.manifest.parent / sql_path)
+            else:
+                sql_migrations_dir = raw_sql
+        if not args.database_url and sql_migrations_dir is None:
+            print("DATABASE_URL is required", file=sys.stderr)
+            return EXIT_NOT_EVALUATED
         ignore_tables = list(args.ignore_tables)
         if not ignore_tables and schema_spec is not None:
             ignore_tables = list(getattr(schema_spec, "ignore_tables", ()) or ())
@@ -716,6 +1060,7 @@ def run_check_schema_cli(
             args.database_url,
             metadata=metadata,
             alembic_config_path=alembic_config,
+            sql_migrations_dir=sql_migrations_dir,
             connect_timeout=args.timeout,
             ignore_tables=[_qualified_table(name) for name in ignore_tables],
         )

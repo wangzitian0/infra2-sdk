@@ -124,11 +124,19 @@ jobs:
         with:
           context: .
           push: ${{ github.event_name == 'push' }}
+          load: ${{ github.event_name != 'push' }}
+          build-args: GIT_COMMIT_SHA=${{ github.sha }}
           tags: ${{ github.event_name == 'push' && steps.meta.outputs.tags || 'starter-app:pr-check' }}
           provenance: false
           sbom: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Verify baked GIT_COMMIT_SHA on PR image
+        if: github.event_name != 'push'
+        run: |
+          set -euo pipefail
+          sha="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' starter-app:pr-check | awk -F= '$1 == "GIT_COMMIT_SHA" {print $2}')"
+          test "$sha" = "$GITHUB_SHA" && printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$'
       - name: Promote existing short-SHA image to release tag
         if: github.event_name == 'push' && steps.meta.outputs.promote_digest != ''
         run: |

@@ -21,10 +21,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # "module.Name" or "module command" -> (test file in tests/, test function).
 CONTRACT_TESTS: dict[str, tuple[str, str]] = {
-    "config.EnvironmentField": (
-        "test_config",
-        "test_offline_validation_shared_env_and_field_invariants",
-    ),
     "config.EnvironmentManifest": (
         "test_config",
         "test_manifest_from_model_fingerprint_and_offline_validation",
@@ -48,6 +44,7 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
     "config export": ("test_config", "test_config_cli_export_and_check"),
     "config check": ("test_config", "test_config_cli_export_and_check"),
     "config assert": ("test_config", "test_config_cli_assert_and_include_shared_env"),
+    "config check-manifest": ("test_config", "test_config_cli_check_manifest_and_against_parity"),
     "telemetry.Telemetry": (
         "test_telemetry",
         "test_standard_variables_configure_the_export_of_a_plain_service",
@@ -61,17 +58,13 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
         "test_json_logs_hold_the_identity_and_the_bound_context",
     ),
     "telemetry.redact": ("test_telemetry", "test_redact_uses_the_variables_and_the_headers"),
-    "telemetry.track_event": (
-        "test_telemetry",
-        "test_track_event_sends_sanitized_payload_and_respects_config_gate",
+    "analytics.flush_analytics": (
+        "test_analytics",
+        "test_track_event_sends_sanitized_payload_and_flush_drains_worker",
     ),
-    "telemetry.openpanel_script_snippet": (
-        "test_telemetry",
-        "test_openpanel_script_snippet_uses_set_global_properties_and_sanitizes",
-    ),
-    "telemetry.browser_otel_script_snippet": (
-        "test_telemetry",
-        "test_browser_otel_script_snippet_validates_and_builds_otlp_payload",
+    "analytics.track_event": (
+        "test_analytics",
+        "test_track_event_sends_sanitized_payload_and_flush_drains_worker",
     ),
     "http.RateLimitWindow": ("test_http", "test_rate_limit_window"),
     "http.create_async_http_client": (
@@ -99,8 +92,6 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
     "llm.LlmSettings": ("test_llm", "test_llm_settings_from_env_and_decoding_spec_validation"),
     "llm.create_llm_agent": ("test_llm", "test_wire_format_providers_and_connections"),
     "llm.stream_text": ("test_llm", "test_stream_text_gives_each_delta_usage_and_safe_errors"),
-    "delivery.BOARD_METRICS": ("test_delivery", "test_board_metrics_are_the_board_table"),
-    "delivery.BoardMetric": ("test_delivery", "test_board_metrics_are_the_board_table"),
     "delivery.CELL_POLICIES": ("test_delivery", "test_cell_policies_are_the_stage_table"),
     "delivery.CellPolicy": ("test_delivery", "test_cell_policies_are_the_stage_table"),
     "delivery.CheckRow": (
@@ -115,6 +106,10 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
         "test_delivery",
         "test_stages_cell_policies_and_hooks_manifest_validation",
     ),
+    "delivery.run_hook_process": (
+        "test_delivery",
+        "test_run_hook_process_kills_process_group_on_exit_and_timeout",
+    ),
     "delivery run": ("test_delivery", "test_run_cli_runs_the_checks_of_a_cell"),
     "delivery check-hooks": ("test_delivery", "test_check_hooks_cli"),
     "delivery poll": (
@@ -123,7 +118,7 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
     ),
     "delivery surface": (
         "test_delivery",
-        "test_surface_cli_probes_components_sha_mcp_and_heartbeats",
+        "test_surface_cli_probes_components_sha_digest_status_and_heartbeats",
     ),
     "delivery check-schema": (
         "test_delivery",

@@ -119,3 +119,17 @@ def test_a_platform_name_that_the_canary_imports_fails(tmp_path: Path) -> None:
         SystemExit, match=r"does not import \['service.service_a'\]; the Canary does"
     ):
         census.measure(tmp_path)
+
+
+def test_consumer_repo_scan_counts_real_usage_without_doc_exemptions(tmp_path: Path) -> None:
+    census = _census()
+    (tmp_path / "app_repo").mkdir()
+    (tmp_path / "app_repo" / "main.py").write_text(
+        "import infra2_sdk.analytics as a\nfrom infra2_sdk.config import assert_env\n"
+    )
+    data = census.measure_consumers(ROOT, [tmp_path / "app_repo"])
+    assert "app_repo" in data["symbols"]["config.assert_env"]
+    assert "canary/todo" in data["symbols"]["analytics.track_event"]
+    assert (
+        census.main(["--consumer-repo", str(tmp_path / "app_repo"), "--require-zero-unused"]) == 1
+    )

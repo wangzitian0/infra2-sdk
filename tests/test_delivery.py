@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import runpy
 import subprocess
 import sys
@@ -20,13 +19,12 @@ import psycopg
 import pytest
 
 from infra2_sdk.delivery import (
-    BOARD_METRICS,
     CELL_POLICIES,
     STAGE_METADATA,
-    BoardMetric,
     CellPolicy,
     CheckRow,
     RuntimeHooksManifest,
+    run_hook_process,
 )
 
 
@@ -45,6 +43,8 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
     assert STAGE_METADATA["policy_version"] == 1
     assert STAGE_METADATA["bootstrap_cap_seconds"] == 120
     assert "staging.release_validation" in STAGE_METADATA["stages"]
+    assert len(STAGE_METADATA["stages"]) == 5
+    assert "staging.provider_regression" in STAGE_METADATA["operational_flows"]
     with pytest.raises(TypeError):
         STAGE_METADATA["policy_version"] = 2  # type: ignore[index]
     with pytest.raises(TypeError):
@@ -97,7 +97,7 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
     assert loaded == manifest
 
     smoke_cells = manifest.checks[0].resolve_cells()
-    assert {"preview.operation", "staging.operation", "prod.operation"} <= set(smoke_cells)
+    assert {"staging.operation", "prod.operation"} == set(smoke_cells)
 
     # writes=True forbids prod cells automatically.
     write_smoke = CheckRow(id="smoke", argv=("echo", "w"), needs=("running_service",), writes=True)
@@ -252,8 +252,6 @@ def test_cell_policies_are_the_stage_table() -> None:
     expected_cells = {
         "local.pre",
         "ci.pre",
-        "preview.pre",
-        "preview.operation",
         "preview.post",
         "staging.pre",
         "staging.operation",
@@ -282,8 +280,6 @@ def test_cell_policies_are_the_stage_table() -> None:
     assert set(CELL_POLICIES) == {
         "local.pre",
         "ci.pre",
-        "preview.pre",
-        "preview.operation",
         "preview.post",
         "staging.pre",
         "staging.operation",
@@ -294,7 +290,14 @@ def test_cell_policies_are_the_stage_table() -> None:
         "scheduled_audit",
     }
     assert set(CELL_POLICIES).isdisjoint(
-        {"local.operation", "local.post", "ci.operation", "ci.post"}
+        {
+            "local.operation",
+            "local.post",
+            "ci.operation",
+            "ci.post",
+            "preview.pre",
+            "preview.operation",
+        }
     )
     with pytest.raises(TypeError):
         CELL_POLICIES["local.pre"] = CELL_POLICIES["ci.pre"]  # type: ignore[index]
@@ -302,81 +305,44 @@ def test_cell_policies_are_the_stage_table() -> None:
         CellPolicy(**{**CELL_POLICIES["local.pre"].model_dump(), "owner": "nobody"})
 
 
-#: The last word of a metric id names its unit.
-_BOARD_ID_UNITS = {
-    "hours": "hours",
-    "minutes": "minutes",
-    "prs": "count",
-    "rate": "ratio",
-    "ratio": "ratio",
-    "share": "ratio",
-}
+def test_run_hook_process_kills_process_group_on_exit_and_timeout(tmp_path: Path) -> None:
+    """`run_hook_process` isolates process groups and kills descendants on timeout."""
+    rc_ok, out_ok, err_ok, kind_ok = run_hook_process(
+        [sys.executable, "-c", "import sys; print('hello'); print('warn', file=sys.stderr)"],
+        timeout_seconds=5.0,
+        cwd=tmp_path,
+    )
+    assert (rc_ok, kind_ok) == (0, "")
+    assert "hello" in out_ok
+    assert "warn" in err_ok
 
-
-def test_board_metrics_are_the_board_table() -> None:
-    """`BOARD_METRICS` holds one read-only `BoardMetric` for each metric of `board.yaml`, with
-    the train and the App levels. Each goal names its source. `meets()` compares a value with
-    the goal in the direction of the metric, and gives `None` with no value or no goal."""
-    import importlib.resources
-
-    import yaml
-
-    text = importlib.resources.files("infra2_sdk").joinpath("data/board.yaml").read_text("utf-8")
-    table = yaml.safe_load(text)
-    assert table["board_version"] == 1
-    # A YAML mapping keeps the last of two equal keys: count the id lines of the file.
-    id_lines = re.findall(r"^  ([a-z0-9_]+):$", text, flags=re.M)
-    assert sorted(id_lines) == sorted(set(id_lines)) == sorted(BOARD_METRICS)
-    for metric_id, raw in table["metrics"].items():
-        metric = BOARD_METRICS[metric_id]
-        assert isinstance(metric, BoardMetric)
-        expected = {"window_days": None, "window_runs": None, **raw}
-        assert metric.model_dump() == expected, metric_id
-        suffix = metric_id.rsplit("_", 1)[1]
-        assert _BOARD_ID_UNITS[suffix] == metric.unit, metric_id
-        if metric.goal is not None and suffix in {"rate", "share"}:
-            assert 0 <= metric.goal <= 1, metric_id
-        if metric.goal is not None and metric.unit == "count":
-            assert metric.goal == int(metric.goal), metric_id
-    assert {metric.level for metric in BOARD_METRICS.values()} == {"train", "app"}
-
-    # The newest 20 trains, at least 14 green (infra2#2184).
-    staging = BOARD_METRICS["staging_pass_rate"]
-    assert (staging.window_runs, staging.window_days, staging.goal) == (20, None, 0.70)
-    assert (staging.meets(14 / 20), staging.meets(13 / 20)) == (True, False)
-    lead = BOARD_METRICS["merge_to_production_p90_hours"]
-    assert (lead.meets(24.0), lead.meets(24.5), lead.meets(None)) == (True, False, None)
-    assert BOARD_METRICS["revert_prs"].meets(3) is None
-    budget = BOARD_METRICS["train_job_over_budget_share"]
-    assert (budget.goal, budget.meets(0.0), budget.meets(0.01)) == (0.0, True, False)
-    for bad_value in (True, float("nan"), float("inf")):
-        with pytest.raises(ValueError):
-            lead.meets(bad_value)
-    # stages.yaml is the one source of the budgets: the PR CI goal is the ci.pre cell.
-    ci_seconds = CELL_POLICIES["ci.pre"].budget_seconds
-    assert BOARD_METRICS["pr_ci_p90_minutes"].goal == ci_seconds / 60
-
-    with pytest.raises(TypeError):
-        BOARD_METRICS["staging_pass_rate"] = lead  # type: ignore[index]
-    for bad in (
-        {"window_days": 7},
-        {"window_runs": 0},
-        {"window_runs": True},
-        {"direction": "up"},
-        {"goal": -1},
-        {"goal": True},
-        {"goal": "0.7"},
-        {"goal": float("nan")},
-        {"goal": float("inf")},
-        {"goal": None},
-        {"goal_source": None},
-        {"goal_source": " "},
-        {"formula": " "},
-    ):
-        with pytest.raises(ValueError):
-            BoardMetric(**{**staging.model_dump(), **bad})
-    trend = BoardMetric(**{**staging.model_dump(), "goal": None, "goal_source": None})
-    assert trend.meets(1) is None
+    pid_file = tmp_path / "child.pid"
+    child_script = (
+        "import pathlib, subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+    rc_to, _, _, kind_to = run_hook_process(
+        [sys.executable, "-c", child_script, str(pid_file)],
+        timeout_seconds=0.3,
+        cwd=tmp_path,
+        stall_seconds=10.0,
+    )
+    assert rc_to == 124
+    assert kind_to == "overall"
+    if pid_file.is_file():
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 1.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.02)
+        assert not alive, f"grandchild process {child_pid} survived process-group kill"
 
 
 def _delivery(
@@ -762,7 +728,7 @@ def test_a_manifest_inherits_the_default_checks_with_one_line() -> None:
     assert only_line.inherit == "sdk"
     assert [c.id for c in only_line.checks] == ["smoke", "health"]
     cells = {c.id: c.resolve_cells() for c in only_line.checks}
-    assert cells["smoke"] == ("preview.operation", "staging.operation", "prod.operation")
+    assert cells["smoke"] == ("staging.operation", "prod.operation")
     assert cells["health"] == ("preview.post", "staging.post", "prod.post", "scheduled_audit")
     lines = {c.id: " ".join(c.argv) for c in only_line.checks}
     for line in lines.values():
@@ -812,7 +778,7 @@ def test_without_the_inherit_line_an_empty_cell_still_fails(
     err = capsys.readouterr().err
     # The error of each empty cell names the one line that fills it.
     assert (
-        "cell 'preview.operation' has no check: declare a check with id='smoke' and "
+        "cell 'staging.operation' has no check: declare a check with id='smoke' and "
         """needs=['running_service'], or set "inherit": "sdk\"""" in err
     )
     assert """cell 'scheduled_audit' has no check: declare one, or set "inherit": "sdk\"""" in err
@@ -938,7 +904,7 @@ def test_poll_cli_rejects_html_empty_unhealthy_and_scrubs_secrets(
                 "--url",
                 url,
                 "--expected-version",
-                "abcdef1",
+                "abcdef1234",
                 "--timeout-seconds",
                 "2.0",
                 "--interval-seconds",
@@ -947,6 +913,59 @@ def test_poll_cli_rejects_html_empty_unhealthy_and_scrubs_secrets(
         )
         assert rc_ok == 0
         assert json.loads(capsys.readouterr().out)["ok"] is True
+
+        # Exact version rejects prefixes, while --expected-sha allows hex prefixes.
+        state["responses"] = [
+            (
+                200,
+                "application/json",
+                json.dumps({"ok": True, "version": "abcdef1234", "git_sha": "abcdef1234"}).encode(),
+            )
+        ] * 8
+        assert (
+            _run_delivery_cli(
+                monkeypatch,
+                [
+                    "poll",
+                    "--url",
+                    url,
+                    "--expected-version",
+                    "abcdef1",
+                    "--timeout-seconds",
+                    "0.06",
+                    "--interval-seconds",
+                    "0.02",
+                ],
+            )
+            == 1
+        )
+        capsys.readouterr()
+        assert (
+            _run_delivery_cli(
+                monkeypatch,
+                [
+                    "poll",
+                    "--url",
+                    url,
+                    "--expected-sha",
+                    "abcdef1",
+                    "--timeout-seconds",
+                    "0.5",
+                    "--interval-seconds",
+                    "0.02",
+                ],
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert (
+            _run_delivery_cli(
+                monkeypatch,
+                ["poll", "--url", url, "--expected-sha", "tag-v1"],
+            )
+            == 1
+        )
+        assert "7-64 char hex string" in capsys.readouterr().err
 
         # Reject 200 HTML SSO login page, empty JSON {}, unhealthy, and degraded status.
         for bad_body, bad_ctype in (
@@ -1690,10 +1709,9 @@ def test_explicit_cells_list_and_deprecated_phantom_cell_stripping() -> None:
         id="smoke",
         argv=("true",),
         needs=("running_service",),
-        cells=["prod.operation", "preview.operation", "staging.operation"],
+        cells=["prod.operation", "staging.operation"],
     )
     assert explicit_smoke.resolve_cells() == (
-        "preview.operation",
         "staging.operation",
         "prod.operation",
     )
@@ -1775,11 +1793,39 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
         {"cells": ("local.pre", "local.pre")},
         {"cells": ("ci.post",)},
         {"cells": ("staging.pre",)},
+        {"cells": ("preview.pre",)},
+        {"cells": ("preview.operation",)},
         {"writes": True, "needs": ("running_service",), "cells": ("prod.post",)},
         {"needs": ("real_llm",), "cells": ("local.pre",)},
     ):
         with pytest.raises(ValueError):
             CheckRow(id="bad", argv=("true",), **bad_kwargs)  # type: ignore[arg-type]
+
+    # Legacy manifest/rollback tolerant mode strips retired list-form cells cleanly.
+    retired_list_manifest = {
+        "schema_version": 3,
+        "service": "demo/app",
+        "checks": [
+            {
+                "id": "smoke",
+                "argv": ["true"],
+                "needs": ["running_service"],
+                "cells": ["preview.pre", "preview.operation", "staging.operation"],
+            },
+            {
+                "id": "legacy_only",
+                "argv": ["true"],
+                "needs": ["code"],
+                "cells": ["preview.pre"],
+            },
+        ],
+    }
+    stripped_manifest = RuntimeHooksManifest.from_dict(retired_list_manifest, strict=False)
+    assert stripped_manifest.checks[0].resolve_cells() == ("staging.operation",)
+    assert stripped_manifest.checks[1].off is not None
+    assert stripped_manifest.checks[1].resolve_cells() == ()
+    with pytest.raises(ValueError):
+        RuntimeHooksManifest.from_dict(retired_list_manifest, strict=True)
 
     # Legacy _CellOverrides strips retired phantom cells while still rejecting unknown cells.
     legacy = CheckRow(
@@ -1902,7 +1948,7 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
     assert "exceeds cell 'local.pre' budget 30s" in budgets2["detail"]
 
 
-def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
+def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     state: dict[str, Any] = {
@@ -1910,7 +1956,12 @@ def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
         "base_use_health_fallback": False,
         "mcp_status": 401,
         "base_payloads": [],
-        "comp_payload": {"status": "healthy", "version": "v4.16.0", "git_sha": "abc1234def"},
+        "comp_payload": {
+            "status": "healthy",
+            "version": "v4.16.4",
+            "git_sha": "abc1234def",
+            "image_digest": "sha256:deadbeef",
+        },
     }
 
     class _SurfaceHandler(BaseHTTPRequestHandler):
@@ -1929,8 +1980,9 @@ def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
                         {
                             "ok": True,
                             "status": "healthy",
-                            "version": "v4.16.0",
+                            "version": "v4.16.4",
                             "git_sha": "abc1234def",
+                            "image_digest": "sha256:deadbeef",
                             "data_engine_git_sha": "abc1234def",
                         },
                     )
@@ -1938,7 +1990,7 @@ def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
             elif self.path == "/health":
                 code, body = (
                     200,
-                    {"status": "healthy", "version": "v4.16.0", "git_sha": "abc1234def"},
+                    {"status": "healthy", "version": "v4.16.4", "git_sha": "abc1234def"},
                 )
             elif self.path == "/comp/api/health":
                 code, body = 200, state["comp_payload"]
@@ -1966,7 +2018,7 @@ def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base_url = f"http://127.0.0.1:{srv.server_port}"
     try:
-        # 503 then pass -> stdout heartbeat on retry, --component, SHA fields, and MCP 401.
+        # 503 then pass -> stdout heartbeat, --component, SHA/digest fields, and status check.
         state["base_payloads"] = [
             (503, {"status": "not_ready"}),
             (
@@ -1974,8 +2026,9 @@ def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
                 {
                     "ok": True,
                     "status": "healthy",
-                    "version": "v4.16.0",
+                    "version": "v4.16.4",
                     "git_sha": "abc1234def",
+                    "image_digest": "sha256:deadbeef",
                     "data_engine_git_sha": "abc1234def",
                 },
             ),
@@ -1990,12 +2043,15 @@ def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
                 "--component",
                 f"engine={base_url}/comp",
                 "--expected-version",
-                "v4.16.0",
+                "v4.16.4",
                 "--expected-sha",
                 "abc1234",
+                "--expected-digest",
+                "sha256:deadbeef",
                 "--sha-field",
                 "data_engine_git_sha",
-                "--check-mcp-unauth",
+                "--expect-status",
+                "POST:/api/mcp/=401",
                 "--timeout-seconds",
                 "2.0",
                 "--interval-seconds",
@@ -2010,7 +2066,38 @@ def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
         assert payload_ok["ok"] is True
         assert payload_ok["targets"]["base"]["ok"] is True
         assert payload_ok["targets"]["engine"]["ok"] is True
-        assert payload_ok["mcp_unauth"]["status_code"] == 401
+        assert payload_ok["status_checks"][0]["ok"] is True
+        assert payload_ok["status_checks"][0]["status_code"] == 401
+
+        # Mismatched --expected-digest fails closed.
+        state["base_payloads"] = []
+        rc_bad_digest = _run_delivery_cli(
+            monkeypatch,
+            [
+                "surface",
+                "--url",
+                base_url,
+                "--expected-digest",
+                "sha256:00000000",
+                "--json",
+                "--timeout-seconds",
+                "0.08",
+                "--interval-seconds",
+                "0.02",
+            ],
+        )
+        assert rc_bad_digest == 1
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+
+        # Non-hex --expected-sha fails closed immediately.
+        assert (
+            _run_delivery_cli(
+                monkeypatch,
+                ["surface", "--url", base_url, "--expected-sha", "tag-v1"],
+            )
+            == 1
+        )
+        assert "7-64 char hex string" in capsys.readouterr().err
 
         # /api/health 404 falls back to /health cleanly with --json.
         state["base_use_health_fallback"] = True
@@ -2069,7 +2156,7 @@ def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
         assert bad_sha_json["ok"] is False
         assert "data_engine_git_sha" in bad_sha_json["detail"]
 
-        # MCP returning 200 instead of 401 fails.
+        # Expected HTTP status mismatch fails.
         state["base_payloads"] = []
         state["mcp_status"] = 200
         rc_bad_mcp = _run_delivery_cli(
@@ -2078,7 +2165,8 @@ def test_surface_cli_probes_components_sha_mcp_and_heartbeats(
                 "surface",
                 "--url",
                 base_url,
-                "--check-mcp-unauth",
+                "--expect-status",
+                "POST:/api/mcp/=401",
                 "--json",
                 "--timeout-seconds",
                 "0.08",
@@ -2457,3 +2545,76 @@ def test_surface_cli_rejects_unknown_sha_field(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_schema_gate_sql_migrations_dir_live_catalog_and_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`delivery check-schema --sql-migrations-dir` classifies additive vs blocking DDL safely."""
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+
+    # Manifest accepts sql_migrations_dir alone (without metadata) and rejects empty schema_check.
+    manifest = RuntimeHooksManifest(
+        service="sql-demo",
+        schema_check={"sql_migrations_dir": "migrations"},
+        checks=(CheckRow(id="unit", argv=("true",), needs=("code",)),),
+    )
+    assert manifest.schema_check is not None
+    assert manifest.schema_check.sql_migrations_dir == "migrations"
+    with pytest.raises(ValueError):
+        RuntimeHooksManifest(
+            service="sql-demo",
+            schema_check={},
+            checks=(CheckRow(id="unit", argv=("true",), needs=("code",)),),
+        )
+
+    # Safe SQL: CREATE TABLE, TEMP TABLE DROP, DEFAULT/GENERATED NOT NULL, comments -> Class A.
+    safe_sql = migrations / "001_safe.sql"
+    safe_sql.write_text(
+        """
+        -- DROP TABLE ignored_commented_table;
+        /* TRUNCATE TABLE block_commented; */
+        CREATE TABLE orders (id BIGINT PRIMARY KEY, note TEXT);
+        CREATE TEMP TABLE scratch_work (x INT);
+        DROP TABLE scratch_work;
+        ALTER TABLE orders ADD COLUMN status TEXT DEFAULT 'open' NOT NULL;
+        ALTER TABLE orders ADD COLUMN seq INT GENERATED ALWAYS AS IDENTITY NOT NULL;
+        """,
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    capsys.readouterr()
+    rc_safe = _run_delivery_cli(
+        monkeypatch,
+        ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
+    )
+    assert rc_safe == 0
+    payload_safe = json.loads(capsys.readouterr().out)
+    assert payload_safe["rollback_class"] == "A"
+    assert payload_safe["blocking_reason"] == ""
+    assert payload_safe["checked"] == ["sql_migrations"]
+
+    # Unsafe ADD COLUMN NOT NULL without default/identity/generated -> Class C (exit 1).
+    bad_sql = migrations / "002_bad_not_null.sql"
+    bad_sql.write_text(
+        "ALTER TABLE orders ADD COLUMN required_code TEXT NOT NULL;\n",
+        encoding="utf-8",
+    )
+    rc_bad = _run_delivery_cli(
+        monkeypatch,
+        ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
+    )
+    assert rc_bad == 1
+    payload_bad = json.loads(capsys.readouterr().out)
+    assert payload_bad["rollback_class"] == "C"
+    assert "ADD COLUMN NOT NULL" in payload_bad["blocking_reason"]
+
+    # TRUNCATE / ALTER TYPE -> Class C (exit 1).
+    bad_sql.write_text("TRUNCATE TABLE orders;\n", encoding="utf-8")
+    rc_trunc = _run_delivery_cli(
+        monkeypatch,
+        ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
+    )
+    assert rc_trunc == 1
+    assert json.loads(capsys.readouterr().out)["rollback_class"] == "C"

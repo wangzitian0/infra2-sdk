@@ -1,4 +1,104 @@
-"""Minimal HTML and interactive UI for Canary Todo."""
+"""Minimal HTML, inline telemetry snippets, and interactive UI for Canary Todo."""
+
+from __future__ import annotations
+
+import html
+import json
+from urllib.parse import urlsplit
+
+
+def _safe_http_url(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        return ""
+    return cleaned
+
+
+def render_openpanel_script(
+    *,
+    client_id: str,
+    api_url: str,
+    script_url: str,
+    environment: str,
+    service: str,
+) -> str:
+    """Render browser OpenPanel loader `<script>` tags with `setGlobalProperties`."""
+    cid = client_id.strip()
+    api = _safe_http_url(api_url)
+    if not cid or not api:
+        return ""
+    script = _safe_http_url(script_url or f"{api.rstrip('/')}/op1.js")
+    if not script:
+        return ""
+    props = {"source": "frontend"}
+    if environment.strip():
+        props["deployment_environment"] = environment.strip()
+    if service.strip():
+        props["service"] = service.strip()
+    init_json = json.dumps({"clientId": cid, "apiUrl": api, "trackScreenViews": True}).replace(
+        "<", "\\u003c"
+    )
+    props_json = json.dumps(props).replace("<", "\\u003c")
+    return (
+        "<script>"
+        "window.op=window.op||function(){(window.op.q=window.op.q||[]).push([].slice.call(arguments));};"
+        f"window.op('init',{init_json});"
+        f"window.op('setGlobalProperties',{props_json});"
+        "</script>"
+        f'<script async defer src="{html.escape(script, quote=True)}"></script>'
+    )
+
+
+def render_browser_otel_script(
+    *,
+    endpoint: str,
+    service: str,
+    environment: str,
+    git_sha: str,
+) -> str:
+    """Render minimal browser `browser.page_load` OTLP/HTTP trace `<script>` snippet."""
+    base = _safe_http_url(endpoint).rstrip("/")
+    if not base:
+        return ""
+    traces_url = base if base.endswith("/v1/traces") else f"{base}/v1/traces"
+    attrs = [
+        {"key": "service.name", "value": {"stringValue": service.strip() or "browser-app"}},
+        {
+            "key": "deployment.environment.name",
+            "value": {"stringValue": environment.strip() or "local_dev"},
+        },
+        {"key": "telemetry.sdk.name", "value": {"stringValue": "infra2-browser-otel"}},
+    ]
+    sha = git_sha.strip()
+    if sha and sha.lower() != "unknown":
+        attrs.append({"key": "git.commit.sha", "value": {"stringValue": sha}})
+    url_json = json.dumps(traces_url).replace("<", "\\u003c")
+    attrs_json = json.dumps(attrs).replace("<", "\\u003c")
+    return (
+        "<script>(function(){function hex(n){var b=new Uint8Array(n/2);"
+        "if(window.crypto&&window.crypto.getRandomValues){window.crypto.getRandomValues(b);}"
+        "else{for(var i=0;i<b.length;i++)b[i]=Math.floor(Math.random()*256);}"
+        "return Array.prototype.map.call(b,function(x){return('0'+x.toString(16)).slice(-2);}).join('');}"
+        f"var now=String(Date.now()*1000000);var body=JSON.stringify({{resourceSpans:[{{resource:{{attributes:{attrs_json}}}}},"
+        "scopeSpans:[{scope:{name:'infra2.browser'},spans:[{traceId:hex(32),spanId:hex(16),name:'browser.page_load',"
+        "kind:1,startTimeUnixNano:now,endTimeUnixNano:now,attributes:[{key:'url.path',value:{stringValue:"
+        "String(window.location&&window.location.pathname||'/')}}]}]}]}]});"
+        f"fetch({url_json},{{method:'POST',headers:{{'Content-Type':'application/json'}},body:body,keepalive:true}})"
+        ".catch(function(){});})();</script>"
+    )
+
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
