@@ -249,7 +249,7 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     assert hooks.service == "todo/app" and not hooks.required_env
     # The Canary inherits the default checks of the SDK: it writes no smoke of its own.
     assert hooks.inherit == "sdk"
-    assert by_id["smoke"] == {"preview.operation", "staging.operation", "prod.operation"}
+    assert by_id["smoke"] == {"staging.operation", "prod.operation"}
     assert by_id["health"] == {"preview.post", "staging.post", "prod.post", "scheduled_audit"}
     # One manifest for each stage: the pipeline of the repository and the gates after a deploy.
     assert {"local.pre", "ci.pre"} <= by_id["unit"]

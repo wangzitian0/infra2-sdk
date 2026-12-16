@@ -87,21 +87,21 @@ class CanarySettings(BaseModel):
         "",
         "OpenPanel client ID from x-capabilities openpanel.",
         empty_ok=True,
-        group="frontend_telemetry",
+        group="analytics",
     )
     openpanel_environment: str = _shared(
         RuntimeEnvKey.OPENPANEL_ENVIRONMENT,
         "",
         "Canonical OpenPanel environment label from x-capabilities openpanel.",
         empty_ok=True,
-        group="frontend_telemetry",
+        group="analytics",
     )
     openpanel_script_url: str = _shared(
         RuntimeEnvKey.OPENPANEL_SCRIPT_URL,
         "",
         "OpenPanel script URL from x-capabilities openpanel.",
         empty_ok=True,
-        group="frontend_telemetry",
+        group="analytics",
     )
     next_public_otel_exporter_otlp_endpoint: str = _shared(
         RuntimeEnvKey.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT,

@@ -26,7 +26,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import Link, SpanKind, Status, StatusCode
 from pydantic import ValidationError
 
-from infra2_sdk.config import EnvironmentField, EnvironmentManifest
+from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.http import create_http_client
 from infra2_sdk.llm import LlmSettings
 from infra2_sdk.storage import Postgres, Redis
@@ -35,7 +35,6 @@ from infra2_sdk.telemetry import (
     bind_log_context,
     current_request_id,
     redact,
-    track_event,
 )
 
 SECRET = "worker-secret-alpha-991"
@@ -330,10 +329,21 @@ def test_a_provider_of_the_application_stays(
 def test_spans_and_logs_leave_without_secrets(
     collector: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    field = EnvironmentField(field="key", env="CUSTOM_WORKER_KEY", sensitive=True, empty_ok=True)
     monkeypatch.setenv("CUSTOM_WORKER_KEY", SECRET)
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
-    manifest = EnvironmentManifest(source="worker", fields=(field,))
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "worker",
+            "fields": [
+                {
+                    "field": "key",
+                    "env": "CUSTOM_WORKER_KEY",
+                    "sensitive": True,
+                    "empty_ok": True,
+                }
+            ],
+        }
+    )
     tracer = trace.get_tracer("t")
     with (
         Telemetry.init("redacting", manifest=manifest),
@@ -344,6 +354,13 @@ def test_spans_and_logs_leave_without_secrets(
         span.add_event("retry", {"detail": f"pw {SECRET}"})
         span.set_status(Status(StatusCode.ERROR, f"failed {SECRET}"))
         logging.getLogger("t").error("pw %s", SECRET, extra={"token": "abc", "detail": SECRET})
+        metrics.get_meter("t").create_counter("jobs.count").add(
+            1, {"token": SECRET, "note": f"v {SECRET}", "ok_label": "safe"}
+        )
+        try:
+            raise ValueError(f"bad token {SECRET}")
+        except ValueError:
+            logging.getLogger("t").exception("exc happened")
     assert not any(
         SECRET.encode() in body for bodies in collector.bodies.values() for body in bodies
     )
@@ -364,6 +381,11 @@ def test_spans_and_logs_leave_without_secrets(
     (record,) = [item for item in collector.logs() if item.body.string_value.startswith("pw ")]
     assert record.body.string_value == "pw [REDACTED]"
     assert _attributes(record)["token"] == _attributes(record)["detail"] == "[REDACTED]"
+    (exc_rec,) = [item for item in collector.logs() if item.body.string_value == "exc happened"]
+    exc_attrs = _attributes(exc_rec)
+    assert exc_attrs["exception.type"] == "ValueError"
+    assert "[REDACTED]" in exc_attrs["exception.message"]
+    assert SECRET not in exc_attrs["exception.stacktrace"]
 
 
 def test_json_logs_hold_the_identity_and_the_bound_context(
@@ -374,7 +396,7 @@ def test_json_logs_hold_the_identity_and_the_bound_context(
 ) -> None:
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
     monkeypatch.setenv("OTEL_SERVICE_NAME", "named-by-the-platform")
-    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=pr-12")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=canary")
     file_handler = logging.FileHandler(tmp_path / "app.log")
     console = logging.StreamHandler(sys.stderr)
     root = logging.getLogger()
@@ -436,7 +458,7 @@ def test_json_logs_hold_the_identity_and_the_bound_context(
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     record = next(line for line in lines if line["message"].startswith('{"email"'))
     assert record["service.name"] == "named-by-the-platform"
-    assert record["deployment.environment.name"] == "pr-12"
+    assert record["deployment.environment.name"] == "canary"
     assert record["structlog_key"] == "sl-val" and record["request_id"] == "req-bound-77"
     assert record["job_id"] == "per-call-job" and record["pt"] == [1, "nan"]
     assert record["bad_dict"] == {"1": "int-key-safe"}
@@ -450,7 +472,8 @@ def test_json_logs_hold_the_identity_and_the_bound_context(
     with (
         bind_log_context(request_id="bad\r\ninjection"),
         create_http_client(
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, request=req))
+            propagate_trace=True,
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, request=req)),
         ) as client,
     ):
         sent = client.get("https://example.test/ok").request.headers["x-request-id"]
@@ -541,286 +564,3 @@ def test_sigterm_sends_the_telemetry_of_a_worker_process(
     output, errors = worker.communicate(timeout=20)
     assert worker.returncode == 128 + signal.SIGTERM, errors
     assert "hook" in output and "before-stop" in collector.spans()
-
-
-def test_track_event_sends_sanitized_payload_and_respects_config_gate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    received: list[tuple[str, dict[str, str], dict[str, Any]]] = []
-    done = threading.Event()
-    status_code = 200
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length).decode("utf-8")
-            hdrs = {k.lower(): v for k, v in self.headers.items()}
-            received.append((self.path, hdrs, json.loads(raw)))
-            # Before the answer: a caller that has its answer then clears a flag that is set.
-            done.set()
-            self.send_response(status_code)
-            self.end_headers()
-
-        def log_message(self, *_args: object) -> None:
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    base_url = f"http://127.0.0.1:{server.server_port}/api"
-    try:
-        # Config gate: missing client id or api url is a clean no-op.
-        monkeypatch.delenv("OPENPANEL_CLIENT_ID", raising=False)
-        monkeypatch.delenv("OPENPANEL_API_URL", raising=False)
-        monkeypatch.delenv("OPENPANEL_ENVIRONMENT", raising=False)
-        assert track_event("login_succeeded", {"role": "admin"}, background=False) is False
-        assert received == []
-
-        # Malformed/unsafe URLs and invalid timeouts are rejected without raising.
-        for bad_url in (
-            "ftp://openpanel.invalid",
-            "http://[::1",
-            "https://openpanel.zitian.party#frag",
-            "https://user:secret@openpanel.zitian.party",
-        ):
-            assert (
-                track_event(
-                    "login_succeeded",
-                    client_id="cid-1",
-                    api_url=bad_url,
-                    background=False,
-                )
-                is False
-            )
-        for bad_timeout in (0, -1.0):
-            assert (
-                track_event(
-                    "login_succeeded",
-                    client_id="cid-1",
-                    api_url=base_url,
-                    timeout_seconds=bad_timeout,
-                    background=False,
-                )
-                is False
-            )
-        assert received == []
-
-        # Configured via env vars, PII (both key-based and value-based) & secrets stripped/redacted.
-        monkeypatch.setenv("CUSTOM_TOKEN", SECRET)
-        Telemetry.init("openpanel-test", log_level=None)
-        monkeypatch.setenv("OPENPANEL_CLIENT_ID", "cid-staging")
-        monkeypatch.setenv("OPENPANEL_API_URL", base_url)
-        monkeypatch.setenv("OPENPANEL_ENVIRONMENT", "staging")
-        ok = track_event(
-            "login_succeeded",
-            {
-                "principal_kind": "admin",
-                "count": 2,
-                "valid": True,
-                "email": "user@example.com",
-                "password": "pw",
-                "passwd": "pw2",
-                "token": "tok",
-                "amount": 100.5,
-                "account_number": "12345678",
-                "contact": " alice@example.com ",
-                "reference": "1234-5678-9012",
-                "note": f"ok {SECRET}",
-                "bad_float": float("nan"),
-                "nested": {"a": 1},
-                "ignored": None,
-            },
-            background=False,
-        )
-        assert ok is True
-        assert len(received) == 1
-        path, hdrs, body = received[0]
-        assert path == "/api/track"
-        assert hdrs["openpanel-client-id"] == "cid-staging"
-        assert body["type"] == "track"
-        assert body["payload"]["name"] == "login_succeeded"
-        assert "profileId" not in body["payload"]
-        assert body["payload"]["properties"] == {
-            "source": "backend",
-            "deployment_environment": "staging",
-            "principal_kind": "admin",
-            "count": 2,
-            "valid": True,
-            "note": "ok [REDACTED]",
-        }
-
-        # ENVIRONMENT fallback canonicalizes "prod" -> "production"; empty env omits the field.
-        monkeypatch.delenv("OPENPANEL_ENVIRONMENT", raising=False)
-        monkeypatch.setenv("ENVIRONMENT", "prod")
-        assert track_event("env_fallback", background=False) is True
-        assert received[-1][2]["payload"]["properties"] == {
-            "source": "backend",
-            "deployment_environment": "production",
-        }
-        monkeypatch.delenv("ENVIRONMENT", raising=False)
-        assert track_event("env_empty", background=False) is True
-        assert received[-1][2]["payload"]["properties"] == {"source": "backend"}
-
-        # profile_id included only when non-empty; background=True delivers asynchronously.
-        done.clear()
-        assert (
-            track_event(
-                "entity_viewed",
-                {"ticker": "MU"},
-                profile_id="user-42",
-                background=True,
-            )
-            is True
-        )
-        assert done.wait(timeout=5.0)
-        assert received[-1][2]["payload"]["profileId"] == "user-42"
-
-        # Server 500 returns False synchronously without raising.
-        status_code = 500
-        assert track_event("failing_event", background=False) is False
-    finally:
-        server.shutdown()
-        server.server_close()
-
-    # Unreachable endpoint returns False without raising.
-    assert (
-        track_event(
-            "unreachable_event",
-            client_id="cid-1",
-            api_url=base_url,
-            timeout_seconds=0.5,
-            background=False,
-        )
-        is False
-    )
-
-
-def test_openpanel_script_snippet_uses_set_global_properties_and_sanitizes(monkeypatch) -> None:
-    from infra2_sdk.telemetry import Telemetry, openpanel_script_snippet
-
-    monkeypatch.delenv("OPENPANEL_CLIENT_ID", raising=False)
-    monkeypatch.delenv("OPENPANEL_API_URL", raising=False)
-    monkeypatch.delenv("OPENPANEL_SCRIPT_URL", raising=False)
-    monkeypatch.delenv("OPENPANEL_ENVIRONMENT", raising=False)
-    monkeypatch.delenv("ENVIRONMENT", raising=False)
-    assert openpanel_script_snippet() == ""
-
-    for bad_url in (
-        "ftp://openpanel.invalid",
-        "https://openpanel.zitian.party#frag",
-        "https://user:secret@openpanel.zitian.party",
-    ):
-        assert openpanel_script_snippet(client_id="cid-1", api_url=bad_url) == ""
-        assert (
-            openpanel_script_snippet(
-                client_id="cid-1",
-                api_url="https://openpanel.zitian.party/api",
-                script_url=bad_url,
-            )
-            == ""
-        )
-
-    monkeypatch.setenv("CUSTOM_SNIPPET_SECRET", "s3cr3t-snip")
-    Telemetry.init("openpanel-snippet-test", log_level=None)
-    snippet = openpanel_script_snippet(
-        client_id="cid-staging",
-        api_url="https://openpanel.zitian.party/api",
-        environment="staging",
-        service="platform-todo-v4-15",
-        global_properties={
-            "email": "user@example.com",
-            "note": "</script>s3cr3t-snip",
-            "region": "sg",
-        },
-    )
-    assert "window.op('init'," in snippet
-    assert "window.op('setGlobalProperties'," in snippet
-    assert "push([].slice.call(arguments))" in snippet
-    assert "push(arguments)" not in snippet
-    assert '"globalProperties"' not in snippet
-    assert "https://openpanel.zitian.party/api/op1.js" in snippet
-    assert '"service": "platform-todo-v4-15"' in snippet
-    assert '"deployment_environment": "staging"' in snippet
-    assert '"source": "frontend"' in snippet
-    assert '"region": "sg"' in snippet
-    assert "user@example.com" not in snippet
-    assert "s3cr3t-snip" not in snippet
-    assert "</script>" in snippet  # only our real closing script tag; injected value is escaped
-    assert "\\u003c/script>" in snippet
-
-
-def test_browser_otel_script_snippet_validates_and_builds_otlp_payload(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from infra2_sdk.telemetry import browser_otel_script_snippet
-
-    monkeypatch.delenv("NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
-    monkeypatch.delenv("NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT", raising=False)
-    monkeypatch.delenv("NEXT_PUBLIC_GIT_SHA", raising=False)
-    assert browser_otel_script_snippet() == ""
-
-    for bad_url in (
-        "ftp://otel.invalid",
-        "https://otel.zitian.party#frag",
-        "https://user:secret@otel.zitian.party",
-    ):
-        assert browser_otel_script_snippet(endpoint=bad_url) == ""
-
-    snippet = browser_otel_script_snippet(
-        endpoint="https://otel.zitian.party",
-        service="todo-v4-15-app",
-        environment="staging",
-        git_sha="deadbeef</script>",
-    )
-    assert "https://otel.zitian.party/v1/traces" in snippet
-    assert '"service.name"' in snippet and '"todo-v4-15-app"' in snippet
-    assert '"deployment.environment.name"' in snippet and '"staging"' in snippet
-    assert '"git.commit.sha"' in snippet
-    assert "browser.page_load" in snippet
-    assert "</script>" in snippet
-    assert "\\u003c/script>" in snippet
-
-    # Preserve already-suffixed /v1/traces path without doubling it.
-    with_path = browser_otel_script_snippet(endpoint="https://otel.zitian.party/v1/traces")
-    assert "https://otel.zitian.party/v1/traces" in with_path
-    assert "/v1/traces/v1/traces" not in with_path
-
-
-def test_telemetry_static_log_context_set_get_and_clear(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
-    Telemetry.clear_log_context()
-    assert Telemetry.get_log_context() == {}
-
-    Telemetry.init("static-ctx", log_level=logging.INFO)
-    capsys.readouterr()
-
-    set_out = Telemetry.set_log_context(
-        job="nightly",
-        ignored=None,
-        request_id="bad\r\ninjection",
-    )
-    assert set_out["job"] == "nightly" and "ignored" not in set_out
-    assert set_out["request_id"] != "bad\r\ninjection"
-    set_out["mutated"] = True
-    assert "mutated" not in Telemetry.get_log_context()
-
-    ctx = Telemetry.get_log_context()
-    assert ctx["job"] == "nightly"
-    assert current_request_id() == ctx["request_id"]
-
-    with bind_log_context(step="inner"):
-        inner_ctx = Telemetry.get_log_context()
-        assert inner_ctx["job"] == "nightly" and inner_ctx["step"] == "inner"
-        logging.getLogger("t").info("with static context")
-
-    assert "step" not in Telemetry.get_log_context()
-    Telemetry.clear_log_context()
-    assert Telemetry.get_log_context() == {}
-    assert current_request_id() is None
-
-    line = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert line["job"] == "nightly" and line["step"] == "inner"

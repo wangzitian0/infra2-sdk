@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 
 from fastapi import FastAPI
@@ -14,8 +15,14 @@ from settings import Settings
 MANIFEST = EnvironmentManifest.from_model(Settings)
 
 
+@functools.cache
+def get_db() -> Postgres:
+    """Return shared pooled ``Postgres`` adapter for routes and readiness probes."""
+    return Postgres.from_env()
+
+
 def _probe_postgres() -> ProbeResult:
-    return Postgres.from_env().probe()
+    return get_db().probe(pooled=True)
 
 
 app = FastAPI(title="starter-app")
@@ -24,7 +31,7 @@ init_service(app, "starter-app", manifest=MANIFEST, checks={"postgres": _probe_p
 
 @app.get("/api/items")
 def list_items() -> list[dict[str, object]]:
-    with Postgres.from_env().connect() as conn:
+    with get_db().connection() as conn:
         rows = conn.execute("SELECT id, title FROM items ORDER BY id").fetchall()
     return [{"id": row[0], "title": row[1]} for row in rows]
 

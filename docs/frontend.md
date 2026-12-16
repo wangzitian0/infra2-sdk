@@ -18,7 +18,7 @@ services:
 `infra2` injects these variables automatically at deploy time:
 
 - `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT`: public OTLP HTTP traces URL (CORS origins come from `harness/apps.yaml`).
-- `NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT`: canonical environment name (`production`, `staging`, `pr-N`).
+- `NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT`: canonical environment name (`production`, `staging`, `canary`, or `commit-<sha>`).
 - `NEXT_PUBLIC_GIT_SHA`: deployed short SHA or release tag.
 - `OPENPANEL_CLIENT_ID`, `OPENPANEL_API_URL`, `OPENPANEL_SCRIPT_URL`, `OPENPANEL_ENVIRONMENT` (when registered in `infra2`).
 
@@ -40,5 +40,5 @@ For a non-Python frontend component, declare its injected `NEXT_PUBLIC_*` and Op
 
 ## 3. Browser telemetry in Next.js vs SSR HTML
 
-- **Server-rendered Python HTML**: call `infra2_sdk.telemetry.browser_otel_script_snippet()` and `infra2_sdk.telemetry.openpanel_script_snippet()` (see `canary/todo/app.py` and `canary/todo/ui.py`).
+- **Server-rendered Python HTML**: render `op1.js` (`window.op('init', ...)` + `window.op('setGlobalProperties', ...)`) and browser OTLP spans in the application UI layer (see `canary/todo/ui.py` and `canary/todo/app.py`), while backend product events go through `infra2_sdk.analytics.track_event()`.
 - **Next.js App**: use `@openpanel/nextjs` with `OPENPANEL_CLIENT_ID` / `OPENPANEL_API_URL`, and send browser page-load spans to `process.env.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT` (standard OTLP/HTTP JSON `resourceSpans` payload with `service.name`, `deployment.environment.name`, and `service.version`).

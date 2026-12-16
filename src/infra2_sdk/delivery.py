@@ -1,5 +1,5 @@
-"""Delivery stage cell policies, the delivery board, runtime hooks manifest validation, and
-health polling."""
+"""Delivery stage cell policies, runtime hooks manifest validation, health/surface probing,
+and process-group hook execution."""
 
 from __future__ import annotations
 
@@ -38,9 +38,13 @@ from infra2_sdk._core import (
 )
 
 _POLICY_VERSION = 1
-_BOARD_VERSION = 1
 _HOOKS_SCHEMA_VERSION = 3
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+_UNHEALTHY_STATUSES = frozenset(
+    {"unhealthy", "degraded", "not_ready", "fail", "failed", "error", "down"}
+)
+_HEALTHY_STATUSES = frozenset({"healthy", "ready", "alive", "ok", "pass"})
 
 _INFRA_FORBIDDEN_HOOK_ENV_NAMES: frozenset[str] = frozenset(
     {
@@ -127,13 +131,17 @@ def _load_stages_cached() -> tuple[Mapping[str, Any], Mapping[str, CellPolicy]]:
     raw_stages = doc.get("stages") or {}
     if not isinstance(raw_stages, Mapping):
         raise ValueError("stages.yaml: 'stages' must be a mapping")
+    raw_flows = doc.get("operational_flows") or {}
+    if not isinstance(raw_flows, Mapping):
+        raise ValueError("stages.yaml: 'operational_flows' must be a mapping")
     raw_cells = doc.get("cells")
     if not isinstance(raw_cells, dict) or not raw_cells:
         raise ValueError("stages.yaml must define cells")
+    known_stage_ids = set(raw_stages) | set(raw_flows)
     cells: dict[str, CellPolicy] = {}
     for name, spec in raw_cells.items():
         policy = CellPolicy.model_validate(spec)
-        if raw_stages and policy.stage_id not in raw_stages:
+        if known_stage_ids and policy.stage_id not in known_stage_ids:
             raise ValueError(f"stages.yaml cell {name!r} references unknown stage_id")
         cells[str(name)] = policy
     frozen_cells = MappingProxyType(cells)
@@ -143,100 +151,24 @@ def _load_stages_cached() -> tuple[Mapping[str, Any], Mapping[str, CellPolicy]]:
             for k, v in raw_stages.items()
         }
     )
+    operational_flows = MappingProxyType(
+        {
+            str(k): MappingProxyType(dict(v)) if isinstance(v, Mapping) else v
+            for k, v in raw_flows.items()
+        }
+    )
     payload = MappingProxyType(
         {
             "policy_version": int(doc["policy_version"]),
             "bootstrap_cap_seconds": int(doc.get("bootstrap_cap_seconds", 120)),
             "stages": stages,
+            "operational_flows": operational_flows,
         }
     )
     return payload, frozen_cells
 
 
-class BoardMetric(ContractModel):
-    """One number of the delivery board from ``board.yaml``.
-
-    infra2 computes the value; the SDK defines its level, unit, direction, goal, window and
-    formula. ``goal`` and ``goal_source`` are both ``None`` when the board reports the trend
-    only.
-    """
-
-    level: Literal["train", "app"]
-    unit: Literal["ratio", "count", "minutes", "hours"]
-    direction: Literal["at_least", "at_most"]
-    goal: float | None
-    goal_source: str | None
-    window_days: int | None = None
-    window_runs: int | None = None
-    formula: str
-
-    @field_validator("goal", mode="before")
-    @classmethod
-    def _validate_goal(cls, value: Any) -> float | None:
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            raise ValueError("goal must be a number or null")
-        return validate_positive_float(value, label="goal", allow_zero=True)
-
-    @field_validator("window_days", "window_runs", mode="before")
-    @classmethod
-    def _validate_window(cls, value: Any) -> int | None:
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            raise ValueError("a window must be a positive integer")
-        return value
-
-    @field_validator("goal_source", "formula")
-    @classmethod
-    def _validate_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        text = value.strip()
-        if not text:
-            raise ValueError("goal_source and formula must not be blank")
-        return text
-
-    @model_validator(mode="after")
-    def _validate_goal_and_window(self) -> BoardMetric:
-        if (self.goal is None) != (self.goal_source is None):
-            raise ValueError("set goal and goal_source together, or neither")
-        if self.window_days is not None and self.window_runs is not None:
-            raise ValueError("set window_days or window_runs, not both")
-        return self
-
-    def meets(self, value: float | None) -> bool | None:
-        """``True`` when ``value`` meets the goal in its direction, a value equal to the goal
-        included; ``None`` with no value or no goal. A bool or a value that is not finite
-        raises ``ValueError``."""
-        if value is None or self.goal is None:
-            return None
-        number = isinstance(value, int | float) and not isinstance(value, bool)
-        if not number or not math.isfinite(value):
-            raise ValueError("a board value must be a finite number")
-        return value >= self.goal if self.direction == "at_least" else value <= self.goal
-
-
-@functools.cache
-def _load_board_cached() -> Mapping[str, BoardMetric]:
-    import yaml
-
-    raw_text = resources.files("infra2_sdk.data").joinpath("board.yaml").read_text(encoding="utf-8")
-    doc = yaml.safe_load(raw_text)
-    if not isinstance(doc, dict):
-        raise ValueError("board.yaml root must be a mapping")
-    require_contract_version(doc.get("board_version"), _BOARD_VERSION, label="board.yaml")
-    raw_metrics = doc.get("metrics")
-    if not isinstance(raw_metrics, dict) or not raw_metrics:
-        raise ValueError("board.yaml must define metrics")
-    return MappingProxyType(
-        {str(name): BoardMetric.model_validate(spec) for name, spec in raw_metrics.items()}
-    )
-
-
 if TYPE_CHECKING:
-    BOARD_METRICS: Mapping[str, BoardMetric]
     CELL_POLICIES: Mapping[str, CellPolicy]
     STAGE_METADATA: Mapping[str, Any]
 
@@ -246,8 +178,6 @@ def _cell_policies() -> Mapping[str, CellPolicy]:
 
 
 def __getattr__(name: str) -> Any:
-    if name == "BOARD_METRICS":
-        return _load_board_cached()
     if name == "CELL_POLICIES":
         return _cell_policies()
     if name == "STAGE_METADATA":
@@ -286,7 +216,14 @@ class _OverrideReason(ContractModel):
 
 
 _RETIRED_CELLS: frozenset[str] = frozenset(
-    {"local.operation", "local.post", "ci.operation", "ci.post"}
+    {
+        "local.operation",
+        "local.post",
+        "ci.operation",
+        "ci.post",
+        "preview.pre",
+        "preview.operation",
+    }
 )
 
 
@@ -452,15 +389,18 @@ _DEFAULT_CHECKS: tuple[Mapping[str, Any], ...] = (
 class _SchemaCheckSpec(ContractModel):
     """App-declared PostgreSQL schema gate metadata for ``check-schema``."""
 
-    metadata: str
+    metadata: str | None = None
     imports: tuple[str, ...] = ()
     alembic_config: str | None = None
+    sql_migrations_dir: str | None = None
     ignore_tables: tuple[str, ...] = ()
     image_repository: str | None = None
 
     @field_validator("metadata")
     @classmethod
-    def _validate_metadata(cls, value: str) -> str:
+    def _validate_metadata(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         text = value.strip()
         module_name, sep, attr_path = text.partition(":")
         if not sep or not module_name.strip() or not attr_path.strip():
@@ -475,7 +415,7 @@ class _SchemaCheckSpec(ContractModel):
             raise ValueError("schema_check.imports entries must be non-empty")
         return cleaned
 
-    @field_validator("alembic_config", "image_repository")
+    @field_validator("alembic_config", "sql_migrations_dir", "image_repository")
     @classmethod
     def _validate_optional_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -491,6 +431,18 @@ class _SchemaCheckSpec(ContractModel):
         for table_name in value:
             _schema_gate._qualified_table(table_name)
         return tuple(item.strip() for item in value)
+
+    @model_validator(mode="after")
+    def _require_target(self) -> _SchemaCheckSpec:
+        if (
+            self.metadata is None
+            and self.alembic_config is None
+            and self.sql_migrations_dir is None
+        ):
+            raise ValueError(
+                "schema_check requires metadata, alembic_config, or sql_migrations_dir"
+            )
+        return self
 
 
 class RuntimeHooksManifest(ContractModel):
@@ -598,6 +550,13 @@ class RuntimeHooksManifest(ContractModel):
                                 ck: cls._strip_unknown_override(cv) for ck, cv in bmap.items()
                             }
                     row["cells"] = cleaned_cells
+                elif isinstance(cells, Sequence) and not isinstance(cells, str | bytes):
+                    kept = [
+                        c for c in cells if not (isinstance(c, str) and c.strip() in _RETIRED_CELLS)
+                    ]
+                    if cells and not kept and row.get("off") is None:
+                        row["off"] = {"reason": "retired delivery cell"}
+                    row["cells"] = kept
                 cleaned_checks.append(row)
             top["checks"] = cleaned_checks
         return top
@@ -619,7 +578,6 @@ class RuntimeHooksManifest(ContractModel):
 
 _DELIVERY_NS = dict(globals())
 for _model_cls in (
-    BoardMetric,
     CellPolicy,
     _OverrideReason,
     _CellOverrides,
@@ -628,6 +586,29 @@ for _model_cls in (
     RuntimeHooksManifest,
 ):
     _model_cls.model_rebuild(_types_namespace=_DELIVERY_NS)
+
+
+def run_hook_process(
+    argv: Sequence[str],
+    *,
+    timeout_seconds: float,
+    env: Mapping[str, str] | None = None,
+    cwd: str | Path = ".",
+    stall_seconds: float = _runner.STALL_SECONDS,
+) -> tuple[int, str, str, str]:
+    """Execute one hook command in an isolated process group, killing the group on exit."""
+    args = [str(part) for part in argv]
+    if not args or any(not part.strip() for part in args):
+        raise ValueError("argv must be a non-empty sequence of non-blank strings")
+    timeout = validate_positive_float(timeout_seconds, label="timeout_seconds")
+    stall = validate_positive_float(stall_seconds, label="stall_seconds", allow_zero=True)
+    return _runner.run_step(
+        args,
+        timeout=timeout,
+        env=os.environ if env is None else env,
+        cwd=Path(cwd),
+        stall_seconds=stall,
+    )
 
 
 def _resolve_check_cells(
@@ -753,22 +734,56 @@ def _parse_retry_after(headers: Mapping[str, str]) -> float | None:
             return None
 
 
-def _version_matches(expected: str, candidates: Sequence[str]) -> bool:
+def _parse_expect_status(
+    items: Sequence[str],
+) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
+    parsed: list[tuple[str, str, tuple[int, ...]]] = []
+    for raw in items:
+        text = raw.strip()
+        method_raw, sep1, rest = text.partition(":")
+        path_raw, sep2, codes_raw = rest.partition("=")
+        method = method_raw.strip().upper()
+        path = path_raw.strip()
+        if not sep1 or not sep2 or method not in _HTTP_METHODS or not path.startswith("/"):
+            raise ValueError(f"invalid --expect-status {raw!r}; expected METHOD:/path=CODE[,CODE2]")
+        codes: list[int] = []
+        for token in codes_raw.split(","):
+            part = token.strip()
+            if not part.isdigit():
+                raise ValueError(f"invalid status code {part!r} in --expect-status {raw!r}")
+            code = int(part)
+            if not (100 <= code <= 599):
+                raise ValueError(f"status code {code} out of 100..599 range in {raw!r}")
+            codes.append(code)
+        if not codes:
+            raise ValueError(f"missing expected status code(s) in --expect-status {raw!r}")
+        parsed.append((method, path, tuple(dict.fromkeys(codes))))
+    return tuple(parsed)
+
+
+def _version_matches_exact(expected: str, payload: Mapping[str, Any]) -> tuple[bool, list[str]]:
     exp = expected.strip()
+    candidates = [
+        str(payload.get(k) or "").strip()
+        for k in ("service_version", "version")
+        if str(payload.get(k) or "").strip()
+        and str(payload.get(k) or "").strip().lower() != "unknown"
+    ]
     if not exp:
-        return True
-    exp_is_sha = bool(_HEX_SHA_RE.fullmatch(exp))
+        return True, candidates
+    return any(cand == exp for cand in candidates), candidates
+
+
+def _sha_matches_hex(expected_sha: str, candidates: Sequence[str]) -> bool:
+    exp_l = expected_sha.strip().lower()
+    if not _HEX_SHA_RE.fullmatch(exp_l):
+        return False
     for raw in candidates:
-        cand = raw.strip()
-        if not cand:
+        cand_l = raw.strip().lower()
+        if not cand_l or cand_l == "unknown" or not _HEX_SHA_RE.fullmatch(cand_l):
             continue
-        if cand == exp:
+        if cand_l == exp_l or cand_l.startswith(exp_l) or exp_l.startswith(cand_l):
             return True
-        if exp_is_sha and _HEX_SHA_RE.fullmatch(cand):
-            exp_l = exp.lower()
-            cand_l = cand.lower()
-            if cand_l.startswith(exp_l) or exp_l.startswith(cand_l):
-                return True
     return False
 
 
@@ -776,6 +791,8 @@ def _poll_until_healthy(
     url: str,
     *,
     expected_version: str | None = None,
+    expected_sha: str | None = None,
+    expected_digest: str | None = None,
     timeout_seconds: float = 60.0,
     request_timeout_seconds: float = 5.0,
     interval_seconds: float = 2.0,
@@ -783,118 +800,29 @@ def _poll_until_healthy(
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> _HealthPollResult:
-    validate_http_url(url, label="poll url")
-    for label, val in (
-        ("timeout_seconds", timeout_seconds),
-        ("request_timeout_seconds", request_timeout_seconds),
-        ("interval_seconds", interval_seconds),
-    ):
-        validate_positive_float(val, label=label)
-
-    use_default = http_get is None and _default_http_get is _DEFAULT_HTTP_GET_IMPL
-    getter: _HttpGet = _default_http_get if http_get is None else http_get
-    deadline = monotonic() + timeout_seconds
-    attempts = 0
-    rate_limit_streak = 0
-    last_status: int | None = None
-    last_version = ""
-    last_detail = ""
-
-    while True:
-        attempts += 1
-        remaining = deadline - monotonic()
-        effective_timeout = min(request_timeout_seconds, max(0.1, remaining))
-        wait_seconds = interval_seconds
-        try:
-            raw_resp = (
-                _default_http_get(url, effective_timeout, include_headers=True)
-                if use_default
-                else getter(url, effective_timeout)
-            )
-            if len(raw_resp) == 3:
-                status_code, body, resp_headers = raw_resp
-            else:
-                status_code, body = raw_resp
-                resp_headers = {}
-            last_status = status_code
-            payload: Mapping[str, Any] = {}
-            json_valid = False
-            if body:
-                try:
-                    parsed = json.loads(body.decode("utf-8", errors="replace"))
-                    if isinstance(parsed, Mapping):
-                        payload = parsed
-                        json_valid = True
-                except json.JSONDecodeError:
-                    payload = {}
-            version_candidates = [
-                str(payload.get(k) or "").strip()
-                for k in ("service_version", "version", "git_sha")
-                if str(payload.get(k) or "").strip()
-            ]
-            last_version = version_candidates[0] if version_candidates else ""
-            if status_code == 200:
-                rate_limit_streak = 0
-                status_val = str(payload.get("status") or "").strip().lower()
-                if not json_valid:
-                    last_detail = "invalid health JSON"
-                elif payload.get("ok") is False:
-                    last_detail = "ok=false"
-                elif status_val in {
-                    "unhealthy",
-                    "degraded",
-                    "not_ready",
-                    "fail",
-                    "failed",
-                    "error",
-                    "down",
-                }:
-                    last_detail = f"status={status_val}"
-                elif not (
-                    payload.get("ok") is True
-                    or status_val in {"healthy", "ready", "alive", "ok", "pass"}
-                ):
-                    last_detail = "missing positive health indicator"
-                elif not expected_version or _version_matches(expected_version, version_candidates):
-                    return _HealthPollResult(
-                        ok=True,
-                        attempts=attempts,
-                        status_code=status_code,
-                        observed_version=last_version,
-                        detail="ok",
-                    )
-                else:
-                    last_detail = (
-                        f"version mismatch: expected {expected_version!r}, "
-                        f"got {version_candidates!r}"
-                    )
-            else:
-                last_detail = f"HTTP {status_code}"
-                if status_code == 429:
-                    rate_limit_streak += 1
-                    retry_after = _parse_retry_after(resp_headers)
-                    if retry_after is not None:
-                        wait_seconds = min(30.0, retry_after)
-                    else:
-                        backoff = min(30.0, interval_seconds * (2 ** min(rate_limit_streak - 1, 6)))
-                        wait_seconds = backoff * random.uniform(0.5, 1.0)
-                else:
-                    rate_limit_streak = 0
-        except Exception as exc:  # noqa: BLE001
-            rate_limit_streak = 0
-            last_status = None
-            last_detail = redact_value(exc)
-
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            return _HealthPollResult(
-                ok=False,
-                attempts=attempts,
-                status_code=last_status,
-                observed_version=last_version,
-                detail=last_detail or "health poll timed out",
-            )
-        sleep(min(wait_seconds, remaining))
+    res = _probe_surface(
+        url=url,
+        expected_version=expected_version,
+        expected_sha=expected_sha,
+        expected_digest=expected_digest,
+        timeout_seconds=timeout_seconds,
+        request_timeout_seconds=request_timeout_seconds,
+        interval_seconds=interval_seconds,
+        http_get=http_get,
+        quiet=True,
+        monotonic=monotonic,
+        sleep=sleep,
+    )
+    base = (res.get("targets") or {}).get("base") or {}
+    return _HealthPollResult(
+        ok=bool(res["ok"]),
+        attempts=int(res["attempts"]),
+        status_code=base.get("status_code"),
+        observed_version=str(base.get("observed_version") or ""),
+        detail="ok"
+        if res["ok"]
+        else str(base.get("detail") or res.get("detail") or "health poll timed out"),
+    )
 
 
 # ENVIRONMENT of a check: the tier of the first word of the `stage_id` of its cell
@@ -1021,12 +949,11 @@ def _run_cell_cli(
 
 
 _TRAIN_REQUIRED_CELLS: tuple[str, ...] = (
-    "preview.operation",
-    "preview.post",
     "staging.operation",
     "staging.post",
     "prod.operation",
     "prod.post",
+    "preview.post",
     "scheduled_audit",
 )
 
@@ -1200,7 +1127,7 @@ def _run_doctor(
         _record(
             "hooks_train_slots",
             not slot_errors,
-            "all 7 train cells covered" if not slot_errors else "; ".join(slot_errors),
+            "all 6 train cells covered" if not slot_errors else "; ".join(slot_errors),
         )
         budget_errors = _budget_problems(hooks_manifest)
         _record(
@@ -1228,18 +1155,27 @@ def _run_doctor(
     return 0 if passed else 1
 
 
-def _default_http_post(
-    url: str, timeout_seconds: float, *, body: bytes = b"{}"
+def _default_http_request(
+    url: str,
+    timeout_seconds: float,
+    *,
+    method: str = "GET",
+    body: bytes | None = None,
 ) -> tuple[int, bytes, Mapping[str, str]]:
+    headers: dict[str, str] = {
+        "User-Agent": default_user_agent(),
+        "Accept": "application/json",
+    }
+    data = body
+    if method in {"POST", "PUT", "PATCH"}:
+        if data is None:
+            data = b"{}"
+        headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
         url,
-        data=body,
-        headers={
-            "User-Agent": default_user_agent(),
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-        },
-        method="POST",
+        data=data,
+        headers=headers,
+        method=method,
     )
     opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
@@ -1277,13 +1213,16 @@ def _health_probe_urls(target_url: str) -> tuple[str, ...]:
     return (f"{base}/api/health", f"{base}/health")
 
 
-def _mcp_unauth_url(base_url: str) -> str:
-    stripped = base_url.rstrip("/")
+def _surface_root_url(base_url: str) -> str:
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(base_url)
+    cleaned_path = parts.path.rstrip("/")
     for suffix in ("/api/health", "/health"):
-        if stripped.endswith(suffix):
-            stripped = stripped[: -len(suffix)]
+        if cleaned_path.endswith(suffix):
+            cleaned_path = cleaned_path[: -len(suffix)]
             break
-    return f"{stripped.rstrip('/')}/api/mcp/"
+    return urlunsplit((parts.scheme, parts.netloc, cleaned_path.rstrip("/"), "", "")).rstrip("/")
 
 
 def _sha_field_value(payload: Mapping[str, Any], field: str) -> str:
@@ -1299,9 +1238,13 @@ def _evaluate_surface_health(
     has_base: bool,
     expected_version: str | None,
     expected_sha: str | None,
+    expected_digest: str | None,
     sha_fields: Sequence[str],
     timeout_seconds: float,
+    http_get: _HttpGet | None = None,
 ) -> tuple[dict[str, Any], float | None]:
+    use_default = http_get is None and _default_http_get is _DEFAULT_HTTP_GET_IMPL
+    getter: _HttpGet = _default_http_get if http_get is None else http_get
     candidates = _health_probe_urls(target_url)
     last_status: int | None = None
     last_body = b""
@@ -1309,7 +1252,16 @@ def _evaluate_surface_health(
     probed_url = candidates[0]
     for idx, cand in enumerate(candidates):
         probed_url = cand
-        status_code, body, headers = _default_http_get(cand, timeout_seconds, include_headers=True)
+        raw_resp = (
+            _default_http_get(cand, timeout_seconds, include_headers=True)
+            if use_default
+            else getter(cand, timeout_seconds)
+        )
+        if len(raw_resp) == 3:
+            status_code, body, headers = raw_resp
+        else:
+            status_code, body = raw_resp
+            headers = {}
         last_status, last_body, last_headers = status_code, body, headers
         if idx == 0 and len(candidates) > 1 and status_code in (404, 405):
             continue
@@ -1326,19 +1278,20 @@ def _evaluate_surface_health(
         except json.JSONDecodeError:
             payload = {}
 
-    version_candidates = [
-        str(payload.get(k) or "").strip()
-        for k in ("service_version", "version", "git_sha")
-        if str(payload.get(k) or "").strip()
-    ]
-    sha_candidates = [
-        str(payload.get(k) or "").strip()
-        for k in ("git_sha", "service_version", "version")
-        if str(payload.get(k) or "").strip()
-    ]
-    observed_version = str(payload.get("git_sha") or "").strip() or (
-        version_candidates[0] if version_candidates else ""
+    ver_ok, version_candidates = (
+        _version_matches_exact(expected_version, payload)
+        if expected_version
+        else _version_matches_exact("", payload)
     )
+    sha_candidates = [v for v in (_sha_field_value(payload, k) for k in ("git_sha",)) if v]
+    observed_version = (
+        sha_candidates[0]
+        if sha_candidates and not version_candidates
+        else (version_candidates[0] if version_candidates else "")
+    )
+    if not observed_version and sha_candidates:
+        observed_version = sha_candidates[0]
+    digest_val = _sha_field_value(payload, "image_digest")
     retry_after: float | None = None
     ok = False
     detail = ""
@@ -1349,24 +1302,20 @@ def _evaluate_surface_health(
             detail = "invalid health JSON"
         elif payload.get("ok") is False:
             detail = "ok=false"
-        elif status_val in {
-            "unhealthy",
-            "degraded",
-            "not_ready",
-            "fail",
-            "failed",
-            "error",
-            "down",
-        }:
+        elif status_val in _UNHEALTHY_STATUSES:
             detail = f"status={status_val}"
-        elif not (
-            payload.get("ok") is True or status_val in {"healthy", "ready", "alive", "ok", "pass"}
-        ):
+        elif not (payload.get("ok") is True or status_val in _HEALTHY_STATUSES):
             detail = "missing positive health indicator"
-        elif expected_version and not _version_matches(expected_version, version_candidates):
+        elif expected_version and not ver_ok:
             detail = f"version mismatch: expected {expected_version!r}, got {version_candidates!r}"
+        elif expected_digest and digest_val != expected_digest.strip():
+            detail = (
+                f"digest mismatch: expected {expected_digest.strip()!r}, got {digest_val!r}"
+                if digest_val
+                else f"missing image_digest for expected {expected_digest.strip()!r}"
+            )
         elif expected_sha:
-            if sha_candidates and not _version_matches(expected_sha, sha_candidates):
+            if sha_candidates and not _sha_matches_hex(expected_sha, sha_candidates):
                 detail = f"sha mismatch: expected {expected_sha!r}, got {sha_candidates!r}"
             elif not sha_candidates and not sha_fields:
                 detail = f"missing sha for expected {expected_sha!r}"
@@ -1379,7 +1328,7 @@ def _evaluate_surface_health(
                     if not sf_val:
                         detail = f"missing sha field {sf!r}"
                         break
-                    if not _version_matches(expected_sha, [sf_val]):
+                    if not _sha_matches_hex(expected_sha, [sf_val]):
                         detail = (
                             f"sha field {sf!r} mismatch: expected {expected_sha!r}, got {sf_val!r}"
                         )
@@ -1418,26 +1367,39 @@ def _evaluate_surface_health(
 def _probe_surface(
     *,
     url: str | None = None,
-    components: Mapping[str, str] = (),  # type: ignore[assignment]
+    components: Mapping[str, str] | None = None,
     expected_version: str | None = None,
     expected_sha: str | None = None,
+    expected_digest: str | None = None,
     sha_fields: Sequence[str] = (),
-    check_mcp_unauth: bool = False,
+    expect_statuses: Sequence[str] = (),
     timeout_seconds: float = 80.0,
     request_timeout_seconds: float = 5.0,
     interval_seconds: float = 5.0,
     as_json: bool = False,
+    quiet: bool = False,
+    http_get: _HttpGet | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    if not url and not components:
+    comp_map = dict(components or {})
+    if not url and not comp_map:
         raise ValueError("give --url or at least one --component")
-    if check_mcp_unauth and not url:
-        raise ValueError("--check-mcp-unauth requires --url")
+    if expect_statuses and not url:
+        raise ValueError("--expect-status requires --url")
     if url:
         validate_http_url(url, label="surface url")
-    for comp_name, comp_url in components.items():
+    for comp_name, comp_url in comp_map.items():
         validate_http_url(comp_url, label=f"component {comp_name!r} url")
+    if expected_sha is not None and not _HEX_SHA_RE.fullmatch(expected_sha.strip()):
+        raise ValueError(f"--expected-sha must be a 7-64 char hex string, not {expected_sha!r}")
+    if expected_digest is not None:
+        cleaned_dig = expected_digest.strip()
+        if not cleaned_dig or cleaned_dig.lower() == "unknown":
+            raise ValueError(
+                f"--expected-digest must be a concrete digest, not {expected_digest!r}"
+            )
+    parsed_status_checks = _parse_expect_status(expect_statuses) if expect_statuses else ()
     for label, val in (
         ("timeout_seconds", timeout_seconds),
         ("request_timeout_seconds", request_timeout_seconds),
@@ -1448,7 +1410,7 @@ def _probe_surface(
     targets: list[tuple[str, str, bool]] = []
     if url:
         targets.append(("base", url, True))
-    for comp_name, comp_url in components.items():
+    for comp_name, comp_url in comp_map.items():
         targets.append((comp_name, comp_url, False))
 
     cleaned_sha_fields = tuple(f.strip() for f in sha_fields if f.strip())
@@ -1456,7 +1418,7 @@ def _probe_surface(
     attempts = 0
     rate_limit_streak = 0
     last_targets: dict[str, dict[str, Any]] = {}
-    last_mcp: dict[str, Any] | None = None
+    last_status_checks: list[dict[str, Any]] = []
 
     while True:
         attempts += 1
@@ -1466,6 +1428,7 @@ def _probe_surface(
         saw_429 = False
         retry_after_max: float | None = None
         current_targets: dict[str, dict[str, Any]] = {}
+        current_status_checks: list[dict[str, Any]] = []
         failures: list[str] = []
 
         for name, target_url, is_base in targets:
@@ -1476,8 +1439,10 @@ def _probe_surface(
                     has_base=bool(url),
                     expected_version=expected_version,
                     expected_sha=expected_sha,
+                    expected_digest=expected_digest,
                     sha_fields=cleaned_sha_fields,
                     timeout_seconds=eff_timeout,
+                    http_get=http_get if is_base else None,
                 )
             except Exception as exc:  # noqa: BLE001
                 res = {
@@ -1500,45 +1465,63 @@ def _probe_surface(
             if not res["ok"]:
                 failures.append(f"{name}: {res['detail']}")
 
-        current_mcp: dict[str, Any] | None = None
-        if check_mcp_unauth and url:
-            mcp_url = _mcp_unauth_url(url)
-            try:
-                mcp_status, _mcp_body, mcp_headers = _default_http_post(mcp_url, eff_timeout)
-                if mcp_status == 401:
-                    current_mcp = {
-                        "ok": True,
-                        "url": redact_url(mcp_url),
-                        "status_code": mcp_status,
-                        "detail": "ok",
-                    }
-                else:
-                    mcp_detail = f"POST /api/mcp/ returned HTTP {mcp_status}, expected 401"
-                    current_mcp = {
-                        "ok": False,
-                        "url": redact_url(mcp_url),
-                        "status_code": mcp_status,
-                        "detail": mcp_detail,
-                    }
-                    failures.append(f"mcp_unauth: {mcp_detail}")
-                    if mcp_status == 429:
-                        saw_429 = True
-                        if (ra := _parse_retry_after(mcp_headers)) is not None:
+        if parsed_status_checks and url:
+            root_url = _surface_root_url(url)
+            for method, path, allowed_codes in parsed_status_checks:
+                check_url = f"{root_url}{path}"
+                try:
+                    sc_status, _sc_body, sc_headers = _default_http_request(
+                        check_url, eff_timeout, method=method
+                    )
+                    if sc_status in allowed_codes:
+                        current_status_checks.append(
+                            {
+                                "ok": True,
+                                "method": method,
+                                "path": path,
+                                "url": redact_url(check_url),
+                                "status_code": sc_status,
+                                "expected": list(allowed_codes),
+                                "detail": "ok",
+                            }
+                        )
+                    else:
+                        exp_str = ",".join(str(c) for c in allowed_codes)
+                        sc_detail = f"{method} {path} returned HTTP {sc_status}, expected {exp_str}"
+                        current_status_checks.append(
+                            {
+                                "ok": False,
+                                "method": method,
+                                "path": path,
+                                "url": redact_url(check_url),
+                                "status_code": sc_status,
+                                "expected": list(allowed_codes),
+                                "detail": sc_detail,
+                            }
+                        )
+                        failures.append(f"expect_status: {sc_detail}")
+                        if sc_status == 429 and (ra := _parse_retry_after(sc_headers)) is not None:
+                            saw_429 = True
                             retry_after_max = (
                                 ra if retry_after_max is None else max(retry_after_max, ra)
                             )
-            except Exception as exc:  # noqa: BLE001
-                mcp_detail = redact_value(exc, extra_secrets=(mcp_url,))
-                current_mcp = {
-                    "ok": False,
-                    "url": redact_url(mcp_url),
-                    "status_code": None,
-                    "detail": mcp_detail,
-                }
-                failures.append(f"mcp_unauth: {mcp_detail}")
+                except Exception as exc:  # noqa: BLE001
+                    sc_detail = redact_value(exc, extra_secrets=(check_url,))
+                    current_status_checks.append(
+                        {
+                            "ok": False,
+                            "method": method,
+                            "path": path,
+                            "url": redact_url(check_url),
+                            "status_code": None,
+                            "expected": list(allowed_codes),
+                            "detail": sc_detail,
+                        }
+                    )
+                    failures.append(f"expect_status: {sc_detail}")
 
         last_targets = current_targets
-        last_mcp = current_mcp
+        last_status_checks = current_status_checks
         if not failures:
             out: dict[str, Any] = {
                 "ok": True,
@@ -1548,8 +1531,8 @@ def _probe_surface(
             }
             if url:
                 out["url"] = redact_url(url)
-            if last_mcp is not None:
-                out["mcp_unauth"] = last_mcp
+            if last_status_checks:
+                out["status_checks"] = last_status_checks
             return out
 
         if saw_429:
@@ -1572,16 +1555,17 @@ def _probe_surface(
             }
             if url:
                 out["url"] = redact_url(url)
-            if last_mcp is not None:
-                out["mcp_unauth"] = last_mcp
+            if last_status_checks:
+                out["status_checks"] = last_status_checks
             return out
 
-        progress_stream = sys.stderr if as_json else sys.stdout
-        print(
-            f"surface: attempt {attempts} waiting ({redact_value('; '.join(failures))})",
-            file=progress_stream,
-            flush=True,
-        )
+        if not quiet:
+            progress_stream = sys.stderr if as_json else sys.stdout
+            print(
+                f"surface: attempt {attempts} waiting ({redact_value('; '.join(failures))})",
+                file=progress_stream,
+                flush=True,
+            )
         sleep(min(wait_seconds, remaining))
 
 
@@ -1602,7 +1586,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     chk.add_argument(
         "--strict-train",
         action="store_true",
-        help="Require all 7 release-train cells (including smoke id) to be non-empty.",
+        help="Require all 6 release-train cells (including smoke id) to be non-empty.",
     )
 
     doc_p = sub.add_parser(
@@ -1626,13 +1610,15 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     poll_p = sub.add_parser("poll", help="Poll a live HTTP health endpoint until convergence.")
     poll_p.add_argument("--url", required=True)
-    poll_p.add_argument("--expected-version")
+    poll_p.add_argument("--expected-version", default=None)
+    poll_p.add_argument("--expected-sha", default=None)
+    poll_p.add_argument("--expected-digest", default=None)
     poll_p.add_argument("--timeout-seconds", type=float, default=60.0)
     poll_p.add_argument("--interval-seconds", type=float, default=2.0)
 
     surf_p = sub.add_parser(
         "surface",
-        help="Probe live App and component health surfaces, versions/SHAs, and unauth MCP.",
+        help="Probe live App and component health surfaces, version/SHA/digest, and status routes.",
     )
     surf_p.add_argument("--url", default=None, help="Base URL of the deployed service")
     surf_p.add_argument(
@@ -1643,8 +1629,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
         metavar="NAME=URL",
         help="Named component health URL to probe alongside --url (repeatable)",
     )
-    surf_p.add_argument("--expected-sha", default=None, help="Expected git commit SHA")
-    surf_p.add_argument("--expected-version", default=None, help="Expected service version")
+    surf_p.add_argument("--expected-sha", default=None, help="Expected git commit SHA (hex)")
+    surf_p.add_argument("--expected-version", default=None, help="Expected exact service version")
+    surf_p.add_argument("--expected-digest", default=None, help="Expected image digest")
     surf_p.add_argument(
         "--sha-field",
         action="append",
@@ -1653,9 +1640,12 @@ def _main(argv: Sequence[str] | None = None) -> int:
         help="Additional JSON health payload SHA field name to verify (repeatable)",
     )
     surf_p.add_argument(
-        "--check-mcp-unauth",
-        action="store_true",
-        help="Verify POST <url>/api/mcp/ returns HTTP 401 without credentials",
+        "--expect-status",
+        action="append",
+        dest="expect_statuses",
+        default=[],
+        metavar="METHOD:/path=CODE[,CODE2]",
+        help="Verify HTTP status code of an additional route under --url (repeatable)",
     )
     surf_p.add_argument("--timeout-seconds", type=float, default=80.0)
     surf_p.add_argument("--interval-seconds", type=float, default=5.0)
@@ -1720,8 +1710,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 components=components,
                 expected_version=args.expected_version,
                 expected_sha=args.expected_sha,
+                expected_digest=args.expected_digest,
                 sha_fields=args.sha_fields,
-                check_mcp_unauth=args.check_mcp_unauth,
+                expect_statuses=args.expect_statuses,
                 timeout_seconds=args.timeout_seconds,
                 interval_seconds=args.interval_seconds,
                 as_json=args.json,
@@ -1732,6 +1723,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
         res = _poll_until_healthy(
             args.url,
             expected_version=args.expected_version,
+            expected_sha=args.expected_sha,
+            expected_digest=args.expected_digest,
             timeout_seconds=args.timeout_seconds,
             interval_seconds=args.interval_seconds,
         )
@@ -1747,13 +1740,12 @@ def __dir__() -> list[str]:
 
 
 __all__ = (
-    "BOARD_METRICS",
-    "BoardMetric",
     "CELL_POLICIES",
     "CellPolicy",
     "CheckRow",
     "RuntimeHooksManifest",
     "STAGE_METADATA",
+    "run_hook_process",
 )
 
 if __name__ == "__main__":  # pragma: no cover

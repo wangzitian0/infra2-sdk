@@ -1,18 +1,18 @@
 {
   "public_surface_names": [
-    "config.EnvironmentField",
+    "analytics.flush_analytics",
+    "analytics.track_event",
     "config.EnvironmentManifest",
     "config.EnvironmentTier",
     "config.RuntimeEnvKey",
     "config.assert_env",
     "config.resolve_tier",
-    "delivery.BOARD_METRICS",
-    "delivery.BoardMetric",
     "delivery.CELL_POLICIES",
     "delivery.CellPolicy",
     "delivery.CheckRow",
     "delivery.RuntimeHooksManifest",
     "delivery.STAGE_METADATA",
+    "delivery.run_hook_process",
     "http.RateLimitWindow",
     "http.create_async_http_client",
     "http.create_http_client",
@@ -29,11 +29,8 @@
     "storage.S3",
     "telemetry.Telemetry",
     "telemetry.bind_log_context",
-    "telemetry.browser_otel_script_snippet",
     "telemetry.current_request_id",
-    "telemetry.openpanel_script_snippet",
-    "telemetry.redact",
-    "telemetry.track_event"
+    "telemetry.redact"
   ],
   "environment_field_fields": [
     "description",
@@ -42,7 +39,6 @@
     "field",
     "group",
     "has_default",
-    "preview_exclude",
     "required",
     "required_in",
     "sensitive"
@@ -74,9 +70,7 @@
   "stages_cells": [
     "ci.pre",
     "local.pre",
-    "preview.operation",
     "preview.post",
-    "preview.pre",
     "prod.operation",
     "prod.post",
     "prod.pre",

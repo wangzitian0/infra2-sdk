@@ -303,7 +303,7 @@ def check_smoke() -> None:
     refuses these cells."""
     manifest = RuntimeHooksManifest.from_file(MANIFEST)
     smoke: CheckRow = next(c for c in manifest.checks if c.id == "smoke")
-    assert "preview.operation" in smoke.resolve_cells(), smoke.resolve_cells()
+    assert smoke.resolve_cells() == ("staging.operation", "prod.operation"), smoke.resolve_cells()
     env = os.environ | {"APP_URL": APP, "APP_VERSION_REF": STACK_RELEASE}
     subprocess.run(list(smoke.argv), check=True, timeout=smoke.timeout_seconds, env=env)
     print(f"stack: smoke ok (budget {smoke.timeout_seconds:g} s)")

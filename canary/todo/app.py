@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canary Todo Service proving all seven `infra2_sdk` modules end-to-end."""
+"""Canary Todo Service proving all eight `infra2_sdk` modules end-to-end."""
 
 from __future__ import annotations
 
@@ -19,7 +19,8 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -34,6 +35,7 @@ from opentelemetry import trace as otel_trace
 from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 from infra2_sdk import __version__ as _SDK_VERSION
+from infra2_sdk.analytics import flush_analytics, track_event
 from infra2_sdk.config import (
     EnvironmentManifest,
     EnvironmentTier,
@@ -46,24 +48,21 @@ from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
 from infra2_sdk.storage import S3, Postgres, Redis
 from infra2_sdk.telemetry import (
     bind_log_context,
-    browser_otel_script_snippet,
     current_request_id,
-    openpanel_script_snippet,
     redact,
-    track_event,
 )
 
 try:
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME
     from canary_settings import CanarySettings
-    from ui import HTML_TEMPLATE
+    from ui import HTML_TEMPLATE, render_browser_otel_script, render_openpanel_script
 except ImportError:
     _todo_dir = str(Path(__file__).resolve().parent)
     if _todo_dir not in sys.path:
         sys.path.insert(0, _todo_dir)
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME
     from canary_settings import CanarySettings
-    from ui import HTML_TEMPLATE
+    from ui import HTML_TEMPLATE, render_browser_otel_script, render_openpanel_script
 
 _BOOT_CFG = CanarySettings.from_environ(os.environ)
 LOGGER = logging.getLogger(_BOOT_CFG.canary_service_name)
@@ -218,6 +217,7 @@ class TodoHealthResponse(BaseModel):
     sdk_version: str = "unknown"
     version: str
     git_sha: str
+    image_digest: str | None = None
     canary: CanaryHealthSummary
     uptime_seconds: float
 
@@ -716,9 +716,21 @@ def _run_todo_db(fn: Callable[[], Response]) -> Response:
         raise
 
 
+@asynccontextmanager
+async def _canary_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(flush_analytics, 1.0)
+
+
 CANARY_ENV_MANIFEST = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
 fastapi_app = FastAPI(
-    title="Canary Todo", description="Canary Service", docs_url="/docs", redoc_url=None
+    title="Canary Todo",
+    description="Canary Service",
+    docs_url="/docs",
+    redoc_url=None,
+    lifespan=_canary_lifespan,
 )
 
 
@@ -774,16 +786,16 @@ def fastapi_api_health() -> Response:
     extra = _todo_health_extra(verdict)
     canary_ok = bool(extra["ok"])
     rel = getattr(fastapi_app.state, "service_release", {})
-    return JSONResponse(
-        status_code=200 if canary_ok else 503,
-        content={
-            **extra,
-            "status": "healthy" if canary_ok else "unhealthy",
-            "service": _settings().infra_service_id,
-            "version": rel.get("version", "unknown"),
-            "git_sha": rel.get("git_sha", "unknown"),
-        },
-    )
+    payload: dict[str, Any] = {
+        **extra,
+        "status": "healthy" if canary_ok else "unhealthy",
+        "service": _settings().infra_service_id,
+        "version": rel.get("version", "unknown"),
+        "git_sha": rel.get("git_sha", "unknown"),
+    }
+    if digest := rel.get("image_digest"):
+        payload["image_digest"] = digest
+    return JSONResponse(status_code=200 if canary_ok else 503, content=payload)
 
 
 @fastapi_app.get(
@@ -1188,7 +1200,7 @@ def fastapi_auth_me(request: Request) -> Response:
 
 
 def _openpanel_init_script(cfg: CanarySettings) -> str:
-    return openpanel_script_snippet(
+    return render_openpanel_script(
         client_id=cfg.openpanel_client_id,
         api_url=cfg.openpanel_api_url,
         script_url=cfg.openpanel_script_url,
@@ -1198,7 +1210,7 @@ def _openpanel_init_script(cfg: CanarySettings) -> str:
 
 
 def _browser_otel_init_script(cfg: CanarySettings, resolved_sha: str) -> str:
-    return browser_otel_script_snippet(
+    return render_browser_otel_script(
         endpoint=cfg.next_public_otel_exporter_otlp_endpoint,
         service=cfg.canary_service_name,
         environment=cfg.next_public_deployment_environment.strip() or cfg.environment.strip(),

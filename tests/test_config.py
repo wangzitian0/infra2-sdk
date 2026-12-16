@@ -12,7 +12,6 @@ import pytest
 from pydantic import BaseModel, Field, SecretStr
 
 from infra2_sdk.config import (
-    EnvironmentField,
     EnvironmentManifest,
     EnvironmentTier,
     RuntimeEnvKey,
@@ -38,8 +37,6 @@ def test_resolve_tier_all_canonical_aliases_and_preview_slots() -> None:
     assert resolve_tier("test", github_actions=True) is EnvironmentTier.GITHUB_CI
     assert resolve_tier("github_ci") is EnvironmentTier.GITHUB_CI
     assert resolve_tier("canary") is EnvironmentTier.PREVIEW
-    assert resolve_tier("pr-42") is EnvironmentTier.PREVIEW
-    assert resolve_tier("pr_42") is EnvironmentTier.PREVIEW
     assert resolve_tier("branch-feat-x") is EnvironmentTier.PREVIEW
     assert resolve_tier("tag-v1-2-3") is EnvironmentTier.PREVIEW
     assert resolve_tier("staging") is EnvironmentTier.STAGING
@@ -48,16 +45,18 @@ def test_resolve_tier_all_canonical_aliases_and_preview_slots() -> None:
 
     with pytest.raises(TypeError):
         resolve_tier(123)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="unknown environment"):
-        resolve_tier("qa-unknown")
-    with pytest.raises(ValueError, match="unknown environment"):
-        resolve_tier("canary-preview")
-    with pytest.raises(ValueError, match="unknown environment"):
-        resolve_tier("preview/canary_preview")
-    with pytest.raises(ValueError, match="unknown environment"):
-        resolve_tier("preview/")
-    with pytest.raises(ValueError, match="unknown environment"):
-        resolve_tier("preview/production")
+    for bad_env in (
+        "qa-unknown",
+        "canary-preview",
+        "preview/canary_preview",
+        "preview/",
+        "preview/production",
+        "pr",
+        "pr-42",
+        "pr_42",
+    ):
+        with pytest.raises(ValueError, match="unknown environment"):
+            resolve_tier(bad_env)
 
 
 def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) -> None:
@@ -72,7 +71,6 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
             default="local-secret",
             json_schema_extra={"required": True, "sensitive": True},
         )
-        local_only: str = Field(default="", json_schema_extra={"preview_exclude": True})
         prod_token: str = Field(
             default="",
             json_schema_extra={"empty_ok": True, "required_in": ["staging", "production"]},
@@ -102,7 +100,8 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
     assert by_env["APP_DEV_DEFAULT_REQ"].required is True
     assert by_env["APP_DEV_DEFAULT_REQ"].has_default is True
     assert by_env["APP_DEV_DEFAULT_REQ"].sensitive is True
-    assert set(EnvironmentField.model_fields) == {
+    field_cls = m1.fields[0].__class__
+    assert set(field_cls.model_fields) == {
         "field",
         "env",
         "required",
@@ -110,12 +109,9 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
         "has_default",
         "sensitive",
         "empty_ok",
-        "preview_exclude",
         "group",
         "description",
     }
-    assert by_env["APP_PORT"].preview_exclude is False
-    assert by_env["APP_LOCAL_ONLY"].preview_exclude is True
     assert by_env["APP_PROD_TOKEN"].required_in == (
         EnvironmentTier.STAGING,
         EnvironmentTier.PRODUCTION,
@@ -124,23 +120,23 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
     assert by_env["LLM_API_KEY"].sensitive is True
     assert m1.validate_offline() == []
 
-    # Backward-compatible preview_exclude remains accepted; unknown keys require strict=True.
+    # Legacy preview_exclude & unknown keys: stripped when strict=False, rejected when strict=True.
     compat_payload = m1.to_dict()
     compat_payload["fields"][0]["preview_exclude"] = True
-    assert EnvironmentManifest.from_dict(compat_payload).fields[0].preview_exclude is True
+    assert EnvironmentManifest.from_dict(compat_payload) == m1
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        EnvironmentManifest.from_dict(compat_payload, strict=True)
 
     rejected_payload = m1.to_dict()
     rejected_payload["fields"][0]["unknown_extra_attr"] = False
     with pytest.raises(ValueError, match="Extra inputs are not permitted"):
         EnvironmentManifest.from_dict(rejected_payload, strict=True)
 
-    # Legacy manifest JSON without preview_exclude or required_in remains valid.
     legacy_payload = m1.to_dict()
     for item in legacy_payload["fields"]:
-        item.pop("preview_exclude", None)
         item.pop("required_in", None)
     legacy_loaded = EnvironmentManifest.from_dict(legacy_payload)
-    assert all(not f.preview_exclude and f.required_in == () for f in legacy_loaded.fields)
+    assert all(f.required_in == () for f in legacy_loaded.fields)
 
     env_a = {"APP_PORT": " 8000 ", "LLM_API_KEY": "secret-1"}
     env_b = {"APP_PORT": "8000", "LLM_API_KEY": "secret-1"}
@@ -164,20 +160,22 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
 
 
 def test_offline_validation_shared_env_and_field_invariants() -> None:
-    bad = EnvironmentManifest(
-        source="bad-shared",
-        fields=(
-            EnvironmentField(field="db", env="database_url", sensitive=False),
-            EnvironmentField(field="bad_key", env="bad-name", required=True),
-            EnvironmentField(
-                field="leaky",
-                env="CUSTOM_SECRET",
-                sensitive=True,
-                required=False,
-                has_default=True,
-                empty_ok=False,
-            ),
-        ),
+    bad = EnvironmentManifest.from_dict(
+        {
+            "source": "bad-shared",
+            "fields": [
+                {"field": "db", "env": "database_url", "sensitive": False},
+                {"field": "bad_key", "env": "bad-name", "required": True},
+                {
+                    "field": "leaky",
+                    "env": "CUSTOM_SECRET",
+                    "sensitive": True,
+                    "required": False,
+                    "has_default": True,
+                    "empty_ok": False,
+                },
+            ],
+        }
     )
     issues = bad.validate_offline()
     assert any("canonical spelling DATABASE_URL" in msg for msg in issues)
@@ -186,9 +184,16 @@ def test_offline_validation_shared_env_and_field_invariants() -> None:
     assert any("CUSTOM_SECRET" in msg and "required or empty_ok" in msg for msg in issues)
 
     with pytest.raises(ValueError, match="empty_ok"):
-        EnvironmentField(field="x", env="X_VAR", required=True, empty_ok=True)
+        EnvironmentManifest.from_dict(
+            {
+                "source": "bad",
+                "fields": [{"field": "x", "env": "X_VAR", "required": True, "empty_ok": True}],
+            }
+        )
     with pytest.raises(ValueError, match="non-empty"):
-        EnvironmentField(field="   ", env="X_VAR")
+        EnvironmentManifest.from_dict(
+            {"source": "bad", "fields": [{"field": "   ", "env": "X_VAR"}]}
+        )
     with pytest.raises(ValueError, match="source"):
         EnvironmentManifest(source="   ", fields=())
 
@@ -197,16 +202,23 @@ def test_assert_env_enforces_required_and_registers_redaction(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("PROCESS_SECRET_TOKEN", "proc-secret-keep-999")
-    manifest = EnvironmentManifest(
-        source="svc",
-        fields=(
-            EnvironmentField(
-                field="service", env=RuntimeEnvKey.OTEL_SERVICE_NAME.value, required=True
-            ),
-            EnvironmentField(
-                field="custom_secret", env="MY_SERVICE_SECRET", sensitive=True, empty_ok=True
-            ),
-        ),
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "svc",
+            "fields": [
+                {
+                    "field": "service",
+                    "env": RuntimeEnvKey.OTEL_SERVICE_NAME.value,
+                    "required": True,
+                },
+                {
+                    "field": "custom_secret",
+                    "env": "MY_SERVICE_SECRET",
+                    "sensitive": True,
+                    "empty_ok": True,
+                },
+            ],
+        }
     )
 
     with pytest.raises(FileNotFoundError):
@@ -228,9 +240,13 @@ def test_assert_env_enforces_required_and_registers_redaction(
     monkeypatch.setenv("OTEL_SERVICE_NAME", "svc")
     assert_env(manifest)
     assert "proc-secret-keep-999" not in redact("leaked: proc-secret-keep-999")
-    invalid_manifest = EnvironmentManifest(
-        source="bad-online",
-        fields=(EnvironmentField(field="db", env="DATABASE_URL", sensitive=False, required=True),),
+    invalid_manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "bad-online",
+            "fields": [
+                {"field": "db", "env": "DATABASE_URL", "sensitive": False, "required": True}
+            ],
+        }
     )
     with pytest.raises(ValueError, match="sensitive=True"):
         assert_env(invalid_manifest, {"DATABASE_URL": "postgresql://u:p@h:5432/db"})
@@ -317,9 +333,11 @@ def test_from_model_refuses_a_field_with_two_environment_names() -> None:
 
 def test_offline_validation_rejects_retired_env_names() -> None:
     for env_name in ("APP_ENV", "IMAGE_TAG", "SERVICE_NAME"):
-        manifest = EnvironmentManifest(
-            source="retired-test",
-            fields=(EnvironmentField(field="x", env=env_name, required=False),),
+        manifest = EnvironmentManifest.from_dict(
+            {
+                "source": "retired-test",
+                "fields": [{"field": "x", "env": env_name, "required": False}],
+            }
         )
         errors = manifest.validate_offline()
         assert any("retired environment variable name" in err for err in errors), (env_name, errors)
@@ -437,7 +455,6 @@ def test_assert_env_tier_aware_code_defaults_and_fail_closed() -> None:
     # Deployed tiers, GITHUB_CI (ENVIRONMENT=test with GITHUB_ACTIONS=true), and None fail closed.
     for env_dict, tier_arg in (
         ({"DATABASE_URL": "postgresql://u:p@h/db"}, None),
-        ({"ENVIRONMENT": "unknown-env", "DATABASE_URL": "postgresql://u:p@h/db"}, None),
         (
             {
                 "ENVIRONMENT": "test",
@@ -455,6 +472,12 @@ def test_assert_env_tier_aware_code_defaults_and_fail_closed() -> None:
         with pytest.raises(ValueError, match="JWT_SECRET"):
             assert_env(manifest, env_dict, tier=tier_arg)
 
+    # Invalid runtime ENVIRONMENT fails closed immediately rather than skipping tier validation.
+    with pytest.raises(ValueError, match="unknown environment"):
+        assert_env(
+            manifest,
+            {"ENVIRONMENT": "unknown-env", "DATABASE_URL": "postgresql://u:p@h/db"},
+        )
     with pytest.raises(ValueError, match="unknown environment"):
         assert_env(manifest, {"DATABASE_URL": "postgresql://u:p@h/db"}, tier="not-a-tier")
 
@@ -463,25 +486,38 @@ def test_required_in_and_tolerant_read_strict_author(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with pytest.raises(ValueError):
-        EnvironmentField(field="x", env="X_VAR", required_in=("not_a_tier",))  # type: ignore[arg-type]
+        EnvironmentManifest.from_dict(
+            {
+                "source": "bad",
+                "fields": [{"field": "x", "env": "X_VAR", "required_in": ("not_a_tier",)}],
+            }
+        )
     with pytest.raises(ValueError, match="sequence"):
-        EnvironmentField(field="x", env="X_VAR", required_in="production")  # type: ignore[arg-type]
+        EnvironmentManifest.from_dict(
+            {
+                "source": "bad",
+                "fields": [{"field": "x", "env": "X_VAR", "required_in": "production"}],
+            }
+        )
 
-    manifest = EnvironmentManifest(
-        source="tier-req",
-        fields=(
-            EnvironmentField(field="base", env="BASE_VAR", required=True),
-            EnvironmentField(
-                field="prod_only",
-                env="PROD_SECRET",
-                sensitive=True,
-                empty_ok=True,
-                required_in=(EnvironmentTier.STAGING, EnvironmentTier.PRODUCTION),
-            ),
-        ),
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "tier-req",
+            "fields": [
+                {"field": "base", "env": "BASE_VAR", "required": True},
+                {
+                    "field": "prod_only",
+                    "env": "PROD_SECRET",
+                    "sensitive": True,
+                    "empty_ok": True,
+                    "required_in": ["staging", "production"],
+                },
+            ],
+        }
     )
-    # Backward compatible when tier=None and ENVIRONMENT unset.
-    assert_env(manifest, {"BASE_VAR": "ok"})
+    # Fail closed when manifest uses required_in and neither tier nor ENVIRONMENT is provided.
+    with pytest.raises(ValueError, match="ENVIRONMENT"):
+        assert_env(manifest, {"BASE_VAR": "ok"})
     # Explicit tier or ENVIRONMENT enforces required_in.
     assert_env(manifest, {"BASE_VAR": "ok"}, tier="local_dev")
     with pytest.raises(ValueError, match="PROD_SECRET"):
@@ -593,23 +629,21 @@ def test_config_cli_assert_and_include_shared_env(
     capsys.readouterr()
 
     # assert CLI validates deployed-required variables even when ENVIRONMENT is unset/local.
-    tier_manifest = EnvironmentManifest(
-        source="cli-assert-test",
-        fields=(
-            EnvironmentField(field="base", env="BASE_VAR", required=True),
-            EnvironmentField(
-                field="sec_agent",
-                env="SEC_USER_AGENT",
-                required=False,
-                has_default=True,
-                required_in=(
-                    EnvironmentTier.PREVIEW,
-                    EnvironmentTier.STAGING,
-                    EnvironmentTier.PRODUCTION,
-                ),
-            ),
-            EnvironmentField(field="db", env="DATABASE_URL", sensitive=True, required=True),
-        ),
+    tier_manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "cli-assert-test",
+            "fields": [
+                {"field": "base", "env": "BASE_VAR", "required": True},
+                {
+                    "field": "sec_agent",
+                    "env": "SEC_USER_AGENT",
+                    "required": False,
+                    "has_default": True,
+                    "required_in": ["preview", "staging", "production"],
+                },
+                {"field": "db", "env": "DATABASE_URL", "sensitive": True, "required": True},
+            ],
+        }
     )
     assert_path = tmp_path / "assert.manifest.json"
     assert_path.write_text(tier_manifest.to_json(), encoding="utf-8")
@@ -641,3 +675,101 @@ def test_config_cli_assert_and_include_shared_env(
         )
         == 1
     )
+
+
+def test_config_cli_check_manifest_and_against_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    frontend = tmp_path / "frontend.manifest.json"
+    backend = tmp_path / "backend.manifest.json"
+    frontend.write_text(
+        json.dumps(
+            {
+                "contract_version": 3,
+                "source": "apps/frontend",
+                "fields": [
+                    {
+                        "field": "database_url",
+                        "env": "DATABASE_URL",
+                        "required": True,
+                        "has_default": False,
+                        "sensitive": True,
+                        "empty_ok": False,
+                        "group": "storage",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    backend.write_text(
+        json.dumps(
+            {
+                "contract_version": 3,
+                "source": "apps/backend",
+                "fields": [
+                    {
+                        "field": "database_url",
+                        "env": "DATABASE_URL",
+                        "required": True,
+                        "has_default": False,
+                        "sensitive": True,
+                        "empty_ok": False,
+                        "group": "storage",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        _run_config_cli(
+            monkeypatch,
+            ["check-manifest", str(frontend), "--against", str(backend)],
+        )
+        == 0
+    )
+
+    # Mismatch in empty_ok/required/sensitive across manifests fails cleanly with exit 1.
+    backend.write_text(
+        json.dumps(
+            {
+                "contract_version": 3,
+                "source": "apps/backend",
+                "fields": [
+                    {
+                        "field": "database_url",
+                        "env": "DATABASE_URL",
+                        "required": False,
+                        "has_default": True,
+                        "sensitive": True,
+                        "empty_ok": True,
+                        "group": "storage",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        _run_config_cli(
+            monkeypatch,
+            ["check-manifest", str(frontend), "--against", str(backend)],
+        )
+        == 1
+    )
+    assert "mismatch" in capsys.readouterr().err
+
+    # Strict v3 schema rejects unknown legacy fields on check-manifest.
+    frontend_extra = tmp_path / "frontend-extra.manifest.json"
+    frontend_extra.write_text(
+        json.dumps(
+            {
+                "contract_version": 3,
+                "source": "apps/frontend",
+                "fields": [{"field": "x", "env": "FOO", "preview_exclude": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _run_config_cli(monkeypatch, ["check-manifest", str(frontend_extra)]) == 1

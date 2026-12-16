@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from opentelemetry import trace
 
-from infra2_sdk.config import EnvironmentField, EnvironmentManifest
+from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
 
 
@@ -43,9 +43,18 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
         init_service(FastAPI(), "bad3", checks=[("x", lambda: True)], log_level=None)  # type: ignore[arg-type]
 
     app = FastAPI()
-    manifest = EnvironmentManifest(
-        source="svc",
-        fields=(EnvironmentField(field="db", env="DATABASE_URL", sensitive=True, required=True),),
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "svc",
+            "fields": [
+                {
+                    "field": "db",
+                    "env": "DATABASE_URL",
+                    "sensitive": True,
+                    "required": True,
+                }
+            ],
+        }
     )
 
     def _failing_db() -> ProbeResult:
@@ -670,3 +679,12 @@ def test_init_service_include_api_health_mounts_hidden_probe_route(
         assert r_health.json() == r_api.json()
         assert r_api.json()["status"] == "healthy"
         assert r_api.json()["checks"]["db"]["ok"] is True
+
+    # OpenAPI HealthResponse schema exposes optional image_digest, populated when IMAGE_DIGEST set.
+    digest_props = api_health_app.openapi()["components"]["schemas"]["HealthResponse"]["properties"]
+    assert "image_digest" in digest_props
+    monkeypatch.setenv("IMAGE_DIGEST", "sha256:" + "a" * 64)
+    digest_app = FastAPI()
+    init_service(digest_app, "digest-app", log_level=None)
+    with TestClient(digest_app) as client:
+        assert client.get("/health").json()["image_digest"] == "sha256:" + "a" * 64

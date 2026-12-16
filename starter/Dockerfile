@@ -17,10 +17,13 @@ RUN uv sync --locked --no-dev --no-install-project
 COPY app.py settings.py schema.py alembic.ini runtime-hooks.manifest.json env.manifest.json ./
 COPY migrations ./migrations
 
+ARG GIT_COMMIT_SHA=unknown
+ENV GIT_COMMIT_SHA=${GIT_COMMIT_SHA} \
+    PYTHONPATH=/app
+
 RUN chown -R 65532:65532 /app
 USER 65532:65532
 
-ENV PYTHONPATH=/app
 EXPOSE 8000
 
 CMD ["sh", "-c", "alembic -c /app/alembic.ini upgrade head && exec python /app/app.py"]

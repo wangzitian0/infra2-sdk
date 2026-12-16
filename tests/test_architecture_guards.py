@@ -1,4 +1,4 @@
-"""Architecture and public-API contract guards for `infra2_sdk` (7 MECE modules)."""
+"""Architecture and public-API contract guards for `infra2_sdk` (8 MECE modules)."""
 
 from __future__ import annotations
 
@@ -20,12 +20,20 @@ from infra2_sdk import _core
 ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "infra2_sdk"
 
-EXPECTED_MODULES = ("config", "telemetry", "http", "service", "storage", "llm", "delivery")
+EXPECTED_MODULES = (
+    "config",
+    "telemetry",
+    "analytics",
+    "http",
+    "service",
+    "storage",
+    "llm",
+    "delivery",
+)
 EXPECTED_PRIVATE_MODULES = {"_core", "_runner", "_schema_gate", "_telemetry_runtime"}
 
 EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
     "config": (
-        "EnvironmentField",
         "EnvironmentManifest",
         "EnvironmentTier",
         "RuntimeEnvKey",
@@ -35,10 +43,11 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
     "telemetry": (
         "Telemetry",
         "bind_log_context",
-        "browser_otel_script_snippet",
         "current_request_id",
-        "openpanel_script_snippet",
         "redact",
+    ),
+    "analytics": (
+        "flush_analytics",
         "track_event",
     ),
     "http": (
@@ -60,13 +69,12 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
         "stream_text",
     ),
     "delivery": (
-        "BOARD_METRICS",
-        "BoardMetric",
         "CELL_POLICIES",
         "CellPolicy",
         "CheckRow",
         "RuntimeHooksManifest",
         "STAGE_METADATA",
+        "run_hook_process",
     ),
 }
 
@@ -78,8 +86,9 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "_telemetry_runtime": {"_core"},
     "config": {"_core"},
     "telemetry": {"_core", "_telemetry_runtime", "config"},
+    "analytics": {"_core"},
     "http": {"_core", "telemetry"},
-    "service": {"_core", "_telemetry_runtime", "config", "telemetry"},
+    "service": {"_core", "_telemetry_runtime", "analytics", "config", "telemetry"},
     "storage": {"_core"},
     "llm": {"_core", "telemetry"},
     "delivery": {"_core", "_runner", "_schema_gate", "config"},

@@ -1,0 +1,34 @@
+# `infra2_sdk.analytics`
+
+An App emits product analytics events (OpenPanel `/track`) without blocking request paths or
+leaking PII/secrets. No extra is needed (pure Python stdlib).
+
+**Not here:** engineering logs, OpenTelemetry traces/metrics, and secret redaction (`telemetry`;
+`service` calls `flush_analytics()` automatically on FastAPI shutdown).
+
+## Public names
+
+| Name | What it gives |
+|---|---|
+| `track_event(name, properties=None, *, profile_id=None, client_id=None, api_url=None, environment=None, timeout_seconds=5.0, background=True)` | Enqueues or synchronously POSTs one OpenPanel `/track` product event after PII/secret filtering; returns `False` when unconfigured |
+| `flush_analytics(timeout_seconds=5.0)` | Blocks up to `timeout_seconds` until queued background events finish sending; returns `False` on timeout |
+
+## Configuration (`groups.analytics`)
+
+Reads from `os.environ` (declared in [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml) under `groups.analytics`) when explicit keyword arguments are omitted:
+
+- `OPENPANEL_CLIENT_ID`: sets header `openpanel-client-id` (returns `False` cleanly if empty).
+- `OPENPANEL_API_URL`: `http://` or `https://` base URL without credentials/fragment; events POST to `<OPENPANEL_API_URL>/track`.
+- `OPENPANEL_ENVIRONMENT` (falling back to canonicalized `ENVIRONMENT`): populates `deployment_environment` alongside `source: "backend"`.
+- `OPENPANEL_SCRIPT_URL`: optional script URL for frontend integration (`docs/frontend.md`).
+
+## Guarantees
+
+- **Zero import-time I/O**: importing `infra2_sdk.analytics` spawns no background thread,
+  registers no `atexit` hook, and reads no YAML file.
+- **Bounded background delivery**: the worker thread and `atexit` flush register lazily on the
+  first `track_event(..., background=True)` call. Queue capacity is bounded (`1024`); overflow
+  drops the oldest queued event without blocking callers.
+- **PII & secret filtering**: sensitive keys (`email`, `password`, `token`, `secret`, `amount`,
+  `account_number`, etc.), email/account-number strings, and `telemetry.redact`-registered secrets
+  are stripped or replaced before sending. HTTP/network errors never raise.

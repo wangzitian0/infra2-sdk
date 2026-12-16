@@ -11,12 +11,14 @@ stages:
   staging.release_validation:
     order: 3
     definition: Staging validation of a release tag before any production promotion.
-  staging.provider_regression:
-    order: 4
-    definition: Scheduled staging regression against real external providers (reports only; does not block release).
   prod.release_integrity:
-    order: 5
+    order: 4
     definition: Production release integrity and post-deploy runtime proof.
+operational_flows:
+  staging.provider_regression:
+    trigger: clock
+    enforcement: reports
+    definition: Scheduled staging regression against real external providers (reports only; does not block release).
 policy_version: 1
 bootstrap_cap_seconds: 120
 cells:
@@ -44,30 +46,6 @@ cells:
     enforcement: blocks
     stop_on_fail: false
     capabilities: [code, recorded_llm]
-  preview.pre:
-    stage: preview
-    phase: pre
-    stage_id: preview.runtime
-    owner: platform
-    check_list: [contract]
-    trigger: merge_main
-    budget_seconds: 60
-    scale: none
-    enforcement: blocks
-    stop_on_fail: true
-    capabilities: [code]
-  preview.operation:
-    stage: preview
-    phase: operation
-    stage_id: preview.runtime
-    owner: platform
-    check_list: smoke
-    trigger: merge_main
-    budget_seconds: 120
-    scale: none
-    enforcement: blocks
-    stop_on_fail: true
-    capabilities: [code, running_service]
   preview.post:
     stage: preview
     phase: post

@@ -37,6 +37,13 @@ groups:
       sensitive: false
     - name: OTEL_METRIC_EXPORT_INTERVAL
       sensitive: false
+    - name: NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT
+      sensitive: false
+    - name: NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT
+      sensitive: false
+    - name: NEXT_PUBLIC_GIT_SHA
+      sensitive: false
+  analytics:
     - name: OPENPANEL_CLIENT_ID
       sensitive: false
     - name: OPENPANEL_API_URL
@@ -44,12 +51,6 @@ groups:
     - name: OPENPANEL_ENVIRONMENT
       sensitive: false
     - name: OPENPANEL_SCRIPT_URL
-      sensitive: false
-    - name: NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT
-      sensitive: false
-    - name: NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT
-      sensitive: false
-    - name: NEXT_PUBLIC_GIT_SHA
       sensitive: false
   storage:
     - name: DATABASE_URL

@@ -9,7 +9,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from infra2_sdk.config import EnvironmentField, EnvironmentManifest, RuntimeEnvKey
+from infra2_sdk.config import EnvironmentManifest, RuntimeEnvKey
 
 TODO_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TODO_DIR))
@@ -18,7 +18,7 @@ from canary_settings import CanarySettings  # noqa: E402
 
 def test_the_five_credentials_of_the_canary_are_sensitive() -> None:
     manifest = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
-    fields: dict[str, EnvironmentField] = {f.env: f for f in manifest.fields}
+    fields = {f.env: f for f in manifest.fields}
     for secret in ("DATABASE_URL", "REDIS_URL", "S3_ACCESS_KEY", "S3_SECRET_KEY", "LLM_API_KEY"):
         assert fields[secret].sensitive, secret
     # DATABASE_URL is required: `validate_startup_environment()` stops the app without it, and
