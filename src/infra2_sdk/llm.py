@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
+import json
 import math
 import os
 import re
@@ -39,7 +41,9 @@ _CALL_SITE_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _HEADER_TOKEN_RE = re.compile(r"^[\x21-\x7e]+$")
 #: The attributes of a provider error that hold a short code and no free text.
-_CODE_ATTRIBUTES = frozenset({"provider_error_code", "provider_error_type", "phase", "setting"})
+_CODE_ATTRIBUTES = frozenset(
+    {"provider_error_code", "provider_error_type", "phase", "setting", "response_sha256"}
+)
 
 _HIST_LOCK = threading.Lock()
 _DURATION_HISTOGRAMS: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
@@ -155,9 +159,40 @@ class DecodingSpec(ContractModel):
 
 
 def _safe_code(raw: Any) -> str | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
-    return str(raw) if _SAFE_CODE_RE.fullmatch(str(raw)) else "redacted"
+    text = str(raw).strip()
+    if not text:
+        return None
+    return text if _SAFE_CODE_RE.fullmatch(text) else "redacted"
+
+
+def _canonical_body_bytes(raw_body: Any) -> bytes | None:
+    if isinstance(raw_body, bytes):
+        return raw_body
+    if isinstance(raw_body, str):
+        return raw_body.encode("utf-8")
+    if isinstance(raw_body, Mapping | list):
+        return json.dumps(raw_body, ensure_ascii=False).encode("utf-8")
+    return None
+
+
+def _extract_body_error_codes(raw_body: Any) -> tuple[Any, Any]:
+    parsed: Any = raw_body
+    if isinstance(raw_body, bytes | str):
+        text = (
+            raw_body.decode("utf-8", errors="ignore") if isinstance(raw_body, bytes) else raw_body
+        )
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return None, None
+    if not isinstance(parsed, Mapping):
+        return None, None
+    err = parsed.get("error")
+    if isinstance(err, Mapping):
+        return err.get("code", parsed.get("code")), err.get("type", parsed.get("type"))
+    return parsed.get("code"), parsed.get("type")
 
 
 def _scrub_provider_error(error: Any) -> None:
@@ -165,11 +200,18 @@ def _scrub_provider_error(error: Any) -> None:
 
     The message of a provider error holds the response body, and a body can repeat the
     prompt. The error keeps its class, so the retry and the fallback of pydantic_ai select
-    it as before. Numbers, the model name and short codes stay, and headers lose each
-    credential. The message becomes a safe message. Each other value becomes None.
+    it as before. Numbers, the model name, short error codes, and non-secret response
+    digest/length metadata stay, and headers lose each credential. The message becomes a safe
+    message. Each other value becomes None.
     """
     status = getattr(error, "status_code", None)
-    code = _safe_code(getattr(error, "provider_error_code", None))
+    raw_body = getattr(error, "body", None)
+    raw_bytes = _canonical_body_bytes(raw_body)
+    body_code, body_type = _extract_body_error_codes(raw_body)
+    code = _safe_code(getattr(error, "provider_error_code", None)) or _safe_code(body_code)
+    err_type = _safe_code(getattr(error, "provider_error_type", None)) or _safe_code(body_type)
+    response_sha256 = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes is not None else None
+    response_byte_length = len(raw_bytes) if raw_bytes is not None else None
     message = (
         f"{type(error).__name__} (http={'none' if status is None else status}, "
         f"provider_code={code or 'none'})"
@@ -184,6 +226,14 @@ def _scrub_provider_error(error: Any) -> None:
         else:
             safe = message if name == "message" else None
         setattr(error, name, safe)
+    if code is not None or hasattr(error, "provider_error_code"):
+        error.provider_error_code = code
+    if err_type is not None or hasattr(error, "provider_error_type"):
+        error.provider_error_type = err_type
+    if response_sha256 is not None:
+        error.response_sha256 = response_sha256
+    if response_byte_length is not None:
+        error.response_byte_length = response_byte_length
     if hasattr(error, "__notes__"):
         del error.__notes__
     error.args = (message,)

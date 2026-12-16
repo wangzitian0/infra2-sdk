@@ -18,7 +18,7 @@ from typing import Any
 from opentelemetry import trace as otel_trace
 
 from infra2_sdk.config import EnvironmentManifest, assert_env
-from infra2_sdk.http import create_http_client
+from infra2_sdk.http import create_http_client, request_with_retry
 from infra2_sdk.telemetry import Telemetry, bind_log_context, redact
 
 try:
@@ -47,17 +47,19 @@ def run_once(
     client_cm: Any = (
         contextlib.nullcontext(client)
         if client is not None
-        else create_http_client(
-            timeout=timeout,
-            max_attempts=max_attempts,
-            backoff_base=backoff_base,
-        )
+        else create_http_client(timeout=timeout)
     )
 
     with active_tracer.start_as_current_span("canary.worker.tick") as span:
         try:
             with client_cm as http_client:
-                response = http_client.get(health_url)
+                response = request_with_retry(
+                    http_client,
+                    "GET",
+                    health_url,
+                    max_attempts=max_attempts,
+                    backoff_base=backoff_base,
+                )
             status_code = int(response.status_code)
             payload = response.json() if hasattr(response, "json") else {}
             service = payload.get("service") if isinstance(payload, Mapping) else None

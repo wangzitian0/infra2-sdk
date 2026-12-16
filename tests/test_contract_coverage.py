@@ -75,6 +75,10 @@ CONTRACT_TESTS: dict[str, tuple[str, str]] = {
         "test_http",
         "test_http_client_factories_correlation_and_retry_transports",
     ),
+    "http.request_with_retry": (
+        "test_http",
+        "test_request_with_retry_sync_async_hooks_and_validation",
+    ),
     "service.ProbeResult": ("test_service", "test_probe_result_contract_validation"),
     "service.init_service": (
         "test_service",

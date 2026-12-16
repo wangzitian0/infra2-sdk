@@ -16,6 +16,7 @@
     "http.RateLimitWindow",
     "http.create_async_http_client",
     "http.create_http_client",
+    "http.request_with_retry",
     "llm.DecodingSpec",
     "llm.LlmSettings",
     "llm.create_llm_agent",
