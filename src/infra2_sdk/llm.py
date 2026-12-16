@@ -153,9 +153,10 @@ class DecodingSpec(ContractModel):
                 raise ValueError(f"{label} must be finite")
         return self
 
-    def _to_model_settings(self) -> dict[str, Any]:
-        keys = ("thinking", "temperature", "top_p", "seed", "max_tokens", "timeout")
-        return {k: v for k in keys if (v := getattr(self, k)) is not None}
+
+def _decoding_model_settings(decoding: DecodingSpec) -> dict[str, Any]:
+    keys = ("thinking", "temperature", "top_p", "seed", "max_tokens", "timeout")
+    return {k: v for k in keys if (v := getattr(decoding, k)) is not None}
 
 
 def _safe_code(raw: Any) -> str | None:
@@ -420,7 +421,7 @@ def create_llm_agent(
 
     decoding_version = decoding.decoding_version if decoding is not None else "default"
     merged = {
-        **(decoding._to_model_settings() if decoding is not None else {}),
+        **(_decoding_model_settings(decoding) if decoding is not None else {}),
         **(model_settings or {}),
     }
     if merged.get("timeout") is not None:

@@ -81,55 +81,11 @@ class CanarySettings(BaseModel):
         "", "Liveness URL of Authentik.", empty_ok=True, group="liveness"
     )
 
-    # Capabilities injected by x-capabilities (openpanel, browser_otel) in App-peer stacks.
-    openpanel_client_id: str = _shared(
-        RuntimeEnvKey.OPENPANEL_CLIENT_ID,
-        "",
-        "OpenPanel client ID from x-capabilities openpanel.",
-        empty_ok=True,
-        group="analytics",
-    )
-    openpanel_environment: str = _shared(
-        RuntimeEnvKey.OPENPANEL_ENVIRONMENT,
-        "",
-        "Canonical OpenPanel environment label from x-capabilities openpanel.",
-        empty_ok=True,
-        group="analytics",
-    )
-    openpanel_script_url: str = _shared(
-        RuntimeEnvKey.OPENPANEL_SCRIPT_URL,
-        "",
-        "OpenPanel script URL from x-capabilities openpanel.",
-        empty_ok=True,
-        group="analytics",
-    )
-    next_public_otel_exporter_otlp_endpoint: str = _shared(
-        RuntimeEnvKey.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT,
-        "",
-        "Browser OTLP endpoint from x-capabilities browser_otel.",
-        empty_ok=True,
-        group="frontend_telemetry",
-    )
-    next_public_deployment_environment: str = _shared(
-        RuntimeEnvKey.NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT,
-        "",
-        "Browser deployment environment from x-capabilities browser_otel.",
-        empty_ok=True,
-        group="frontend_telemetry",
-    )
-    next_public_git_sha: str = _shared(
-        RuntimeEnvKey.NEXT_PUBLIC_GIT_SHA,
-        "",
-        "Browser Git SHA from x-capabilities browser_otel.",
-        empty_ok=True,
-        group="frontend_telemetry",
-    )
-
     # The service key that the platform gives each App container. No default: without it the
     # Canary does not start.
     infra_service_id: str = Field(
         description=(
-            "Service key of the App, for example `todo_v4_15/app`. The platform sets it. "
+            "Service key of the App, for example `todo_v4_16/app`. The platform sets it. "
             "The status and health routes report it."
         ),
         validation_alias=RuntimeEnvKey.INFRA_SERVICE_ID.value,

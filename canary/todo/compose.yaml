@@ -277,7 +277,6 @@ services:
   worker:
     image: infra2-canary-todo:local
     pull_policy: never
-    profiles: ["worker"]
     depends_on:
       todo:
         condition: service_healthy

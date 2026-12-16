@@ -77,8 +77,8 @@ def test_infra_service_id_is_required_and_has_no_default() -> None:
 
 
 def test_the_settings_read_the_key_only_from_infra_service_id() -> None:
-    cfg = CanarySettings.from_environ({"INFRA_SERVICE_ID": " todo_v4_15/app "})
-    assert cfg.infra_service_id == "todo_v4_15/app"
+    cfg = CanarySettings.from_environ({"INFRA_SERVICE_ID": " todo_v4_16/app "})
+    assert cfg.infra_service_id == "todo_v4_16/app"
     secret = "postgresql://todo:do-not-print@db:5432/todo"
     for environ in (
         {},

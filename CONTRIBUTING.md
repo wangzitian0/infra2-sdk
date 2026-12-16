@@ -29,8 +29,7 @@
 - A name in the `__all__` of a public module is public; prefix each other name with `_`.
   `tests/contract_freeze_baseline.json` lists the public names of the newest release.
 - A new public name needs a real caller. A removed one needs its callers changed in the same
-  change, or a release note that names the replacement. [#338](https://github.com/wangzitian0/infra2-sdk/issues/338)
-  shows which names the Canary uses.
+  change, or a release note that names the replacement.
 - Each public name is in the document of its module (`docs/<module>.md`); the guard test checks
   it.
 

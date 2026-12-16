@@ -1,4 +1,4 @@
-"""Offline and VCR regression tests for Canary Todo LLM summary."""
+"""Offline and local LLM-stub regression tests for Canary Todo LLM summary."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ import json
 import logging
 import os
 import threading
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -42,9 +42,6 @@ from infra2_sdk.telemetry import Telemetry, redact
 
 models.ALLOW_MODEL_REQUESTS = False
 
-CASSETTE_DIR = Path(__file__).resolve().parent / "cassettes" / "todo_llm_summary"
-_AMBIENT_RECORD_API_KEY = os.environ.get("LLM_API_KEY", "")
-
 SAMPLE_TODOS: list[dict[str, Any]] = [
     {
         "id": 1,
@@ -75,17 +72,6 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "postgresql://todo_app:test_todo_pg_pass_1234@platform-postgres:5432/postgres",
     )
     monkeypatch.setenv("INFRA_SERVICE_ID", SERVICE_KEY)
-
-
-@pytest.fixture(scope="module")
-def vcr_config() -> dict[str, Any]:
-    return {
-        "cassette_library_dir": str(CASSETTE_DIR),
-        "filter_headers": [("authorization", "REDACTED"), ("x-api-key", "REDACTED")],
-        "filter_query_parameters": [("api_key", "REDACTED"), ("key", "REDACTED")],
-        "decode_compressed_response": True,
-        "match_on": ["method", "scheme", "host", "port", "path", "query", "zai_chat_body"],
-    }
 
 
 def _configure_llm(monkeypatch: pytest.MonkeyPatch, api_key: str) -> None:
@@ -191,7 +177,7 @@ def _capture_otel_and_logs(logger: logging.Logger, sdk_formatter: logging.Format
     variables = {
         "ENVIRONMENT": "staging",
         "OTEL_SERVICE_NAME": "platform-todo",
-        "OTEL_RESOURCE_ATTRIBUTES": "service.version=4.15.2",
+        "OTEL_RESOURCE_ATTRIBUTES": "service.version=4.16.9",
         "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
     }
     with mock.patch.dict(os.environ, variables):
@@ -489,19 +475,135 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
         otel_trace._TRACER_PROVIDER = None
 
 
-@pytest.mark.vcr
-async def test_todo_summary_vcr_zai_non_stream(monkeypatch: pytest.MonkeyPatch) -> None:
-    _configure_llm(monkeypatch, _AMBIENT_RECORD_API_KEY or "vcr-replay-placeholder")
+@contextmanager
+def _zai_llm_stub() -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    """In-process Z.AI-compatible HTTP stub enforcing wire contract for non-stream & stream."""
+    requests_seen: list[dict[str, Any]] = []
+    summary_args = _sample_summary_json()
 
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_a: object) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            requests_seen.append(req)
+            if req.get("max_tokens") != 512 or "max_completion_tokens" in req:
+                err = json.dumps({"error": "invalid Z.AI max_tokens"}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            tools = req.get("tools") or []
+            tool_name = tools[0]["function"]["name"] if tools else "final_result"
+            model_name = req.get("model") or "glm-5.3-flash"
+            if req.get("stream"):
+                chunk1 = {
+                    "id": "stub-stream-1",
+                    "created": 1795164698,
+                    "object": "chat.completion.chunk",
+                    "model": model_name,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "id": "call_stub_1",
+                                        "index": 0,
+                                        "type": "function",
+                                        "function": {"name": tool_name, "arguments": summary_args},
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                }
+                chunk2 = {
+                    "id": "stub-stream-1",
+                    "created": 1795164698,
+                    "object": "chat.completion.chunk",
+                    "model": model_name,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "delta": {"role": "assistant", "content": ""},
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 24, "completion_tokens": 12, "total_tokens": 36},
+                }
+                sse = (
+                    f"data: {json.dumps(chunk1)}\n\ndata: {json.dumps(chunk2)}\n\ndata: [DONE]\n\n"
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+                return
+            body = json.dumps(
+                {
+                    "id": "stub-chat-1",
+                    "object": "chat.completion",
+                    "created": 1795164698,
+                    "model": model_name,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_stub_1",
+                                        "index": 0,
+                                        "type": "function",
+                                        "function": {"name": tool_name, "arguments": summary_args},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 24, "completion_tokens": 12, "total_tokens": 36},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_port}/v4", requests_seen
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+async def test_todo_summary_zai_stub_non_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_llm(monkeypatch, "test-zai-stub-key")
     todo_mod = _load_todo_app()
-    with models.override_allow_model_requests(True):
-        res = await todo_mod.summarize_recent_todos(
-            limit=5,
-            stream=False,
-            todos_loader=lambda _n: SAMPLE_TODOS,
-            max_attempts=1,
-        )
 
+    with _zai_llm_stub() as (base_url, seen):
+        monkeypatch.setenv("LLM_BASE_URL", base_url)
+        with models.override_allow_model_requests(True):
+            res = await todo_mod.summarize_recent_todos(
+                limit=5,
+                stream=False,
+                todos_loader=lambda _n: SAMPLE_TODOS,
+                max_attempts=1,
+            )
+
+    assert len(seen) == 1
+    assert seen[0]["model"] == "glm-5.3-flash"
+    assert seen[0]["max_tokens"] == 512
     assert res.status == "pass"
     assert res.model == "glm-5.3-flash"
     assert res.todo_count == 2
@@ -514,19 +616,23 @@ async def test_todo_summary_vcr_zai_non_stream(monkeypatch: pytest.MonkeyPatch) 
     assert res.summary.completed_count >= 0
 
 
-@pytest.mark.vcr
-async def test_todo_summary_vcr_zai_stream(monkeypatch: pytest.MonkeyPatch) -> None:
-    _configure_llm(monkeypatch, _AMBIENT_RECORD_API_KEY or "vcr-replay-placeholder")
-
+async def test_todo_summary_zai_stub_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_llm(monkeypatch, "test-zai-stub-key")
     todo_mod = _load_todo_app()
-    with models.override_allow_model_requests(True):
-        res = await todo_mod.summarize_recent_todos(
-            limit=5,
-            stream=True,
-            todos_loader=lambda _n: SAMPLE_TODOS,
-            max_attempts=1,
-        )
 
+    with _zai_llm_stub() as (base_url, seen):
+        monkeypatch.setenv("LLM_BASE_URL", base_url)
+        with models.override_allow_model_requests(True):
+            res = await todo_mod.summarize_recent_todos(
+                limit=5,
+                stream=True,
+                todos_loader=lambda _n: SAMPLE_TODOS,
+                max_attempts=1,
+            )
+
+    assert len(seen) == 1
+    assert seen[0]["stream"] is True
+    assert seen[0]["max_tokens"] == 512
     assert res.status == "pass"
     assert res.model == "glm-5.3-flash"
     assert res.todo_count == 2

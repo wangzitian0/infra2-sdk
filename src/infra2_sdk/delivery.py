@@ -6,9 +6,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
-import math
 import os
-import random
 import re
 import sys
 import time
@@ -16,7 +14,6 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from importlib import resources
 from pathlib import Path
 from types import MappingProxyType
@@ -27,8 +24,10 @@ from pydantic import Field, field_validator, model_validator
 from infra2_sdk import _runner, _schema_gate
 from infra2_sdk._core import (
     ContractModel,
+    compute_backoff_delay,
     default_user_agent,
     parse_iso_utc,
+    parse_retry_after,
     redact_url,
     redact_value,
     require_contract_version,
@@ -724,22 +723,6 @@ def _default_http_get(
 _DEFAULT_HTTP_GET_IMPL = _default_http_get
 
 
-def _parse_retry_after(headers: Mapping[str, str]) -> float | None:
-    raw = next((str(v).strip() for k, v in headers.items() if k.lower() == "retry-after"), "")
-    if not raw:
-        return None
-    try:
-        delay = float(raw)
-        return max(0.0, delay) if math.isfinite(delay) else None
-    except ValueError:
-        try:
-            dt = parsedate_to_datetime(raw)
-            dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
-            return max(0.0, (dt - datetime.now(UTC)).total_seconds())
-        except (TypeError, ValueError, OverflowError):
-            return None
-
-
 def _parse_expect_status(
     items: Sequence[str],
 ) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
@@ -1385,7 +1368,7 @@ def _evaluate_surface_health(
     else:
         detail = f"HTTP {last_status}"
         if last_status == 429:
-            retry_after = _parse_retry_after(last_headers)
+            retry_after = parse_retry_after(last_headers)
 
     return (
         {
@@ -1535,7 +1518,7 @@ def _probe_surface(
                             }
                         )
                         failures.append(f"expect_status: {sc_detail}")
-                        if sc_status == 429 and (ra := _parse_retry_after(sc_headers)) is not None:
+                        if sc_status == 429 and (ra := parse_retry_after(sc_headers)) is not None:
                             saw_429 = True
                             retry_after_max = (
                                 ra if retry_after_max is None else max(retry_after_max, ra)
@@ -1572,11 +1555,13 @@ def _probe_surface(
 
         if saw_429:
             rate_limit_streak += 1
-            if retry_after_max is not None:
-                wait_seconds = min(30.0, retry_after_max)
-            else:
-                backoff = min(30.0, interval_seconds * (2 ** min(rate_limit_streak - 1, 6)))
-                wait_seconds = backoff * random.uniform(0.5, 1.0)
+            wait_seconds = compute_backoff_delay(
+                rate_limit_streak - 1,
+                backoff_base=interval_seconds,
+                max_backoff=30.0,
+                retry_after=retry_after_max,
+                jitter=retry_after_max is None,
+            )
         else:
             rate_limit_streak = 0
 
@@ -1664,7 +1649,11 @@ def _main(argv: Sequence[str] | None = None) -> int:
         "surface",
         help="Probe live App and component health surfaces, version/SHA/digest, and status routes.",
     )
-    surf_p.add_argument("--url", default=None, help="Base URL of the deployed service")
+    surf_p.add_argument(
+        "--url",
+        default=None,
+        help="Base URL of the deployed service (defaults to $APP_URL when omitted)",
+    )
     surf_p.add_argument(
         "--component",
         action="append",
@@ -1744,12 +1733,33 @@ def _main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
         if args.command == "surface":
+            url_from_env = args.url is None
+            url = (
+                args.url.strip() or None
+                if args.url is not None
+                else os.environ.get("APP_URL", "").strip() or None
+            )
+            if args.expected_version is not None:
+                expected_version = args.expected_version.strip() or None
+            elif url_from_env:
+                env_ver = os.environ.get("APP_VERSION_REF", "").strip()
+                expected_version = env_ver if env_ver and env_ver != "local" else None
+            else:
+                expected_version = None
+
+            if args.expected_sha is not None:
+                expected_sha = args.expected_sha.strip() or None
+            elif url_from_env:
+                expected_sha = os.environ.get("APP_COMMIT_SHA", "").strip() or None
+            else:
+                expected_sha = None
+
             components = _parse_surface_components(args.components)
             surface_res = _probe_surface(
-                url=args.url.strip() if args.url else None,
+                url=url,
                 components=components,
-                expected_version=args.expected_version,
-                expected_sha=args.expected_sha,
+                expected_version=expected_version,
+                expected_sha=expected_sha,
                 expected_digest=args.expected_digest,
                 sha_fields=args.sha_fields,
                 expect_statuses=args.expect_statuses,

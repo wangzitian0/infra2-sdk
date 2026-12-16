@@ -368,7 +368,9 @@ def init_service(
     all_entries = _coerce_checks(checks)
     start_process(
         name,
-        sensitive_keys=manifest._sensitive_env_names() if manifest is not None else (),
+        sensitive_keys=(
+            frozenset(f.env for f in manifest.fields if f.sensitive) if manifest is not None else ()
+        ),
         log_level=log_level,
         suppress_probes=True,
     )

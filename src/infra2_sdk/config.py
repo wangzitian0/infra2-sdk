@@ -139,10 +139,6 @@ class EnvironmentManifest(ContractModel):
             owners[fld.env] = fld.field
         return self
 
-    def _sensitive_env_names(self) -> frozenset[str]:
-        """Return declared sensitive environment variable names for redaction SSOT."""
-        return frozenset(f.env for f in self.fields if f.sensitive)
-
     def validate_offline(self) -> list[str]:
         """Return contract violations in this manifest without external infrastructure."""
         errors: list[str] = _check_shared_env(self)
@@ -330,7 +326,8 @@ def assert_env(
     if unknown_excluded := sorted(excluded - known_envs):
         raise ValueError(f"{label}: unknown excluded variable(s): {', '.join(unknown_excluded)}")
     env = os.environ if environ is None else environ
-    refresh_redaction(env, extra_sensitive_keys=loaded._sensitive_env_names())
+    sensitive_keys = frozenset(f.env for f in loaded.fields if f.sensitive)
+    refresh_redaction(env, extra_sensitive_keys=sensitive_keys)
     effective_tier: EnvironmentTier | None
     if tier is not None:
         effective_tier = resolve_tier(tier)

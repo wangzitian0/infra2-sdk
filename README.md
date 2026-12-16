@@ -1,7 +1,7 @@
 # infra2-sdk
 
 The runtime library that each App of the infra2 platform uses. Python 3.11 or later.
-Release: `v4.16.8`. History: [CHANGELOG.md](CHANGELOG.md).
+Release: `v4.16.9`. History: [CHANGELOG.md](CHANGELOG.md).
 
 The SDK has no deploy logic: Vault, Traefik, Compose files and the release train are in
 infra2.
@@ -31,7 +31,7 @@ an App of the platform. Each rule names its proof.
 
 Pin the wheel of one GitHub release, and only the extras that the App calls:
 
-    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.16.8/infra2_sdk-4.16.8-py3-none-any.whl
+    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.16.9/infra2_sdk-4.16.9-py3-none-any.whl
 
 | Extra | Adds | For |
 |---|---|---|
@@ -125,7 +125,6 @@ Each module has one document: its public names, how it behaves, and its commands
 | What does a clean new App look like? | [starter/README.md](starter/README.md) |
 | What does a complete platform Canary App look like? | [canary/todo/README.md](canary/todo/README.md) |
 | How does a Next.js / TypeScript frontend connect? | [docs/frontend.md](docs/frontend.md) |
-| Which public names does the Canary use? | [#338](https://github.com/wangzitian0/infra2-sdk/issues/338), updated by CI |
 | What changed in a release? | [CHANGELOG.md](CHANGELOG.md) |
 | How do I change the SDK or release it? | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Which variables does the SDK read? | [src/infra2_sdk/data/shared_env.yaml](src/infra2_sdk/data/shared_env.yaml) |
