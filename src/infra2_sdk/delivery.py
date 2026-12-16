@@ -1733,18 +1733,33 @@ def _main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
         if args.command == "surface":
+            url_from_env = args.url is None
+            url = (
+                args.url.strip() or None
+                if args.url is not None
+                else os.environ.get("APP_URL", "").strip() or None
+            )
+            if args.expected_version is not None:
+                expected_version = args.expected_version.strip() or None
+            elif url_from_env:
+                env_ver = os.environ.get("APP_VERSION_REF", "").strip()
+                expected_version = env_ver if env_ver and env_ver != "local" else None
+            else:
+                expected_version = None
 
-            def _cli_or_env(cli_val: str | None, env_name: str) -> str | None:
-                if cli_val is not None:
-                    return cli_val.strip() or None
-                return os.environ.get(env_name, "").strip() or None
+            if args.expected_sha is not None:
+                expected_sha = args.expected_sha.strip() or None
+            elif url_from_env:
+                expected_sha = os.environ.get("APP_COMMIT_SHA", "").strip() or None
+            else:
+                expected_sha = None
 
             components = _parse_surface_components(args.components)
             surface_res = _probe_surface(
-                url=_cli_or_env(args.url, "APP_URL"),
+                url=url,
                 components=components,
-                expected_version=_cli_or_env(args.expected_version, "APP_VERSION_REF"),
-                expected_sha=_cli_or_env(args.expected_sha, "APP_COMMIT_SHA"),
+                expected_version=expected_version,
+                expected_sha=expected_sha,
                 expected_digest=args.expected_digest,
                 sha_fields=args.sha_fields,
                 expect_statuses=args.expect_statuses,

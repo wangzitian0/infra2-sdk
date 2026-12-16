@@ -2850,7 +2850,7 @@ def test_surface_cli_env_defaults_override_and_fail_closed(
         assert _run_delivery_cli(monkeypatch, ["surface", "--json"]) == 1
         assert "give --url or at least one --component" in capsys.readouterr().err
 
-        # Defaults from APP_URL, APP_VERSION_REF, APP_COMMIT_SHA.
+        # Defaults from APP_URL, APP_VERSION_REF, APP_COMMIT_SHA (and actually enforces them).
         monkeypatch.setenv("APP_URL", base_url)
         monkeypatch.setenv("APP_VERSION_REF", "v4.16.9")
         monkeypatch.setenv("APP_COMMIT_SHA", "deadbeef")
@@ -2863,10 +2863,61 @@ def test_surface_cli_env_defaults_override_and_fail_closed(
         )
         assert json.loads(capsys.readouterr().out)["ok"] is True
 
-        # Explicit CLI flags win over conflicting env vars.
-        monkeypatch.setenv("APP_URL", "http://127.0.0.1:1")
+        monkeypatch.setenv("APP_VERSION_REF", "v0.0.0")
+        assert (
+            _run_delivery_cli(
+                monkeypatch,
+                ["surface", "--json", "--timeout-seconds", "0.05", "--interval-seconds", "0.01"],
+            )
+            == 1
+        )
+        assert "version mismatch" in json.loads(capsys.readouterr().out)["detail"]
+
+        monkeypatch.setenv("APP_VERSION_REF", "local")
+        monkeypatch.setenv("APP_COMMIT_SHA", "0000000")
+        assert (
+            _run_delivery_cli(
+                monkeypatch,
+                ["surface", "--json", "--timeout-seconds", "0.05", "--interval-seconds", "0.01"],
+            )
+            == 1
+        )
+        assert "sha mismatch" in json.loads(capsys.readouterr().out)["detail"]
+
+        # APP_VERSION_REF="local" does not inject expected_version when APP_COMMIT_SHA is absent.
+        monkeypatch.delenv("APP_COMMIT_SHA", raising=False)
+        assert (
+            _run_delivery_cli(
+                monkeypatch,
+                ["surface", "--json", "--timeout-seconds", "0.5", "--interval-seconds", "0.02"],
+            )
+            == 0
+        )
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+
+        # Explicit --url never inherits APP_VERSION_REF or APP_COMMIT_SHA from the environment.
         monkeypatch.setenv("APP_VERSION_REF", "v0.0.0")
         monkeypatch.setenv("APP_COMMIT_SHA", "0000000")
+        assert (
+            _run_delivery_cli(
+                monkeypatch,
+                [
+                    "surface",
+                    "--url",
+                    base_url,
+                    "--json",
+                    "--timeout-seconds",
+                    "0.5",
+                    "--interval-seconds",
+                    "0.02",
+                ],
+            )
+            == 0
+        )
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+
+        # Explicit CLI flags win over conflicting env vars.
+        monkeypatch.setenv("APP_URL", "http://127.0.0.1:1")
         assert (
             _run_delivery_cli(
                 monkeypatch,
