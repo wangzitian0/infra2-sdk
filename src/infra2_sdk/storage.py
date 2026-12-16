@@ -12,10 +12,11 @@ import re
 import secrets
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, Self
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from opentelemetry import trace
 from pydantic import Field, PrivateAttr, field_validator, model_validator
@@ -23,6 +24,7 @@ from pydantic import Field, PrivateAttr, field_validator, model_validator
 from infra2_sdk._core import (
     ContractModel,
     ProbeResult,
+    merge_postgres_options,
     normalize_postgres_dsn,
     redact_value,
     require_optional,
@@ -303,13 +305,8 @@ class Postgres(ContractModel):
         dsn = self.dsn
         if self.statement_timeout is not None and "options" not in connect_kw:
             stmt_ms = max(1, int(math.ceil(self.statement_timeout * 1000)))
-            parts = urlsplit(dsn)
-            pairs = parse_qsl(parts.query, keep_blank_values=True)
-            url_opts = [v.strip() for k, v in pairs if k == "options" and v.strip()]
-            if url_opts:
-                kept = [(k, v) for k, v in pairs if k != "options"]
-                dsn = urlunsplit(parts._replace(query=urlencode(kept)))
-            connect_kw["options"] = " ".join([*url_opts, f"-c statement_timeout={stmt_ms}"])
+            dsn, merged_opts = merge_postgres_options(dsn, f"-c statement_timeout={stmt_ms}")
+            connect_kw["options"] = merged_opts
         return dsn, connect_kw
 
     def connect(self, **kwargs: Any) -> Any:
@@ -359,15 +356,17 @@ class Postgres(ContractModel):
         stmt_ms = max(1, int(math.ceil(eff_stmt * 1000)))
 
         def _check() -> str:
-            conn_ctx = (
-                self.connection(timeout=self.pool_timeout)
-                if pooled
-                else psycopg.connect(
-                    self.dsn,
-                    connect_timeout=timeout_arg,
-                    options=f"-c statement_timeout={stmt_ms}",
+            if pooled:
+                conn_ctx = self.connection(timeout=self.pool_timeout)
+            else:
+                target_dsn, target_opts = merge_postgres_options(
+                    self.dsn, f"-c statement_timeout={stmt_ms}"
                 )
-            )
+                conn_ctx = psycopg.connect(
+                    target_dsn,
+                    connect_timeout=timeout_arg,
+                    options=target_opts,
+                )
             with conn_ctx as conn, conn.cursor() as cur:
                 if pooled:
                     cur.execute(f"SET LOCAL statement_timeout = '{stmt_ms}ms'")
@@ -402,6 +401,69 @@ class Postgres(ContractModel):
         )
 
 
+_PENDING_ASYNC_CLOSES: set[asyncio.Task[Any]] = set()
+
+
+def _close_sync_client(client: Any) -> None:
+    close_fn = getattr(client, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+
+
+def _close_async_client(client: Any) -> None:
+    async_close = getattr(client, "aclose", None) or getattr(client, "close", None)
+    if not callable(async_close):
+        return
+    with contextlib.suppress(Exception):
+        res = async_close()
+        if not inspect.isawaitable(res):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and not loop.is_closed():
+            task = loop.create_task(res)
+            _PENDING_ASYNC_CLOSES.add(task)
+            task.add_done_callback(_PENDING_ASYNC_CLOSES.discard)
+            return
+        try:
+            asyncio.run(res)
+        except Exception:  # noqa: BLE001
+            close_coro = getattr(res, "close", None)
+            if callable(close_coro):
+                with contextlib.suppress(Exception):
+                    close_coro()
+
+
+class _RedisClientBox:
+    """Lifecycle-isolated container so ``weakref.finalize`` never retains ``Redis`` itself."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.sync_client: Any | None = None
+        self.sync_factory: Any | None = None
+        self.probe_client: Any | None = None
+        self.probe_factory: Any | None = None
+        # key: loop id (or None outside a running loop) -> (loop_ref, client, factory)
+        self.async_clients: dict[int | None, tuple[weakref.ref[Any] | None, Any, Any]] = {}
+
+    def close(self) -> None:
+        with self.lock:
+            sync_clients = [c for c in (self.sync_client, self.probe_client) if c is not None]
+            self.sync_client = None
+            self.sync_factory = None
+            self.probe_client = None
+            self.probe_factory = None
+            async_entries = list(self.async_clients.values())
+            self.async_clients.clear()
+        for client in sync_clients:
+            _close_sync_client(client)
+        for _loop_ref, async_client, _factory in async_entries:
+            _close_async_client(async_client)
+
+
 class Redis(ContractModel):
     """Standard ``redis`` (``redis-py``) adapter initialized from ``REDIS_URL``."""
 
@@ -410,13 +472,11 @@ class Redis(ContractModel):
     socket_timeout: float = _DEFAULT_CONNECT_TIMEOUT
     tls_verify: bool = True
 
-    _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
-    _sync_client: Any | None = PrivateAttr(default=None)
-    _sync_factory: Any | None = PrivateAttr(default=None)
-    _probe_client: Any | None = PrivateAttr(default=None)
-    _probe_factory: Any | None = PrivateAttr(default=None)
-    _async_client: Any | None = PrivateAttr(default=None)
-    _async_factory: Any | None = PrivateAttr(default=None)
+    _box: _RedisClientBox = PrivateAttr(default_factory=_RedisClientBox)
+
+    def model_post_init(self, context: Any) -> None:
+        del context
+        weakref.finalize(self, _RedisClientBox.close, self._box)
 
     @field_validator("url")
     @classmethod
@@ -464,58 +524,59 @@ class Redis(ContractModel):
         if kwargs:
             return redis_mod.Redis.from_url(self.url, **self._client_kwargs(kwargs))
         factory = redis_mod.Redis.from_url
-        with self._lock:
-            if self._sync_client is None or self._sync_factory != factory:
-                self._sync_client = factory(self.url, **self._client_kwargs({}))
-                self._sync_factory = factory
-            return self._sync_client
+        stale_client: Any | None = None
+        with self._box.lock:
+            if self._box.sync_client is None or self._box.sync_factory != factory:
+                stale_client = self._box.sync_client
+                self._box.sync_client = factory(self.url, **self._client_kwargs({}))
+                self._box.sync_factory = factory
+            cached = self._box.sync_client
+        if stale_client is not None:
+            _close_sync_client(stale_client)
+        return cached
 
     def async_client(self, **kwargs: Any) -> Any:
-        """Return a cached ``redis.asyncio.Redis`` client, or build uncached on overrides."""
+        """Return a loop-scoped cached ``redis.asyncio.Redis`` client, or uncached on overrides."""
         redis_async = require_optional("redis.asyncio", extra="redis")
         if kwargs:
             return redis_async.Redis.from_url(self.url, **self._client_kwargs(kwargs))
         factory = redis_async.Redis.from_url
-        with self._lock:
-            if self._async_client is None or self._async_factory != factory:
-                self._async_client = factory(self.url, **self._client_kwargs({}))
-                self._async_factory = factory
-            return self._async_client
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None and running_loop.is_closed():
+            running_loop = None
+        loop_key = id(running_loop) if running_loop is not None else None
+        stale_clients: list[Any] = []
+        with self._box.lock:
+            dead_keys = [
+                k
+                for k, (ref, _cli, _fac) in self._box.async_clients.items()
+                if k != loop_key and ref is not None and ref() is None
+            ]
+            for dk in dead_keys:
+                _, dead_cli, _ = self._box.async_clients.pop(dk)
+                stale_clients.append(dead_cli)
+            entry = self._box.async_clients.get(loop_key)
+            if entry is not None:
+                ref, client, cached_factory = entry
+                same_loop = (ref is None and running_loop is None) or (
+                    ref is not None and ref() is running_loop
+                )
+                if same_loop and cached_factory == factory:
+                    return client
+                stale_clients.append(client)
+            new_ref = weakref.ref(running_loop) if running_loop is not None else None
+            new_client = factory(self.url, **self._client_kwargs({}))
+            self._box.async_clients[loop_key] = (new_ref, new_client, factory)
+        for stale in stale_clients:
+            _close_async_client(stale)
+        return new_client
 
     def close(self) -> None:
         """Close cached synchronous and asynchronous Redis clients cleanly."""
-        with self._lock:
-            sync_clients: list[Any] = []
-            for attr, f_attr in (
-                ("_sync_client", "_sync_factory"),
-                ("_probe_client", "_probe_factory"),
-            ):
-                if (client := getattr(self, attr)) is not None:
-                    sync_clients.append(client)
-                setattr(self, attr, None)
-                setattr(self, f_attr, None)
-            async_client = self._async_client
-            self._async_client = None
-            self._async_factory = None
-        for client in sync_clients:
-            close_fn = getattr(client, "close", None)
-            if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    close_fn()
-        if async_client is not None:
-            async_close = getattr(async_client, "aclose", None) or getattr(
-                async_client, "close", None
-            )
-            if callable(async_close):
-                with contextlib.suppress(Exception):
-                    res = async_close()
-                    if inspect.isawaitable(res):
-                        try:
-                            loop = asyncio.get_running_loop()
-                        except RuntimeError:
-                            asyncio.run(res)
-                        else:
-                            loop.create_task(res)
+        self._box.close()
 
     def __enter__(self) -> Self:
         return self
@@ -530,29 +591,35 @@ class Redis(ContractModel):
         write: bool = False,
         key_prefix: str = "sdk:probe:",
         name: str = "redis",
+        pooled: bool = True,
     ) -> ProbeResult:
         """Verify Redis connectivity with PING and optional SETEX/GET/DEL round-trip."""
         redis_mod = require_optional("redis", extra="redis")
 
         def _get_probe_client() -> Any:
             factory = redis_mod.Redis.from_url
-            with self._lock:
-                if self._probe_client is None or self._probe_factory != factory:
-                    self._probe_client = factory(
+            if not pooled:
+                return factory(self.url, **self._client_kwargs({"decode_responses": True}))
+            stale_probe: Any | None = None
+            with self._box.lock:
+                if self._box.probe_client is None or self._box.probe_factory != factory:
+                    stale_probe = self._box.probe_client
+                    self._box.probe_client = factory(
                         self.url,
                         **self._client_kwargs({"decode_responses": True}),
                     )
-                    self._probe_factory = factory
-                return self._probe_client
+                    self._box.probe_factory = factory
+                cached_probe = self._box.probe_client
+            if stale_probe is not None:
+                _close_sync_client(stale_probe)
+            return cached_probe
 
         def _drop_probe_client(client: Any) -> None:
-            with self._lock:
-                if self._probe_client is client:
-                    self._probe_client = None
-                    self._probe_factory = None
-            if hasattr(client, "close") and callable(client.close):
-                with contextlib.suppress(Exception):
-                    client.close()
+            with self._box.lock:
+                if self._box.probe_client is client:
+                    self._box.probe_client = None
+                    self._box.probe_factory = None
+            _close_sync_client(client)
 
         def _check() -> str:
             client = _get_probe_client()
@@ -574,8 +641,12 @@ class Redis(ContractModel):
                             client.delete(key)
                 return "ok (write verified)" if write else "ok"
             except Exception:
-                _drop_probe_client(client)
+                if pooled:
+                    _drop_probe_client(client)
                 raise
+            finally:
+                if not pooled:
+                    _close_sync_client(client)
 
         return _run_probe(name, "redis.probe", {"db.system.name": "redis"}, (self.url,), _check)
 
@@ -587,6 +658,27 @@ def _is_s3_not_found(exc: BaseException) -> bool:
     code = str(resp.get("Error", {}).get("Code", ""))
     status = resp.get("ResponseMetadata", {}).get("HTTPStatusCode")
     return status == 404 or code in {"404", "NoSuchKey", "NoSuchBucket", "NotFound"}
+
+
+class _S3ClientBox:
+    """Lifecycle-isolated container so ``weakref.finalize`` never retains ``S3`` itself."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.internal_client: Any | None = None
+        self.internal_factory: Any | None = None
+        self.public_client: Any | None = None
+        self.public_factory: Any | None = None
+
+    def close(self) -> None:
+        with self.lock:
+            clients = [c for c in (self.internal_client, self.public_client) if c is not None]
+            self.internal_client = None
+            self.internal_factory = None
+            self.public_client = None
+            self.public_factory = None
+        for client in clients:
+            _close_sync_client(client)
 
 
 class S3(ContractModel):
@@ -602,9 +694,11 @@ class S3(ContractModel):
     connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT
     read_timeout: float = 10.0
 
-    _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
-    _internal_client: Any | None = PrivateAttr(default=None)
-    _public_client: Any | None = PrivateAttr(default=None)
+    _box: _S3ClientBox = PrivateAttr(default_factory=_S3ClientBox)
+
+    def model_post_init(self, context: Any) -> None:
+        del context
+        weakref.finalize(self, _S3ClientBox.close, self._box)
 
     @field_validator("endpoint_url", mode="before")
     @classmethod
@@ -712,6 +806,7 @@ class S3(ContractModel):
 
     def client(self, *, public: bool = False, **kwargs: Any) -> Any:
         """Return cached internal/public ``boto3`` S3 client, or build uncached on overrides."""
+        boto3 = require_optional("boto3", extra="s3")
         use_internal = (
             not public
             or not self.public_endpoint_url
@@ -720,22 +815,25 @@ class S3(ContractModel):
         target_endpoint = self.endpoint_url if use_internal else str(self.public_endpoint_url)
         if kwargs:
             return self._build_client(target_endpoint, **kwargs)
-        attr = "_internal_client" if use_internal else "_public_client"
-        with self._lock:
-            cached = getattr(self, attr)
-            if cached is None:
-                cached = self._build_client(target_endpoint)
-                setattr(self, attr, cached)
-            return cached
+        factory = boto3.client
+        c_attr = "internal_client" if use_internal else "public_client"
+        f_attr = "internal_factory" if use_internal else "public_factory"
+        stale_client: Any | None = None
+        with self._box.lock:
+            cached = getattr(self._box, c_attr)
+            cached_factory = getattr(self._box, f_attr)
+            if cached is not None and cached_factory == factory:
+                return cached
+            stale_client = cached
+            fresh = self._build_client(target_endpoint)
+            setattr(self._box, c_attr, fresh)
+            setattr(self._box, f_attr, factory)
+        if stale_client is not None:
+            _close_sync_client(stale_client)
+        return fresh
 
     def close(self) -> None:
-        with self._lock:
-            for attr in ("_internal_client", "_public_client"):
-                client = getattr(self, attr)
-                if client is not None and hasattr(client, "close") and callable(client.close):
-                    with contextlib.suppress(Exception):
-                        client.close()
-                setattr(self, attr, None)
+        self._box.close()
 
     def __enter__(self) -> Self:
         return self

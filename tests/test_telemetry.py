@@ -526,6 +526,41 @@ def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:
         LlmSettings(provider="unknown", api_key="sk-MyLlmSecret99")
     assert "sk-MyLlmSecret99" not in str(llm_err.value)
 
+    # New v4.16.6 stems: cookies, prompt, provider_body, provider_response, sk_ tokens.
+    ext_blob = (
+        '{"cookies": "sid=xyz999", "prompt": "secret prompt text", '
+        '"provider_body": "raw body", "provider_response": "raw resp", '
+        '"alt": "sk_live_ABCDEF123456"}'
+    )
+    red_ext = redact(ext_blob)
+    for leak in (
+        "sid=xyz999",
+        "secret prompt text",
+        "raw body",
+        "raw resp",
+        "sk_live_ABCDEF123456",
+    ):
+        assert leak not in red_ext
+
+
+def test_metric_resource_and_scope_attributes_are_redacted(
+    collector: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opentelemetry import metrics
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "cookie=ResSecret99,safe_tag=ok")
+    with Telemetry.init("metric-scrub-svc", log_level=None):
+        meter = metrics.get_meter(
+            "scrub-meter",
+            attributes={"provider_body": "ScopeSecret99", "component": "worker"},
+        )
+        meter.create_counter("scrub.events").add(1, {"prompt": "PromptSecret99"})
+    joined = b"".join(collector.bodies["metrics"])
+    assert joined
+    for secret_bytes in (b"ResSecret99", b"ScopeSecret99", b"PromptSecret99"):
+        assert secret_bytes not in joined
+
 
 def test_sigterm_calls_the_hook_once_and_restores_the_handler() -> None:
     calls: list[str] = []

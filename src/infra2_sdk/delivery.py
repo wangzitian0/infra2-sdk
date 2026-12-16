@@ -237,11 +237,10 @@ class _CellOverrides(ContractModel):
     @classmethod
     def _validate_cells(cls, value: dict[str, _OverrideReason]) -> dict[str, _OverrideReason]:
         known = _cell_policies()
-        cleaned = {k: v for k, v in value.items() if k not in _RETIRED_CELLS}
-        unknown = sorted(set(cleaned) - set(known))
+        unknown = sorted(set(value) - set(known))
         if unknown:
             raise ValueError(f"cells override references unknown cells: {', '.join(unknown)}")
-        return cleaned
+        return dict(value)
 
     @model_validator(mode="after")
     def _disjoint_add_remove(self) -> _CellOverrides:
@@ -353,7 +352,7 @@ class CheckRow(ContractModel):
 
 
 # The default checks of the SDK (#324). A manifest gets them only with ``inherit: "sdk"``. Each
-# one polls the health route that infra2 reads, so each of the seven train cells has a check.
+# one polls the health route that infra2 reads, so each of the six train cells has a check.
 # ``smoke`` (the ``*.operation`` cells) waits for the release of the deploy. ``health`` (the
 # cells after a deploy and ``scheduled_audit``) reads the health only.
 _POLL_HEALTH = (
@@ -547,7 +546,9 @@ class RuntimeHooksManifest(ContractModel):
                     for bucket in ("add", "remove"):
                         if isinstance(bmap := cleaned_cells.get(bucket), Mapping):
                             cleaned_cells[bucket] = {
-                                ck: cls._strip_unknown_override(cv) for ck, cv in bmap.items()
+                                ck: cls._strip_unknown_override(cv)
+                                for ck, cv in bmap.items()
+                                if ck not in _RETIRED_CELLS
                             }
                     row["cells"] = cleaned_cells
                 elif isinstance(cells, Sequence) and not isinstance(cells, str | bytes):
@@ -596,7 +597,12 @@ def run_hook_process(
     cwd: str | Path = ".",
     stall_seconds: float = _runner.STALL_SECONDS,
 ) -> tuple[int, str, str, str]:
-    """Execute one hook command in an isolated process group, killing the group on exit."""
+    """Execute one hook command in an isolated process group, killing the group on exit.
+
+    Returns ``(exit_code, stdout, stderr, timeout_kind)``, where ``timeout_kind`` is
+    ``""`` on normal exit, ``"overall"`` when ``timeout_seconds`` elapses, or
+    ``"stall"`` when ``stall_seconds`` elapses with no output.
+    """
     args = [str(part) for part in argv]
     if not args or any(not part.strip() for part in args):
         raise ValueError("argv must be a non-empty sequence of non-blank strings")
@@ -1207,10 +1213,12 @@ def _health_probe_urls(target_url: str) -> tuple[str, ...]:
     from urllib.parse import urlsplit
 
     path = urlsplit(target_url).path.rstrip("/")
-    if path.endswith(("/api/health", "/health")):
+    if path.endswith(("/api/health", "/health", ".json")):
         return (target_url,)
     base = target_url.rstrip("/")
-    return (f"{base}/api/health", f"{base}/health")
+    if not path:
+        return (f"{base}/api/health", f"{base}/health")
+    return (f"{base}/api/health", f"{base}/health", target_url)
 
 
 def _surface_root_url(base_url: str) -> str:
@@ -1263,7 +1271,7 @@ def _evaluate_surface_health(
             status_code, body = raw_resp
             headers = {}
         last_status, last_body, last_headers = status_code, body, headers
-        if idx == 0 and len(candidates) > 1 and status_code in (404, 405):
+        if idx + 1 < len(candidates) and status_code in (404, 405):
             continue
         break
 
@@ -1298,17 +1306,39 @@ def _evaluate_surface_health(
 
     if last_status == 200:
         status_val = str(payload.get("status") or "").strip().lower()
+        has_version_manifest_component = (
+            not is_base
+            and "ok" not in payload
+            and not status_val
+            and (
+                bool(expected_version or expected_sha)
+                or (not has_base and bool(expected_digest))
+                or any(sf in payload for sf in sha_fields)
+            )
+            and bool(
+                version_candidates
+                or sha_candidates
+                or digest_val
+                or any(_sha_field_value(payload, sf) for sf in sha_fields)
+            )
+        )
         if not json_valid:
             detail = "invalid health JSON"
         elif payload.get("ok") is False:
             detail = "ok=false"
         elif status_val in _UNHEALTHY_STATUSES:
             detail = f"status={status_val}"
-        elif not (payload.get("ok") is True or status_val in _HEALTHY_STATUSES):
+        elif not (
+            payload.get("ok") is True
+            or status_val in _HEALTHY_STATUSES
+            or has_version_manifest_component
+        ):
             detail = "missing positive health indicator"
         elif expected_version and not ver_ok:
             detail = f"version mismatch: expected {expected_version!r}, got {version_candidates!r}"
-        elif expected_digest and digest_val != expected_digest.strip():
+        elif (
+            expected_digest and (is_base or not has_base) and digest_val != expected_digest.strip()
+        ):
             detail = (
                 f"digest mismatch: expected {expected_digest.strip()!r}, got {digest_val!r}"
                 if digest_val
@@ -1442,7 +1472,7 @@ def _probe_surface(
                     expected_digest=expected_digest,
                     sha_fields=cleaned_sha_fields,
                     timeout_seconds=eff_timeout,
-                    http_get=http_get if is_base else None,
+                    http_get=http_get,
                 )
             except Exception as exc:  # noqa: BLE001
                 res = {
@@ -1569,6 +1599,19 @@ def _probe_surface(
         sleep(min(wait_seconds, remaining))
 
 
+def _add_identity_probe_args(
+    parser: argparse.ArgumentParser,
+    *,
+    timeout_default: float,
+    interval_default: float,
+) -> None:
+    parser.add_argument("--expected-sha", default=None, help="Expected git commit SHA (hex)")
+    parser.add_argument("--expected-version", default=None, help="Expected exact service version")
+    parser.add_argument("--expected-digest", default=None, help="Expected image digest")
+    parser.add_argument("--timeout-seconds", type=float, default=timeout_default)
+    parser.add_argument("--interval-seconds", type=float, default=interval_default)
+
+
 def _main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``python -m infra2_sdk.delivery`` subcommands."""
     arg_list = list(sys.argv[1:] if argv is None else argv)
@@ -1610,11 +1653,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     poll_p = sub.add_parser("poll", help="Poll a live HTTP health endpoint until convergence.")
     poll_p.add_argument("--url", required=True)
-    poll_p.add_argument("--expected-version", default=None)
-    poll_p.add_argument("--expected-sha", default=None)
-    poll_p.add_argument("--expected-digest", default=None)
-    poll_p.add_argument("--timeout-seconds", type=float, default=60.0)
-    poll_p.add_argument("--interval-seconds", type=float, default=2.0)
+    _add_identity_probe_args(poll_p, timeout_default=60.0, interval_default=2.0)
 
     surf_p = sub.add_parser(
         "surface",
@@ -1629,9 +1668,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
         metavar="NAME=URL",
         help="Named component health URL to probe alongside --url (repeatable)",
     )
-    surf_p.add_argument("--expected-sha", default=None, help="Expected git commit SHA (hex)")
-    surf_p.add_argument("--expected-version", default=None, help="Expected exact service version")
-    surf_p.add_argument("--expected-digest", default=None, help="Expected image digest")
+    _add_identity_probe_args(surf_p, timeout_default=80.0, interval_default=5.0)
     surf_p.add_argument(
         "--sha-field",
         action="append",
@@ -1647,8 +1684,6 @@ def _main(argv: Sequence[str] | None = None) -> int:
         metavar="METHOD:/path=CODE[,CODE2]",
         help="Verify HTTP status code of an additional route under --url (repeatable)",
     )
-    surf_p.add_argument("--timeout-seconds", type=float, default=80.0)
-    surf_p.add_argument("--interval-seconds", type=float, default=5.0)
     surf_p.add_argument("--json", action="store_true", help="Emit JSON-only stdout")
 
     sub.add_parser("check-schema", help="Run PostgreSQL schema/enum/Alembic pre-deploy gate.")

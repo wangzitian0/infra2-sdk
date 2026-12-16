@@ -82,6 +82,17 @@ def _resolve_openpanel_environment(environment: str | None) -> str:
     return ""
 
 
+def _sanitize_profile_id(profile_id: str | None) -> str | None:
+    if not profile_id:
+        return None
+    cleaned = str(profile_id).strip()
+    if not cleaned or _is_pii_value(cleaned):
+        return None
+    if _core.redact_value(cleaned) != cleaned:
+        return None
+    return cleaned
+
+
 def _sanitize_event_properties(
     properties: Mapping[str, Any] | None,
     *,
@@ -213,8 +224,8 @@ def track_event(
         "name": cleaned_name,
         "properties": _sanitize_event_properties(properties, environment=resolved_env),
     }
-    if profile_id and str(profile_id).strip():
-        inner["profileId"] = str(profile_id).strip()
+    if safe_pid := _sanitize_profile_id(profile_id):
+        inner["profileId"] = safe_pid
 
     endpoint = f"{resolved_api_url.rstrip('/')}/track"
     body: dict[str, Any] = {"type": "track", "payload": inner}

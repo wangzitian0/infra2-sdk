@@ -1,4 +1,5 @@
 {
+  "version": "4.16.6",
   "public_surface_names": [
     "analytics.flush_analytics",
     "analytics.track_event",

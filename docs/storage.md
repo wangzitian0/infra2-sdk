@@ -10,7 +10,7 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 | Name | Reads | Gives |
 |---|---|---|
 | `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a direct `psycopg` connection; `.pool(row_factory=None)`: cached `psycopg_pool.ConnectionPool`; `.connection(row_factory=None, timeout=None, direct=False)`: pooled transaction context manager; `.close()` / `Postgres.close_pools()`; `.probe(write=False, pooled=False)` |
-| `Redis` | `REDIS_URL` | `.client(**kwargs)`: cached `redis.Redis` (uncached on overrides); `.async_client(**kwargs)`; `.close()` / context manager; `.probe(write=False)` (reuses probe client) |
+| `Redis` | `REDIS_URL` | `.client(**kwargs)`: cached `redis.Redis` (uncached on overrides); `.async_client(**kwargs)` (loop-scoped cache); `.close()` / context manager; `.probe(write=False, pooled=True)` |
 | `S3` | `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION`, `S3_USE_PATH_STYLE` | `.client(public=False, **kwargs)`: a `boto3` client; `.ensure_bucket()`; `.presign_get(key, expires_in=3600, public=True)`; `.probe(write=False)` |
 
 ## Make one

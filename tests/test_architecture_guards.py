@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import json
 import os
 import re
 import subprocess
@@ -32,52 +33,17 @@ EXPECTED_MODULES = (
 )
 EXPECTED_PRIVATE_MODULES = {"_core", "_runner", "_schema_gate", "_telemetry_runtime"}
 
-EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
-    "config": (
-        "EnvironmentManifest",
-        "EnvironmentTier",
-        "RuntimeEnvKey",
-        "assert_env",
-        "resolve_tier",
-    ),
-    "telemetry": (
-        "Telemetry",
-        "bind_log_context",
-        "current_request_id",
-        "redact",
-    ),
-    "analytics": (
-        "flush_analytics",
-        "track_event",
-    ),
-    "http": (
-        "RateLimitWindow",
-        "create_async_http_client",
-        "create_http_client",
-        "request_with_retry",
-    ),
-    "service": (
-        "ProbeResult",
-        "init_service",
-        "serve",
-        "sse_response",
-    ),
-    "storage": ("Postgres", "Redis", "S3"),
-    "llm": (
-        "DecodingSpec",
-        "LlmSettings",
-        "create_llm_agent",
-        "stream_text",
-    ),
-    "delivery": (
-        "CELL_POLICIES",
-        "CellPolicy",
-        "CheckRow",
-        "RuntimeHooksManifest",
-        "STAGE_METADATA",
-        "run_hook_process",
-    ),
-}
+
+def _load_expected_exports() -> dict[str, tuple[str, ...]]:
+    baseline = json.loads((ROOT / "tests" / "contract_freeze_baseline.json").read_text("utf-8"))
+    grouped: dict[str, list[str]] = {mod: [] for mod in EXPECTED_MODULES}
+    for dotted in baseline["public_surface_names"]:
+        mod_name, sym_name = dotted.split(".", 1)
+        grouped[mod_name].append(sym_name)
+    return {mod: tuple(names) for mod, names in grouped.items()}
+
+
+EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = _load_expected_exports()
 
 
 ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {

@@ -152,6 +152,16 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
         assert flush_analytics(timeout_seconds=5.0) is True
         assert received[-1][2]["payload"]["profileId"] == "user-42"
 
+        # PII / secret profile_id values (emails, 8+ digits, secrets) are omitted.
+        for unsafe_pid in (
+            "alice@example.com",
+            "1234-5678-9012",
+            secret,
+            "sk_live_abcdefgh1234",
+        ):
+            assert track_event("safe_pid_test", {}, profile_id=unsafe_pid, background=False) is True
+            assert "profileId" not in received[-1][2]["payload"]
+
         # Server 500 returns False synchronously without raising.
         status_code = 500
         assert track_event("failing_event", background=False) is False

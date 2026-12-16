@@ -88,7 +88,4 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
 ## Not covered here
 
 - `STAGE_METADATA` of `delivery`: the infra2 runner reads it; an App does not (#338).
-- A worker that gets SIGTERM: `tests/test_telemetry.py` of the SDK covers it; `stack` does not.
-- SSO on the LLM route: the local stack has no SSO, so `preview_gate` does not check it; the
-  Staging and production gates do (`--sso`).
 - A real LLM: only infra2 Staging calls one.

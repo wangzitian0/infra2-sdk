@@ -1,7 +1,7 @@
 # infra2-sdk
 
 The runtime library that each App of the infra2 platform uses. Python 3.11 or later.
-Release: `v4.16.5`. History: [CHANGELOG.md](CHANGELOG.md).
+Release: `v4.16.6`. History: [CHANGELOG.md](CHANGELOG.md).
 
 The SDK has no deploy logic: Vault, Traefik, Compose files and the release train are in
 infra2.
@@ -31,11 +31,11 @@ an App of the platform. Each rule names its proof.
 
 Pin the wheel of one GitHub release, and only the extras that the App calls:
 
-    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.16.5/infra2_sdk-4.16.5-py3-none-any.whl
+    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.16.6/infra2_sdk-4.16.6-py3-none-any.whl
 
 | Extra | Adds | For |
 |---|---|---|
-| none | `pydantic`, `pyyaml`, `opentelemetry-api` | `config`, `delivery` without a database, JSON logs |
+| none | `pydantic`, `pyyaml`, `opentelemetry-api` | `config`, `analytics`, `delivery` without a database, JSON logs |
 | `telemetry` | OpenTelemetry SDK, OTLP HTTP exporter, logging instrumentation | OTLP export |
 | `http` | `httpx` | `http` |
 | `fastapi` | `fastapi`, `uvicorn[standard]`, `httpx`, the `telemetry` packages | `service` |
