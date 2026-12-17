@@ -39,7 +39,8 @@ stripped on historical rollback reads (`strict=False`).
 Compares SQLAlchemy `--metadata`, `--alembic-config` heads, and/or raw `--sql-migrations-dir`
 `.sql` migrations against live PostgreSQL catalogs (`pg_class`, `pg_attribute`, `pg_enum`) — or
 against changed `git diff` `.sql` files when `--sql-migrations-dir` runs offline without
-`DATABASE_URL`:
+`DATABASE_URL`. A `--sql-migrations-dir` that holds no `.sql` file checks nothing: without a
+database the gate exits 3 (not evaluated), and with one `sql_migrations` is not in `checked`.
 
 - Strips SQL comments (`--`, `/* ... */`), ignores `TEMP`/`TEMPORARY`/`pg_temp.*` tables, and
   parses `ADD COLUMN ... NOT NULL` alongside `DEFAULT`/`GENERATED`/`IDENTITY` in any clause order.

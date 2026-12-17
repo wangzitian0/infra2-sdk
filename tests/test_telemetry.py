@@ -498,6 +498,37 @@ def test_redact_uses_the_variables_and_the_headers(monkeypatch: pytest.MonkeyPat
     assert "acme" in scrubbed
 
 
+def test_redact_keeps_plain_words_that_contain_a_token_prefix() -> None:
+    for text in (
+        "risk_free_rate",
+        "task_scheduler_job started",
+        "stop_loss_orders",
+        "disk-usage-report",
+        "C:\\TOP_SECRET_FILES\\a.txt",
+        "50%desk-top-wallpaper",
+    ):
+        assert redact(text) == text
+    # A real token after a space, a quote, a bracket, a colon or the start of the text stays hidden.
+    for token in ("sk-abcdefgh12345", "ghp_abcdefgh12345", "ops_abcdefgh12345"):
+        for template in ("{t}", "see {t} now", 'x "{t}"', "({t})", "id:{t}"):
+            assert token not in redact(template.format(t=token))
+    # An escaped newline, tab or quote before a token is a separator, not a word character.
+    token = "sk-abcdefgh1234567890"
+    for escaped in (
+        "a\\n{t}",
+        repr("a\n{t}"),
+        "a\\t{t}",
+        "%22{t}%22",
+        "key%3D{t}",
+        "%C2%A0{t}",
+        "%C3%A9{t}",
+        "\\x22{t}",
+    ):
+        assert token not in redact(escaped.format(t=token))
+    assert "AKIAABCDEFGHIJKLMNOP" not in redact("key AKIAABCDEFGHIJKLMNOP end")
+    assert "eyJhbGciOiJIUzI1NiJ9.e30.sig" not in redact("jwt eyJhbGciOiJIUzI1NiJ9.e30.sig end")
+
+
 def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:
     json_blob = (
         '{"password": "MyS3cret(Pass) with, spaces", '

@@ -18,7 +18,7 @@ from infra2_sdk.config import (
     assert_env,
     resolve_tier,
 )
-from infra2_sdk.telemetry import redact
+from infra2_sdk.telemetry import Telemetry, redact
 
 
 def _run_config_cli(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
@@ -250,6 +250,40 @@ def test_assert_env_enforces_required_and_registers_redaction(
     )
     with pytest.raises(ValueError, match="sensitive=True"):
         assert_env(invalid_manifest, {"DATABASE_URL": "postgresql://u:p@h:5432/db"})
+
+
+def test_a_later_assert_env_or_telemetry_init_keeps_the_earlier_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "svc",
+            "fields": [
+                {"field": "token", "env": "MY_SERVICE_SECRET", "sensitive": True, "required": True}
+            ],
+        }
+    )
+    process_secret = "process-secret-kept-4471"
+    custom_secret = "custom-environ-secret-5582"
+    third_secret = "third-environ-secret-6693"
+    monkeypatch.setenv("MY_SERVICE_SECRET", process_secret)
+    assert_env(manifest)
+    assert process_secret not in redact(f"leak {process_secret}")
+
+    # A second call with another environ adds its values and drops none.
+    assert_env(manifest, {"MY_SERVICE_SECRET": custom_secret})
+    scrubbed = redact(f"leak {process_secret} and {custom_secret}")
+    assert process_secret not in scrubbed and custom_secret not in scrubbed
+
+    # The start of the telemetry reads only the process variables, and drops none either.
+    with Telemetry.init("svc", log_level=None):
+        scrubbed = redact(f"leak {process_secret} and {custom_secret}")
+    assert process_secret not in scrubbed and custom_secret not in scrubbed
+
+    # A third environ still leaves the first two masked.
+    assert_env(manifest, {"MY_SERVICE_SECRET": third_secret})
+    scrubbed = redact(f"leak {process_secret} {custom_secret} {third_secret}")
+    assert not {process_secret, custom_secret, third_secret} & set(scrubbed.split())
 
 
 def test_config_cli_export_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

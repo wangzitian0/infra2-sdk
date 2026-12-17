@@ -6,6 +6,8 @@ import asyncio
 import logging
 import threading
 import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -26,6 +28,70 @@ def test_probe_result_contract_validation() -> None:
         ProbeResult(name="redis", ok=True, duration_ms=-1.0)
     with pytest.raises(ValueError, match="duration_ms"):
         ProbeResult(name="redis", ok=True, duration_ms=float("nan"))
+
+
+@dataclass
+class _Holder:
+    engine: Any
+
+
+@dataclass
+class _Build:
+    sha: str
+
+
+def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "local_dev")
+    built_at = datetime(2026, 12, 17, 8, 30, tzinfo=UTC)
+    encodable = FastAPI()
+    init_service(
+        encodable,
+        "extra-datetime-api",
+        health_extra=lambda: {
+            "built_at": built_at,
+            "ratio": 0.5,
+            "levels": (1, 2),
+            "nested": {"when": built_at},
+            "build": _Build(sha="abc123"),
+        },
+        log_level=None,
+    )
+    with TestClient(encodable) as client:
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "healthy"
+        assert datetime.fromisoformat(body["built_at"]) == built_at
+        assert datetime.fromisoformat(body["nested"]["when"]) == built_at
+        assert body["ratio"] == 0.5 and body["levels"] == [1, 2]
+        assert body["build"] == {"sha": "abc123"}
+
+    class _Engine:
+        def __init__(self) -> None:
+            self._token = "ghs_engineSecret1234"
+
+    for label, bad_extra in (
+        ("object", {"handle": object()}),
+        ("engine", {"engine": _Engine()}),
+        ("holder", {"holder": [_Holder(engine=_Engine())]}),
+        ("function", {"fn": lambda: 1}),
+        ("nan", {"ratio": float("nan")}),
+        ("surrogate", {"text": "\ud800"}),
+    ):
+        broken = FastAPI()
+        init_service(
+            broken, f"extra-{label}-api", health_extra=lambda e=bad_extra: e, log_level=None
+        )
+        with TestClient(broken) as client:
+            resp = client.get("/health")
+            assert resp.status_code == 200, label
+            body = resp.json()
+            assert body["status"] == "degraded", label
+            assert "health_extra: failed" in body["reasons"], label
+            assert not {"handle", "engine", "holder", "fn", "ratio", "text"} & body.keys(), label
+            assert "engineSecret" not in resp.text, label
 
 
 def test_init_service_checks_timeouts_redaction_and_health_extra(

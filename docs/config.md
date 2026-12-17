@@ -21,7 +21,8 @@ The 39 shared variables are declared in [`src/infra2_sdk/data/shared_env.yaml`](
 ## Fail-closed startup validation (`assert_env`)
 
 1. `manifest.validate_offline()` runs first (`RETIRED` names like `APP_ENV`, `IMAGE_TAG`, `SERVICE_NAME`, POSIX identifier checks, `shared_env.yaml` spelling & `sensitive=True` checks).
-2. Sensitive variables are registered with `telemetry.redact()`.
+2. Sensitive variables are registered with `telemetry.redact()`. The registered values only
+   grow: a later `assert_env` with another `environ`, or `Telemetry.init`, keeps the earlier ones.
 3. Tier resolution when `tier is None`:
    - Non-blank `ENVIRONMENT` MUST resolve cleanly via `resolve_tier(raw, github_actions=...)`; an unknown string raises `ValueError` immediately.
    - Blank/unset `ENVIRONMENT` fails closed if any field declares `required_in`, and disallows `has_default=True` fallback for `required=True` fields.

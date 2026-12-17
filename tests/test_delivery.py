@@ -2815,6 +2815,58 @@ def test_schema_gate_sql_migrations_dir_live_catalog_and_offline(
     assert json.loads(capsys.readouterr().out)["rollback_class"] == "C"
 
 
+def test_schema_gate_empty_sql_migrations_dir_is_not_evaluated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A migrations directory with no `.sql` file checks nothing, so the gate exits 3."""
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    argv = ["check-schema", "--sql-migrations-dir", str(migrations), "--json"]
+
+    capsys.readouterr()
+    assert _run_delivery_cli(monkeypatch, argv) == 3
+    captured = capsys.readouterr()
+    assert "sql_migrations" not in captured.out
+    assert ".sql" in captured.err
+
+    # A directory that holds only other files checks nothing either.
+    (migrations / "README.md").write_text("notes\n", encoding="utf-8")
+    assert _run_delivery_cli(monkeypatch, argv) == 3
+    capsys.readouterr()
+
+    # With a database, such a directory is not evaluated either.
+    class _NoRowsCursor(AbstractContextManager["_NoRowsCursor"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execute(self, sql: str, *_a: Any) -> None:
+            return None
+
+        def fetchall(self) -> list[Any]:
+            return []
+
+    class _NoRowsConn(AbstractContextManager["_NoRowsConn"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def cursor(self) -> _NoRowsCursor:
+            return _NoRowsCursor()
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db:5432/appdb")
+    monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: _NoRowsConn())
+    assert _run_delivery_cli(monkeypatch, argv) == 3
+    capsys.readouterr()
+    monkeypatch.delenv("DATABASE_URL")
+
+    # One `.sql` file, nested or not, makes the scan real again.
+    nested = migrations / "v1"
+    nested.mkdir()
+    (nested / "001_init.sql").write_text("CREATE TABLE t (id INT);\n", encoding="utf-8")
+    assert _run_delivery_cli(monkeypatch, argv) == 0
+    assert json.loads(capsys.readouterr().out)["checked"] == ["sql_migrations"]
+
+
 def test_surface_cli_env_defaults_override_and_fail_closed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
