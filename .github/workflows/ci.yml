@@ -214,3 +214,24 @@ jobs:
           name: canary-ci-pre
           path: ci-pre.json
           if-no-files-found: warn
+
+  # A team copies starter/ out of this repository. The job does that with the wheel of this run:
+  # lock, build the image, start it with PostgreSQL, read both health routes, add a revision.
+  starter-copy:
+    needs: [changes, package]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: The wheel of the package job
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package
+          path: dist
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Copy starter/ out, lock, build, start, read health, add a revision
+        run: scripts/starter_copy_check.sh "$(find dist -name 'infra2_sdk-*-py3-none-any.whl' -print -quit)"

@@ -1,7 +1,7 @@
 # App Starter
 
-Copy this directory directly into the root of a new FastAPI repository for `infra2`.
-No file renames or Canary exceptions are needed.
+Copy the files of this directory into the root of a new FastAPI repository for `infra2`, then
+replace the three placeholder names of step 2.
 
 ## Start a new App
 

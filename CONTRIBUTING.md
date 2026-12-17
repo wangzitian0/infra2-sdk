@@ -40,8 +40,9 @@
   can.
 - Before a pull request, run lint and the tests of the change in one process:
   `uv run --no-sync ruff check . && uv run --no-sync ruff format --check . && uv run --no-sync pytest tests/test_<module>.py -x`.
-  CI runs the full matrix (Python 3.11–3.13), `extras-smoke`, the README examples and the
-  `canary-todo` stack.
+  CI runs the full matrix (Python 3.11–3.13), `extras-smoke`, the README examples, the
+  `canary-todo` stack and `starter-copy` (`starter/` copied out, locked, built and started;
+  `uv build --wheel -o dist && scripts/starter_copy_check.sh dist/infra2_sdk-*.whl` replays it).
 - A change of behavior shows mutation evidence in its pull request: one edit at a time, and the
   test that fails for it.
 
