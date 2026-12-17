@@ -5,11 +5,11 @@
 # Usage: scripts/starter_copy_check.sh <wheel of this run>
 set -euo pipefail
 
-wheel_arg="${1:?usage: starter_copy_check.sh <path of the infra2_sdk wheel>}"
+[ "$#" -eq 1 ] || { echo "usage: starter_copy_check.sh <path of one infra2_sdk wheel>" >&2; exit 2; }
+wheel_arg="$1"
 test -f "$wheel_arg" || { echo "::error::wheel $wheel_arg does not exist"; exit 1; }
 wheel="$(cd "$(dirname "$wheel_arg")" && pwd)/$(basename "$wheel_arg")"
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-port="${STARTER_COPY_PORT:-18080}"
 
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   runtime=docker
@@ -20,18 +20,19 @@ else
   exit 1
 fi
 
+name="starter-copy-$$"
 work="$(mktemp -d)"
+cleanup() {
+  "$runtime" rm -f "$name-app" "$name-db" >/dev/null 2>&1 || true
+  "$runtime" network rm "$name" >/dev/null 2>&1 || true
+  "$runtime" rmi -f "$name:img" >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
 case "$work" in
   "$repo"/*) echo "::error::the copy must live outside the repository"; exit 1 ;;
 esac
 app="$work/new-app"
-name="starter-copy-$$"
-cleanup() {
-  "$runtime" rm -f "$name-app" "$name-db" >/dev/null 2>&1 || true
-  "$runtime" network rm "$name" >/dev/null 2>&1 || true
-  rm -rf "$work"
-}
-trap cleanup EXIT
 
 echo "::group::copy starter/ and point its SDK dependency at $(basename "$wheel")"
 mkdir -p "$app/vendor"
@@ -70,15 +71,24 @@ echo "::group::start the image with PostgreSQL"
 "$runtime" run -d --name "$name-db" --network "$name" --network-alias db \
   -e POSTGRES_USER=app -e POSTGRES_PASSWORD=starter-copy-check -e POSTGRES_DB=app \
   docker.io/library/postgres:16-alpine >/dev/null
+# The image starts a temporary server on its unix socket only, then the real one. Ask over TCP:
+# it opens only when the real server is up.
+ready=""
 for _ in $(seq 1 60); do
-  "$runtime" exec "$name-db" pg_isready -U app -d app >/dev/null 2>&1 && break
+  if "$runtime" exec "$name-db" pg_isready -h 127.0.0.1 -U app -d app >/dev/null 2>&1; then
+    ready=yes
+    break
+  fi
   sleep 1
 done
-"$runtime" exec "$name-db" pg_isready -U app -d app
-"$runtime" run -d --name "$name-app" --network "$name" -p "127.0.0.1:${port}:8000" \
+[ -n "$ready" ] || { echo "::error::PostgreSQL did not accept connections in 60 s"; exit 1; }
+"$runtime" run -d --name "$name-app" --network "$name" -p 127.0.0.1::8000 \
   -e ENVIRONMENT=local_dev \
   -e DATABASE_URL=postgresql://app:starter-copy-check@db:5432/app \
   "$name:img" >/dev/null
+port="$("$runtime" port "$name-app" 8000/tcp | head -n 1)"
+port="${port##*:}"
+[ -n "$port" ] || { echo "::error::no host port for the App container"; exit 1; }
 echo "::endgroup::"
 
 fail() {
@@ -88,17 +98,17 @@ fail() {
 }
 
 for _ in $(seq 1 90); do
-  [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/health" || true)" = 200 ] && break
+  [ "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/health" || true)" = 200 ] && break
   sleep 1
 done
 for route in /health /api/health; do
-  code="$(curl -sS -o "$work/body.json" -w '%{http_code}' "http://127.0.0.1:${port}${route}" || true)"
+  code="$(curl -sS --max-time 10 -o "$work/body.json" -w '%{http_code}' "http://127.0.0.1:${port}${route}" || true)"
   [ "$code" = 200 ] || fail "GET $route gave HTTP $code, not 200"
   status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status"))' "$work/body.json")"
   [ "$status" = healthy ] || fail "GET $route body status is '$status', not 'healthy': $(cat "$work/body.json")"
   echo "GET $route: HTTP 200, status healthy"
 done
-items="$(curl -sS "http://127.0.0.1:${port}/api/items" || true)"
+items="$(curl -sS --max-time 10 "http://127.0.0.1:${port}/api/items" || true)"
 [ "$items" = "[]" ] || fail "GET /api/items gave '$items', not []: the migration did not run"
 echo "GET /api/items: []"
 
