@@ -6,6 +6,7 @@ import asyncio
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -29,6 +30,16 @@ def test_probe_result_contract_validation() -> None:
         ProbeResult(name="redis", ok=True, duration_ms=float("nan"))
 
 
+@dataclass
+class _Holder:
+    engine: Any
+
+
+@dataclass
+class _Build:
+    sha: str
+
+
 def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_answer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -43,6 +54,7 @@ def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_ans
             "ratio": 0.5,
             "levels": (1, 2),
             "nested": {"when": built_at},
+            "build": _Build(sha="abc123"),
         },
         log_level=None,
     )
@@ -54,6 +66,7 @@ def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_ans
         assert datetime.fromisoformat(body["built_at"]) == built_at
         assert datetime.fromisoformat(body["nested"]["when"]) == built_at
         assert body["ratio"] == 0.5 and body["levels"] == [1, 2]
+        assert body["build"] == {"sha": "abc123"}
 
     class _Engine:
         def __init__(self) -> None:
@@ -62,6 +75,7 @@ def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_ans
     for label, bad_extra in (
         ("object", {"handle": object()}),
         ("engine", {"engine": _Engine()}),
+        ("holder", {"holder": [_Holder(engine=_Engine())]}),
         ("function", {"fn": lambda: 1}),
         ("nan", {"ratio": float("nan")}),
         ("surrogate", {"text": "\ud800"}),
@@ -76,7 +90,7 @@ def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_ans
             body = resp.json()
             assert body["status"] == "degraded", label
             assert "health_extra: failed" in body["reasons"], label
-            assert not {"handle", "engine", "fn", "ratio", "text"} & body.keys(), label
+            assert not {"handle", "engine", "holder", "fn", "ratio", "text"} & body.keys(), label
             assert "engineSecret" not in resp.text, label
 
 

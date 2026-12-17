@@ -75,9 +75,10 @@ def _require_json_data(value: Any) -> None:
     elif isinstance(value, (list, tuple, set, frozenset, deque)):
         for item in value:
             _require_json_data(item)
-    elif not isinstance(value, BaseModel) and not (
-        dataclasses.is_dataclass(value) and not isinstance(value, type)
-    ):
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for field in dataclasses.fields(value):
+            _require_json_data(getattr(value, field.name))
+    elif not isinstance(value, BaseModel):
         raise TypeError(f"health_extra holds a {type(value).__name__}, which is not JSON data")
 
 
