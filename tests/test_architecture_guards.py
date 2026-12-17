@@ -356,6 +356,7 @@ INFRA2_ONLY_NAMES = {
 def test_every_public_name_has_a_todo_caller_or_an_infra2_only_reason() -> None:
     """P3: `canary/todo` imports each public name, except the ones in INFRA2_ONLY_NAMES."""
     imported: set[str] = set()
+    # Top-level modules only: `canary/todo/tests` holds tests, not the App.
     for path in sorted((ROOT / "canary" / "todo").glob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("infra2_sdk."):
@@ -366,10 +367,11 @@ def test_every_public_name_has_a_todo_caller_or_an_infra2_only_reason() -> None:
         for module in EXPECTED_MODULES
         for name in importlib.import_module(f"infra2_sdk.{module}").__all__
     }
-    assert public - imported == set(INFRA2_ONLY_NAMES), (
-        "public names without a canary/todo import (add a caller, or an INFRA2_ONLY_NAMES row "
-        f"with its reason): {sorted(public - imported - set(INFRA2_ONLY_NAMES))}; "
-        f"rows that todo imports now (delete them): {sorted(set(INFRA2_ONLY_NAMES) & imported)}"
+    rows = set(INFRA2_ONLY_NAMES)
+    assert public - imported == rows, (
+        "add a canary/todo import, or an INFRA2_ONLY_NAMES row with its reason, for "
+        f"{sorted(public - imported - rows)}; delete the rows that todo imports now or that "
+        f"are no longer public: {sorted((rows & imported) | (rows - public))}"
     )
 
 

@@ -155,7 +155,7 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
         init_service(app, "orders-api")
 
     with caplog.at_level(logging.WARNING, logger="infra2_sdk.service"), TestClient(app) as client:
-        # /health is the one health route.
+        # There is no /livez route; /health answers 200 even when degraded.
         assert client.get("/livez").status_code == 404
         degraded = client.get("/health", headers={"X-Request-ID": "req-abc-123"})
         assert degraded.status_code == 200

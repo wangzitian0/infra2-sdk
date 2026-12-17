@@ -376,18 +376,19 @@ def init_service(
     log_level: int | None = logging.INFO,
     include_api_health: bool = True,
 ) -> None:
-    """Mount /health and the request-ID middleware, and start logs and telemetry.
+    """Mount the health routes and the request-ID middleware, and start logs and telemetry.
 
     The standard OpenTelemetry variables configure the export, as for ``Telemetry.init``.
     The shutdown of the application sends the buffered telemetry.
 
-    ``/health`` is the one health route: 200 when the process answers, with ``status`` set to
-    ``healthy`` or ``degraded`` and sanitized check outcomes in ``checks``. The checks run at
-    the same time, each for ``check_timeout_seconds`` at most; then ``health_extra`` runs, for
-    the same time at most. So an answer takes up to twice ``check_timeout_seconds``. Give a probe
-    a timeout of its own below that value: a probe that is cut off keeps its thread, and the
-    next evaluation reports it as still running. The result stays for ``cache_seconds`` (0
-    keeps no result). Requests at the same time share one evaluation.
+    ``/health`` (and ``/api/health``, unless ``include_api_health`` is false) gives 200 when
+    the process answers, with ``status`` set to ``healthy`` or ``degraded`` and sanitized
+    check outcomes in ``checks``. The checks run at the same time, each for
+    ``check_timeout_seconds`` at most; then ``health_extra`` runs, for the same time at most. So
+    an answer takes up to twice ``check_timeout_seconds``. Give a probe a timeout of its own below
+    that value: a probe that is cut off keeps its thread, and the next evaluation reports it as
+    still running. The result stays for ``cache_seconds`` (0 keeps no result). Requests at the
+    same time share one evaluation.
     ``app.state.health_report`` gives the status code and body to a route of the
     application: ``code, body = await app.state.health_report()`` (pass
     ``include_details=True`` for full redacted failure text).

@@ -30,9 +30,10 @@ text as SSE. Install the `fastapi` extra.
 
 ## `/health`
 
-The container self-check reads `/health`, which gives HTTP 200 whenever the process answers so
-transient dependency blips do not evict a live container. A gate reads the body of
-`/api/health`: `status` is `healthy` or `degraded`, and `degraded` does not pass.
+`/health` is the route of the container self-check: it gives HTTP 200 whenever the process
+answers so transient dependency blips do not evict a live container. `/api/health`, which
+`init_service` mounts with the same answer, is the route a gate reads: it checks the body,
+where `status` is `healthy` or `degraded`, and `degraded` does not pass.
 
 - A check is a function that gives a `ProbeResult`, a bool, or `(ok, detail)`; `checks` maps a
   name to it. A sync function runs in a thread; an async function runs in the event loop.

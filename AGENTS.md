@@ -18,24 +18,24 @@ The `infra2-sdk` repository owns the public code contract between `infra2` and d
 
 1. **Contract and open-protocol adapter boundary (P1):** Own pure data contracts, offline validators, and explicitly invoked open-protocol adapters (`boto3`, `psycopg`, `redis`, `httpx`, `fastapi`, `uvicorn`, `opentelemetry`, `pydantic-ai-slim`). Never add import-time I/O, network calls, or global provider configuration (`tests/test_architecture_guards.py`). Applications must run and pass CI with plain environment variables and zero `infra2` runtime dependency.
 2. **One source per fact and Manifest v3 supply chain (P2):** `EnvironmentManifest` (`contract_version == 3`) holds the application variable schema with platform supply metadata kept in `infra2`. Cross-repository generic libraries across 8 modules (`config`, `telemetry`, `analytics`, `http`, `service`, `storage`, `llm`, `delivery`) live here so applications do not duplicate infrastructure logic. `LlmSettings.from_env()` reads `LLM_*_MODEL` roles directly from `shared_env.yaml` with no hardcoded model defaults.
-3. **Public surface with a caller (P3):** Each public name that a module defines is in `__all__`, and each name in `__all__` has a caller in `canary/todo`. A name that only `infra2` uses is in the exception table of `tests/test_architecture_guards.py`, with its reason. Prefix internal helpers with `_`.
+3. **Public surface with a caller (P3):** Each public name that a module defines is in `__all__`, and each name in `__all__` is imported by a module of `canary/todo`. A name that only `infra2` uses is in the exception table of `tests/test_architecture_guards.py`, with its reason. Prefix internal helpers with `_`.
 4. **Locked environment reads and bidirectional guards (P4):** `tests/test_config.py` and `tests/test_architecture_guards.py` guard `RuntimeEnvKey` 1:1 parity with `shared_env.yaml` (including `PORT`), package exports, lazy imports, black-box public-surface-only tests, and the documents: each public name is in `docs/<module>.md`, and the README version and links match the code. Keep `README.md` and `docs/<module>.md` accurate.
 5. **Pragmatic compatibility and release hygiene (P5):** Runtime and schema contracts subclass `ContractModel` (`_core.py`); keep additive config/field changes backwards-compatible where consumers depend on them. Do not add compatibility shims for unused symbols. A change under `src/infra2_sdk/` does not need a release. A release PR updates `pyproject.toml`, `uv.lock`, `CHANGELOG.md` and `README.md` together, by the release checklist of `CONTRIBUTING.md`.
 
 ## Reference Apps
 
-`starter/` is the smallest App. `canary/todo` is the starter plus probes. They may differ only in which probes exist: a change to one goes to the other, or it is a probe.
+`starter/` is the smallest App. `canary/todo` is the starter plus probes. They may differ only in which probes exist: a change to one goes to the other, or it is a probe. Known gap: `canary/todo` mounts its own `/api/health` (HTTP 503 when `unhealthy`), and the starter uses the route of `init_service`.
 
 ## Four decision axes
 
 New code and review follow these four rules (`infra2-sdk#413`):
 
-1. **Manifest:** an App reads its own manifest strictly. A tolerant read is an explicit argument, for a reader of another repository's manifest.
+1. **Manifest:** an App reads its own manifest strictly. A tolerant read is an explicit argument, for a reader of another repository's manifest. Today `from_dict` and `from_file` still default to `strict=False`.
 2. **Health:** health is read from the body (`status`). HTTP 200 means that the process answers.
 3. **Retry:** a retry lives in one layer.
 4. **Redaction:** redaction does not damage ordinary words.
 
-**Adapter standard.** An adapter is built from the environment (`from_env`), hands out the native client (`client`), and has a redacted `probe()`. `storage.py` meets it.
+**Adapter standard.** An adapter is built from the environment (`from_env`), hands out the native client (`client()` on `Redis` and `S3`; `connect()`, `connection()` and `pool()` on `Postgres`), and has a redacted `probe()`. `storage.py` meets it.
 
 ## Merge gate and release lifecycle
 
