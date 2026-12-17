@@ -45,8 +45,9 @@ _SECRET_ENV_RE = re.compile(
 _EMAIL_RE = re.compile(r"\b[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 _SECRET_VAL_RE = re.compile(
     # A token prefix starts a word: the character before it is not part of an identifier.
+    # An escape (``\n``, ``\x22``, ``%22``) that ends in such a character is a separator.
     r"(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+"
-    r"|(?<![A-Za-z0-9_-])(?:"
+    r"|(?:(?<![A-Za-z0-9_-])|(?<=\\[nrtfv])|(?<=\\x[0-9A-Fa-f]{2})|(?<=%[0-9A-Fa-f]{2}))(?:"
     r"eyJ[\w-]{8,}\.[\w-]+\.[\w-]*"
     r"|(?:gh[opusr]_|github_pat_|sk[-_]|ops_|op_)[\w-]{8,}"
     r"|AKIA[0-9A-Z]{16}"

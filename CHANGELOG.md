@@ -6,10 +6,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Fixed
 
-- **`telemetry` / `config`**: `redact()` no longer cuts a plain word that contains a token prefix (`risk_free_rate` was `ri[REDACTED]`): a prefix (`sk-`, `op_`, `ops_`, `ghp_`, `github_pat_`, `AKIA`, `eyJ`) needs a character before it that is not a letter, digit, `_` or `-`. A later `assert_env(manifest, environ=...)` or `Telemetry.init` no longer drops the secret values that an earlier call registered; the registered values only grow.
-- **`service`**: `/health` encodes the `health_extra` result with FastAPI `jsonable_encoder` (a `datetime` is an ISO string, not HTTP 500). A value that cannot be encoded, or a `NaN` or infinite number, makes the answer HTTP 200 with `status: degraded`.
+- **`telemetry` / `config`**: `redact()` no longer cuts a plain word that contains a token prefix (`risk_free_rate` was `ri[REDACTED]`): a prefix (`sk-`, `op_`, `ops_`, `ghp_`, `github_pat_`, `AKIA`, `eyJ`) needs a character before it that is not a letter, digit, `_` or `-`, except after an escape (`\n`, `\t`, `\x22`, `%22`). A token glued to an identifier (`auth_sk-...`) is no longer masked by this pattern. A later `assert_env(manifest, environ=...)` or `Telemetry.init` no longer drops the secret values that an earlier call registered; the registered values only grow.
+- **`service`**: `/health` encodes the `health_extra` result with FastAPI `jsonable_encoder` (a `datetime` is an ISO string, not HTTP 500). An object of a type that is not JSON data, a value that cannot be encoded, and a `NaN`, infinite number or lone surrogate make the answer HTTP 200 with `status: degraded`; the public body never shows the attributes of an object.
 - **`delivery`**: `check-schema --sql-migrations-dir` on a directory with no `.sql` file exits 3 (not evaluated) instead of 0 with `checked: ["sql_migrations"]`; with a database, `sql_migrations` is not in `checked` for such a directory.
-- **`http`**: `request_with_retry` sends one attempt through a client from `create_http_client` or `create_async_http_client` that already retries, so `max_attempts=3` on both sends 3 requests, not 9.
+- **`http`**: `request_with_retry` sends one attempt through a client from `create_http_client` or `create_async_http_client` with `max_attempts > 1`, so `max_attempts=3` on both sends 3 requests, not 9. The retry keywords of the call (`max_attempts`, `retry_statuses`, `retry_non_idempotent`, `sleep`, the backoff) are ignored for such a client; its own settings decide. A client with `max_attempts=1` keeps the retries of the function.
 
 ## [4.16.9] - 2026-12-16
 

@@ -201,7 +201,7 @@ def _build_retry_transport(
     if async_client:
 
         class _AsyncRetryTransport(httpx.AsyncBaseTransport):
-            _infra2_retries = True
+            _infra2_retries = max_attempts > 1
 
             async def handle_async_request(self, request: Any) -> Any:
                 attempts = _effective_attempts(httpx, request, max_attempts, retry_non_idempotent)
@@ -239,7 +239,7 @@ def _build_retry_transport(
         return _AsyncRetryTransport()
 
     class _SyncRetryTransport(httpx.BaseTransport):
-        _infra2_retries = True
+        _infra2_retries = max_attempts > 1
 
         def handle_request(self, request: Any) -> Any:
             attempts = _effective_attempts(httpx, request, max_attempts, retry_non_idempotent)

@@ -43,9 +43,11 @@ dependency blips do not evict a live container.
 - The body has `status` (`healthy` or `degraded`), `checks` (each with `ok`, sanitized `detail`,
   `duration_ms`), `reasons` (one sanitized line for each failed check), `service`, the release
   fields above and the fields of `health_extra`. The fields are encoded as JSON (FastAPI
-  `jsonable_encoder`, so a `datetime` is an ISO string). A value that cannot be encoded, or a
-  `NaN` or infinite number, is a `health_extra` failure: the answer stays HTTP 200 with
-  `status: degraded`.
+  `jsonable_encoder`, so a `datetime` is an ISO string). Give JSON data: mappings, lists,
+  strings, numbers, dates, enums, pydantic models or dataclasses. An object of another type
+  (an engine, a function), a value that cannot be encoded, and a `NaN`, infinite number or
+  lone surrogate are a `health_extra` failure: the answer stays HTTP 200 with
+  `status: degraded`, and the public body does not show the attributes of the object.
 - Public `/health` restricts `detail` to `"ok"`, `"failed"`, `"timeout"`, or `"in_progress"` so
   internal hostnames, ports, IPs, and table or bucket names never leave the public endpoint. Full
   redacted details go to the warning log once per evaluation and to

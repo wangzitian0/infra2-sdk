@@ -334,14 +334,16 @@ async def test_request_with_retry_sends_one_attempt_through_a_client_that_retrie
         assert aresp.status_code == 503
     assert len(sent) == 3
 
-    # A client that does not retry still gets the retries of the function.
-    sent.clear()
-    with create_http_client(transport=httpx.MockTransport(_unavailable)) as plain:
-        assert (
-            request_with_retry(plain, "GET", url, max_attempts=3, backoff_base=0.0).status_code
-            == 503
-        )
-    assert len(sent) == 3
+    # A client that does not retry still gets the retries of the function, also when it has
+    # an `around_attempt` hook and no more than one attempt.
+    for options in ({}, {"around_attempt": lambda attempt, send: send()}):
+        sent.clear()
+        with create_http_client(transport=httpx.MockTransport(_unavailable), **options) as plain:
+            assert (
+                request_with_retry(plain, "GET", url, max_attempts=3, backoff_base=0.0).status_code
+                == 503
+            )
+        assert len(sent) == 3, options
 
 
 async def test_request_with_retry_sync_async_hooks_and_validation() -> None:

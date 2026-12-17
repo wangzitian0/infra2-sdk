@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import inspect
 import json
 import logging
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from contextvars import copy_context
-from enum import StrEnum
+from datetime import date, timedelta
+from datetime import time as dt_time
+from decimal import Decimal
+from enum import Enum, StrEnum
 from functools import partial
+from pathlib import PurePath
 from threading import Lock, Thread
 from typing import Any
+from uuid import UUID
 
 from opentelemetry import trace
-from pydantic import ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict, create_model
 
 from infra2_sdk._core import (
     PROBE_PATHS,
@@ -38,6 +45,40 @@ _LOGGER = logging.getLogger("infra2_sdk.service")
 #: The default time of one check of ``/health``. A container check gets a few seconds.
 _DEFAULT_CHECK_TIMEOUT_SECONDS = 2.0
 _INITIALIZED_ATTR = "infra2_service_name"
+
+
+_JSON_LEAVES = (
+    str,
+    int,
+    float,
+    bool,
+    type(None),
+    bytes,
+    Decimal,
+    UUID,
+    Enum,
+    PurePath,
+    date,
+    dt_time,
+    timedelta,
+)
+
+
+def _require_json_data(value: Any) -> None:
+    """Refuse an object that ``jsonable_encoder`` would publish through its attributes."""
+    if isinstance(value, _JSON_LEAVES):
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _require_json_data(key)
+            _require_json_data(item)
+    elif isinstance(value, (list, tuple, set, frozenset, deque)):
+        for item in value:
+            _require_json_data(item)
+    elif not isinstance(value, BaseModel) and not (
+        dataclasses.is_dataclass(value) and not isinstance(value, type)
+    ):
+        raise TypeError(f"health_extra holds a {type(value).__name__}, which is not JSON data")
 
 
 class _HealthStatus(StrEnum):
@@ -419,9 +460,11 @@ def init_service(
             raw = await _run_sync_probe(health_extra, name="health_extra", running=extra_running)
         if inspect.isawaitable(raw):
             raw = await raw
-        encoded = jsonable_encoder(dict(raw))
-        # JSONResponse rejects NaN and infinity: a value it cannot render degrades the answer here.
-        json.dumps(encoded, allow_nan=False)
+        fields = dict(raw)
+        _require_json_data(fields)
+        encoded = jsonable_encoder(fields)
+        # Render as JSONResponse does: a value it rejects (NaN, a lone surrogate) degrades here.
+        json.dumps(encoded, ensure_ascii=False, allow_nan=False).encode("utf-8")
         return encoded
 
     async def evaluate() -> tuple[dict[str, Any], dict[str, Any]]:

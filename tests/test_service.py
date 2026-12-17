@@ -38,7 +38,12 @@ def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_ans
     init_service(
         encodable,
         "extra-datetime-api",
-        health_extra=lambda: {"built_at": built_at, "ratio": 0.5},
+        health_extra=lambda: {
+            "built_at": built_at,
+            "ratio": 0.5,
+            "levels": (1, 2),
+            "nested": {"when": built_at},
+        },
         log_level=None,
     )
     with TestClient(encodable) as client:
@@ -47,11 +52,19 @@ def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_ans
         body = resp.json()
         assert body["status"] == "healthy"
         assert datetime.fromisoformat(body["built_at"]) == built_at
-        assert body["ratio"] == 0.5
+        assert datetime.fromisoformat(body["nested"]["when"]) == built_at
+        assert body["ratio"] == 0.5 and body["levels"] == [1, 2]
+
+    class _Engine:
+        def __init__(self) -> None:
+            self._token = "ghs_engineSecret1234"
 
     for label, bad_extra in (
         ("object", {"handle": object()}),
+        ("engine", {"engine": _Engine()}),
+        ("function", {"fn": lambda: 1}),
         ("nan", {"ratio": float("nan")}),
+        ("surrogate", {"text": "\ud800"}),
     ):
         broken = FastAPI()
         init_service(
@@ -63,7 +76,8 @@ def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_ans
             body = resp.json()
             assert body["status"] == "degraded", label
             assert "health_extra: failed" in body["reasons"], label
-            assert "handle" not in body and "ratio" not in body, label
+            assert not {"handle", "engine", "fn", "ratio", "text"} & body.keys(), label
+            assert "engineSecret" not in resp.text, label
 
 
 def test_init_service_checks_timeouts_redaction_and_health_extra(
