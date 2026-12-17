@@ -346,6 +346,35 @@ def test_functional_tests_use_public_surface_only() -> None:
     assert not violations, "Private SDK access in black-box tests:\n" + "\n".join(violations)
 
 
+# Public names that only infra2 uses: an App does not import them (`docs/delivery.md`).
+INFRA2_ONLY_NAMES = {
+    "delivery.STAGE_METADATA": "the infra2 runner reads the stage table",
+    "delivery.run_hook_process": "the infra2 runner runs the hook commands",
+}
+
+
+def test_every_public_name_has_a_todo_caller_or_an_infra2_only_reason() -> None:
+    """P3: `canary/todo` imports each public name, except the ones in INFRA2_ONLY_NAMES."""
+    imported: set[str] = set()
+    # Top-level modules only: `canary/todo/tests` holds tests, not the App.
+    for path in sorted((ROOT / "canary" / "todo").glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("infra2_sdk."):
+                module = node.module.removeprefix("infra2_sdk.")
+                imported.update(f"{module}.{alias.name}" for alias in node.names)
+    public = {
+        f"{module}.{name}"
+        for module in EXPECTED_MODULES
+        for name in importlib.import_module(f"infra2_sdk.{module}").__all__
+    }
+    rows = set(INFRA2_ONLY_NAMES)
+    assert public - imported == rows, (
+        "add a canary/todo import, or an INFRA2_ONLY_NAMES row with its reason, for "
+        f"{sorted(public - imported - rows)}; delete the rows that todo imports now or that "
+        f"are no longer public: {sorted((rows & imported) | (rows - public))}"
+    )
+
+
 def test_runtime_env_key_matches_shared_env_yaml_and_port() -> None:
     from infra2_sdk import config
 

@@ -22,6 +22,10 @@ Reads from `os.environ` (declared in [`src/infra2_sdk/data/shared_env.yaml`](../
 - `OPENPANEL_ENVIRONMENT` (falling back to canonicalized `ENVIRONMENT`): populates `deployment_environment` alongside `source: "backend"`.
 - `OPENPANEL_SCRIPT_URL`: optional script URL for frontend integration (`docs/frontend.md`).
 
+## Backend and frontend
+
+The 4 `OPENPANEL_*` keys are one group for both sides; the backend does not read `OPENPANEL_SCRIPT_URL`. The backend uses `track_event` only. A Next.js frontend uses the official `@openpanel/nextjs` package, which does the sending, so the App keeps no event queue of its own ([`docs/frontend.md`](frontend.md)). The backend does not use the official Python package: its documented setup passes a client secret, and `analytics.py` sends the client id only.
+
 ## Guarantees
 
 - **Zero import-time I/O**: importing `infra2_sdk.analytics` spawns no background thread,
