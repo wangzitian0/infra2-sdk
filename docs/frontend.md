@@ -41,4 +41,4 @@ For a non-Python frontend component, declare its injected `NEXT_PUBLIC_*` and Op
 ## 3. Browser telemetry in Next.js vs SSR HTML
 
 - **Server-rendered Python HTML**: render `op1.js` (`window.op('init', ...)` + `window.op('setGlobalProperties', ...)`) and browser OTLP spans in the application UI layer (see `canary/todo/ui.py` and `canary/todo/app.py`), while backend product events go through `infra2_sdk.analytics.track_event()`.
-- **Next.js App**: use `@openpanel/nextjs` with `OPENPANEL_CLIENT_ID` / `OPENPANEL_API_URL`, and send browser page-load spans to `process.env.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT` (standard OTLP/HTTP JSON `resourceSpans` payload with `service.name`, `deployment.environment.name`, and `service.version`).
+- **Next.js App**: use the official `@openpanel/nextjs` package with `OPENPANEL_CLIENT_ID` / `OPENPANEL_API_URL`; it writes no queue of its own, and the backend sends its events with `track_event` only (`docs/analytics.md`). Send browser page-load spans to `process.env.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT` (standard OTLP/HTTP JSON `resourceSpans` payload with `service.name`, `deployment.environment.name`, and `service.version`).

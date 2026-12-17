@@ -1,6 +1,6 @@
 # `infra2_sdk.service`
 
-A FastAPI App gets one health route, request IDs, logs and telemetry with one call, and streams
+A FastAPI App gets health routes, request IDs, logs and telemetry with one call, and streams
 text as SSE. Install the `fastapi` extra.
 
 **Not here:** the clients and probes of stores (`storage`), outbound calls (`http`), product analytics (`analytics`; flushed alongside telemetry on shutdown), and the setup of logs and OTLP (`telemetry`; `init_service` runs the same setup).
@@ -30,8 +30,9 @@ text as SSE. Install the `fastapi` extra.
 
 ## `/health`
 
-`/health` is the one health route. It gives HTTP 200 whenever the process answers so transient
-dependency blips do not evict a live container.
+The container self-check reads `/health`, which gives HTTP 200 whenever the process answers so
+transient dependency blips do not evict a live container. A gate reads the body of
+`/api/health`: `status` is `healthy` or `degraded`, and `degraded` does not pass.
 
 - A check is a function that gives a `ProbeResult`, a bool, or `(ok, detail)`; `checks` maps a
   name to it. A sync function runs in a thread; an async function runs in the event loop.
