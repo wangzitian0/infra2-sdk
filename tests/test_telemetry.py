@@ -520,6 +520,8 @@ def test_redact_keeps_plain_words_that_contain_a_token_prefix() -> None:
         "a\\t{t}",
         "%22{t}%22",
         "key%3D{t}",
+        "%C2%A0{t}",
+        "%C3%A9{t}",
         "\\x22{t}",
     ):
         assert token not in redact(escaped.format(t=token))
