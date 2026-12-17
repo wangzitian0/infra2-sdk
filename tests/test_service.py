@@ -6,6 +6,7 @@ import asyncio
 import logging
 import threading
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -26,6 +27,43 @@ def test_probe_result_contract_validation() -> None:
         ProbeResult(name="redis", ok=True, duration_ms=-1.0)
     with pytest.raises(ValueError, match="duration_ms"):
         ProbeResult(name="redis", ok=True, duration_ms=float("nan"))
+
+
+def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "local_dev")
+    built_at = datetime(2026, 12, 17, 8, 30, tzinfo=UTC)
+    encodable = FastAPI()
+    init_service(
+        encodable,
+        "extra-datetime-api",
+        health_extra=lambda: {"built_at": built_at, "ratio": 0.5},
+        log_level=None,
+    )
+    with TestClient(encodable) as client:
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "healthy"
+        assert datetime.fromisoformat(body["built_at"]) == built_at
+        assert body["ratio"] == 0.5
+
+    for label, bad_extra in (
+        ("object", {"handle": object()}),
+        ("nan", {"ratio": float("nan")}),
+    ):
+        broken = FastAPI()
+        init_service(
+            broken, f"extra-{label}-api", health_extra=lambda e=bad_extra: e, log_level=None
+        )
+        with TestClient(broken) as client:
+            resp = client.get("/health")
+            assert resp.status_code == 200, label
+            body = resp.json()
+            assert body["status"] == "degraded", label
+            assert "health_extra: failed" in body["reasons"], label
+            assert "handle" not in body and "ratio" not in body, label
 
 
 def test_init_service_checks_timeouts_redaction_and_health_extra(

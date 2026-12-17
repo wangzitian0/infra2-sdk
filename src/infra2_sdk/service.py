@@ -351,6 +351,7 @@ def init_service(
     ``include_details=True`` for full redacted failure text).
     """
     JSONResponse = require_optional("fastapi.responses", extra="fastapi").JSONResponse
+    jsonable_encoder = require_optional("fastapi.encoders", extra="fastapi").jsonable_encoder
     if hasattr(app.state, _INITIALIZED_ATTR):
         raise RuntimeError("init_service was already called for this app")
     if not isinstance(name, str) or not name.strip():
@@ -418,7 +419,10 @@ def init_service(
             raw = await _run_sync_probe(health_extra, name="health_extra", running=extra_running)
         if inspect.isawaitable(raw):
             raw = await raw
-        return dict(raw)
+        encoded = jsonable_encoder(dict(raw))
+        # JSONResponse rejects NaN and infinity: a value it cannot render degrades the answer here.
+        json.dumps(encoded, allow_nan=False)
+        return encoded
 
     async def evaluate() -> tuple[dict[str, Any], dict[str, Any]]:
         """Run each check, then ``health_extra``. Keep the result for ``cache_seconds``."""

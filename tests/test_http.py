@@ -309,6 +309,41 @@ def test_only_a_transient_transport_error_is_tried_again(error: Exception, attem
     assert len(calls) == attempts
 
 
+async def test_request_with_retry_sends_one_attempt_through_a_client_that_retries() -> None:
+    sent: list[str] = []
+
+    def _unavailable(request: httpx.Request) -> httpx.Response:
+        sent.append(request.method)
+        return httpx.Response(503, request=request)
+
+    url = "https://api.example.test/x"
+    with create_http_client(
+        transport=httpx.MockTransport(_unavailable), max_attempts=3, backoff_base=0.0
+    ) as client:
+        assert (
+            request_with_retry(client, "GET", url, max_attempts=3, backoff_base=0.0).status_code
+            == 503
+        )
+    assert len(sent) == 3
+
+    sent.clear()
+    async with create_async_http_client(
+        transport=httpx.MockTransport(_unavailable), max_attempts=3, backoff_base=0.0
+    ) as aclient:
+        aresp = await request_with_retry(aclient, "GET", url, max_attempts=3, backoff_base=0.0)
+        assert aresp.status_code == 503
+    assert len(sent) == 3
+
+    # A client that does not retry still gets the retries of the function.
+    sent.clear()
+    with create_http_client(transport=httpx.MockTransport(_unavailable)) as plain:
+        assert (
+            request_with_retry(plain, "GET", url, max_attempts=3, backoff_base=0.0).status_code
+            == 503
+        )
+    assert len(sent) == 3
+
+
 async def test_request_with_retry_sync_async_hooks_and_validation() -> None:
     """request_with_retry handles sync/async retries, hooks, body read, and trace default."""
     with create_http_client(timeout=2.0) as default_sync:

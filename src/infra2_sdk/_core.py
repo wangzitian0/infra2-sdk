@@ -44,10 +44,13 @@ _SECRET_ENV_RE = re.compile(
 )
 _EMAIL_RE = re.compile(r"\b[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 _SECRET_VAL_RE = re.compile(
+    # A token prefix starts a word: the character before it is not part of an identifier.
     r"(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+"
-    r"|eyJ[\w-]{8,}\.[\w-]+\.[\w-]*"
+    r"|(?<![A-Za-z0-9_-])(?:"
+    r"eyJ[\w-]{8,}\.[\w-]+\.[\w-]*"
     r"|(?:gh[opusr]_|github_pat_|sk[-_]|ops_|op_)[\w-]{8,}"
-    r"|AKIA[0-9A-Z]{16}",
+    r"|AKIA[0-9A-Z]{16}"
+    r")",
     re.I,
 )
 _SECRET_KV_RE = re.compile(
@@ -577,14 +580,23 @@ def refresh_redaction(
     *,
     extra_sensitive_keys: Collection[str] = (),
 ) -> tuple[str, ...]:
-    """Rebuild and cache the process secret snapshot from explicit keys + target environment."""
+    """Add the secret values of the target environment to the cached process snapshot.
+
+    The snapshot only grows: a value that an earlier call or the process variables gave stays
+    masked after a later call with another environment.
+    """
     with _REDACTION_LOCK:
         _REGISTERED_SENSITIVE_KEYS.update(str(k) for k in extra_sensitive_keys if str(k).strip())
         target = os.environ if environ is None else environ
-        snapshot = _collect_secret_values(target, explicit_keys=_REGISTERED_SENSITIVE_KEYS)
+        collected = _collect_secret_values(target, explicit_keys=_REGISTERED_SENSITIVE_KEYS)
         global _REDACTION_SNAPSHOT
-        _REDACTION_SNAPSHOT = snapshot
-        return snapshot
+        earlier = (
+            _REDACTION_SNAPSHOT
+            if _REDACTION_SNAPSHOT is not None
+            else _collect_secret_values(os.environ, explicit_keys=_REGISTERED_SENSITIVE_KEYS)
+        )
+        _REDACTION_SNAPSHOT = tuple(sorted({*earlier, *collected}, key=len, reverse=True))
+        return _REDACTION_SNAPSHOT
 
 
 def _get_secret_snapshot() -> tuple[str, ...]:
@@ -653,7 +665,13 @@ def redact_value(
     if environ is not None:
         with _REDACTION_LOCK:
             reg = tuple(_REGISTERED_SENSITIVE_KEYS)
-        secret_vals = _collect_secret_values(environ, explicit_keys=reg)
+        secret_vals = tuple(
+            sorted(
+                {*_get_secret_snapshot(), *_collect_secret_values(environ, explicit_keys=reg)},
+                key=len,
+                reverse=True,
+            )
+        )
     else:
         secret_vals = _get_secret_snapshot()
     for val in secret_vals:

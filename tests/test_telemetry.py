@@ -498,6 +498,22 @@ def test_redact_uses_the_variables_and_the_headers(monkeypatch: pytest.MonkeyPat
     assert "acme" in scrubbed
 
 
+def test_redact_keeps_plain_words_that_contain_a_token_prefix() -> None:
+    for text in (
+        "risk_free_rate",
+        "task_scheduler_job started",
+        "stop_loss_orders",
+        "disk-usage-report",
+    ):
+        assert redact(text) == text
+    # A real token after a space, a quote, a bracket, a colon or the start of the text stays hidden.
+    for token in ("sk-abcdefgh12345", "ghp_abcdefgh12345", "ops_abcdefgh12345"):
+        for template in ("{t}", "see {t} now", 'x "{t}"', "({t})", "id:{t}"):
+            assert token not in redact(template.format(t=token))
+    assert "AKIAABCDEFGHIJKLMNOP" not in redact("key AKIAABCDEFGHIJKLMNOP end")
+    assert "eyJhbGciOiJIUzI1NiJ9.e30.sig" not in redact("jwt eyJhbGciOiJIUzI1NiJ9.e30.sig end")
+
+
 def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:
     json_blob = (
         '{"password": "MyS3cret(Pass) with, spaces", '

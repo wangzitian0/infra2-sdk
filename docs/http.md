@@ -29,9 +29,12 @@ The arguments and their defaults: `timeout=10.0`, `connect_timeout=None`, `max_c
 ## Retries
 
 - `request_with_retry(client, method, url, *, max_attempts=3, retry_statuses=..., backoff_base=0.5, max_backoff=30.0, retry_non_idempotent=False, sleep=None, around_attempt=None, should_retry_response=None, **request_kwargs)`
-  drives outer retries (sync or async automatically by `client` type) without nested transport
-  amplification, supporting `around_attempt(attempt, fn)` hooks and `should_retry_response(response)`
-  predicates.
+  drives outer retries (sync or async automatically by `client` type), supporting
+  `around_attempt(attempt, fn)` hooks and `should_retry_response(response)` predicates.
+  When `client` comes from `create_http_client` or `create_async_http_client` with a retry
+  setting (`max_attempts > 1`, `around_attempt` or `should_retry_response`), its transport
+  already tries again: the function sends one attempt, so one call does not multiply the
+  requests (`max_attempts` and the backoff of the client decide).
 - Transport-level retries remain supported (`max_attempts=1` by default; with `max_attempts=3`) and
   pre-read the response stream before `around_attempt` or `should_retry_response` inspect it:
 - The client tries again only an idempotent request (`GET`, `HEAD`, `PUT`, `DELETE`,

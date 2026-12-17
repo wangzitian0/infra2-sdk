@@ -154,6 +154,14 @@ def _effective_attempts(
     return 1
 
 
+def _client_retries(client: Any) -> bool:
+    """Whether the client sends through a retry transport of ``_build_retry_transport``."""
+    transports = [getattr(client, "_transport", None)]
+    if isinstance(mounts := getattr(client, "_mounts", None), Mapping):
+        transports.extend(mounts.values())
+    return any(getattr(tr, "_infra2_retries", False) is True for tr in transports)
+
+
 def _validate_retry_options(
     *,
     max_attempts: int,
@@ -193,6 +201,8 @@ def _build_retry_transport(
     if async_client:
 
         class _AsyncRetryTransport(httpx.AsyncBaseTransport):
+            _infra2_retries = True
+
             async def handle_async_request(self, request: Any) -> Any:
                 attempts = _effective_attempts(httpx, request, max_attempts, retry_non_idempotent)
                 sleep_fn = sleep or asyncio.sleep
@@ -229,6 +239,8 @@ def _build_retry_transport(
         return _AsyncRetryTransport()
 
     class _SyncRetryTransport(httpx.BaseTransport):
+        _infra2_retries = True
+
         def handle_request(self, request: Any) -> Any:
             attempts = _effective_attempts(httpx, request, max_attempts, retry_non_idempotent)
             sleep_fn = sleep or time.sleep
@@ -638,6 +650,9 @@ def request_with_retry(
     )
     upper_method = method.strip().upper()
     attempts = max_attempts if (retry_non_idempotent or upper_method in _IDEMPOTENT_METHODS) else 1
+    if _client_retries(client):
+        # The transport already tries again: a second loop here would multiply the requests.
+        attempts = 1
     req_fn = getattr(client, "request", None)
     method_fn = getattr(client, upper_method.lower(), None)
     if not callable(req_fn) and not callable(method_fn):

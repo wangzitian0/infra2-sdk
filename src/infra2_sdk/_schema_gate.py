@@ -328,6 +328,11 @@ def _changed_sql_files_offline(sql_dir: Path) -> list[Path]:
     return sorted(p for p in resolved.rglob("*.sql") if p.is_file())
 
 
+def _has_sql_files(sql_dir: Path) -> bool:
+    """Whether the directory holds a ``.sql`` file at all: an empty one has nothing to check."""
+    return any(p.is_file() for p in sql_dir.rglob("*.sql"))
+
+
 def _scan_sql_migrations(
     sql_dir: Path,
     *,
@@ -817,6 +822,8 @@ def check_schema(
             default_schema=default_schema,
             ignore_tables=ignored,
         )
+        if not _has_sql_files(sql_dir_path):
+            raise GateNotEvaluated(f"sql_migrations_dir {sql_dir_path} holds no .sql file")
         reason = (
             f"sql migrations violate zero-downtime policy: {_name_list(sql_findings)}"
             if sql_findings
@@ -968,11 +975,14 @@ def check_schema(
             default_schema=default_schema,
             ignore_tables=ignored,
         )
-        checked = (*checked, "sql_migrations")
+        if _has_sql_files(sql_dir_path):
+            checked = (*checked, "sql_migrations")
         if sql_findings:
             sql_reason = f"sql migrations violate zero-downtime policy: {_name_list(sql_findings)}"
             rollback_class = ROLLBACK_CLASS_C
             blocking_reason = f"{blocking_reason}; {sql_reason}" if blocking_reason else sql_reason
+    if sql_dir_path is not None and not checked and not managed:
+        raise GateNotEvaluated(f"sql_migrations_dir {sql_dir_path} holds no .sql file")
     return SchemaDiffReport(
         additive_columns=tuple(additive_cols),
         dropped_columns=tuple(dropped_cols),

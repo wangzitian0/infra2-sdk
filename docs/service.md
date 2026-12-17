@@ -42,7 +42,10 @@ dependency blips do not evict a live container.
   cut off keeps its thread, and the next evaluation reports it as still running.
 - The body has `status` (`healthy` or `degraded`), `checks` (each with `ok`, sanitized `detail`,
   `duration_ms`), `reasons` (one sanitized line for each failed check), `service`, the release
-  fields above and the fields of `health_extra`.
+  fields above and the fields of `health_extra`. The fields are encoded as JSON (FastAPI
+  `jsonable_encoder`, so a `datetime` is an ISO string). A value that cannot be encoded, or a
+  `NaN` or infinite number, is a `health_extra` failure: the answer stays HTTP 200 with
+  `status: degraded`.
 - Public `/health` restricts `detail` to `"ok"`, `"failed"`, `"timeout"`, or `"in_progress"` so
   internal hostnames, ports, IPs, and table or bucket names never leave the public endpoint. Full
   redacted details go to the warning log once per evaluation and to
