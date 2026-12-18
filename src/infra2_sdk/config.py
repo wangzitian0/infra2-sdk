@@ -300,6 +300,14 @@ _EnvironmentField.model_rebuild(_types_namespace=_CONFIG_NS)
 EnvironmentManifest.model_rebuild(_types_namespace=_CONFIG_NS)
 
 
+def _redaction_keys(manifest: EnvironmentManifest) -> tuple[frozenset[str], frozenset[str]]:
+    """The variables that a manifest hands to the redaction: the sensitive ones, and all."""
+    return (
+        frozenset(f.env for f in manifest.fields if f.sensitive),
+        frozenset(f.env for f in manifest.fields),
+    )
+
+
 def assert_env(
     manifest: EnvironmentManifest | str | Path,
     environ: Mapping[str, str] | None = None,
@@ -307,7 +315,8 @@ def assert_env(
     tier: EnvironmentTier | str | None = None,
     exclude_envs: Collection[str] = (),
 ) -> EnvironmentManifest:
-    """Fail closed when ``environ`` misses required variables and register sensitive keys."""
+    """Fail closed when ``environ`` misses required variables and register the variables
+    for redaction."""
     if isinstance(exclude_envs, (str, bytes)):
         raise TypeError("exclude_envs must be a collection of environment variable names")
     if isinstance(manifest, EnvironmentManifest):
@@ -326,8 +335,8 @@ def assert_env(
     if unknown_excluded := sorted(excluded - known_envs):
         raise ValueError(f"{label}: unknown excluded variable(s): {', '.join(unknown_excluded)}")
     env = os.environ if environ is None else environ
-    sensitive_keys = frozenset(f.env for f in loaded.fields if f.sensitive)
-    refresh_redaction(env, extra_sensitive_keys=sensitive_keys)
+    sensitive_keys, declared_keys = _redaction_keys(loaded)
+    refresh_redaction(env, extra_sensitive_keys=sensitive_keys, extra_declared_keys=declared_keys)
     effective_tier: EnvironmentTier | None
     if tier is not None:
         effective_tier = resolve_tier(tier)

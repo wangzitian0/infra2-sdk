@@ -65,6 +65,7 @@ def _isolate_process_singletons() -> Iterator[None]:
     saved_access_filters = list(access_logger.filters)
     with _core._REDACTION_LOCK:
         saved_keys = set(_core._REGISTERED_SENSITIVE_KEYS)
+        saved_declared = set(_core._REGISTERED_DECLARED_KEYS)
         saved_snapshot = _core._REDACTION_SNAPSHOT
 
     try:
@@ -87,6 +88,8 @@ def _isolate_process_singletons() -> Iterator[None]:
         with _core._REDACTION_LOCK:
             _core._REGISTERED_SENSITIVE_KEYS.clear()
             _core._REGISTERED_SENSITIVE_KEYS.update(saved_keys)
+            _core._REGISTERED_DECLARED_KEYS.clear()
+            _core._REGISTERED_DECLARED_KEYS.update(saved_declared)
             _core._REDACTION_SNAPSHOT = saved_snapshot
 
 

@@ -37,7 +37,7 @@ from infra2_sdk._core import (
 )
 from infra2_sdk._telemetry_runtime import flush_pipeline, process_identity, start_process
 from infra2_sdk.analytics import flush_analytics
-from infra2_sdk.config import EnvironmentManifest
+from infra2_sdk.config import EnvironmentManifest, _redaction_keys
 from infra2_sdk.telemetry import redact
 
 _HTTP_OK = 200
@@ -410,11 +410,11 @@ def init_service(
         raise ValueError("cache_seconds must be a finite number that is not negative")
 
     all_entries = _coerce_checks(checks)
+    sensitive, declared = _redaction_keys(manifest) if manifest is not None else ((), ())
     start_process(
         name,
-        sensitive_keys=(
-            frozenset(f.env for f in manifest.fields if f.sensitive) if manifest is not None else ()
-        ),
+        sensitive_keys=sensitive,
+        declared_keys=declared,
         log_level=log_level,
         suppress_probes=True,
     )

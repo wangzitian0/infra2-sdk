@@ -35,4 +35,4 @@ The 4 `OPENPANEL_*` keys are one group for both sides; the backend does not read
   drops the oldest queued event without blocking callers.
 - **PII & secret filtering**: sensitive keys (`email`, `password`, `token`, `secret`, `amount`,
   `account_number`, etc.), email/account-number strings, and `telemetry.redact`-registered secrets
-  are stripped or replaced before sending. HTTP/network errors never raise.
+  (not the values of other declared variables) are stripped or replaced before sending. HTTP/network errors never raise.

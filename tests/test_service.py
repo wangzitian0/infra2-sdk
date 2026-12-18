@@ -17,6 +17,7 @@ from opentelemetry import trace
 
 from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
+from infra2_sdk.telemetry import redact
 
 
 def test_probe_result_contract_validation() -> None:
@@ -92,6 +93,21 @@ def test_health_extra_values_are_encoded_and_an_unencodable_one_degrades_the_ans
             assert "health_extra: failed" in body["reasons"], label
             assert not {"handle", "engine", "holder", "fn", "ratio", "text"} & body.keys(), label
             assert "engineSecret" not in resp.text, label
+
+
+def test_init_service_registers_each_declared_variable_for_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "https://api.partner.example/v2"
+    monkeypatch.setenv("UPSTREAM_API_URL", url)
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "svc",
+            "fields": [{"field": "upstream", "env": "UPSTREAM_API_URL", "empty_ok": True}],
+        }
+    )
+    init_service(FastAPI(), "declared-api", manifest=manifest, log_level=None)
+    assert redact(f"to {url}") == "to [REDACTED:UPSTREAM_API_URL]"
 
 
 def test_init_service_checks_timeouts_redaction_and_health_extra(

@@ -245,16 +245,16 @@ def test_the_rebuilt_span_keeps_its_fields_and_dropped_counts(
             for _ in range(5):
                 span.add_event(f"retry {SECRET}")
     assert not any(SECRET.encode() in body for body in collector.bodies["traces"])
-    query = collector.spans()["query [REDACTED]"]
+    query = collector.spans()["query [REDACTED:CUSTOM_TOKEN]"]
     assert query.kind == 3  # SPAN_KIND_CLIENT
-    assert collector.span_scopes()["query [REDACTED]"] == "scope-x"
+    assert collector.span_scopes()["query [REDACTED:CUSTOM_TOKEN]"] == "scope-x"
     assert (query.dropped_attributes_count, len(query.attributes)) == (6, 4)
     assert (query.dropped_events_count, [e.name for e in query.events]) == (
         3,
-        ["retry [REDACTED]"] * 2,
+        ["retry [REDACTED:CUSTOM_TOKEN]"] * 2,
     )
     assert (query.dropped_links_count, len(query.links)) == (2, 1)
-    assert _attributes(query.links[0]) == {"note": "pw [REDACTED]"}
+    assert _attributes(query.links[0]) == {"note": "pw [REDACTED:CUSTOM_TOKEN]"}
 
 
 @pytest.mark.parametrize(
@@ -304,7 +304,7 @@ def test_wrong_variables_do_not_stop_the_process(
     )
     assert Telemetry.init("broken").enabled is False
     output = capsys.readouterr().out
-    assert "OpenTelemetry did not start: ValueError: bad setting [REDACTED]" in output
+    assert "OpenTelemetry did not start: ValueError: bad setting [REDACTED:CUSTOM_TOKEN]" in output
 
     with pytest.raises(ValueError, match="blank"):
         Telemetry.init("   ")
@@ -367,25 +367,79 @@ def test_spans_and_logs_leave_without_secrets(
     spans = collector.spans()
     query = spans["query"]
     assert _attributes(query) | {"rows": ""} == {
-        "sql": "pw [REDACTED]",
+        "sql": "pw [REDACTED:CUSTOM_WORKER_KEY]",
         "api_key": "[REDACTED]",
         "rows": "",
     }
     assert [a.value.int_value for a in query.attributes if a.key == "rows"] == [3]
     assert [(e.name, _attributes(e)) for e in query.events] == [
-        ("retry", {"detail": "pw [REDACTED]"})
+        ("retry", {"detail": "pw [REDACTED:CUSTOM_WORKER_KEY]"})
     ]
-    assert query.status.message == "failed [REDACTED]" and query.status.code == 2
+    assert query.status.message == "failed [REDACTED:CUSTOM_WORKER_KEY]" and query.status.code == 2
     assert query.parent_span_id == spans["parent"].span_id
     assert 0 < query.start_time_unix_nano <= query.end_time_unix_nano
     (record,) = [item for item in collector.logs() if item.body.string_value.startswith("pw ")]
-    assert record.body.string_value == "pw [REDACTED]"
-    assert _attributes(record)["token"] == _attributes(record)["detail"] == "[REDACTED]"
+    assert record.body.string_value == "pw [REDACTED:CUSTOM_WORKER_KEY]"
+    assert _attributes(record)["token"] == "[REDACTED]"
+    assert _attributes(record)["detail"] == "[REDACTED:CUSTOM_WORKER_KEY]"
     (exc_rec,) = [item for item in collector.logs() if item.body.string_value == "exc happened"]
     exc_attrs = _attributes(exc_rec)
     assert exc_attrs["exception.type"] == "ValueError"
-    assert "[REDACTED]" in exc_attrs["exception.message"]
+    assert "[REDACTED:CUSTOM_WORKER_KEY]" in exc_attrs["exception.message"]
     assert SECRET not in exc_attrs["exception.stacktrace"]
+
+
+def test_a_declared_value_leaves_logs_as_its_key_and_stays_in_spans_and_metrics(
+    collector: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    url = "https://api.partner.example/v2"
+    listed = "https://list.partner.example/v3"
+    monkeypatch.setenv("UPSTREAM_API_URL", url)
+    monkeypatch.setenv("LISTED_URL", listed)
+    monkeypatch.setenv("CUSTOM_WORKER_KEY", SECRET)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "worker",
+            "fields": [
+                {"field": "upstream", "env": "UPSTREAM_API_URL", "empty_ok": True},
+                {"field": "listed", "env": "LISTED_URL", "empty_ok": True},
+                {"field": "key", "env": "CUSTOM_WORKER_KEY", "sensitive": True, "empty_ok": True},
+            ],
+        }
+    )
+    with (
+        Telemetry.init("labels", manifest=manifest),
+        trace.get_tracer("t").start_as_current_span(f"GET {url}") as span,
+    ):
+        span.set_attributes({"http.url": url, "sql": f"pw {SECRET}", "urls": [listed, listed]})
+        span.add_event(f"retry {url}", {"detail": url})
+        span.set_status(Status(StatusCode.ERROR, f"failed {url}"))
+        logging.getLogger("t").info("calling %s", url, extra={"target": url})
+        metrics.get_meter("t").create_counter("calls.count").add(
+            1, {"url": url, "key": f"v {SECRET}", "urls": (listed, listed)}
+        )
+
+    # A span is a label that people search: it keeps the value, and hides the secret.
+    (query,) = collector.spans().values()
+    assert query.name == f"GET {url}"
+    assert _attributes(query) == {
+        "http.url": url,
+        "sql": "pw [REDACTED:CUSTOM_WORKER_KEY]",
+        "urls": "",  # a list: its strings are in the bytes check below
+    }
+    assert [(e.name, _attributes(e)) for e in query.events] == [(f"retry {url}", {"detail": url})]
+    assert query.status.message == f"failed {url}"
+    assert listed.encode() in b"".join(collector.bodies["traces"])
+    metric_bytes = b"".join(collector.bodies["metrics"])
+    assert url.encode() in metric_bytes and listed.encode() in metric_bytes
+    assert SECRET.encode() not in metric_bytes
+    # A log shows the key, on stdout and over OTLP.
+    (record,) = [item for item in collector.logs() if item.body.string_value.startswith("calling")]
+    assert record.body.string_value == "calling [REDACTED:UPSTREAM_API_URL]"
+    assert _attributes(record)["target"] == "[REDACTED:UPSTREAM_API_URL]"
+    out = capsys.readouterr().out
+    assert url not in out and "calling [REDACTED:UPSTREAM_API_URL]" in out
 
 
 def test_json_logs_hold_the_identity_and_the_bound_context(

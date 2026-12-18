@@ -88,7 +88,7 @@ def _sanitize_profile_id(profile_id: str | None) -> str | None:
     cleaned = str(profile_id).strip()
     if not cleaned or _is_pii_value(cleaned):
         return None
-    if _core.redact_value(cleaned) != cleaned:
+    if _core.redact_value(cleaned, config_tier=False) != cleaned:
         return None
     return cleaned
 
@@ -113,7 +113,7 @@ def _sanitize_event_properties(
         elif isinstance(value, str):
             if _is_pii_value(value):
                 continue
-            safe[key] = _core.redact_value(value)
+            safe[key] = _core.redact_value(value, config_tier=False)
     return safe
 
 

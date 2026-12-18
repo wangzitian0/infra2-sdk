@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from infra2_sdk.analytics import flush_analytics, track_event
+from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.telemetry import Telemetry
 
 
@@ -82,7 +83,15 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
 
         # PII & registered secrets stripped/redacted before sending.
         monkeypatch.setenv("CUSTOM_TOKEN", secret)
-        Telemetry.init("openpanel-test", log_level=None)
+        upstream = "https://api.partner.example/v2"
+        monkeypatch.setenv("UPSTREAM_API_URL", upstream)
+        declared = EnvironmentManifest.from_dict(
+            {
+                "source": "svc",
+                "fields": [{"field": "upstream", "env": "UPSTREAM_API_URL", "empty_ok": True}],
+            }
+        )
+        Telemetry.init("openpanel-test", manifest=declared, log_level=None)
         monkeypatch.setenv("OPENPANEL_CLIENT_ID", "cid-staging")
         monkeypatch.setenv("OPENPANEL_API_URL", base_url)
         monkeypatch.setenv("OPENPANEL_ENVIRONMENT", "staging")
@@ -101,6 +110,8 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
                 "contact": " alice@example.com ",
                 "reference": "1234-5678-9012",
                 "note": f"ok {secret}",
+                # An event is data for people: it keeps the value of a config variable.
+                "upstream": upstream,
                 "bad_float": float("nan"),
                 "nested": {"a": 1},
                 "ignored": None,
@@ -121,7 +132,8 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
             "principal_kind": "admin",
             "count": 2,
             "valid": True,
-            "note": "ok [REDACTED]",
+            "note": "ok [REDACTED:CUSTOM_TOKEN]",
+            "upstream": upstream,
         }
 
         # ENVIRONMENT fallback canonicalizes "prod" -> "production"; empty env omits field.

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from typing import Any, Self
 
 from infra2_sdk import _core, _telemetry_runtime
-from infra2_sdk.config import EnvironmentManifest
+from infra2_sdk.config import EnvironmentManifest, _redaction_keys
 
 
 class Telemetry:
@@ -42,12 +42,13 @@ class Telemetry:
         The standard OpenTelemetry variables configure the export. Without an OTLP
         endpoint, nothing is exported. A provider that the application set stays. Use the
         ``opentelemetry`` API for spans and metrics. ``log_level=None`` leaves the logging
-        configuration as it is. ``manifest`` names more variables to redact.
+        configuration as it is. ``manifest`` names the variables to redact: the value of
+        each is hidden in log text.
         """
-        keys = (
-            frozenset(f.env for f in manifest.fields if f.sensitive) if manifest is not None else ()
+        sensitive, declared = _redaction_keys(manifest) if manifest is not None else ((), ())
+        enabled = _telemetry_runtime.start_process(
+            name, sensitive_keys=sensitive, declared_keys=declared, log_level=log_level
         )
-        enabled = _telemetry_runtime.start_process(name, sensitive_keys=keys, log_level=log_level)
         return cls(enabled=enabled, on_sigterm=on_sigterm)
 
     @property
