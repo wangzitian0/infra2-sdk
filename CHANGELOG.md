@@ -6,6 +6,7 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Added
 
+- **CI**: the reusable workflow `.github/workflows/app-release-tag.yml` and `scripts/app_release_tag.py` cut the release tag of an App on the newest `main` commit whose own Preview check passed (read from the `delivery-ledger` branch of `infra2`), and give the images of that commit the tag in the same run (`#423`, T1). It adds no public Python name. See `docs/app-release-tag.md`.
 - **`delivery`**: `delivery.TRAIN_SLOT_CELLS`, a read-only map from each slot that the release train runs (`preview_gate`, `smoke`, `staging_gate`, `prod_gate`, `scheduled_audit`) to its cells. It is derived from `stages.yaml`, and `check-hooks --strict-train` and `doctor` read it in place of a literal list of cells. The `doctor` detail of `hooks_train_slots` is now `each train cell has a check` (#418).
 
 ### Changed
