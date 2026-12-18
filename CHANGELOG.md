@@ -14,6 +14,13 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 - **`delivery run`**: the pattern rules of the redaction read the last 8,000 characters of an output, from the start of a line (and the line before when it is at most 2,000 characters), not all of it; a longer line before the window is not in the tail. One unbroken token of 40 kB took them 8 s after the check had ended, outside the timeout and the budget. A window never starts inside a value; an output whose last 8,000 characters hold no line break before its last gives `[cut: no line break in the last 8000 characters]`. The seconds of a failed bootstrap row count all its entries (#418).
 - **`delivery run`**: a bootstrap that printed nothing for the stall limit says `bootstrap stalled with no output for N s`; a bootstrap that reached its cap says `bootstrap timed out after N s (bootstrap cap)` (#418).
 
+## [4.17.3] - 2026-12-18
+
+### Fixed
+
+- **`analytics.track_event`**: An event property whose name is a secret key name is not sent to OpenPanel. The filter had its own list of names and passed `private_key`, `auth`, `dsn`, `webhook`, `signature`, `sig` and `prompt` (in every release since `track_event` exists, `v4.15.6`). It now also drops each name that `is_sensitive_log_key` treats as secret, one rule for the logs and for the events: those names and their prefix and suffix forms (`is_auth`, `x_sig`, `db_dsn`, `raw_prompt`, `response_body`), and the keys that the manifest or `refresh_redaction(extra_sensitive_keys=...)` registers as secret (`prompt` has been a secret key name in the logs since `v4.16.6`). An App that sent such a property, for example `auth`, `sig` or `prompt`, loses it from the event. `webhook_url`, `passphrase`, `bearer` and `jwt` stay (the shared rule does not name them; `#413`, S9).
+- **Telemetry**: An OTLP endpoint that `urlsplit` rejects (`OTEL_EXPORTER_OTLP_ENDPOINT=http://[::1`) is a warning and no export, as for every other wrong endpoint. It raised `ValueError: Invalid IPv6 URL` out of `Telemetry.init` and `init_service` (every release since `v4.15.5` at least).
+
 ## [4.17.2] - 2026-12-18
 
 ### Changed

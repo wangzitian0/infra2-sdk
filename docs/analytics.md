@@ -34,5 +34,7 @@ The 4 `OPENPANEL_*` keys are one group for both sides; the backend does not read
   first `track_event(..., background=True)` call. Queue capacity is bounded (`1024`); overflow
   drops the oldest queued event without blocking callers.
 - **PII & secret filtering**: sensitive keys (`email`, `password`, `token`, `secret`, `amount`,
-  `account_number`, etc.), email/account-number strings, and `telemetry.redact`-registered secrets
+  `account_number`, etc.), every name that the logs treat as a secret key (`private_key`, `auth`,
+  `dsn`, `signature`, `prompt`, and the keys registered as secret; the rule of the log and span
+  attributes, `is_sensitive_log_key`), email/account-number strings, and `telemetry.redact`-registered secrets
   (not the values of other declared variables) are stripped or replaced before sending. HTTP/network errors never raise.
