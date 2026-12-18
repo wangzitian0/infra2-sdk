@@ -5,14 +5,16 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import os
 import signal
 import socket
+import string
 import subprocess
 import sys
 import threading
 import time
-from collections import namedtuple
+from collections import Counter, namedtuple
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -38,6 +40,8 @@ from infra2_sdk.telemetry import (
 )
 
 SECRET = "worker-secret-alpha-991"
+# 62 different characters, each kind in the first 20: any prefix of them has upper, lower and digit.
+_SYMBOLS = "aA1bB2cC3dD4eE5fF6gG7hH8iI9jJ0kKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ"
 
 
 def _attributes(item: Any) -> dict[str, str]:
@@ -604,6 +608,148 @@ def test_a_token_after_a_json_unicode_escape_is_hidden() -> None:
     # Only a lowercase `\\u` and four hex digits are an escape: `\\U0041` and `\\u00ZZ` are words.
     for word in ("\\U0041" + token, "\\u00ZZ" + token, "\\u041" + token):
         assert redact(word) == word, word
+
+
+@pytest.mark.parametrize(
+    "key", ["webhook_url", "slack_webhook_url", "x-webhook-url", "passphrase", "bearer", "jwt"]
+)
+def test_the_names_of_a_url_with_a_secret_and_of_a_passphrase_are_secret_keys(
+    key: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Log fields, and `key=value` text, whose name is one of these hide the value."""
+    Telemetry.init("secret-keys")
+    capsys.readouterr()
+    logging.getLogger("t").warning("which keys", extra={key: "plain-value-12345"})
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert line[key] == "[REDACTED]"
+    for text in (f"{key}=plain-value-12345", f'{{"{key}": "plain-value-12345"}}'):
+        assert "plain-value-12345" not in redact(text), text
+
+
+def test_a_private_key_block_is_hidden() -> None:
+    body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+    for text in (
+        f"-----BEGIN PRIVATE KEY-----\\n{body}\\n-----END PRIVATE KEY-----",  # escaped newlines
+        f"key:\n-----BEGIN RSA PRIVATE KEY-----\n{body}\nzzzz\n-----END RSA PRIVATE KEY-----\ndone",
+        f"-----BEGIN ENCRYPTED PRIVATE KEY-----\n{body}\n-----END ENCRYPTED PRIVATE KEY-----",
+        f"-----BEGIN PGP PRIVATE KEY BLOCK-----\n{body}\n-----END PGP PRIVATE KEY BLOCK-----",
+        f"boom -----BEGIN OPENSSH PRIVATE KEY-----\n{body}",  # cut off: no END line
+    ):
+        scrubbed = redact(text)
+        assert body not in scrubbed, text
+        assert "PRIVATE KEY" not in scrubbed, text
+    # What is around the block stays, and a certificate is no private key.
+    assert redact(f"a\n-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\nb") == (
+        "a\n[REDACTED]\nb"
+    )
+    assert "-----BEGIN CERTIFICATE-----" in redact(
+        "-----BEGIN CERTIFICATE-----\nMIIC\n-----END-----"
+    )
+
+
+def test_a_random_token_is_hidden_and_a_hash_a_name_a_path_or_a_blob_is_not() -> None:
+    # The shape of an AWS secret access key (40 characters, two `/`) and a random 40-character
+    # token, built from pieces so that the source holds no secret-looking literal.
+    aws_secret_key = "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY"
+    random40 = "aB3dE5gH7jK9mN1pQ3sT" + "5vW7yZ9bD1fG3hJ5kL7n"
+    for token in (aws_secret_key, random40, random40 + "=="):
+        for template in ("{t}", "value is {t} ok", 'x "{t}"', "({t})", "id:{t},"):
+            assert token not in redact(template.format(t=token)), template
+    kept = (
+        "0e5359d4f3a8b1c2d3e4f5a6b7c8d9e0f1a2b3c4",  # a git commit
+        "sha256:" + "a1b2c3d4" * 8,  # an image digest
+        "123e4567-e89b-12d3-a456-426614174000",  # a UUID
+        "UnsupportedS3AccesspointConfigurationError",  # a long name: little entropy
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr",  # an alphabet: no digit
+        "/Users/SP14016/zitian/infra2_issue_sdk_s1/src/infra2_sdk",  # a path: `_` and 5 `/`
+        "-Users-SP14016-zitian-infra2-sdk-dev--claude-worktrees-relaxed-lamport-a961bd",
+        "ghcr.io/wangzitian0/infra2-sdk/Todo0Canary9Image",
+        "https://example.com/" + random40,  # a URL path is no token: the `/` before it
+        random40[:39],  # 39 characters
+        "Zq9" * 50,  # a blob of 150 characters is data, not a key
+    )
+    for text in kept:
+        assert redact(text) == text, text
+
+
+def _spread(symbols: int, length: int) -> str:
+    """``length`` characters over the first ``symbols`` of ``_SYMBOLS``, as even as they can be."""
+    return (_SYMBOLS[:symbols] * (length // symbols + 1))[:length]
+
+
+def _bits(text: str) -> float:
+    counts = Counter(text)
+    return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values())
+
+
+def _slashed(text: str, *places: int) -> str:
+    return "".join("/" if i in places else c for i, c in enumerate(text))
+
+
+def test_the_edges_of_the_random_token_rule() -> None:
+    token = _spread(30, 40)
+    below, above = _spread(23, 40), _spread(24, 40)
+    assert 4.4 <= _bits(below) < 4.5 <= _bits(above) < 4.6  # the test builds what it names
+    cases = {
+        "40 characters": (token, True),
+        "39 characters": (token[:39], False),
+        "128 characters": (_spread(62, 128), True),
+        "129 characters": (_spread(62, 129), False),
+        "two slashes": (_slashed(token, 10, 20), True),
+        "three slashes": (_slashed(token, 10, 20, 30), False),
+        "no digit": (string.ascii_letters, False),
+        "no lowercase": ((string.ascii_uppercase + string.digits) * 2, False),
+        "no uppercase": ((string.ascii_lowercase + string.digits) * 2, False),
+        "all three": (string.ascii_letters + string.digits, True),
+        "mixed-case hex": ("0e5359D4f3A8b1c2" + "d3E4f5a6b7c8D9e0f1a2b3c4", False),
+        "entropy 4.5 bits less": (below, False),
+        "entropy 4.5 bits or more": (above, True),
+        "after a colon": (f"key:{token}", True),
+        "after a space": (f"key {token} x", True),
+        "in quotes": (f'"{token}"', True),
+        "after =": (f"x={token}", False),
+        "before .": (f"{token}.", False),
+        "before _": (f"{token}_x", False),
+        "after _": (f"x_{token}", False),
+        "after -": (f"x-{token}", False),
+        "after a path": (f"a.b/{token}", False),
+    }
+    for name, (text, hidden) in cases.items():
+        scrubbed = redact(text)
+        assert (scrubbed != text) is hidden, f"{name}: {scrubbed!r}"
+        if hidden:
+            assert token[5:30] not in scrubbed, name
+
+
+def test_a_value_that_follows_a_hidden_token_or_precedes_one_is_hidden_too() -> None:
+    """The `key=value` pass runs before the token pass: its value, to the next space, goes whole."""
+    token = _spread(30, 45)
+    for sep in (": ", " = ", ":"):
+        for tail in ("!hunter2", ":hunter2", "@hunter2", "#hunter2", "%41hunter2", "$hunter2"):
+            text = f"password{sep}{token}{tail}"
+            assert "hunter2" not in redact(text), text
+    # A name of 40 characters or more with a stem: its value goes, the name may go too.
+    key = _spread(30, 55) + "Token"
+    assert "hunter2" not in redact('{"' + key + '": "hunter2hunter2"}')
+
+
+def test_a_declared_secret_that_is_a_random_token_keeps_its_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = _spread(30, 40)
+    monkeypatch.setenv("CUSTOM_TOKEN", token)
+    Telemetry.init("label", log_level=None)
+    assert redact(f"pw {token} ok") == "pw [REDACTED:CUSTOM_TOKEN] ok"
+    assert redact(f"other {_spread(31, 41)} ok") == "other [REDACTED] ok"
+
+
+def test_the_pattern_passes_take_linear_time_on_a_long_unbroken_value() -> None:
+    """A 40,000-character host took 8.9 s (the `key=value` pass tried each start to the end of
+    the run): the bound is 1 s, 400 times the time of the fix on a laptop."""
+    for text in ("http://" + "a" * 40_000, "x" * 40_000, "A1" * 20_000, "k=" * 20_000):
+        started = time.monotonic()
+        redact(text)
+        assert time.monotonic() - started < 1.0, text[:20]
 
 
 def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import functools
 import hashlib
 import importlib
@@ -44,12 +45,23 @@ _UNDERSCORE_PREVIEW_RE = re.compile(
 _SENSITIVE_WORD_STEMS = (
     r"secret|token|password|passwd|apikey|api[_-]?key|access[_-]?key|"
     r"secret[_-]?key|private[_-]?key|credential|authorization|auth|cookies?|"
-    r"set[_-]?cookie|dsn|webhook|signature|sig"
+    r"set[_-]?cookie|dsn|webhook|webhook[_-]?url|signature|sig|passphrase|bearer|jwt"
 )
 _SECRET_ENV_RE = re.compile(
     r"(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|KEY|AUTH|CREDENTIAL|COOKIE|WEBHOOK|DSN)(?:_URL)?$",
     re.I,
 )
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    # A PEM private key, also with its newlines escaped; a block that is cut off goes to the end.
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
+    r"(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|\Z)"
+)
+_RANDOM_TOKEN_RE = re.compile(
+    # A standalone run of the base64 alphabet, 40 to 128 characters (an AWS secret key has 40).
+    # A neighbour that is part of a path, a name, a number or a URL (``/ _ . = -``) is no start.
+    r"(?<![A-Za-z0-9+/_.=-])[A-Za-z0-9+/]{40,128}={0,2}(?![A-Za-z0-9+/_.=-])"
+)
+_RANDOM_TOKEN_MIN_ENTROPY = 4.5
 _EMAIL_RE = re.compile(r"\b[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 _SECRET_VAL_RE = re.compile(
     # A token prefix starts a word: the character before it is not part of an identifier.
@@ -64,7 +76,7 @@ _SECRET_VAL_RE = re.compile(
     re.I,
 )
 _SECRET_KV_RE = re.compile(
-    r"""(["']?(?:[A-Za-z0-9_.-]+[_-])?(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|private[_-]?key|authorization|cookies?|dsn|token|secret|password|passwd|credential|raw_prompt|raw_response|response_body|error_body|prompt|provider_body|provider_response)["']?\s*[=:]\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^\s,;'"&)}\]]+))""",
+    r"""(["']?(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?key|private[_-]?key|authorization|cookies?|dsn|token|secret|password|passwd|passphrase|bearer|jwt|webhook[_-]?url|credential|raw_prompt|raw_response|response_body|error_body|prompt|provider_body|provider_response)["']?\s*[=:]\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^\s,;'"&)}\]]+))""",
     re.I,
 )
 _INLINE_CRED_URL_RE = re.compile(
@@ -72,11 +84,13 @@ _INLINE_CRED_URL_RE = re.compile(
     re.I,
 )
 _SENSITIVE_QUERY_RE = re.compile(
-    r"(?:^|[_-])(?:api[_-]?key|apikey|awsaccesskeyid|key|token|access[_-]?token|secret|password|auth|code|sig|signature|credential)s?$",
+    r"(?:^|[_-])(?:api[_-]?key|apikey|awsaccesskeyid|key|token|access[_-]?token|secret|password|passphrase|bearer|jwt|auth|code|sig|signature|credential)s?$",
     re.I,
 )
 _SENSITIVE_HEADER_NAMES = frozenset({"openai-organization", "openai-project"})
-_SENSITIVE_HEADER_RE = re.compile(r"(?:secret|token|key|password|auth|cookie|credential)", re.I)
+_SENSITIVE_HEADER_RE = re.compile(
+    r"(?:secret|token|key|password|passphrase|bearer|jwt|auth|cookie|credential)", re.I
+)
 
 SECRET_LOG_KEY_RE = re.compile(
     rf"^(?:.*[_-])?(?:{_SENSITIVE_WORD_STEMS}|database_url|redis_url|set-cookie)$|"
@@ -856,9 +870,28 @@ def _sub_secret_kv(match: re.Match[str]) -> str:
     return f"{prefix}[REDACTED]"
 
 
+def _sub_random_token(match: re.Match[str]) -> str:
+    """Hide a random-looking run: upper, lower and digit, at most 2 ``/`` (a path has more), and
+    4.5 bits of entropy for each character. A hex string never has them: 22 symbols give 4.46."""
+    token = match.group(0)
+    body = token.rstrip("=")
+    if (
+        body.count("/") > 2
+        or not (any(c.isupper() for c in body) and any(c.islower() for c in body))
+        or not any(c.isdigit() for c in body)
+    ):
+        return token
+    counts = collections.Counter(body)
+    entropy = -sum(n / len(body) * math.log2(n / len(body)) for n in counts.values())
+    return "[REDACTED]" if entropy >= _RANDOM_TOKEN_MIN_ENTROPY else token
+
+
 def _scrub_patterns(text: str) -> str:
-    """The pattern passes: URL credentials, token prefixes, ``key=value`` secrets."""
-    scrubbed = _INLINE_CRED_URL_RE.sub(lambda m: redact_url(m.group(0)), text)
+    """The pattern passes: private keys, URL credentials, token prefixes, ``key=value`` secrets.
+    The random-token pass is not one of them: it runs last in ``redact_value``, after each value
+    that has a name or a mark, and after ``key=value``, whose value it would cut."""
+    scrubbed = _PRIVATE_KEY_BLOCK_RE.sub("[REDACTED]", text)
+    scrubbed = _INLINE_CRED_URL_RE.sub(lambda m: redact_url(m.group(0)), scrubbed)
     scrubbed = _SECRET_VAL_RE.sub("[REDACTED]", scrubbed)
     return _SECRET_KV_RE.sub(_sub_secret_kv, scrubbed)
 
@@ -872,9 +905,9 @@ def redact_value(
 ) -> str:
     """Scrub URLs, protocol secrets, emails, extra values, and the values of declared variables.
 
-    The value of a declared variable prints ``[REDACTED:<NAME>]``, a hit by pattern or by an
-    extra value ``[REDACTED]``. ``config_tier=False`` hides the secret values only: the labels
-    of spans and metrics keep the values of the other declared variables.
+    The value of a declared variable prints ``[REDACTED:<NAME>]``, a hit by pattern, by a random
+    token or by an extra value ``[REDACTED]``. ``config_tier=False`` hides the secret values
+    only: the labels of spans and metrics keep the values of the other declared variables.
     """
     text = f"{type(value).__name__}: {value}" if isinstance(value, BaseException) else str(value)
     scrubbed = _scrub_patterns(text)
@@ -906,6 +939,7 @@ def redact_value(
     )
     if config_tier:
         scrubbed = _sub_values(snapshot.config_re, snapshot.config, scrubbed)
+    scrubbed = _RANDOM_TOKEN_RE.sub(_sub_random_token, scrubbed)
     return _EMAIL_RE.sub("[EMAIL]", scrubbed)
 
 
