@@ -278,6 +278,59 @@ def check_app(compose: list[str]) -> None:
     assert report["migrations_managed"] is True and report["migrations_pending"] is False, report
     print("stack: alembic check and delivery check-schema ok (class A)")
 
+    # The catalog snapshot reads the real catalog: a migration that drops a column is named.
+    def schema_cmd(*args: str) -> list[str]:
+        return [
+            *compose,
+            "exec",
+            "-T",
+            "todo",
+            "python",
+            "-m",
+            "infra2_sdk.delivery",
+            "check-schema",
+            "--db-url",
+            DB_URL,
+            *args,
+        ]
+
+    def run_sql(statement: str) -> None:
+        code = (
+            "import psycopg, sys\n"
+            "with psycopg.connect(sys.argv[1], autocommit=True) as conn:\n"
+            "    conn.execute(sys.argv[2])"
+        )
+        subprocess.run(
+            [*compose, "exec", "-T", "todo", "python", "-c", code, DB_URL, statement],
+            check=True,
+            timeout=30,
+        )
+
+    snapshot = "/tmp/catalog-snapshot.json"
+    run_sql("ALTER TABLE todos ADD COLUMN snapshot_probe text")
+    try:
+        subprocess.run(schema_cmd("--write-snapshot", snapshot), check=True, timeout=60)
+        same = subprocess.run(
+            schema_cmd("--against", snapshot, "--json"),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        assert json.loads(same.stdout.splitlines()[-1])["catalog_changes"] == [], same.stdout
+    finally:
+        run_sql("ALTER TABLE todos DROP COLUMN IF EXISTS snapshot_probe")
+    lost = subprocess.run(
+        schema_cmd("--against", snapshot, "--json"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert lost.returncode == 1, (lost.returncode, lost.stdout, lost.stderr)
+    changes = json.loads(lost.stdout.splitlines()[-1])["catalog_changes"]
+    assert changes == ["lost column public.todos.snapshot_probe"], changes
+    print("stack: delivery check-schema --against names the dropped column (class C)")
+
     def otlp_ready() -> bool:
         try:
             s = _json_get(f"{OTLP_STUB}/stats")
