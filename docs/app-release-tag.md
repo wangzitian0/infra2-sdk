@@ -89,12 +89,13 @@ tags a wrong commit.
 
 | Message | Cause | What to do |
 |---|---|---|
-| `... exist with digests that no commit waiting for a tag has` | A stopped run renamed the images of a commit that does not wait any more: its newest record turned red, CI pushed its `sha-` image again, or a person tagged a lower version by hand | Cut the tag by hand: tag the commit whose source image has the digest of `vX.Y.Z` (`docker buildx imagetools inspect <image>:vX.Y.Z` and `<image>:<source prefix><7 hex>`), then the next run takes the next version. Deleting a package version is the last resort: a rename keeps the digest, so `vX.Y.Z` and the `sha-` source image usually share one version, and the delete removes both |
+| `... exist with digests that no commit waiting for a tag has` | A stopped run renamed the images of a commit that does not wait any more: its newest record turned red, CI pushed its `sha-` image again, or a person tagged a lower version by hand | Cut the tag by hand: tag the commit whose source image has the digest of `vX.Y.Z` (`docker buildx imagetools inspect <image>:vX.Y.Z` and `<image>:<source prefix><7 hex>`), then the next run takes the next version. When no commit has that digest any more (CI pushed a `sha-` image again, or the registry answered another digest after a rename), delete the package version that carries `vX.Y.Z`, after you look at its other tags: a rename keeps the digest, so `vX.Y.Z` and the `sha-` source image usually share one version, and the delete removes both. A version that carries only `vX.Y.Z` is safe to delete |
 | `... is not in the registry` | CI has not pushed the source image of the chosen commit yet | Nothing: it clears when CI pushes it |
 | `vX.Y.Z exists in the repository now` | A person or another run cut that tag after this run started | Nothing: the next run takes the next version. If the images of `vX.Y.Z` belong to another commit, tag that commit by hand as above |
-| `... reads ... after the rename` | The registry answered another digest after the rename | Look at the `imagetools` output of the run; the rename is repeated when the tag images are gone |
+| `... reads ... after the rename` | The registry answered another digest after the rename | Look at the `imagetools` output of the run, then delete that version as in the first row (it usually carries only `vX.Y.Z`). The next run renames again |
 | exit 3, the ledger cannot be read | The clone of the ledger failed or timed out | Nothing: the next run reads it again |
 | exit 3, an unknown `schema` or a missing field | `infra2` changed the record | Re-pin the workflow to an SDK tag that reads the new schema |
+| exit 3, `cannot read ...`, `no entry under ...` or a record row without a `record` object | An entry of the ledger is corrupt, or the window of two months holds no entry | Repair the entry on the `delivery-ledger` branch of `infra2` (open an issue there); a re-pin does not help |
 
 A dry run reads no registry, so it names the newest commit where a real run would first finish a
 stopped one.
