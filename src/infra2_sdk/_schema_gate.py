@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-import math
 import os
 import re
 import subprocess
@@ -18,6 +17,7 @@ from pydantic import field_validator
 
 from infra2_sdk._core import (
     ContractModel,
+    ceil_min_one,
     load_dotted_symbol,
     merge_postgres_options,
     normalize_postgres_dsn,
@@ -848,7 +848,7 @@ def check_schema(
             by_key.setdefault((spec.schema_name, spec.name), spec)
         merged_enums = list(by_key.values())
 
-    timeout_arg = max(1, int(math.ceil(connect_timeout)))
+    timeout_arg = ceil_min_one(connect_timeout)
     target_dsn, opts = merge_postgres_options(
         dsn,
         f"-c statement_timeout={timeout_arg * 1000}",

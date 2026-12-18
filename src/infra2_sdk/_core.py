@@ -26,7 +26,7 @@ from importlib.metadata import version as _pkg_version
 from importlib.resources import files as _resource_files
 from types import MappingProxyType, ModuleType
 from typing import Any, Final, Self
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from pydantic import (
     BaseModel,
@@ -427,16 +427,30 @@ def parse_iso_utc(value: object) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def ceil_min_one(value: float) -> int:
+    """``value`` rounded up to a whole number, at least 1: a libpq timeout in seconds or ms."""
+    return max(1, math.ceil(value))
+
+
+def checked_port(parts: SplitResult, label: str) -> int | None:
+    """The port of a split URL, or None. ValueError when it is not between 1 and 65535."""
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError(f"{label} port must be between 1 and 65535") from None
+    if port == 0:
+        raise ValueError(f"{label} port must be between 1 and 65535")
+    return port
+
+
 def validate_http_url(value: str, *, label: str, allow_fragment: bool = True) -> None:
     """Validate an HTTP(S) URL including port bounds and no embedded credentials."""
     try:
         ep = urlsplit(value)
         host = ep.hostname
-        port = ep.port
     except ValueError:
         raise ValueError(f"{label} must be a valid HTTP URL") from None
-    if port is not None and port == 0:
-        raise ValueError(f"{label} port must be between 1 and 65535")
+    checked_port(ep, label)
     if (
         ep.scheme not in {"http", "https"}
         or not ep.netloc
@@ -467,12 +481,7 @@ def normalize_postgres_dsn(dsn: str) -> str:
         raise ValueError(f"unsupported PostgreSQL DSN scheme {parsed.scheme!r}")
     if any(c.isspace() for c in parsed.netloc):
         raise ValueError("PostgreSQL DSN netloc must not contain whitespace")
-    try:
-        port = parsed.port
-    except ValueError:
-        raise ValueError("PostgreSQL DSN port must be between 1 and 65535") from None
-    if port is not None and port == 0:
-        raise ValueError("PostgreSQL DSN port must be between 1 and 65535")
+    checked_port(parsed, "PostgreSQL DSN")
     has_unix_host = any(
         k.lower() == "host" and v.strip()
         for k, v in (pair.partition("=")[::2] for pair in parsed.query.split("&") if "=" in pair)

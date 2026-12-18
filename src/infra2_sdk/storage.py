@@ -6,7 +6,6 @@ import asyncio
 import atexit
 import contextlib
 import inspect
-import math
 import os
 import re
 import secrets
@@ -24,6 +23,8 @@ from pydantic import Field, PrivateAttr, field_validator, model_validator
 from infra2_sdk._core import (
     ContractModel,
     ProbeResult,
+    ceil_min_one,
+    checked_port,
     merge_postgres_options,
     normalize_postgres_dsn,
     redact_value,
@@ -120,10 +121,7 @@ def _validate_redis_url(value: str) -> str:
         raise ValueError(f"unsupported Redis URL scheme {parsed.scheme!r}")
     if not parsed.hostname:
         raise ValueError("Redis URL must include a hostname")
-    try:
-        _ = parsed.port
-    except ValueError:
-        raise ValueError("Redis URL port must be between 1 and 65535") from None
+    checked_port(parsed, "Redis URL")
     db_raw = parsed.path.lstrip("/")
     if db_raw and not db_raw.isdigit():
         raise ValueError(f"invalid Redis database index {db_raw!r}")
@@ -238,7 +236,7 @@ class Postgres(ContractModel):
         )
 
     def _pool_key_prefix(self) -> tuple[Any, ...]:
-        timeout_arg = max(1, int(math.ceil(self.connect_timeout)))
+        timeout_arg = ceil_min_one(self.connect_timeout)
         eff_pool_timeout = float(timeout_arg) if self.pool_timeout is None else self.pool_timeout
         return (
             self.dsn,
@@ -261,7 +259,7 @@ class Postgres(ContractModel):
             _ACTIVE_POOLS.pop(key, None)
             overrides = {"row_factory": row_factory} if row_factory is not None else {}
             dsn, connect_kw = self._connect_target(overrides)
-            timeout_arg = max(1, int(math.ceil(self.connect_timeout)))
+            timeout_arg = ceil_min_one(self.connect_timeout)
             eff_pool_timeout = (
                 float(timeout_arg) if self.pool_timeout is None else self.pool_timeout
             )
@@ -307,11 +305,11 @@ class Postgres(ContractModel):
 
     def _connect_target(self, overrides: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         connect_kw = dict(overrides)
-        timeout_arg = max(1, int(math.ceil(self.connect_timeout)))
+        timeout_arg = ceil_min_one(self.connect_timeout)
         connect_kw.setdefault("connect_timeout", timeout_arg)
         dsn = self.dsn
         if self.statement_timeout is not None and "options" not in connect_kw:
-            stmt_ms = max(1, int(math.ceil(self.statement_timeout * 1000)))
+            stmt_ms = ceil_min_one(self.statement_timeout * 1000)
             dsn, merged_opts = merge_postgres_options(dsn, f"-c statement_timeout={stmt_ms}")
             connect_kw["options"] = merged_opts
         return dsn, connect_kw
@@ -404,11 +402,11 @@ class Postgres(ContractModel):
         if not _PROBE_TABLE_RE.fullmatch(probe_table):
             raise ValueError("probe_table must be a valid SQL identifier")
         psycopg = require_optional("psycopg", extra="postgres")
-        timeout_arg = max(1, int(math.ceil(self.connect_timeout)))
+        timeout_arg = ceil_min_one(self.connect_timeout)
         eff_stmt = (
             self.statement_timeout if self.statement_timeout is not None else float(timeout_arg)
         )
-        stmt_ms = max(1, int(math.ceil(eff_stmt * 1000)))
+        stmt_ms = ceil_min_one(eff_stmt * 1000)
 
         def _check() -> str:
             if pooled:

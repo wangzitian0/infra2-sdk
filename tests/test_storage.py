@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from contextlib import AbstractContextManager
 from typing import Any
@@ -111,6 +112,50 @@ def test_postgres_from_env_dsn_connect_and_probe(monkeypatch: pytest.MonkeyPatch
     spans = exporter.get_finished_spans()
     assert spans[-1].status.status_code is StatusCode.ERROR
     tp.shutdown()
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["redis://h:0", "rediss://:pw@h:0/1", "redis://h:65536", "redis://h:99999/0", "redis://h:x"],
+)
+def test_a_redis_url_whose_port_is_not_between_1_and_65535_is_refused(url: str) -> None:
+    with pytest.raises(ValueError, match="between 1 and 65535"):
+        Redis(url=url)
+
+
+@pytest.mark.parametrize("url", ["postgresql://u:p@h:0/db", "postgresql://u:p@h:65536/db"])
+def test_a_postgres_url_whose_port_is_not_between_1_and_65535_is_refused(url: str) -> None:
+    with pytest.raises(ValueError, match="between 1 and 65535"):
+        Postgres(url=url)
+
+
+@pytest.mark.parametrize(
+    ("connect_timeout", "statement_timeout", "connect_arg", "stmt_ms"),
+    [(0.2, 0.0004, 1, 1), (2.0, 1.5, 2, 1500), (2.1, 0.0011, 3, 2), (3.0, 2.5, 3, 2500)],
+)
+def test_the_connect_arguments_round_a_timeout_up_to_a_whole_number_of_at_least_one(
+    monkeypatch: pytest.MonkeyPatch,
+    connect_timeout: float,
+    statement_timeout: float,
+    connect_arg: int,
+    stmt_ms: int,
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_connect(dsn: str, **kwargs: Any) -> AbstractContextManager[object]:
+        calls.append((dsn, kwargs))
+        return contextlib.nullcontext(object())
+
+    monkeypatch.setattr(psycopg, "connect", _fake_connect)
+    pg = Postgres(
+        url="postgresql://u:p@h:5432/db",
+        connect_timeout=connect_timeout,
+        statement_timeout=statement_timeout,
+    )
+    with pg.connect():
+        pass
+    assert calls[0][1]["connect_timeout"] == connect_arg
+    assert calls[0][1]["options"] == f"-c statement_timeout={stmt_ms}"
 
 
 def test_redis_from_env_clients_and_probe(monkeypatch: pytest.MonkeyPatch) -> None:
