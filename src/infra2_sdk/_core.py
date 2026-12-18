@@ -62,7 +62,6 @@ _RANDOM_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9+/_.=-])[A-Za-z0-9+/]{40,128}={0,2}(?![A-Za-z0-9+/_.=-])"
 )
 _RANDOM_TOKEN_MIN_ENTROPY = 4.5
-_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
 _EMAIL_RE = re.compile(r"\b[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 _SECRET_VAL_RE = re.compile(
     # A token prefix starts a word: the character before it is not part of an identifier.
@@ -872,15 +871,14 @@ def _sub_secret_kv(match: re.Match[str]) -> str:
 
 
 def _sub_random_token(match: re.Match[str]) -> str:
-    """Hide a random-looking run: upper, lower and digit, not hex, at most 2 ``/`` (a path has
-    more), and 4.5 bits of entropy for each character (a name or an alphabet has less)."""
+    """Hide a random-looking run: upper, lower and digit, at most 2 ``/`` (a path has more), and
+    4.5 bits of entropy for each character. A hex string never has them: 22 symbols give 4.46."""
     token = match.group(0)
     body = token.rstrip("=")
     if (
         body.count("/") > 2
         or not (any(c.isupper() for c in body) and any(c.islower() for c in body))
         or not any(c.isdigit() for c in body)
-        or _HEX_RE.fullmatch(body)
     ):
         return token
     counts = collections.Counter(body)
@@ -889,12 +887,12 @@ def _sub_random_token(match: re.Match[str]) -> str:
 
 
 def _scrub_patterns(text: str) -> str:
-    """The pattern passes: private keys, URL credentials, token prefixes, random tokens,
-    ``key=value`` secrets."""
+    """The pattern passes: private keys, URL credentials, token prefixes, ``key=value`` secrets.
+    The random-token pass is not one of them: it runs last in ``redact_value``, after each value
+    that has a name or a mark, and after ``key=value``, whose value it would cut."""
     scrubbed = _PRIVATE_KEY_BLOCK_RE.sub("[REDACTED]", text)
     scrubbed = _INLINE_CRED_URL_RE.sub(lambda m: redact_url(m.group(0)), scrubbed)
     scrubbed = _SECRET_VAL_RE.sub("[REDACTED]", scrubbed)
-    scrubbed = _RANDOM_TOKEN_RE.sub(_sub_random_token, scrubbed)
     return _SECRET_KV_RE.sub(_sub_secret_kv, scrubbed)
 
 
@@ -907,9 +905,9 @@ def redact_value(
 ) -> str:
     """Scrub URLs, protocol secrets, emails, extra values, and the values of declared variables.
 
-    The value of a declared variable prints ``[REDACTED:<NAME>]``, a hit by pattern or by an
-    extra value ``[REDACTED]``. ``config_tier=False`` hides the secret values only: the labels
-    of spans and metrics keep the values of the other declared variables.
+    The value of a declared variable prints ``[REDACTED:<NAME>]``, a hit by pattern, by a random
+    token or by an extra value ``[REDACTED]``. ``config_tier=False`` hides the secret values
+    only: the labels of spans and metrics keep the values of the other declared variables.
     """
     text = f"{type(value).__name__}: {value}" if isinstance(value, BaseException) else str(value)
     scrubbed = _scrub_patterns(text)
@@ -941,6 +939,7 @@ def redact_value(
     )
     if config_tier:
         scrubbed = _sub_values(snapshot.config_re, snapshot.config, scrubbed)
+    scrubbed = _RANDOM_TOKEN_RE.sub(_sub_random_token, scrubbed)
     return _EMAIL_RE.sub("[EMAIL]", scrubbed)
 
 
