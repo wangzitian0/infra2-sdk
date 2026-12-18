@@ -105,7 +105,10 @@ def verdicts(entries: Iterable[Mapping[str, Any]], app: str) -> dict[str, tuple[
         where = f"entry of run {entry.get('run_id', '?')}"
         if entry.get("schema") != KNOWN_SCHEMA:
             raise EvidenceError(f"{where}: unknown schema {entry.get('schema')!r}")
-        head_branch = _field(entry, "head_branch", str, where)
+        # The API gives a run no branch now and then: infra2 writes null, and null is not main.
+        if "head_branch" not in entry or not isinstance(entry["head_branch"], str | None):
+            raise EvidenceError(f"{where}: field 'head_branch' is not a string or null")
+        head_branch = entry["head_branch"]
         records = _field(entry, "records", list, where)
         if head_branch != "main":
             continue
@@ -147,13 +150,16 @@ def eligible(
 
 
 def _git(checkout: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(checkout), *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(checkout), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise StepError(f"git {' '.join(args)}: timed out") from exc
     if result.returncode != 0:
         raise StepError(f"git {' '.join(args)}: {result.stderr.strip()[:300]}")
     return result.stdout.strip()
@@ -192,7 +198,8 @@ def commits_after(checkout: Path, branch: str, base: str) -> list[str]:
     for sha in _git(checkout, "rev-list", "--first-parent", f"origin/{branch}").split():
         if _is_ancestor(checkout, sha, base):
             break
-        found.append(sha)
+        if _is_ancestor(checkout, base, sha):  # a commit that lacks the tagged one is no candidate
+            found.append(sha)
     return found
 
 
@@ -205,14 +212,19 @@ def highest_tag(checkout: Path) -> str:
 
 
 def tagged_commits(checkout: Path) -> set[str]:
-    """Each commit that a release tag points at, an annotated tag included."""
+    """Each commit that a release tag `vX.Y.Z` points at, an annotated tag included."""
     out = _git(
         checkout,
         "for-each-ref",
         "refs/tags/v*",
-        "--format=%(objectname) %(*objectname)",
+        "--format=%(refname:short) %(objectname) %(*objectname)",
     )
-    return {sha for line in out.splitlines() for sha in line.split() if SHA_RE.match(sha)}
+    found: set[str] = set()
+    for line in out.splitlines():
+        name, *shas = line.split()
+        if parse_tag(name):
+            found.update(sha for sha in shas if SHA_RE.match(sha))
+    return found
 
 
 def promote(
@@ -249,21 +261,30 @@ def promote(
 
 def resume_commit(
     candidates: Sequence[str],
-    image: str,
+    images: Sequence[str],
     source_prefix: str,
     version: str,
     digest_of: DigestOf,
 ) -> str | None:
-    """The commit whose image already carries `version` after a stopped run, or None."""
-    have = digest_of(image, version)
-    if not have:
+    """The commit whose images already carry `version` after a stopped run, or None.
+
+    Each image that carries `version` must equal the source image of the commit: an image that
+    two commits share does not decide between them.
+    """
+    carried = {image: digest_of(image, version) for image in images}
+    carried = {image: digest for image, digest in carried.items() if digest}
+    if not carried:
         return None
     for sha in candidates:
-        if digest_of(image, f"{source_prefix}{sha[:7]}") == have:
+        if all(
+            digest_of(image, f"{source_prefix}{sha[:7]}") == digest
+            for image, digest in carried.items()
+        ):
             return sha
     raise StepError(
-        f"{image}:{version} exists with digest {have}, and no commit that waits for a tag has it; "
-        "delete that tag image or cut the tag by hand"
+        f"{', '.join(f'{image}:{version}' for image in carried)} exist with digests that no "
+        "commit waiting for a tag has; delete those tag images (docs/app-release-tag.md) or cut "
+        "the tag by hand"
     )
 
 
@@ -311,7 +332,7 @@ def run(
             "images": [f"{image}:{version}" for image in images],
         }
     # A stopped run left images with this version: finish that commit before a newer one.
-    sha = resume_commit(waiting, images[0], source_prefix, version, digest_of) or waiting[0]
+    sha = resume_commit(waiting, images, source_prefix, version, digest_of) or waiting[0]
     if tag_exists_remote(version):
         raise StepError(f"{version} exists in the repository now; a run or a person cut it")
     result = {"base": base_tag, "tag": version, "commit": sha}
@@ -332,25 +353,28 @@ def read_ledger_from_git(url: str, months: Sequence[str]) -> list[Mapping[str, A
     """Clone the ledger branch (depth 1, no blobs, only the folders of `months`) and read it."""
     with tempfile.TemporaryDirectory(prefix="ledger-") as tmp:
         dest = Path(tmp) / "ledger"
-        clone = subprocess.run(
-            [
-                "git",
-                "clone",
-                "--quiet",
-                "--depth",
-                "1",
-                "--filter=blob:none",
-                "--sparse",
-                "--branch",
-                LEDGER_BRANCH,
-                url,
-                str(dest),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        try:
+            clone = subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--quiet",
+                    "--depth",
+                    "1",
+                    "--filter=blob:none",
+                    "--sparse",
+                    "--branch",
+                    LEDGER_BRANCH,
+                    url,
+                    str(dest),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise EvidenceError(f"cloning {LEDGER_BRANCH} of {url}: timed out") from exc
         if clone.returncode != 0:
             raise EvidenceError(
                 f"cannot clone {LEDGER_BRANCH} of {url}: {clone.stderr.strip()[:300]}"

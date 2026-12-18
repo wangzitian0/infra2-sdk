@@ -17,8 +17,8 @@ An App cuts its own release tag `vX.Y.Z` from the green Preview verdict of `wang
    `pass`. A record of a later commit never covers an earlier one. No such commit: it exits 0 and
    writes nothing.
 4. If an image already carries the next version, a stopped run left it: the run finishes the
-   commit whose source digest equals it (even when a newer commit has passed since). When no
-   waiting commit has that digest, it stops. Then it looks the tag up again through the API and
+   newest commit for which every image that carries the version equals the source image of that
+   commit (even when a newer commit has passed since). When no waiting commit matches, it stops. Then it looks the tag up again through the API and
    stops when the tag exists now. It reads the source image `<source_tag_prefix><7 hex of the commit>` of every image. A missing
    one stops the run.
 5. Gives each image the tag image (`docker buildx imagetools create --prefer-index=false`: a plain
@@ -81,6 +81,21 @@ The job runs only for a `schedule` or `workflow_dispatch` event of the caller on
 argument, for example an image outside `ghcr.io`) or 3 (the evidence cannot be read). A new Preview verdict reaches the ledger
 within minutes only after `wangzitian0/infra2#2550`; before that, the harvest of the ledger runs
 every 4 hours.
+
+## A run that stays red
+
+The run stops, and the next run stops the same way, in these cases. None of them tags a wrong
+commit.
+
+| Message | Cause | What to do |
+|---|---|---|
+| `... exist with digests that no commit waiting for a tag has` | A stopped run renamed the images of a commit that does not wait any more: its newest record turned red, CI pushed its `sha-` image again, or a person tagged a lower version by hand | Delete the tag `vX.Y.Z` from each image named in the message (GHCR package settings, Manage versions: delete the version that carries only that tag, and look at the other tags of a version first). The next run rebuilds them |
+| `vX.Y.Z exists in the repository now` | A person or another run cut that tag after this run started | Nothing: the next run takes the next version. If the images of `vX.Y.Z` belong to another commit, delete them as above |
+| `... reads ... after the rename` | The registry answered another digest after the rename | Delete the tag image and look at the `imagetools` output of the run |
+| exit 3 | The ledger cannot be read, or `infra2` changed the `schema` of an entry | Re-pin the workflow to an SDK tag that reads the new schema |
+
+A dry run reads no registry, so it names the newest commit where a real run would first finish a
+stopped one.
 
 ## Not covered
 
