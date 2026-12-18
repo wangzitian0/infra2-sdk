@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -20,7 +19,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from infra2_sdk._core import redact_value
+from infra2_sdk._core import _extract_url_secrets, redact_value
 
 # The process gets only these ambient variables, plus the variables that the manifest names.
 PASSTHROUGH_ENV = frozenset(
@@ -52,6 +51,8 @@ _MIN_SECRET = 4  # a shorter value (a flag, a digit) is not redacted
 _REDACTED = "[REDACTED]"
 # The end of an output whose last characters hold no line break, which no cut can keep whole.
 _CUT = f"[cut: no line break in the last {_PATTERN_WINDOW} characters]"
+# A short line before the window is read too: a key on it may name the value below.
+_LINE_BEFORE = 2000
 _BUDGET_SLACK = 0.05
 
 
@@ -135,71 +136,83 @@ def _spans(text: str, marks: Marks) -> list[tuple[int, int, str]]:
     return merged
 
 
-def _hold(text: str, marks: Marks) -> tuple[str, Callable[[str], str]]:
-    """Each secret value, and each mark already in the text, as a placeholder; and the
-    function that puts the marks back.
+def _forms(marks: Marks) -> list[tuple[str, str]]:
+    """Each value with its mark, and the parts of it that the pattern rules leave.
 
-    The values go before any pattern rule reads the text: a rule could change a part of a
-    value (the host of a URL, the start of a token) and leave the rest readable. A mark is
-    held too, so that a ``key=value`` rule does not read into it. A placeholder is letters and
-    digits with a random nonce: no pattern rule reads it, ``urlencode`` keeps it, and no
-    output holds it by chance.
+    A rule can change a part of a value (the password of a URL value) and keep the rest
+    (its host and path); the rest then goes as the whole mark too. The password of a URL value
+    printed alone goes as well.
     """
-    nonce = os.urandom(6).hex()
-    seen = {mark for _, mark in marks} | {_REDACTED}
-    held: list[str] = []
+    forms: list[tuple[str, str]] = []
+    for value, mark in marks:
+        forms.append((value, mark))
+        ruled = redact_value(value)
+        pieces = {value[i : i + _MIN_SECRET] for i in range(len(value) - _MIN_SECRET + 1)}
+        if ruled != value and any(piece in ruled for piece in pieces):
+            forms.append((ruled, mark))
+        forms += [(part, mark) for part in _extract_url_secrets(value) if len(part) >= _MIN_SECRET]
+    return forms
+
+
+def _hide(text: str, marks: Marks) -> str:
+    """Each value, and each form of it, as its mark; values that overlap or touch, one mark."""
     parts: list[str] = []
     last = 0
-    for start, end, mark in _spans(text, [*marks, *((m, m) for m in sorted(seen))]):
-        parts += [text[last:start], f"REDACTEDHOLD{nonce}N{len(held)}X"]
-        held.append(mark)
+    for start, end, mark in _spans(text, _forms(marks)):
+        parts += [text[last:start], mark]
         last = end
     parts.append(text[last:])
-    placeholder = re.compile(f"REDACTEDHOLD{nonce}N(\\d+)X")
-
-    def release(out: str) -> str:
-        return placeholder.sub(lambda m: held[int(m[1])], out)
-
-    return "".join(parts), release
+    return "".join(parts)
 
 
-def _last(text: str, size: int) -> str:
-    """At most ``size`` characters at the end, from the start of a line.
+def _window_start(text: str, size: int, values: Sequence[str]) -> int | None:
+    """Where the last ``size`` characters begin, at the start of a line; ``None`` when they
+    hold no line break.
 
-    A cut inside a line could leave a token without the words before it that the pattern
-    rules read (``Bearer``, ``password:``, the scheme of a URL)."""
+    The line before is kept when it is short, so that a rule sees a key on the line before its
+    value (``password:`` then the value). A start inside a value moves past the line of that
+    value's end, so that no value is cut in two.
+    """
+    if len(text) <= size:
+        return 0
+    # The line break that ends the output does not start a line.
+    newline = text.find("\n", len(text) - size, len(text) - 1)
+    if newline < 0:
+        return None
+    start = newline + 1
+    before = text.rfind("\n", 0, newline) + 1
+    if newline - before <= _LINE_BEFORE:
+        start = before
+    for value_start, value_end, _ in _spans(text, [(v, "") for v in values]):
+        if value_start < start < value_end:
+            after = text.find("\n", value_end)
+            start = after + 1 if after >= 0 else len(text)
+    return start
+
+
+def _first(text: str, size: int, values: Sequence[str]) -> str:
+    """At most ``size`` characters at the start, to the end of a line; a cut inside a value
+    moves before the line where that value starts, so that no value is cut in two."""
     if len(text) <= size:
         return text
-    window = text[-size:]
-    newline = window.find("\n")
-    return window[newline + 1 :] if newline >= 0 else ""
-
-
-def _first(text: str, size: int) -> str:
-    """At most ``size`` characters at the start, to the end of a line."""
-    if len(text) <= size:
-        return text
-    window = text[:size]
-    newline = window.rfind("\n")
-    return window[:newline] if newline >= 0 else ""
-
-
-def _rules(text: str, values: Sequence[str]) -> str:
-    """The pattern rules, on a text whose secret values ``_hold`` holds."""
-    return redact_value(text, extra_secrets=values) if text else ""
+    end = text.rfind("\n", 0, size)
+    for value_start, value_end, _ in _spans(text, [(v, "") for v in values]):
+        if value_start < end < value_end:
+            end = text.rfind("\n", 0, value_start)
+    return text[:end] if end > 0 else ""
 
 
 def _clean_end(text: str, marks: Marks) -> str:
-    """The redacted end of an output, at most ``_PATTERN_WINDOW`` characters.
+    """The redacted end of an output, from at most ``_PATTERN_WINDOW`` characters.
 
-    The values go from the whole output, so no value is cut in two; the pattern rules read
-    the window only, so their time has a bound.
+    The pattern rules read the raw text of the window, so each rule sees its context; then
+    each value and the parts of it that a rule left go as their marks.
     """
-    held_text, release = _hold(text, marks)
-    window = _last(held_text, _PATTERN_WINDOW)
-    if held_text and not window:
+    start = _window_start(text, _PATTERN_WINDOW, [value for value, _ in marks])
+    if start is None:
         return _CUT
-    return release(_rules(window, [value for value, _ in marks]))
+    window = text[start:]
+    return _hide(redact_value(window), marks) if window else ""
 
 
 def _tail(text: str, marks: Marks) -> str:
@@ -217,7 +230,8 @@ def _described(
     """The redacted detail that the caller gives for a failed process, else ``fallback``.
 
     ``describe`` reads the redacted end of each output (``_clean_end``), so no cut or change of
-    a line that it makes can show a part of a value or of what a pattern rule hides.
+    a line that it makes can show a part of a value or of what a pattern rule hides. Its answer
+    is redacted again, since it may hold text that no output held.
     """
     if describe is None:
         return fallback
@@ -225,9 +239,21 @@ def _described(
         answer = str(describe(_clean_end(err, marks), _clean_end(out, marks)) or "")
     except Exception as exc:  # noqa: BLE001 - the rows of the run go on
         return f"{fallback}; describe raised {type(exc).__name__}"
-    held_text, release = _hold(answer, marks)
-    values = [value for value, _ in marks]
-    return release(_rules(_first(held_text, _PATTERN_WINDOW), values)) or fallback
+    head = _first(answer, _PATTERN_WINDOW, [value for value, _ in marks])
+    return (_hide(_rules_around_marks(head, marks), marks) if head else "") or fallback
+
+
+def _rules_around_marks(text: str, marks: Marks) -> str:
+    """The pattern rules on text that already holds marks, with no rule reading into a mark:
+    ``password=[REDACTED]`` would become ``password=[REDACTED]]``."""
+    seen = sorted({mark for _, mark in marks} | {_REDACTED}, key=len, reverse=True)
+    nonce = os.urandom(6).hex()
+    for index, mark in enumerate(seen):
+        text = text.replace(mark, f"MARK{nonce}N{index}X")
+    text = redact_value(text)
+    for index, mark in enumerate(seen):
+        text = text.replace(f"MARK{nonce}N{index}X", mark)
+    return text
 
 
 def _bootstrap_argvs(bootstrap: Sequence[str | Sequence[str]]) -> list[tuple[str, ...]]:

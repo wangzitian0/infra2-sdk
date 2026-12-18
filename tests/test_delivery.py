@@ -949,20 +949,20 @@ def test_the_redaction_of_a_long_output_has_a_bound(tmp_path: Path) -> None:
     assert row.stdout_tail == "[cut: no line break in the last 8000 characters]"
     (lines,) = _checks(tmp_path, _step("print(('f' * 79 + chr(10)) * 800)"))
     assert lines.stdout_tail == (("f" * 79 + "\n") * 26 + "\n")[-2000:]
-    # A secret value is hidden in the whole output: a cut never leaves a part of it.
-    secret = "opaque-" + "q" * 7000
-    (cut,) = _checks(
-        tmp_path, _step(f"print('x' * 100 + {secret!r} + 'y' * 1500)"), secrets=(secret,)
-    )
-    assert cut.stdout_tail == "x" * 100 + "[REDACTED]" + "y" * 1500 + "\n"
-    # The detail of the caller too: the values go before the cut.
+    # A value is hidden in the whole output: a window never starts inside a value.
+    key = "BEGIN\n" + "\n".join(f"L{i:04d}" + "z" * 40 for i in range(200)) + "\nEND"
+    code = f"print('start'); print({key!r}); print('after-line')"
+    (cut,) = _checks(tmp_path, _step(code), secrets=(key,))
+    assert cut.stdout_tail == "after-line\n"
+    # The detail of the caller too.
     (said,) = _checks(
         tmp_path,
         _step("import sys; sys.exit(1)"),
-        secrets=(secret,),
-        describe=lambda err, out: "d" * 7900 + secret,
+        secrets=(key,),
+        describe=lambda err, out: "first line\n" + key,
     )
-    assert said.detail == "d" * 7900 + "[REDACTED]"
+    # The answer is longer than 8,000 characters: the cut ends before the value starts.
+    assert said.detail == "first line"
 
 
 def test_on_result_gives_each_row_when_the_runner_has_it(tmp_path: Path) -> None:
@@ -3453,3 +3453,48 @@ def test_text_that_looks_like_a_placeholder_is_kept(tmp_path: Path) -> None:
     code = "print('REDACTEDHOLDN0X and opaque-secret-123')"
     (row,) = _checks(tmp_path, _step(code), secrets=("opaque-secret-123",))
     assert row.stdout_tail == "REDACTEDHOLDN0X and [REDACTED]\n"
+
+
+def test_a_weak_value_does_not_hide_a_key_from_the_rules(tmp_path: Path) -> None:
+    """Third review of #426: a value held before the rules broke the key or scheme that a
+    rule reads, and the credential after it showed."""
+    cases = [
+        ({"JWT_SECRET": "secret"}, (), "client_secret=abc123XYZtopsecret", "abc123XYZtop"),
+        ({"REDIS_PASSWORD": "redis"}, (), "rediss://default:R3disPw999@cache:6380/0", "R3disPw999"),
+        ({"DB_PASSWORD": "password"}, (), "db_password: hunter2hunter2", "hunter2hunter2"),
+        ({}, ("pass",), "password=hunter2hunter2", "hunter2hunter2"),
+        ({"MY_TOKEN": "myid:"}, (), "id myid:ghp_abcdefghijklmnop1234", "abcdefghijklmnop1234"),
+    ]
+    for env, secrets, line, hidden in cases:
+        code = f"import sys; print({line!r}); print({line!r}, file=sys.stderr); sys.exit(1)"
+        (row,) = _checks(
+            tmp_path,
+            _step(code),
+            env={"PATH": os.environ["PATH"], **env},
+            secrets=secrets,
+            describe=lambda err, out: err.strip(),
+        )
+        assert hidden not in row.stdout_tail + row.stderr_tail + row.detail, (line, row.detail)
+
+
+def test_the_rules_see_a_key_on_the_line_before_the_window(tmp_path: Path) -> None:
+    code = (
+        "import sys; print('x' * 500 + ' password:'); print('  hunter2hunter2'); "
+        "print('o' * 7840); sys.exit(1)"
+    )
+    # ``describe`` reads the start of the window, where the value is.
+    (row,) = _checks(tmp_path, _step(code), describe=lambda err, out: out[:600])
+    assert "hunter2hunter2" not in row.detail
+    assert "password:" in row.detail
+
+
+def test_a_window_never_starts_inside_a_line(tmp_path: Path) -> None:
+    """The window would start between ``Bearer `` and its token if it started mid-line."""
+    token = "abcdefghijklmnop1234"
+    line = "w " * 1200 + "Bearer " + token
+    rest = "o" * (8000 - len(token) - 2) + "\n"
+    code = f"import sys; sys.stdout.write({line!r} + chr(10) + {rest!r}); sys.exit(1)"
+    # ``describe`` reads the start of the window, where the token would be.
+    (row,) = _checks(tmp_path, _step(code), describe=lambda err, out: out[:100])
+    assert token not in row.detail
+    assert row.detail == rest[:100]
