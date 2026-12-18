@@ -3002,195 +3002,269 @@ def test_surface_cli_treats_the_unknown_sentinel_as_missing_and_has_no_sha_field
         srv.server_close()
 
 
-def test_schema_gate_sql_migrations_dir_live_catalog_and_offline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """`delivery check-schema --sql-migrations-dir` classifies additive vs blocking DDL safely."""
-    migrations = tmp_path / "migrations"
-    migrations.mkdir()
+class _CatalogDb:
+    """A fake database that answers the catalog queries of `check-schema --write-snapshot`."""
 
-    # Manifest accepts sql_migrations_dir alone (without metadata) and rejects empty schema_check.
-    manifest = RuntimeHooksManifest(
-        service="sql-demo",
-        schema_check={"sql_migrations_dir": "migrations"},
-        checks=(CheckRow(id="unit", argv=("true",), needs=("code",)),),
-    )
-    assert manifest.schema_check is not None
-    assert manifest.schema_check.sql_migrations_dir == "migrations"
-    with pytest.raises(ValueError):
-        RuntimeHooksManifest(
-            service="sql-demo",
-            schema_check={},
-            checks=(CheckRow(id="unit", argv=("true",), needs=("code",)),),
-        )
+    def __init__(self) -> None:
+        #: (schema, name) -> (relkind, [(column, type, not null, default)])
+        self.relations: dict[tuple[str, str], tuple[str, list[tuple[str, str, bool, str]]]] = {
+            ("public", "orders"): (
+                "r",
+                [
+                    ("id", "bigint", True, "nextval('orders_id_seq'::regclass)"),
+                    ("note", "text", False, ""),
+                ],
+            ),
+            ("public", "order_notes"): ("v", [("note", "text", False, "")]),
+            ("staging", "raw_orders"): ("r", [("id", "bigint", True, "")]),
+        }
+        #: (schema, table, constraint) -> definition
+        self.checks: dict[tuple[str, str, str], str] = {
+            ("public", "orders", "orders_note_check"): "CHECK ((length(note) < 100))"
+        }
+        #: the `options` of each connection that the command opened
+        self.connect_options: list[str] = []
+        #: (kind, schema, object, role, privilege)
+        self.grants: set[tuple[str, str, str, str, str]] = {
+            ("schema", "staging", "", "app_runtime", "USAGE"),
+            ("table", "public", "orders", "app_runtime", "SELECT"),
+            ("view", "public", "order_notes", "app_runtime", "SELECT"),
+        }
 
-    # Safe SQL: CREATE TABLE, TEMP TABLE DROP, DEFAULT/GENERATED NOT NULL, comments -> Class A.
-    safe_sql = migrations / "001_safe.sql"
-    safe_sql.write_text(
-        """
-        -- DROP TABLE ignored_commented_table;
-        /* TRUNCATE TABLE block_commented; */
-        CREATE TABLE orders (id BIGINT PRIMARY KEY, note TEXT);
-        CREATE TEMP TABLE scratch_work (x INT);
-        DROP TABLE scratch_work;
-        ALTER TABLE orders ADD COLUMN status TEXT DEFAULT 'open' NOT NULL;
-        ALTER TABLE orders ADD COLUMN seq INT GENERATED ALWAYS AS IDENTITY NOT NULL;
-        """,
-        encoding="utf-8",
-    )
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    capsys.readouterr()
-    rc_safe = _run_delivery_cli(
-        monkeypatch,
-        ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
-    )
-    assert rc_safe == 0
-    payload_safe = json.loads(capsys.readouterr().out)
-    assert payload_safe["rollback_class"] == "A"
-    assert payload_safe["blocking_reason"] == ""
-    assert payload_safe["checked"] == ["sql_migrations"]
+    def rows(self, sql: str) -> list[tuple[Any, ...]]:
+        if "pg_attrdef" in sql:
+            return [
+                (schema, name, kind, *(column if column else (None,) * 4))
+                for (schema, name), (kind, columns) in self.relations.items()
+                for column in (columns or [None])
+            ]
+        if "pg_constraint" in sql:
+            return [(*key, definition) for key, definition in self.checks.items()]
+        if "aclexplode" in sql:
+            return sorted(self.grants)
+        return []  # enums, columns that need a value: nothing to compare here
 
-    # Unsafe ADD COLUMN NOT NULL without default/identity/generated -> Class C (exit 1).
-    bad_sql = migrations / "002_bad_not_null.sql"
-    bad_sql.write_text(
-        "ALTER TABLE orders ADD COLUMN required_code TEXT NOT NULL;\n",
-        encoding="utf-8",
-    )
-    rc_bad = _run_delivery_cli(
-        monkeypatch,
-        ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
-    )
-    assert rc_bad == 1
-    payload_bad = json.loads(capsys.readouterr().out)
-    assert payload_bad["rollback_class"] == "C"
-    assert "ADD COLUMN NOT NULL" in payload_bad["blocking_reason"]
 
-    # TRUNCATE / ALTER TYPE -> Class C (exit 1).
-    bad_sql.write_text("TRUNCATE TABLE orders;\n", encoding="utf-8")
-    rc_trunc = _run_delivery_cli(
-        monkeypatch,
-        ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
-    )
-    assert rc_trunc == 1
-    assert json.loads(capsys.readouterr().out)["rollback_class"] == "C"
-
-    # Live-DB SQL scan clears already-applied historical ALTER COLUMN TYPE, blocks mismatches.
-    alter_sql = migrations / "003_alter.sql"
-    alter_sql.write_text("ALTER TABLE orders ALTER COLUMN id TYPE BIGINT;\n", encoding="utf-8")
-    bad_sql.unlink()
-
-    class _LiveCatalogCursor(AbstractContextManager["_LiveCatalogCursor"]):
-        def __init__(self, col_type: str) -> None:
-            self._rows: list[Any] = []
-            self._col_type = col_type
+def _install_catalog_db(monkeypatch: pytest.MonkeyPatch, db: _CatalogDb) -> None:
+    class _Cur(AbstractContextManager["_Cur"]):
+        def __init__(self) -> None:
+            self._rows: list[tuple[Any, ...]] = []
 
         def __exit__(self, *args: object) -> bool:
             return False
 
         def execute(self, sql: str, *_a: Any) -> None:
-            if "FROM pg_type t" in sql:
-                self._rows = []
-            elif "FROM pg_class c" in sql:
-                self._rows = [("public", "orders", "id", self._col_type, False, False)]
-            else:
-                self._rows = []
+            self._rows = db.rows(sql)
 
-        def fetchall(self) -> list[Any]:
+        def fetchall(self) -> list[tuple[Any, ...]]:
             return self._rows
 
-    class _LiveCatalogConn(AbstractContextManager["_LiveCatalogConn"]):
-        def __init__(self, col_type: str) -> None:
-            self._col_type = col_type
-
+    class _Conn(AbstractContextManager["_Conn"]):
         def __exit__(self, *args: object) -> bool:
             return False
 
-        def cursor(self) -> _LiveCatalogCursor:
-            return _LiveCatalogCursor(self._col_type)
+        def cursor(self) -> _Cur:
+            return _Cur()
 
-    monkeypatch.setenv(
-        "DATABASE_URL", "postgresql://u:pw@db:5432/appdb?options=-c%20work_mem%3D4MB"
-    )
-    live_connect_opts: list[str] = []
+    def _connect(*_a: Any, **kwargs: Any) -> _Conn:
+        db.connect_options.append(str(kwargs.get("options", "")))
+        return _Conn()
 
-    def _connect_applied(_dsn: str, **kw: Any) -> _LiveCatalogConn:
-        live_connect_opts.append(kw.get("options", ""))
-        return _LiveCatalogConn("bigint")
-
-    monkeypatch.setattr(psycopg, "connect", _connect_applied)
-    assert (
-        _run_delivery_cli(
-            monkeypatch,
-            ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
-        )
-        == 0
-    )
-    assert json.loads(capsys.readouterr().out)["rollback_class"] == "A"
-    assert "-c work_mem=4MB" in live_connect_opts[-1]
-    assert "-c default_transaction_read_only=on" in live_connect_opts[-1]
-
-    # When live DB still has 'integer', ALTER COLUMN TYPE BIGINT remains Class C (exit 1).
-    monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: _LiveCatalogConn("integer"))
-    assert (
-        _run_delivery_cli(
-            monkeypatch,
-            ["check-schema", "--sql-migrations-dir", str(migrations), "--json"],
-        )
-        == 1
-    )
-    assert json.loads(capsys.readouterr().out)["rollback_class"] == "C"
+    monkeypatch.setattr(psycopg, "connect", _connect)
 
 
-def test_schema_gate_empty_sql_migrations_dir_is_not_evaluated(
+def test_schema_gate_snapshot_names_what_the_older_release_loses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A migrations directory with no `.sql` file checks nothing, so the gate exits 3."""
-    migrations = tmp_path / "migrations"
-    migrations.mkdir()
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    argv = ["check-schema", "--sql-migrations-dir", str(migrations), "--json"]
-
-    capsys.readouterr()
-    assert _run_delivery_cli(monkeypatch, argv) == 3
-    captured = capsys.readouterr()
-    assert "sql_migrations" not in captured.out
-    assert ".sql" in captured.err
-
-    # A directory that holds only other files checks nothing either.
-    (migrations / "README.md").write_text("notes\n", encoding="utf-8")
-    assert _run_delivery_cli(monkeypatch, argv) == 3
-    capsys.readouterr()
-
-    # With a database, such a directory is not evaluated either.
-    class _NoRowsCursor(AbstractContextManager["_NoRowsCursor"]):
-        def __exit__(self, *args: object) -> bool:
-            return False
-
-        def execute(self, sql: str, *_a: Any) -> None:
-            return None
-
-        def fetchall(self) -> list[Any]:
-            return []
-
-    class _NoRowsConn(AbstractContextManager["_NoRowsConn"]):
-        def __exit__(self, *args: object) -> bool:
-            return False
-
-        def cursor(self) -> _NoRowsCursor:
-            return _NoRowsCursor()
-
+    """`check-schema --write-snapshot` and `--against` judge a migration by the catalog."""
+    db = _CatalogDb()
+    _install_catalog_db(monkeypatch, db)
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db:5432/appdb")
-    monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: _NoRowsConn())
-    assert _run_delivery_cli(monkeypatch, argv) == 3
-    capsys.readouterr()
-    monkeypatch.delenv("DATABASE_URL")
+    snapshot_path = tmp_path / "base.json"
 
-    # One `.sql` file, nested or not, makes the scan real again.
-    nested = migrations / "v1"
-    nested.mkdir()
-    (nested / "001_init.sql").write_text("CREATE TABLE t (id INT);\n", encoding="utf-8")
-    assert _run_delivery_cli(monkeypatch, argv) == 0
-    assert json.loads(capsys.readouterr().out)["checked"] == ["sql_migrations"]
+    assert (
+        _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(snapshot_path)])
+        == 0
+    )
+    assert (
+        capsys.readouterr().out.strip()
+        == f"SNAPSHOT: {snapshot_path} relations=3 checks=1 grants=3"
+    )
+    # The snapshot reads through a read-only connection: no command can change the database.
+    assert "default_transaction_read_only=on" in db.connect_options[-1]
+    written = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert written["format"] == 1
+    assert [r["name"] for r in written["relations"]] == ["orders", "order_notes", "raw_orders"]
+    assert written["relations"][0]["columns"][0] == {
+        "name": "id",
+        "type": "bigint",
+        "not_null": True,
+        "default": "nextval('orders_id_seq'::regclass)",
+    }
+
+    # The database that the snapshot came from, and one that only gained things: class A.
+    against = ["check-schema", "--against", str(snapshot_path), "--json"]
+    assert _run_delivery_cli(monkeypatch, against) == 0
+    assert "default_transaction_read_only=on" in db.connect_options[-1]
+    same = json.loads(capsys.readouterr().out)
+    assert same["rollback_class"] == "A" and same["checked"] == ["catalog_snapshot"]
+    assert same["catalog_changes"] == [] and same["catalog_review"] == []
+    db.relations[("public", "audits")] = ("r", [("id", "bigint", True, "")])
+    db.relations[("public", "orders")][1].append(("status", "text", True, "'open'::text"))
+    db.relations[("public", "orders")][1].append(("tag", "text", False, ""))
+    assert _run_delivery_cli(monkeypatch, against) == 0
+    assert json.loads(capsys.readouterr().out)["catalog_changes"] == []
+
+    # What the older release loses: each one names its object, and a lost object is named once.
+    db.relations[("public", "orders")][1].remove(("note", "text", False, ""))
+    db.relations[("public", "orders")][1][0] = ("id", "uuid", True, "gen_random_uuid()")
+    db.relations[("public", "orders")][1].append(("owner_id", "bigint", True, ""))
+    del db.relations[("public", "order_notes")]
+    del db.relations[("staging", "raw_orders")]
+    db.grants -= {
+        ("schema", "staging", "", "app_runtime", "USAGE"),
+        ("table", "public", "orders", "app_runtime", "SELECT"),
+        ("view", "public", "order_notes", "app_runtime", "SELECT"),
+    }
+    db.checks[("public", "orders", "orders_note_check")] = "CHECK ((length(note) < 10))"
+    db.checks[("public", "audits", "audits_id_check")] = "CHECK ((id > 0))"
+    assert _run_delivery_cli(monkeypatch, against) == 1
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["rollback_class"] == "C"
+    assert report["catalog_changes"] == [
+        "lost view public.order_notes",
+        "type of public.orders.id: bigint -> uuid",
+        "lost column public.orders.note",
+        "new NOT NULL column without default public.orders.owner_id",
+        "lost table staging.raw_orders",
+        "revoked USAGE on schema staging from app_runtime",
+    ]
+    assert report["catalog_review"] == [
+        "CHECK orders_note_check of public.orders changed",
+        "CHECK audits_id_check of public.audits is new",
+        "revoked SELECT on table public.orders from app_runtime",
+    ]
+    assert "the database lost what the older release needs" in report["blocking_reason"]
+    assert "BLOCKED:" in captured.err
+
+    # The text output lists the lines for review too, not only `--json`.
+    assert _run_delivery_cli(monkeypatch, against[:-1]) == 1
+    text = capsys.readouterr().out
+    assert "ROLLBACK_CLASS: C" in text
+    assert "REVIEW: CHECK orders_note_check of public.orders changed" in text
+
+    # `--ignore-table` leaves a table out of both sides.
+    ignored = [*against, "--ignore-table", "public.orders", "--ignore-table", "staging.raw_orders"]
+    assert _run_delivery_cli(monkeypatch, ignored) == 1
+    assert json.loads(capsys.readouterr().out)["catalog_changes"] == [
+        "lost view public.order_notes",
+        "revoked USAGE on schema staging from app_runtime",
+    ]
+
+
+def test_schema_gate_snapshot_refuses_what_it_cannot_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = _CatalogDb()
+    _install_catalog_db(monkeypatch, db)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db:5432/appdb")
+    snapshot = tmp_path / "base.json"
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(snapshot)]) == 0
+    capsys.readouterr()
+
+    # No snapshot file, a file that is no snapshot, a snapshot of another format, or one that lacks
+    # a key (it would load as an empty catalog and pass every comparison): exit 3.
+    bad_files = (
+        None,
+        "not json",
+        '{"format": 2}',
+        '{"relations": [{"name": "x"}]}',
+        "{}",
+        '{"format": 1}',
+        '{"format": 1, "relations": [], "checks": []}',
+    )
+    for content in bad_files:
+        target = tmp_path / "other.json"
+        target.unlink(missing_ok=True)
+        if content is not None:
+            target.write_text(content, encoding="utf-8")
+        assert _run_delivery_cli(monkeypatch, ["check-schema", "--against", str(target)]) == 3
+        assert f"snapshot {target} cannot be read" in capsys.readouterr().err
+
+    # A snapshot of no table or view compares nothing, so it is refused when it is read ...
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"format": 1, "relations": [], "checks": [], "grants": []}', encoding="utf-8")
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--against", str(empty)]) == 3
+    assert f"snapshot {empty} holds no table or view" in capsys.readouterr().err
+    # ... and when it would be written, for a database that holds none (wrong database).
+    saved = dict(db.relations)
+    db.relations.clear()
+    target = tmp_path / "wrong.json"
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(target)]) == 3
+    assert "holds no user table or view" in capsys.readouterr().err
+    assert not target.exists()
+    db.relations.update(saved)
+
+    # A writer takes no metadata, Alembic config, manifest or import: it compares nothing.
+    for extra in (["--metadata", "m:M"], ["--alembic-config", "a.ini"], ["--manifest", "m.json"]):
+        write = ["check-schema", "--write-snapshot", str(target), *extra]
+        assert _run_delivery_cli(monkeypatch, write) == 2
+        assert "--write-snapshot compares nothing" in capsys.readouterr().err
+
+    # Without psycopg the writer says "not evaluated" (3), not "blocked" (1) after a traceback.
+    with monkeypatch.context() as no_psycopg:
+        no_psycopg.setitem(sys.modules, "psycopg", None)
+        write = ["check-schema", "--write-snapshot", str(target)]
+        assert _run_delivery_cli(no_psycopg, write) == 3
+        assert "infra2-sdk[postgres]" in capsys.readouterr().err
+
+    # A manifest whose schema_check names only `sql_migrations_dir` (still a valid field) has
+    # nothing to compare: exit 3, and the field is not read by the gate.
+    sql_only = tmp_path / "sql-only.json"
+    sql_only.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "demo/app",
+                "schema_check": {
+                    "image_repository": "ghcr.io/example/demo",
+                    "sql_migrations_dir": "db/migrations",
+                },
+                "checks": [{"id": "unit", "argv": ["true"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--manifest", str(sql_only)]) == 3
+    assert "give --metadata, --alembic-config, or --against" in capsys.readouterr().err
+
+    # No database, no comparison.
+    monkeypatch.delenv("DATABASE_URL")
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--against", str(snapshot)]) == 3
+    assert "DATABASE_URL is required" in capsys.readouterr().err
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(snapshot)]) == 3
+    assert "DATABASE_URL is required" in capsys.readouterr().err
+
+    # A snapshot cannot be written where no file can be.
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db:5432/appdb")
+    missing_dir = tmp_path / "missing" / "base.json"
+    assert (
+        _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(missing_dir)]) == 3
+    )
+    assert f"snapshot {missing_dir} cannot be written" in capsys.readouterr().err
+
+    # Nothing to compare: the gate says so and does not pass.
+    assert _run_delivery_cli(monkeypatch, ["check-schema"]) == 3
+    assert "give --metadata, --alembic-config, or --against" in capsys.readouterr().err
+
+    # The two snapshot options exclude each other, and the text scan of 4.17 is gone (exit 2).
+    both = ["--write-snapshot", str(snapshot), "--against", str(snapshot)]
+    assert _run_delivery_cli(monkeypatch, ["check-schema", *both]) == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+    removed = "--sql-" + "migrations-dir"
+    assert _run_delivery_cli(monkeypatch, ["check-schema", removed, str(tmp_path)]) == 2
+    assert f"unrecognized arguments: {removed}" in capsys.readouterr().err
 
 
 def test_surface_cli_env_defaults_override_and_fail_closed(
