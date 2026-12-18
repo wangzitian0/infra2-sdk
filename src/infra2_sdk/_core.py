@@ -53,10 +53,10 @@ _SECRET_ENV_RE = re.compile(
 _EMAIL_RE = re.compile(r"\b[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 _SECRET_VAL_RE = re.compile(
     # A token prefix starts a word: the character before it is not part of an identifier.
-    # A lowercase escape (``\n``, ``\x22``) or a percent code (``%22``, ``%C2%A0``) before it
-    # is a separator.
+    # A lowercase escape (``\n``, ``\x22``, ``\u003c`` of a JSON encoder) or a percent code
+    # (``%22``, ``%C2%A0``) before it is a separator.
     r"(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+"
-    r"|(?:(?<![A-Za-z0-9_-])|(?<=(?-i:\\[nrtfv]))|(?<=(?-i:\\x)[0-9A-Fa-f]{2})|(?<=%[0-9ABab][0-9A-Fa-f]))(?:"
+    r"|(?:(?<![A-Za-z0-9_-])|(?<=(?-i:\\[nrtfv]))|(?<=(?-i:\\x)[0-9A-Fa-f]{2})|(?<=(?-i:\\u)[0-9A-Fa-f]{4})|(?<=%[0-9ABab][0-9A-Fa-f]))(?:"
     r"eyJ[\w-]{8,}\.[\w-]+\.[\w-]*"
     r"|(?:gh[opusr]_|github_pat_|sk[-_]|ops_|op_)[\w-]{8,}"
     r"|AKIA[0-9A-Z]{16}"
@@ -635,12 +635,13 @@ def _alternation(values: Iterable[str], *, bounded: bool = False) -> str:
     return rf"{body}|{_PLACEHOLDER_RE.pattern}"
 
 
-def _sub_secrets(secret_res: tuple[tuple[re.Pattern[str], str], ...], text: str) -> str:
+def _sub_secrets(secret_res: Iterable[tuple[re.Pattern[str], str | None]], text: str) -> str:
+    """Hide one secret after the other, as ``secret_res`` orders them. A name gives
+    ``[REDACTED:<NAME>]``; no name (an extra value) gives ``[REDACTED]``."""
     for pattern, name in secret_res:
+        mask = "[REDACTED]" if name is None else f"[REDACTED:{name}]"
         text = pattern.sub(
-            lambda m, name=name: (
-                m.group(0) if _PLACEHOLDER_RE.fullmatch(m.group(0)) else f"[REDACTED:{name}]"
-            ),
+            lambda m, mask=mask: m.group(0) if _PLACEHOLDER_RE.fullmatch(m.group(0)) else mask,
             text,
         )
     return text
@@ -863,12 +864,15 @@ def redact_value(
         if raw_sec:
             expanded_extra.add(raw_sec)
             expanded_extra.update(_extract_url_secrets(raw_sec))
-    if expanded_extra:
-        scrubbed = re.sub(
-            _alternation(expanded_extra),
-            lambda m: m.group(0) if _PLACEHOLDER_RE.fullmatch(m.group(0)) else "[REDACTED]",
-            scrubbed,
-        )
+    # One value after the other, the longest first, as for the declared secrets: one regex over
+    # all of them takes the leftmost match, and leaves part of a value that overlaps it.
+    scrubbed = _sub_secrets(
+        [
+            (re.compile(_alternation([extra])), None)
+            for extra in sorted(expanded_extra, key=lambda v: (-len(v), v))
+        ],
+        scrubbed,
+    )
     if config_tier:
         scrubbed = _sub_values(snapshot.config_re, snapshot.config, scrubbed)
     return _EMAIL_RE.sub("[EMAIL]", scrubbed)
