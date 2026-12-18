@@ -255,12 +255,6 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
         assert boom_resp.status_code == 500
         assert boom_resp.headers["X-Request-ID"] == "outer-500-rid"
 
-    no_api_health_app = FastAPI()
-    init_service(no_api_health_app, "no-api-health", log_level=None, include_api_health=False)
-    with TestClient(no_api_health_app) as client:
-        assert client.get("/health").status_code == 200
-        assert client.get("/api/health").status_code == 404
-
     custom_app = FastAPI()
 
     @custom_app.get("/api/health")
@@ -727,16 +721,10 @@ def test_a_check_waits_2_s_by_default() -> None:
     assert time.monotonic() - started < 2.9
 
 
-def test_init_service_include_api_health_mounts_hidden_probe_route(
+def test_init_service_mounts_hidden_probe_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ENVIRONMENT", "local_dev")
-    disabled_app = FastAPI()
-    init_service(disabled_app, "disabled-health-app", log_level=None, include_api_health=False)
-    with TestClient(disabled_app) as client:
-        assert client.get("/health").status_code == 200
-        assert client.get("/api/health").status_code == 404
-
     api_health_app = FastAPI()
     init_service(
         api_health_app,

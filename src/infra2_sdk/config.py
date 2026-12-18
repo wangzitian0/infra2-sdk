@@ -16,10 +16,12 @@ from typing import Any, Final
 from pydantic import BaseModel, SecretStr, field_validator, model_validator
 
 from infra2_sdk._core import (
+    DEPLOYED_TIERS,
     ContractModel,
     EnvironmentTier,
     RuntimeEnvKey,
     canonical_sha256,
+    is_github_actions,
     load_dotted_symbol,
     redact_value,
     refresh_redaction,
@@ -32,13 +34,6 @@ from infra2_sdk._core import (
 _MANIFEST_CONTRACT_VERSION: Final[int] = 3
 _ENV_VAR_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 _RETIRED_ENV_NAMES: Final[frozenset[str]] = frozenset({"app_env", "image_tag", "service_name"})
-_DEPLOYED_TIERS: Final[frozenset[EnvironmentTier]] = frozenset(
-    {
-        EnvironmentTier.PREVIEW,
-        EnvironmentTier.STAGING,
-        EnvironmentTier.PRODUCTION,
-    }
-)
 
 
 def _check_shared_env(manifest: EnvironmentManifest) -> list[str]:
@@ -350,14 +345,10 @@ def assert_env(
     else:
         raw_tier = env.get(RuntimeEnvKey.ENVIRONMENT.value)
         if isinstance(raw_tier, str) and raw_tier.strip():
-            github_actions = str(
-                env.get(RuntimeEnvKey.GITHUB_ACTIONS.value) or ""
-            ).strip().lower() in {
-                "1",
-                "true",
-                "yes",
-            }
-            effective_tier = resolve_tier(raw_tier, github_actions=github_actions)
+            effective_tier = resolve_tier(
+                raw_tier,
+                github_actions=is_github_actions(env.get(RuntimeEnvKey.GITHUB_ACTIONS.value)),
+            )
         else:
             effective_tier = None
     allow_code_default = effective_tier in {
@@ -427,16 +418,18 @@ def _handle_assert(args: argparse.Namespace) -> int:
         else:
             raw_tier = (os.environ.get(RuntimeEnvKey.ENVIRONMENT.value) or "").strip()
             if raw_tier:
-                github_actions = str(
-                    os.environ.get(RuntimeEnvKey.GITHUB_ACTIONS.value) or ""
-                ).strip().lower() in {"1", "true", "yes"}
                 try:
-                    resolved = resolve_tier(raw_tier, github_actions=github_actions)
+                    resolved = resolve_tier(
+                        raw_tier,
+                        github_actions=is_github_actions(
+                            os.environ.get(RuntimeEnvKey.GITHUB_ACTIONS.value)
+                        ),
+                    )
                 except ValueError:
                     resolved = EnvironmentTier.PRODUCTION
             else:
                 resolved = EnvironmentTier.PRODUCTION
-        tier_arg = resolved if resolved in _DEPLOYED_TIERS else EnvironmentTier.PRODUCTION
+        tier_arg = resolved if resolved in DEPLOYED_TIERS else EnvironmentTier.PRODUCTION
     assert_env(args.manifest, tier=tier_arg, exclude_envs=args.exclude_envs)
     return 0
 

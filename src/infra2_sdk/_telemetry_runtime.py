@@ -21,11 +21,12 @@ from urllib.parse import unquote, urlsplit
 from opentelemetry import _logs, metrics, trace
 
 from infra2_sdk._core import (
+    DEPLOYED_TIERS,
     PROBE_PATHS,
-    EnvironmentTier,
     RuntimeEnvKey,
-    canonicalize_preview_name,
     current_request_id,
+    environment_name,
+    is_github_actions,
     is_sensitive_log_key,
     merged_log_context,
     read_runtime_env,
@@ -211,23 +212,12 @@ def process_identity(name: str) -> dict[str, str]:
         or name,
         "service.version": version or "unknown",
         "deployment.environment.name": environment
-        or _environment_name(read_runtime_env(RuntimeEnvKey.ENVIRONMENT)),
+        or environment_name(
+            read_runtime_env(RuntimeEnvKey.ENVIRONMENT),
+            github_actions=is_github_actions(read_runtime_env(RuntimeEnvKey.GITHUB_ACTIONS)),
+        )
+        or "local_dev",
     }
-
-
-def _environment_name(raw: str) -> str:
-    """The canonical name of ``ENVIRONMENT``: ``prod`` is ``production``, unset is local."""
-    if not raw:
-        return EnvironmentTier.LOCAL_DEV.value
-    github_actions = read_runtime_env(RuntimeEnvKey.GITHUB_ACTIONS).lower() == "true"
-    try:
-        tier = resolve_tier(raw, github_actions=github_actions)
-    except ValueError:
-        return raw
-    if tier is EnvironmentTier.PREVIEW:
-        preview = canonicalize_preview_name(raw.strip().lower())
-        return preview if preview != "preview" else tier.value
-    return tier.value
 
 
 class _ProbeAccessFilter(logging.Filter):
@@ -667,7 +657,7 @@ def _is_deployed() -> bool:
         tier = resolve_tier(read_runtime_env(RuntimeEnvKey.ENVIRONMENT))
     except ValueError:
         return False
-    return tier in {EnvironmentTier.PREVIEW, EnvironmentTier.STAGING, EnvironmentTier.PRODUCTION}
+    return tier in DEPLOYED_TIERS
 
 
 def _global_providers() -> tuple[Any, Any, Any]:

@@ -4,6 +4,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Changed
+
+- **`analytics` / `telemetry`**: One function names the environment for the logs, the traces and the events (`#413`, S9). `deployment_environment` of an OpenPanel event now equals `deployment.environment.name` of the logs: in a preview slot it is the slot name (`branch-feat-x`, `canary`, `commit-abcdef1`, `tag-v1-2-3`) and not `preview`; with `GITHUB_ACTIONS` true (`true`, `1` or `yes`), `test`, `testing`, `ci` and `local_ci` are `github_ci` and not `local_test`. `GITHUB_ACTIONS=1` or `yes` now also counts in the logs (it was `true` only). An unset or blank `ENVIRONMENT` is still `local_dev` in the logs and no property in the event. `OPENPANEL_ENVIRONMENT` and `OTEL_RESOURCE_ATTRIBUTES` still win in their sinks. **A dashboard or filter on `deployment_environment == "preview"` filters by the tier instead (`ENVIRONMENT` starts with `preview/`, or is `canary`, `branch-*`, `commit-*` or `tag-v*`), and one on `local_test` in CI filters `github_ci`.** The names in the logs do not change.
+
+### Removed
+
+- **`service`**: `init_service(..., include_api_health=...)` is gone (`#413`, S9). `/api/health` is always mounted next to `/health`, unless the App has a route at that path. An App that passes the argument, even `include_api_health=True`, fails with `TypeError` and drops it (truealpha `apps/llm-service/src/llm_service/main.py` passes `True`; no other App or `canary/todo` passes it).
+
 ## [4.17.3] - 2026-12-18
 
 ### Fixed

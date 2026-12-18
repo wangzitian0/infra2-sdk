@@ -19,7 +19,7 @@ Reads from `os.environ` (declared in [`src/infra2_sdk/data/shared_env.yaml`](../
 
 - `OPENPANEL_CLIENT_ID`: sets header `openpanel-client-id` (returns `False` cleanly if empty).
 - `OPENPANEL_API_URL`: `http://` or `https://` base URL without credentials/fragment; events POST to `<OPENPANEL_API_URL>/track`.
-- `OPENPANEL_ENVIRONMENT` (falling back to canonicalized `ENVIRONMENT`): populates `deployment_environment` alongside `source: "backend"`.
+- `OPENPANEL_ENVIRONMENT` (falling back to `ENVIRONMENT`, named as in the logs, `deployment.environment.name`: `prod` is `production`, a preview slot is its slot name such as `branch-feat-x`, `ci` is `github_ci` when `GITHUB_ACTIONS` is true): populates `deployment_environment` alongside `source: "backend"`; an unset `ENVIRONMENT` leaves it out.
 - `OPENPANEL_SCRIPT_URL`: optional script URL for frontend integration (`docs/frontend.md`).
 
 ## Backend and frontend
