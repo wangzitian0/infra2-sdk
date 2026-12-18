@@ -39,7 +39,12 @@ A log shows the key of a declared variable, not its value. There are two tiers:
 | Config | Each other declared variable, and the form without credentials of any URL value that has them | Log text and exception bodies only |
 
 - A hit by value prints `[REDACTED:<NAME>]`. A hit by pattern (a token prefix, a URL password, a
-  `key=value` pair) or by `extra_secrets` prints `[REDACTED]`.
+  `key=value` pair, a PEM private-key block, a random token) or by `extra_secrets` prints `[REDACTED]`.
+- A random token is a run of 40 to 128 characters of `A-Z a-z 0-9 + /` (and `=` padding) with no
+  neighbour in `A-Za-z0-9+/_.=-`, with an upper-case letter, a lower-case letter and a digit, not
+  only hex digits (a commit, an image digest), at most two `/` (a path), and at least 4.5 bits of
+  entropy for each character (a long name or an alphabet has less). An AWS secret access key is one.
+  A private-key block runs from its `BEGIN` line to its `END` line, or to the end of the text.
 - A config value is hidden as a whole token: no ASCII letter, digit or `_` touches it, and no
   `@` precedes it (the domain of an e-mail address is left to the e-mail pass, which hides the
   whole address). `partner.example.com` is hidden in `mail partner.example.com down` and in

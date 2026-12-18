@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Fixed
+
+- **`redact` / logs / spans / events** (`#413`): The value filter hides what it passed. (1) A PEM private-key block (`-----BEGIN ... PRIVATE KEY-----` to its `END` line, escaped newlines too; to the end of the text when it is cut off) prints `[REDACTED]`. (2) A random token of 40 to 128 base64 characters (an AWS secret access key has 40) prints `[REDACTED]`: it needs an upper-case letter, a lower-case letter and a digit, is not only hex (a commit or a digest stays), has at most two `/` and 4.5 bits of entropy for each character, and no `/ _ . = -` touches it (a path, a name, a URL and a number stay). A base64 blob of more than 128 characters stays. A certificate body line (64 characters) is hidden too. (3) The key names `webhook_url`, `passphrase`, `bearer` and `jwt` (also as the end of a name: `slack_webhook_url`, `key_passphrase`) are secret keys in logs, spans, metrics and `analytics` events, and in `key=value` text, query parameters and header names. (4) The `key=value` pass took time that grew with the square of an unbroken run of word characters (40,000 `a` after `http://`: 8.6 s in `refresh_redaction` and in `redact_value`; now 0.07 s and 0.01 s). It gives the same text as before on 200,000 generated strings and every file of the repository. An App that logs a field named `jwt`, `bearer`, `passphrase` or `webhook_url`, or a 40-to-128-character base64 value, sees `[REDACTED]` there now.
+
 ## [4.17.3] - 2026-12-18
 
 ### Fixed

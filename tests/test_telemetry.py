@@ -616,6 +616,77 @@ def test_a_token_after_a_json_unicode_escape_is_hidden() -> None:
         assert redact(word) == word, word
 
 
+@pytest.mark.parametrize(
+    "key", ["webhook_url", "slack_webhook_url", "x-webhook-url", "passphrase", "bearer", "jwt"]
+)
+def test_the_names_of_a_url_with_a_secret_and_of_a_passphrase_are_secret_keys(
+    key: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Log fields, and `key=value` text, whose name is one of these hide the value."""
+    Telemetry.init("secret-keys")
+    capsys.readouterr()
+    logging.getLogger("t").warning("which keys", extra={key: "plain-value-12345"})
+    line = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert line[key] == "[REDACTED]"
+    for text in (f"{key}=plain-value-12345", f'{{"{key}": "plain-value-12345"}}'):
+        assert "plain-value-12345" not in redact(text), text
+
+
+def test_a_private_key_block_is_hidden() -> None:
+    body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+    for text in (
+        f"-----BEGIN PRIVATE KEY-----\\n{body}\\n-----END PRIVATE KEY-----",  # escaped newlines
+        f"key:\n-----BEGIN RSA PRIVATE KEY-----\n{body}\nzzzz\n-----END RSA PRIVATE KEY-----\ndone",
+        f"-----BEGIN ENCRYPTED PRIVATE KEY-----\n{body}\n-----END ENCRYPTED PRIVATE KEY-----",
+        f"-----BEGIN PGP PRIVATE KEY BLOCK-----\n{body}\n-----END PGP PRIVATE KEY BLOCK-----",
+        f"boom -----BEGIN OPENSSH PRIVATE KEY-----\n{body}",  # cut off: no END line
+    ):
+        scrubbed = redact(text)
+        assert body not in scrubbed, text
+        assert "PRIVATE KEY" not in scrubbed, text
+    # What is around the block stays, and a certificate is no private key.
+    assert redact(f"a\n-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\nb") == (
+        "a\n[REDACTED]\nb"
+    )
+    assert "-----BEGIN CERTIFICATE-----" in redact(
+        "-----BEGIN CERTIFICATE-----\nMIIC\n-----END-----"
+    )
+
+
+def test_a_random_token_is_hidden_and_a_hash_a_name_a_path_or_a_blob_is_not() -> None:
+    # The shape of an AWS secret access key (40 characters, two `/`) and a random 40-character
+    # token, built from pieces so that the source holds no secret-looking literal.
+    aws_secret_key = "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY"
+    random40 = "aB3dE5gH7jK9mN1pQ3sT" + "5vW7yZ9bD1fG3hJ5kL7n"
+    for token in (aws_secret_key, random40, random40 + "=="):
+        for template in ("{t}", "value is {t} ok", 'x "{t}"', "({t})", "id:{t},"):
+            assert token not in redact(template.format(t=token)), template
+    kept = (
+        "0e5359d4f3a8b1c2d3e4f5a6b7c8d9e0f1a2b3c4",  # a git commit
+        "sha256:" + "a1b2c3d4" * 8,  # an image digest
+        "123e4567-e89b-12d3-a456-426614174000",  # a UUID
+        "UnsupportedS3AccesspointConfigurationError",  # a long name: little entropy
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr",  # an alphabet: no digit
+        "/Users/SP14016/zitian/infra2_issue_sdk_s1/src/infra2_sdk",  # a path: `_` and 5 `/`
+        "-Users-SP14016-zitian-infra2-sdk-dev--claude-worktrees-relaxed-lamport-a961bd",
+        "ghcr.io/wangzitian0/infra2-sdk/Todo0Canary9Image",
+        "https://example.com/" + random40,  # a URL path is no token: the `/` before it
+        random40[:39],  # 39 characters
+        "Zq9" * 50,  # a blob of 150 characters is data, not a key
+    )
+    for text in kept:
+        assert redact(text) == text, text
+
+
+def test_the_pattern_passes_take_linear_time_on_a_long_unbroken_value() -> None:
+    """A 40,000-character host took 8.9 s (the `key=value` pass tried each start to the end of
+    the run): the bound is 1 s, 400 times the time of the fix on a laptop."""
+    for text in ("http://" + "a" * 40_000, "x" * 40_000, "A1" * 20_000, "k=" * 20_000):
+        started = time.monotonic()
+        redact(text)
+        assert time.monotonic() - started < 1.0, text[:20]
+
+
 def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:
     json_blob = (
         '{"password": "MyS3cret(Pass) with, spaces", '
