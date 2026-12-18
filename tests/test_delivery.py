@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -458,6 +459,60 @@ def test_run_cli_runs_the_checks_of_a_cell(tmp_path: Path) -> None:
     assert res["checks"][1]["stdout_tail"].strip() == "unit ok"  # type: ignore[index]
     assert res["budget_seconds"] == min(40, CELL_POLICIES["local.pre"].budget_seconds)
     assert "local.pre: passed (2 checks of demo-app" in out
+
+
+def test_run_cli_reads_the_manifest_strictly_and_names_a_misspelled_key(tmp_path: Path) -> None:
+    """`write` for `writes` passed silently while the read was tolerant (#413, S3)."""
+
+    def run_with(row_extra: dict[str, object]) -> subprocess.CompletedProcess[str]:
+        row = _py("print('ok')", "unit", cells=["local.pre"], **row_extra)
+        (tmp_path / "runtime-hooks.manifest.json").write_text(
+            json.dumps({"schema_version": 3, "service": "demo/app", "checks": [row]}),
+            encoding="utf-8",
+        )
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "infra2_sdk.delivery",
+                "run",
+                "local.pre",
+                "--cwd",
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    assert run_with({"writes": False}).returncode == 0
+    bad = run_with({"write": False})
+    assert bad.returncode == 1
+    assert re.search(r"checks\.0\.write\b", bad.stderr) and "Extra inputs" in bad.stderr, bad.stderr
+
+
+def test_check_schema_reads_its_hooks_manifest_strictly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest_path = tmp_path / "runtime-hooks.manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "demo/app",
+                "schema_check": {"metadata": "sa_meta:SAFE_DEFAULT", "unknown_key": 1},
+                "checks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = _run_delivery_cli(
+        monkeypatch,
+        ["check-schema", "--database-url", _GATE_URL, "--manifest", str(manifest_path), "--json"],
+    )
+    assert rc != 0
+    assert "unknown_key" in capsys.readouterr().err
 
 
 def test_run_cli_stops_at_the_first_failure_only_when_the_cell_says_so(tmp_path: Path) -> None:
@@ -1867,9 +1922,9 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
     assert stripped_manifest.checks[1].off is not None
     assert stripped_manifest.checks[1].resolve_cells() == ()
     with pytest.raises(ValueError):
-        RuntimeHooksManifest.from_dict(retired_list_manifest, strict=True)
+        RuntimeHooksManifest.from_dict(retired_list_manifest)
 
-    # Legacy strict=False strips retired cells in dict & list forms; strict=True rejects both.
+    # strict=False strips retired cells in dict & list forms; the default rejects both.
     retired_dict_manifest = {
         "schema_version": 3,
         "service": "demo/app",
@@ -1888,7 +1943,7 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
     stripped_dict = RuntimeHooksManifest.from_dict(retired_dict_manifest, strict=False)
     assert stripped_dict.checks[0].resolve_cells() == ("local.pre", "ci.pre")
     with pytest.raises(ValueError, match="unknown cells"):
-        RuntimeHooksManifest.from_dict(retired_dict_manifest, strict=True)
+        RuntimeHooksManifest.from_dict(retired_dict_manifest)
     with pytest.raises(ValueError, match="unknown cells"):
         CheckRow(
             id="unit",
@@ -1896,7 +1951,8 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
             cells={"remove": {"nowhere.cell": {"reason": "bad"}}},
         )
 
-    # Invariant 1: Tolerant Read (strict=False) vs Strict Author (strict=True).
+    # Invariant 1: a read is strict by default; `strict=False` is the read of a manifest that
+    # another repository wrote with another SDK version.
     valid_manifest = RuntimeHooksManifest(
         service="demo/app",
         schema_check={"metadata": "app.db:METADATA"},
@@ -1906,16 +1962,16 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
     future_payload["future_attr"] = "x"
     future_payload["schema_check"]["future_attr"] = "x"
     future_payload["checks"][0]["future_attr"] = "x"
-    assert RuntimeHooksManifest.from_dict(future_payload) == valid_manifest
     future_file = tmp_path / "runtime-hooks.manifest.json"
     future_file.write_text(json.dumps(future_payload), encoding="utf-8")
-    assert RuntimeHooksManifest.from_file(future_file) == valid_manifest
     with pytest.raises(ValueError, match="Extra inputs"):
-        RuntimeHooksManifest.from_dict(future_payload, strict=True)
+        RuntimeHooksManifest.from_dict(future_payload)
     with pytest.raises(ValueError, match="Extra inputs"):
-        RuntimeHooksManifest.from_file(future_file, strict=True)
+        RuntimeHooksManifest.from_file(future_file)
+    assert RuntimeHooksManifest.from_dict(future_payload, strict=False) == valid_manifest
+    assert RuntimeHooksManifest.from_file(future_file, strict=False) == valid_manifest
 
-    # Strict author CLIs (`check-hooks`, `doctor`) reject unknown fields; `delivery run` tolerates.
+    # Every CLI (`check-hooks`, `doctor`, `run`) rejects unknown fields.
     assert _run_delivery_cli(monkeypatch, ["check-hooks", str(future_file)]) == 1
     capsys.readouterr()
     (tmp_path / "env.manifest.json").write_text(
@@ -1950,9 +2006,9 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
         _run_delivery_cli(
             monkeypatch, ["run", "local.pre", "--cwd", str(tmp_path), "--manifest", run_future.name]
         )
-        == 0
+        == 1
     )
-    capsys.readouterr()
+    assert "future_attr" in capsys.readouterr().err
 
     # Doctor per-cell aggregate budget sum check catches overflow even when each check fits alone.
     sum_overflow = {
