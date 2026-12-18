@@ -7,6 +7,13 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 ### Added
 
 - **`delivery`**: `delivery.TRAIN_SLOT_CELLS`, a read-only map from each slot that the release train runs (`preview_gate`, `smoke`, `staging_gate`, `prod_gate`, `scheduled_audit`) to its cells. It is derived from `stages.yaml`, and `check-hooks --strict-train` and `doctor` read it in place of a literal list of cells. The `doctor` detail of `hooks_train_slots` is now `each train cell has a check` (#418).
+- **`delivery`**: `delivery.run_checks`, `delivery.Step` and `delivery.StepResult` are public: the runner of `delivery run`, which infra2 now calls for the cells after a deploy. `run_checks` takes `stall_seconds` (the stall detail prints the limit used, not the default), a bootstrap entry as a shell line or an argv, `secrets` (more values to redact), `describe` (the caller gives the detail of a failed process) and `on_result` (each row when the runner has it). `StepResult.timeout_kind` says whether the runner stopped the process, and `StepResult.ran` is false for a check that did not start. A bootstrap that ran gives a first row `bootstrap` with its seconds, also when it passed, so `delivery run` prints one more row for a cell with a bootstrap, and each row of `delivery run --json` has the two new keys (#418).
+
+### Fixed
+
+- **`delivery run`**: a secret value is redacted from the output as the whole value, before the pattern rules read the text: a rule could change a part of it (the host of a URL, the start of a token) and leave the rest readable. The value is matched without the space around it (#418).
+- **`delivery run`**: the pattern rules of the redaction read the last 8,000 characters of an output, not all of it. One unbroken token of 40 kB took them 8 s after the check had ended, outside the timeout and the budget (#418).
+- **`delivery run`**: a bootstrap that printed nothing for the stall limit says `bootstrap stalled with no output for N s`; a bootstrap that reached its cap says `bootstrap timed out after N s (bootstrap cap)` (#418).
 
 ### Changed
 

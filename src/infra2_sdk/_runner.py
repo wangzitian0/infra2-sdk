@@ -1,9 +1,8 @@
 """Run the checks of one stage cell in a repository: the default pipeline of an App.
 
 ``python -m infra2_sdk.delivery run <cell>`` selects the checks of the cell and its budget, and
-this module runs them (#324 Slice 9). The SDK had a runner until 4.14.4 (``run-cell``, removed
-with no caller); infra2 keeps its own copy for the stages after a deploy. The Canary Todo calls
-this one.
+this module runs them (#324 Slice 9). infra2 selects the checks of a cell after a deploy and
+calls the same ``run_checks`` (#418).
 """
 
 from __future__ import annotations
@@ -15,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -45,7 +44,11 @@ STALL_SECONDS = 90.0
 TIMEOUT_EXIT = 124
 NOT_FOUND_EXIT = 127
 _TAIL = 2000
+# The pattern rules of the redaction read this many characters at the end of an output. Their
+# time grows with the square of one unbroken token: 10 kB took 0.5 s, 40 kB took 8 s (#418).
+_PATTERN_WINDOW = 8000
 _MIN_SECRET = 4  # a shorter value (a flag, a digit) is not redacted
+_REDACTED = "[REDACTED]"
 _BUDGET_SLACK = 0.05
 
 
@@ -60,6 +63,14 @@ class Step:
 
 @dataclass(frozen=True)
 class StepResult:
+    """The result of one step: a check, or the ``bootstrap`` of the cell.
+
+    ``timeout_kind`` is ``"overall"`` or ``"stall"`` when the runner stopped the process, and
+    ``""`` otherwise: a process that exits 124 by itself is not a timeout. ``ran`` is false
+    for a check that did not start; its exit code -1 is also that of a process that a signal
+    ended.
+    """
+
     id: str
     passed: bool
     exit_code: int
@@ -67,6 +78,8 @@ class StepResult:
     detail: str = ""
     stdout_tail: str = ""
     stderr_tail: str = ""
+    timeout_kind: str = ""
+    ran: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "seconds": round(self.seconds, 3)}
@@ -96,9 +109,51 @@ def hook_env(
     return env
 
 
+def _hide(text: str, secrets: Sequence[str]) -> str:
+    """Replace each secret value by the mark, before any other rule reads the text.
+
+    ``secrets`` has the longest value first. A pattern rule that ran first could change a part
+    of a value (the host of a URL, the start of a token) and leave the rest readable.
+    """
+    for secret in secrets:
+        text = text.replace(secret, _REDACTED)
+    return text
+
+
+def _rules(text: str, secrets: Sequence[str]) -> str:
+    """The pattern rules, on a text whose secret values ``_hide`` has replaced."""
+    return redact_value(text, extra_secrets=secrets) if text else ""
+
+
 def _tail(text: str, secrets: Sequence[str]) -> str:
-    """Redact the whole text, then keep its end: a secret is never cut in two."""
-    return redact_value(text, extra_secrets=secrets)[-_TAIL:] if text else ""
+    """The redacted end of an output.
+
+    The secret values go from the whole output, so no value is cut in two. The pattern rules
+    read the last ``_PATTERN_WINDOW`` characters, so their time has a bound.
+    """
+    return _rules(_hide(text, secrets)[-_PATTERN_WINDOW:], secrets)[-_TAIL:]
+
+
+def _described(
+    describe: Callable[[str, str], str] | None, err: str, out: str, secrets: Sequence[str]
+) -> str:
+    """The redacted detail that the caller gives for a failed process, or ``""``."""
+    if describe is None:
+        return ""
+    return _rules(_hide(str(describe(err, out) or ""), secrets)[:_PATTERN_WINDOW], secrets)
+
+
+def _bootstrap_argvs(bootstrap: Sequence[str | Sequence[str]]) -> list[tuple[str, ...]]:
+    """A shell line runs in ``sh -lc``; an argv runs as it is. An entry runs once."""
+    argvs: list[tuple[str, ...]] = []
+    for entry in bootstrap:
+        if isinstance(entry, str):
+            argv = ("sh", "-lc", entry.strip()) if entry.strip() else ()
+        else:
+            argv = tuple(str(part) for part in entry)
+        if argv:
+            argvs.append(argv)
+    return list(dict.fromkeys(argvs))
 
 
 def run_step(
@@ -201,41 +256,74 @@ def _is_secret(name: str, value: str) -> bool:
 def run_checks(
     steps: Sequence[Step],
     *,
-    bootstrap: Sequence[str],
+    bootstrap: Sequence[str | Sequence[str]],
     bootstrap_cap_seconds: float,
     budget_seconds: int,
     stop_on_fail: bool,
     env: Mapping[str, str],
     cwd: Path,
+    stall_seconds: float = STALL_SECONDS,
+    secrets: Sequence[str] = (),
+    describe: Callable[[str, str], str] | None = None,
+    on_result: Callable[[StepResult], None] | None = None,
 ) -> list[StepResult]:
-    """Run the bootstrap commands, then each check, in order, inside the budget of the cell.
+    """Run the bootstrap entries, then each check, in order, inside the budget of the cell.
 
-    The bootstrap commands share ``bootstrap_cap_seconds``; the budget starts after them. Each
-    check gets ``min(its timeout, the rest of the budget)``. With ``stop_on_fail``, the first
-    failure ends the run.
+    A bootstrap entry is a shell line or an argv. The entries share ``bootstrap_cap_seconds``;
+    the budget starts after them. When an entry ran, the first row is ``bootstrap`` with the
+    seconds of all entries, and a failed entry ends the run with that one row. Each check gets
+    ``min(its timeout, the rest of the budget)``. With ``stop_on_fail``, the first failure ends
+    the run, and each check after it has a row with ``ran`` false. A process that prints
+    nothing for ``stall_seconds`` is stopped; 0 or less turns that off.
+
+    The value of each variable of ``env`` with a secret word in its name, and each value of
+    ``secrets``, is redacted from each detail and tail, as the whole value and without the
+    space around it. ``describe(stderr, stdout)`` gives the detail of a process that exits with
+    a non-zero code, or that could not start. It gets the output as the process wrote it, and
+    the runner redacts what it returns. Without it, or when it returns nothing, the detail is
+    ``exited with code N``. A process that the runner stopped does not ask ``describe``.
+
+    ``on_result`` gets each row when the runner has it, in order. A caller that is interrupted
+    in a check then holds the rows of the steps before it.
     """
-    secrets = [v for k, v in env.items() if _is_secret(k, v)]
+    if isinstance(bootstrap, str) or isinstance(secrets, str):
+        # One string is a sequence of its characters: it would run ``sh -lc e`` or hide nothing.
+        raise TypeError("bootstrap and secrets take a sequence of entries, not one string")
+    values = {v.strip() for k, v in env.items() if _is_secret(k, v.strip())}
+    values |= {value.strip() for value in secrets if len(value.strip()) >= _MIN_SECRET}
+    hidden = sorted(values, key=len, reverse=True)
     groups: list[int] = []
+    results: list[StepResult] = []
+
+    def keep(row: StepResult) -> None:
+        results.append(row)
+        if on_result is not None:
+            on_result(row)
+
     try:
-        return _run_all(
+        _run_all(
             steps,
-            bootstrap,
+            _bootstrap_argvs(bootstrap),
             bootstrap_cap_seconds,
             budget_seconds,
             stop_on_fail,
             env,
             cwd,
-            secrets,
+            hidden,
             groups,
+            stall_seconds,
+            describe,
+            keep,
         )
     finally:
         for pgid in groups:  # the helpers of the bootstrap end with the run
             _kill_group(pgid)
+    return results
 
 
 def _run_all(
     steps: Sequence[Step],
-    bootstrap: Sequence[str],
+    bootstrap: Sequence[tuple[str, ...]],
     bootstrap_cap_seconds: float,
     budget_seconds: int,
     stop_on_fail: bool,
@@ -243,32 +331,51 @@ def _run_all(
     cwd: Path,
     secrets: Sequence[str],
     groups: list[int],
-) -> list[StepResult]:
-    results: list[StepResult] = []
-    boot_end = time.monotonic() + bootstrap_cap_seconds
-    for command in dict.fromkeys(c.strip() for c in bootstrap if c.strip()):
-        t0 = time.monotonic()
+    stall_seconds: float,
+    describe: Callable[[str, str], str] | None,
+    keep: Callable[[StepResult], None],
+) -> None:
+    boot_start = time.monotonic()
+    boot_end = boot_start + bootstrap_cap_seconds
+    for argv in bootstrap:
         try:
             code, out, err, kind = run_step(
-                ["sh", "-lc", command],
-                timeout=max(boot_end - t0, 0.001),
+                argv,
+                timeout=max(boot_end - time.monotonic(), 0.001),
                 env=env,
                 cwd=cwd,
+                stall_seconds=stall_seconds,
                 keep_group=groups,
             )
         except OSError as exc:
             code, out, err, kind = NOT_FOUND_EXIT, "", str(exc), ""
         if code != 0:
-            detail = (
-                f"bootstrap timed out ({kind}, cap {bootstrap_cap_seconds:g} s)"
-                if kind
-                else f"bootstrap exited with code {code}"
+            if kind == "stall":
+                detail = f"bootstrap stalled with no output for {stall_seconds:g} s"
+            elif kind:
+                detail = f"bootstrap timed out after {bootstrap_cap_seconds:g} s (bootstrap cap)"
+            else:
+                detail = (
+                    _described(describe, err, out, secrets) or f"bootstrap exited with code {code}"
+                )
+            seconds = time.monotonic() - boot_start
+            keep(
+                StepResult(
+                    "bootstrap",
+                    False,
+                    code,
+                    seconds,
+                    detail,
+                    _tail(out, secrets),
+                    _tail(err, secrets),
+                    kind,
+                )
             )
-            seconds = time.monotonic() - t0
-            tails = (_tail(out, secrets), _tail(err, secrets))
-            return [*results, StepResult("bootstrap", False, code, seconds, detail, *tails)]
+            return
+    if bootstrap:
+        keep(StepResult("bootstrap", True, 0, time.monotonic() - boot_start))
     end = time.monotonic() + budget_seconds
-    for step in steps:
+    for index, step in enumerate(steps):
         t0 = time.monotonic()
         rest = max(end - t0, 0.001)
         # The budget is the sum of the timeouts, so the rest for a check is its own timeout less
@@ -276,21 +383,25 @@ def _run_all(
         by_budget = rest < step.timeout_seconds - _BUDGET_SLACK
         limit = rest if by_budget else float(step.timeout_seconds)
         try:
-            code, out, err, kind = run_step(step.argv, timeout=limit, env=env, cwd=cwd)
+            code, out, err, kind = run_step(
+                step.argv, timeout=limit, env=env, cwd=cwd, stall_seconds=stall_seconds
+            )
         except OSError as exc:
             code, out, err, kind = NOT_FOUND_EXIT, "", str(exc), ""
         seconds = time.monotonic() - t0
         if kind == "stall":
-            detail = f"stalled with no output for {STALL_SECONDS:g} s"
+            detail = f"stalled with no output for {stall_seconds:g} s"
         elif kind:
             detail = (
                 f"timed out after {limit:.1f} s (end of the cell budget)"
                 if by_budget
                 else f"timed out after {step.timeout_seconds} s (check timeout)"
             )
+        elif code == 0:
+            detail = ""
         else:
-            detail = "" if code == 0 else f"exited with code {code}"
-        results.append(
+            detail = _described(describe, err, out, secrets) or f"exited with code {code}"
+        keep(
             StepResult(
                 step.id,
                 code == 0,
@@ -299,13 +410,11 @@ def _run_all(
                 detail,
                 _tail(out, secrets),
                 _tail(err, secrets),
+                kind,
             )
         )
         if code != 0 and (stop_on_fail or time.monotonic() >= end):
             why = "an earlier check failed" if stop_on_fail else "the cell budget ended"
-            results += [
-                StepResult(rest.id, False, -1, 0.0, f"not run: {why}")
-                for rest in steps[steps.index(step) + 1 :]
-            ]
+            for later in steps[index + 1 :]:
+                keep(StepResult(later.id, False, -1, 0.0, f"not run: {why}", ran=False))
             break
-    return results

@@ -35,6 +35,7 @@ from infra2_sdk._core import (
     validate_http_url,
     validate_positive_float,
 )
+from infra2_sdk._runner import Step, StepResult, run_checks
 
 _POLICY_VERSION = 1
 _HOOKS_SCHEMA_VERSION = 3
@@ -879,7 +880,7 @@ def _run_cell_cli(
     rows = [c for c in manifest.checks if cell in c.resolve_cells()]
     # The check of the SDK: the manifest is valid for this SDK version.
     results = [
-        _runner.StepResult(
+        StepResult(
             "hooks",
             True,
             0,
@@ -890,9 +891,7 @@ def _run_cell_cli(
     budget = min(sum(r.timeout_seconds for r in rows), policy.budget_seconds) if rows else 0
     if not rows:
         # A cell with no check of the App is red: nothing of the App was checked.
-        results.append(
-            _runner.StepResult("checks", False, 1, 0.0, f"the manifest has no check for {cell}")
-        )
+        results.append(StepResult("checks", False, 1, 0.0, f"the manifest has no check for {cell}"))
     else:
         required = tuple(
             dict.fromkeys([*manifest.required_env, *(e for r in rows for e in r.required_env)])
@@ -920,10 +919,10 @@ def _run_cell_cli(
             given = {**environ, **({"APP_URL": app_url.strip()} if app_url else {})}
             env = _runner.hook_env(given, required=required, optional=optional, extra=extra)
         except ValueError as exc:
-            results.append(_runner.StepResult("env", False, 2, 0.0, str(exc)))
+            results.append(StepResult("env", False, 2, 0.0, str(exc)))
         else:
-            results += _runner.run_checks(
-                [_runner.Step(r.id, r.argv, r.timeout_seconds) for r in rows],
+            results += run_checks(
+                [Step(r.id, r.argv, r.timeout_seconds) for r in rows],
                 bootstrap=[r.bootstrap for r in rows],
                 bootstrap_cap_seconds=float(metadata["bootstrap_cap_seconds"]),
                 budget_seconds=budget,
@@ -1813,7 +1812,10 @@ __all__ = (
     "CheckRow",
     "RuntimeHooksManifest",
     "STAGE_METADATA",
+    "Step",
+    "StepResult",
     "TRAIN_SLOT_CELLS",
+    "run_checks",
     "run_hook_process",
 )
 

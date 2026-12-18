@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import runpy
@@ -25,6 +26,9 @@ from infra2_sdk.delivery import (
     CellPolicy,
     CheckRow,
     RuntimeHooksManifest,
+    Step,
+    StepResult,
+    run_checks,
     run_hook_process,
 )
 
@@ -677,7 +681,9 @@ def test_a_bootstrap_helper_lives_through_the_checks_and_ends_with_the_run(tmp_p
     )
     code, out, res = _delivery(tmp_path, [check], "run", "ci.pre")
     assert code == 0, out
-    assert res["checks"][1]["stdout_tail"].strip() == "helper alive"  # type: ignore[index]
+    # The bootstrap that ran has its own row, before the checks of the App.
+    assert [c["id"] for c in res["checks"]] == ["hooks", "bootstrap", "uses_helper"]  # type: ignore[index]
+    assert res["checks"][2]["stdout_tail"].strip() == "helper alive"  # type: ignore[index]
     time.sleep(0.3)
     try:
         os.kill(int(pid_file.read_text().strip()), 0)
@@ -685,6 +691,305 @@ def test_a_bootstrap_helper_lives_through_the_checks_and_ends_with_the_run(tmp_p
         return
     os.kill(int(pid_file.read_text().strip()), 9)
     raise AssertionError("the helper of the bootstrap still runs after the run")
+
+
+def _checks(tmp_path: Path, *steps: Step, **options: Any) -> list[StepResult]:
+    """`run_checks` as a caller outside the SDK uses it: infra2, after a deploy (#418)."""
+    options.setdefault("bootstrap", [])
+    options.setdefault("bootstrap_cap_seconds", 20.0)
+    options.setdefault("budget_seconds", 60)
+    options.setdefault("stop_on_fail", False)
+    options.setdefault("env", {"PATH": os.environ["PATH"]})
+    return run_checks(list(steps), cwd=tmp_path, **options)
+
+
+def _step(code: str, step_id: str = "check", timeout: int = 20) -> Step:
+    return Step(step_id, (sys.executable, "-c", code), timeout)
+
+
+def test_run_checks_stops_a_silent_process_at_the_stall_limit_of_the_caller(
+    tmp_path: Path,
+) -> None:
+    started = time.monotonic()
+    (quiet,) = _checks(tmp_path, _step("import time; time.sleep(30)"), stall_seconds=1)
+    assert time.monotonic() - started < 15
+    assert (quiet.passed, quiet.exit_code, quiet.timeout_kind) == (False, 124, "stall")
+    # The detail names the limit that was used, not the default of the SDK.
+    assert quiet.detail == "stalled with no output for 1 s"
+    # 0 turns the stall limit off: the timeout of the check ends the process.
+    (slow,) = _checks(tmp_path, _step("import time; time.sleep(30)", timeout=1), stall_seconds=0)
+    assert (slow.exit_code, slow.timeout_kind) == (124, "overall")
+    assert slow.detail == "timed out after 1 s (check timeout)"
+    # The limit holds for a bootstrap entry too.
+    (boot,) = _checks(tmp_path, _step("print('never')"), bootstrap=["sleep 30"], stall_seconds=1)
+    assert (boot.id, boot.timeout_kind) == ("bootstrap", "stall")
+    # The detail names the stall limit, not the cap: the cap did not end this bootstrap.
+    assert boot.detail == "bootstrap stalled with no output for 1 s"
+    # The limit of a caller that gives none is that of the SDK.
+    assert inspect.signature(run_checks).parameters["stall_seconds"].default == 90.0
+
+
+def test_a_process_that_exits_124_by_itself_is_no_timeout(tmp_path: Path) -> None:
+    (own,) = _checks(tmp_path, _step("import sys; sys.exit(124)"))
+    assert (own.passed, own.exit_code, own.timeout_kind) == (False, 124, "")
+    assert own.detail == "exited with code 124"
+
+
+def test_a_bootstrap_entry_is_a_shell_line_or_an_argv_and_runs_once(tmp_path: Path) -> None:
+    log = tmp_path / "boot.log"
+    append = "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')"
+    argv = (sys.executable, "-c", append, str(log), "$HOME; echo no-shell")
+    line = f"echo shell-$((1 + 1)) >> {log}"
+    results = _checks(tmp_path, _step("print('ok')"), bootstrap=[argv, line, "  ", argv, line])
+    assert [(r.id, r.passed) for r in results] == [("bootstrap", True), ("check", True)]
+    # No shell reads the argv: its words arrive as they are. The shell line runs in a shell.
+    assert log.read_text("utf-8").splitlines() == ["$HOME; echo no-shell", "shell-2"]
+
+
+def test_a_bootstrap_that_ran_has_one_row_with_the_seconds_of_all_entries(
+    tmp_path: Path,
+) -> None:
+    results = _checks(tmp_path, _step("print('ok')"), bootstrap=["sleep 0.2", "sleep 0.3"])
+    assert [r.id for r in results] == ["bootstrap", "check"]
+    assert results[0].passed and 0.5 <= results[0].seconds < 10
+    assert results[0].to_dict()["timeout_kind"] == ""
+    # With no entry there is no row.
+    assert [r.id for r in _checks(tmp_path, _step("print('ok')"), bootstrap=["", "  "])] == [
+        "check"
+    ]
+
+
+def test_a_failed_bootstrap_ends_the_run_with_its_row(tmp_path: Path) -> None:
+    failing = "sleep 0.2; echo before; echo why >&2; exit 7"
+    (row,) = _checks(tmp_path, _step("print('never')"), bootstrap=["sleep 0.2", failing])
+    assert (row.id, row.passed, row.exit_code, row.timeout_kind) == ("bootstrap", False, 7, "")
+    assert row.detail == "bootstrap exited with code 7"
+    assert (row.stdout_tail.strip(), row.stderr_tail.strip()) == ("before", "why")
+    assert row.seconds >= 0.4, "the seconds of all entries, not of the failed one"
+    # The entries share one cap; the row says that the runner stopped the bootstrap.
+    (capped,) = _checks(
+        tmp_path, _step("print('never')"), bootstrap=["sleep 30"], bootstrap_cap_seconds=0.5
+    )
+    assert (capped.exit_code, capped.timeout_kind) == (124, "overall")
+    assert capped.detail == "bootstrap timed out after 0.5 s (bootstrap cap)"
+    # Two entries have one cap: the second gets what the first left, not a cap of its own.
+    (shared,) = _checks(
+        tmp_path,
+        _step("print('never')"),
+        bootstrap=["sleep 2", "sleep 30"],
+        bootstrap_cap_seconds=3.0,
+    )
+    assert shared.timeout_kind == "overall" and 2.9 <= shared.seconds < 4.5
+    # A tail is the end of the output, at most 2000 characters.
+    noisy = f"{sys.executable} -c \"print('a' * 3000 + 'b' * 2000)\"; exit 4"
+    (long,) = _checks(tmp_path, _step("print('never')"), bootstrap=[noisy])
+    assert len(long.stdout_tail) == 2000 and long.stdout_tail.count("b") == 1999
+
+
+def test_the_budget_of_the_checks_starts_after_the_bootstrap(tmp_path: Path) -> None:
+    results = _checks(
+        tmp_path,
+        _step("import time; time.sleep(0.3)", timeout=1),
+        bootstrap=["sleep 1.3"],
+        budget_seconds=1,
+    )
+    assert [(r.id, r.passed) for r in results] == [("bootstrap", True), ("check", True)]
+
+
+def test_run_checks_redacts_the_secrets_of_the_caller(tmp_path: Path) -> None:
+    """A caller knows secret values that no variable name marks: a database URL, a token."""
+    secret = "opaque-" + "z" * 24
+    leak = f"import sys; print('out {secret}'); print('err {secret}', file=sys.stderr); sys.exit(2)"
+    seen: list[str] = []
+
+    def describe(err: str, out: str) -> str:
+        seen.extend((err, out))
+        return f"first line: {err.strip()}"
+
+    results = _checks(
+        tmp_path,
+        _step(leak),
+        bootstrap=[f"echo boot {secret}; exit 3"],
+        secrets=(secret, "ab"),
+        describe=describe,
+    )
+    (boot,) = results
+    assert secret not in "".join((boot.detail, boot.stdout_tail, boot.stderr_tail))
+    assert boot.stdout_tail.startswith("boot ") and boot.stdout_tail.strip() != "boot"
+    (row,) = _checks(tmp_path, _step(leak), secrets=(secret, "ab"), describe=describe)
+    assert secret not in "".join((row.detail, row.stdout_tail, row.stderr_tail))
+    # The caller reads the output as the process wrote it; the runner redacts its answer.
+    assert f"err {secret}\n" in seen and f"out {secret}\n" in seen
+    assert row.detail == "first line: err [REDACTED]"
+    # A value under four characters is not a secret: redacting it would empty the output.
+    (short,) = _checks(tmp_path, _step("print('cab')"), secrets=("ab",))
+    assert short.stdout_tail.strip() == "cab"
+
+
+def test_a_secret_of_the_caller_goes_as_the_whole_value(tmp_path: Path) -> None:
+    """A rule that reads the text first can change a part of a value and leave the rest."""
+    token = "sk_test_abcdefgh1234+TAILPART/zz=="
+    hook = "https://Hooks.Example.com/services/T000/B000/XXXXXXXXXXXXXXXX"
+    database = "postgresql://app:s3cretpw@db.internal:5432/appdb"
+    spaced = "spaced-value-123456"
+    short, long = "abcd-1234", "abcd-1234-efgh-5678"
+    printed = "\n".join((token, hook, database, spaced, long))
+    # The values end a line here, with no line end of their own after them.
+    code = f"import os; print({printed!r} + '.'); print(os.environ['API_TOKEN'].strip() + '.')"
+    (row,) = _checks(
+        tmp_path,
+        _step(code),
+        secrets=(token, hook, database, f"  {spaced}\n", short, long),
+        env={"PATH": os.environ["PATH"], "API_TOKEN": "tok-abcdefgh12345\n"},
+    )
+    assert row.passed
+    hidden = ("TAILPART", "XXXXXXXXXXXXXXXX", "db.internal", "appdb", spaced, "efgh", "tok-abc")
+    for part in hidden:
+        assert part not in row.stdout_tail, part
+    assert row.stdout_tail.count("[REDACTED]") == 6
+    # The detail that the caller gives goes the same way.
+    (failed,) = _checks(
+        tmp_path,
+        _step(f"import sys; print({token!r}, file=sys.stderr); sys.exit(1)"),
+        secrets=(token,),
+        describe=lambda err, out: f"first line: {err.strip()}",
+    )
+    assert failed.detail == "first line: [REDACTED]"
+    # The pattern rules still read what no value names: a bearer token in the output.
+    line = "Authorization: Bearer abcdefghijklmnop1234"
+    bearer = f"import sys; print({line!r}, file=sys.stderr); sys.exit(1)"
+    (unnamed,) = _checks(
+        tmp_path, _step(bearer), describe=lambda err, out: f"first line: {err.strip()}"
+    )
+    assert "abcdefghijklmnop1234" not in unnamed.stderr_tail + unnamed.detail
+    assert "Authorization" in unnamed.stderr_tail
+
+
+def test_the_redaction_of_a_long_output_has_a_bound(tmp_path: Path) -> None:
+    """One unbroken token of 60 kB took the pattern rules about 20 s (#418): outside each limit."""
+    started = time.monotonic()
+    (row,) = _checks(tmp_path, _step("print('f' * 60000)"), secrets=("opaque-value-1",))
+    assert row.passed and time.monotonic() - started < 8
+    assert row.stdout_tail == "f" * 1999 + "\n"
+    # A secret value is hidden in the whole output: a cut never leaves a part of it.
+    secret = "opaque-" + "q" * 7000
+    (cut,) = _checks(
+        tmp_path, _step(f"print('x' * 100 + {secret!r} + 'y' * 1500)"), secrets=(secret,)
+    )
+    assert cut.stdout_tail == "x" * 100 + "[REDACTED]" + "y" * 1500 + "\n"
+    # The detail of the caller too: the values go before the cut.
+    (said,) = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(1)"),
+        secrets=(secret,),
+        describe=lambda err, out: "d" * 7900 + secret,
+    )
+    assert said.detail == "d" * 7900 + "[REDACTED]"
+
+
+def test_on_result_gives_each_row_when_the_runner_has_it(tmp_path: Path) -> None:
+    marker = tmp_path / "second-ran"
+    seen: list[tuple[str, bool, bool]] = []
+    results = _checks(
+        tmp_path,
+        _step("print(1)", "first"),
+        _step(f"open({str(marker)!r}, 'w')", "second"),
+        _step("import sys; sys.exit(1)", "third"),
+        _step("print(4)", "fourth"),
+        bootstrap=["true"],
+        stop_on_fail=True,
+        on_result=lambda row: seen.append((row.id, row.passed, marker.exists())),
+    )
+    assert seen == [
+        ("bootstrap", True, False),
+        ("first", True, False),
+        ("second", True, True),
+        ("third", False, True),
+        ("fourth", False, True),
+    ]
+    assert [(r.id, r.ran, r.exit_code) for r in results] == [
+        ("bootstrap", True, 0),
+        ("first", True, 0),
+        ("second", True, 0),
+        ("third", True, 1),
+        # A check that did not start: the exit code alone does not say so.
+        ("fourth", False, -1),
+    ]
+    assert results[-1].to_dict()["ran"] is False
+
+    # A caller that is interrupted holds the rows of the steps before the interrupt.
+    late = tmp_path / "third-ran"
+    held: list[str] = []
+
+    def stop(row: StepResult) -> None:
+        held.append(row.id)
+        if row.id == "second":
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _checks(
+            tmp_path,
+            _step("print(1)", "first"),
+            _step("print(2)", "second"),
+            _step(f"open({str(late)!r}, 'w')", "third"),
+            on_result=stop,
+        )
+    assert held == ["first", "second"] and not late.exists()
+
+
+def test_a_process_that_a_signal_ended_ran(tmp_path: Path) -> None:
+    (row,) = _checks(tmp_path, _step("import os, signal; os.kill(os.getpid(), signal.SIGHUP)"))
+    assert (row.passed, row.exit_code, row.ran) == (False, -1, True)
+
+
+def test_run_checks_refuses_one_string_for_a_sequence(tmp_path: Path) -> None:
+    """One string is a sequence of its characters: it would run `sh -lc e`, or hide nothing."""
+    with pytest.raises(TypeError, match="not one string"):
+        _checks(tmp_path, _step("print(1)"), bootstrap="echo hi")
+    with pytest.raises(TypeError, match="not one string"):
+        _checks(tmp_path, _step("print(1)"), secrets="opaque-value-1")
+
+
+def test_describe_gives_the_detail_of_a_failed_process_only(tmp_path: Path) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def describe(err: str, out: str) -> str:
+        calls.append((err.strip(), out.strip()))
+        return err.strip().upper()
+
+    failing = "import sys; print('collected'); print('assert 1 == 2', file=sys.stderr); sys.exit(1)"
+    results = _checks(
+        tmp_path,
+        _step("print('fine')", "green"),
+        _step(failing, "red"),
+        _step("import sys; sys.exit(5)", "silent"),
+        _step("import time; time.sleep(30)", "slow", timeout=1),
+        describe=describe,
+    )
+    assert [(r.id, r.detail) for r in results] == [
+        ("green", ""),
+        ("red", "ASSERT 1 == 2"),
+        # With no text from the caller, the exit code is the detail.
+        ("silent", "exited with code 5"),
+        # The runner stopped the process: it says so itself.
+        ("slow", "timed out after 1 s (check timeout)"),
+    ]
+    assert calls == [("assert 1 == 2", "collected"), ("", "")]
+    # A failed bootstrap asks the caller too.
+    (boot,) = _checks(tmp_path, bootstrap=["echo broken >&2; exit 1"], describe=describe)
+    assert (boot.detail, calls[-1]) == ("BROKEN", ("broken", ""))
+    # With no text from the caller, the exit code is the detail of a bootstrap too.
+    (quiet,) = _checks(tmp_path, bootstrap=["exit 3"], describe=describe)
+    assert quiet.detail == "bootstrap exited with code 3"
+    # The runner stopped the bootstrap: it does not ask the caller.
+    asked = len(calls)
+    (capped,) = _checks(
+        tmp_path, bootstrap=["sleep 30"], bootstrap_cap_seconds=0.5, describe=describe
+    )
+    assert capped.timeout_kind == "overall" and len(calls) == asked
+    # A process that could not start has the text of the system as its error output.
+    (missing,) = _checks(tmp_path, Step("missing", ("/no/such/program",), 5), describe=describe)
+    assert missing.exit_code == 127 and "NO SUCH FILE" in missing.detail
 
 
 def test_run_cli_refuses_an_empty_cell_and_a_cell_it_cannot_run(tmp_path: Path) -> None:
