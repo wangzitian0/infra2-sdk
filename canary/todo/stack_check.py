@@ -278,6 +278,74 @@ def check_app(compose: list[str]) -> None:
     assert report["migrations_managed"] is True and report["migrations_pending"] is False, report
     print("stack: alembic check and delivery check-schema ok (class A)")
 
+    # The catalog snapshot reads the real catalog: a migration that drops a column is named.
+    def schema_cmd(*args: str) -> list[str]:
+        return [
+            *compose,
+            "exec",
+            "-T",
+            "todo",
+            "python",
+            "-m",
+            "infra2_sdk.delivery",
+            "check-schema",
+            "--db-url",
+            DB_URL,
+            *args,
+        ]
+
+    def run_sql(statement: str) -> None:
+        code = (
+            "import psycopg, sys\n"
+            "with psycopg.connect(sys.argv[1], autocommit=True) as conn:\n"
+            "    conn.execute(sys.argv[2])"
+        )
+        subprocess.run(
+            [*compose, "exec", "-T", "todo", "python", "-c", code, DB_URL, statement],
+            check=True,
+            timeout=30,
+        )
+
+    snapshot = "/tmp/catalog-snapshot.json"
+    run_sql("ALTER TABLE todos ADD COLUMN snapshot_probe text, ADD COLUMN snapshot_probe_n integer")
+    run_sql("CREATE VIEW snapshot_probe_view AS SELECT id FROM todos")
+    try:
+        subprocess.run(schema_cmd("--write-snapshot", snapshot), check=True, timeout=60)
+        same = subprocess.run(
+            schema_cmd("--against", snapshot, "--json"),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        assert json.loads(same.stdout.splitlines()[-1])["catalog_changes"] == [], same.stdout
+        # The "migration": a lost column, a lost view and a changed type.
+        run_sql("DROP VIEW snapshot_probe_view")
+        run_sql("ALTER TABLE todos DROP COLUMN snapshot_probe")
+        run_sql("ALTER TABLE todos ALTER COLUMN snapshot_probe_n TYPE bigint")
+        lost = subprocess.run(
+            schema_cmd("--against", snapshot, "--json"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    finally:
+        run_sql("DROP VIEW IF EXISTS snapshot_probe_view")
+        run_sql(
+            "ALTER TABLE todos DROP COLUMN IF EXISTS snapshot_probe, "
+            "DROP COLUMN IF EXISTS snapshot_probe_n"
+        )
+    assert lost.returncode == 1, (lost.returncode, lost.stdout, lost.stderr)
+    changes = json.loads(lost.stdout.splitlines()[-1])["catalog_changes"]
+    assert sorted(changes) == sorted(
+        [
+            "lost view public.snapshot_probe_view",
+            "lost column public.todos.snapshot_probe",
+            "type of public.todos.snapshot_probe_n: integer -> bigint",
+        ]
+    ), changes
+    print("stack: delivery check-schema --against names a lost view, column and type (class C)")
+
     def otlp_ready() -> bool:
         try:
             s = _json_get(f"{OTLP_STUB}/stats")

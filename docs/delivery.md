@@ -37,22 +37,43 @@ that another repository wrote with another SDK version.
 | `python -m infra2_sdk.delivery doctor [--cwd .] [--env-manifest env.manifest.json] [--hooks-manifest runtime-hooks.manifest.json] [--json]` | 0 when env & hooks manifests (strict), train slots, stage budgets, and script paths pass; 1 otherwise |
 | `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--expected-sha <hex>] [--expected-digest <digest>] [--timeout-seconds 60] [--interval-seconds 2]` | 0 when HTTP 200 with a healthy body (`status: degraded` does not pass) and all requested identity fields match (exact `==` version, hex-only SHA, digest); 1 at timeout |
 | `python -m infra2_sdk.delivery surface [--url <url>] [--component name=url] [--expected-sha <hex>] [--expected-version <v>] [--expected-digest <digest>] [--expect-status METHOD:/path=CODE[,CODE2]] [--timeout-seconds 80] [--interval-seconds 5] [--json]` | 0 when all health targets, orthogonal 3-axis identity checks, and `--expect-status` assertions pass (`--url` defaults from `$APP_URL`; when `--url` is omitted, `--expected-version` defaults from `$APP_VERSION_REF` if non-empty and not `"local"` and `--expected-sha` defaults from `$APP_COMMIT_SHA`); 1 otherwise |
-| `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--manifest <path> \| --hooks-manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--sql-migrations-dir <dir>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
+| `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--manifest <path> \| --hooks-manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--against <snapshot.json>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
+| `python -m infra2_sdk.delivery check-schema --write-snapshot <snapshot.json> [--database-url <dsn>] [--timeout 15.0]` | 0 the snapshot is written; 3 not evaluated |
 
 ## `check-schema`
 
-Compares SQLAlchemy `--metadata`, `--alembic-config` heads, and/or raw `--sql-migrations-dir`
-`.sql` migrations against live PostgreSQL catalogs (`pg_class`, `pg_attribute`, `pg_enum`) — or
-against changed `git diff` `.sql` files when `--sql-migrations-dir` runs offline without
-`DATABASE_URL`. A `--sql-migrations-dir` that holds no `.sql` file checks nothing: without a
-database the gate exits 3 (not evaluated), and with one `sql_migrations` is not in `checked`.
+Compares SQLAlchemy `--metadata` and `--alembic-config` heads with the live PostgreSQL catalogs
+(`pg_class`, `pg_attribute`, `pg_enum`), and judges a migration by what it does to the catalog, not
+by its SQL text (an App with raw `.sql` migrations has no other fact to read: its migrations build
+names at run time).
 
-- Strips SQL comments (`--`, `/* ... */`), ignores `TEMP`/`TEMPORARY`/`pg_temp.*` tables, and
-  parses `ADD COLUMN ... NOT NULL` alongside `DEFAULT`/`GENERATED`/`IDENTITY` in any clause order.
-- Cross-checks `DROP TABLE [IF EXISTS]` and `ALTER TABLE ... DROP [COLUMN] [IF EXISTS]` against
-  live DB catalogs: missing objects from an already-applied historical cleanup file return Class `A`,
-  while dropping a live table/column or truncating a live table returns Class `C` (and `ALTER COLUMN TYPE`
-  clears automatically once the live column already matches the target SQL type).
+- `--write-snapshot <file>` reads the catalog of `DATABASE_URL` and writes it as JSON: tables, views
+  and materialized views with their columns (type, `NOT NULL`, default), the `CHECK` constraints of
+  tables, and the grants of schemas, tables and views per role (an owner's privileges included, so an
+  owner change shows). It compares nothing, and it exits 3 for a database with no table or view: a
+  snapshot of nothing would let every later comparison pass. A snapshot file that lacks a key, or
+  holds no table or view, is refused the same way.
+- `--against <file>` reads the catalog of `DATABASE_URL` and names what the release of the snapshot
+  loses on it. Blocking, class `C` (`catalog_changes` of the `--json` output): a table, view or column
+  of the snapshot that is gone; a column whose type changed; a `NOT NULL` column without a default
+  that a table of the snapshot gained (the older release does not write it); a schema grant that is
+  gone. Not blocking (`catalog_review`): a `CHECK` constraint that is new or changed, a column that now
+  needs a value, and a table or view grant that is gone (the text output prints these as `REVIEW:`
+  lines). An object that is gone is named once, not with its columns, constraints and grants.
+  Extension objects, the `alembic_version` table and `--ignore-table` tables are left out of both
+  sides. Every schema privilege that is gone blocks, `CREATE` too, because the older release runs its
+  own migration chain at boot.
+- Not seen, because the snapshot holds the shape and not the rows: `TRUNCATE`; a table dropped and
+  created again with the same shape; privileges on sequences, columns and functions; the loss of a
+  unique or primary key; functions and triggers. A CI that must catch a data loss reads the rows
+  itself.
+- Use: apply the chain of the base branch, write a snapshot, apply the chain of the commit, run
+  `--against`. The chain of the commit on its own state (second boot) and the chain of the base on
+  the new state (rollback boot) are replays that the App runs itself; a snapshot does not replace them.
+- Since 4.18.0 there is no `--sql-migrations-dir` and no scan of `.sql` text (argparse refuses the
+  option, exit 2). The field `schema_check.sql_migrations_dir` of the hooks manifest is still
+  accepted, and `check-schema` does not read it; it goes with manifest version 4 (`#409`).
+
 - Component targets (`--component name=https://.../version.json`) ending in `.json` are probed directly
   and accept pure version manifests containing expected identity fields (`version`, `git_sha`, `image_digest`)
   when no unhealthy indicator is present.

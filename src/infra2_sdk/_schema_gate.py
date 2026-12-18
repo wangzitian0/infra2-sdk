@@ -7,11 +7,10 @@ import importlib
 import json
 import os
 import re
-import subprocess
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from pydantic import field_validator
 
@@ -51,7 +50,7 @@ JOIN pg_namespace n ON n.oid = t.typnamespace
 JOIN pg_enum e ON e.enumtypid = t.oid
 WHERE t.typtype = 'e'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_%'
+  AND n.nspname NOT LIKE 'pg\\_%'
 ORDER BY n.nspname, t.typname, e.enumsortorder;
 """
 
@@ -68,361 +67,80 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_attribute a ON a.attrelid = c.oid
 WHERE c.relkind IN ('r', 'p')
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_%'
+  AND n.nspname NOT LIKE 'pg\\_%'
   AND c.relname <> 'alembic_version'
   AND a.attnum > 0
   AND NOT a.attisdropped
 ORDER BY n.nspname, c.relname, a.attnum;
 """
 
-_SQL_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
-_SQL_CREATE_TEMP_RE = re.compile(
-    r"\ACREATE\s+(?:TEMP|TEMPORARY)\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<table>[A-Za-z0-9_.\"]+)",
-    re.I,
+_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+
+_USER_SCHEMA_SQL = (
+    "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'"
 )
-_SQL_DROP_TABLE_RE = re.compile(
-    r"\ADROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<targets>.+?)(?:\s+CASCADE|\s+RESTRICT)?\Z",
-    re.I | re.S,
-)
-_SQL_TRUNCATE_RE = re.compile(
-    r"\ATRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?(?P<targets>.+?)(?:\s+(?:RESTART|CONTINUE)\s+IDENTITY|\s+CASCADE|\s+RESTRICT)*\Z",
-    re.I | re.S,
-)
-_SQL_ALTER_TABLE_RE = re.compile(
-    r"\AALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?P<table>[A-Za-z0-9_.\"]+)\s+(?P<body>.+)\Z",
-    re.I | re.S,
-)
-_SQL_ADD_COL_RE = re.compile(
-    r"\AADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?P<col>[A-Za-z0-9_\"]+)\s+(?P<spec>.+)\Z",
-    re.I | re.S,
-)
-_SQL_DROP_COL_RE = re.compile(
-    r"\ADROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?P<col>[A-Za-z0-9_\"]+)(?:\s+(?:CASCADE|RESTRICT))?\Z",
-    re.I | re.S,
-)
-_SQL_ALTER_TYPE_RE = re.compile(
-    r"\AALTER\s+(?:COLUMN\s+)?(?P<col>[A-Za-z0-9_\"]+)\s+(?:SET\s+DATA\s+)?TYPE\s+(?P<target_type>.+?)(?:\s+USING\b.*|\Z)",
-    re.I | re.S,
-)
-_SQL_TYPE_ALIASES = {
-    "bigint": "int8",
-    "int8": "int8",
-    "bigserial": "int8",
-    "serial8": "int8",
-    "integer": "int4",
-    "int": "int4",
-    "int4": "int4",
-    "serial": "int4",
-    "serial4": "int4",
-    "smallint": "int2",
-    "int2": "int2",
-    "smallserial": "int2",
-    "serial2": "int2",
-    "boolean": "bool",
-    "bool": "bool",
-    "character varying": "varchar",
-    "varchar": "varchar",
-    "character": "bpchar",
-    "char": "bpchar",
-    "bpchar": "bpchar",
-    "text": "text",
-    "timestamp with time zone": "timestamptz",
-    "timestamptz": "timestamptz",
-    "timestamp without time zone": "timestamp",
-    "timestamp": "timestamp",
-    "time with time zone": "timetz",
-    "timetz": "timetz",
-    "time without time zone": "time",
-    "time": "time",
-    "double precision": "float8",
-    "float8": "float8",
-    "real": "float4",
-    "float4": "float4",
-    "numeric": "numeric",
-    "decimal": "numeric",
-    "jsonb": "jsonb",
-    "json": "json",
-    "uuid": "uuid",
-    "bytea": "bytea",
-    "date": "date",
+
+# The catalog snapshot: what an older release of the App needs from the database. Each query
+# leaves out the objects of an extension and the Alembic version table, as `_DB_TABLES_SQL` does.
+_CATALOG_RELATIONS_SQL = f"""
+SELECT n.nspname, c.relname, c.relkind::text, a.attname,
+       format_type(a.atttypid, a.atttypmod), a.attnotnull,
+       COALESCE(pg_get_expr(d.adbin, d.adrelid),
+                CASE WHEN a.attidentity <> '' THEN 'GENERATED AS IDENTITY' END, '')
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+WHERE c.relkind IN ('r', 'p', 'v', 'm')
+  AND {_USER_SCHEMA_SQL}
+  AND c.relname <> 'alembic_version'
+  AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
+ORDER BY n.nspname, c.relname, a.attnum;
+"""
+
+_CATALOG_CHECKS_SQL = f"""
+SELECT n.nspname, c.relname, k.conname, pg_get_constraintdef(k.oid)
+FROM pg_constraint k
+JOIN pg_class c ON c.oid = k.conrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE k.contype = 'c'
+  AND c.relkind IN ('r', 'p')
+  AND {_USER_SCHEMA_SQL}
+  AND c.relname <> 'alembic_version'
+  AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
+ORDER BY n.nspname, c.relname, k.conname;
+"""
+
+# One row per role and privilege. A NULL ACL means the default one (the owner holds every
+# privilege), so `acldefault` makes the owner's rows appear: an owner change then shows as the
+# old owner losing its privileges. A role that is NULL in `pg_roles` is PUBLIC.
+_CATALOG_GRANTS_SQL = f"""
+SELECT 'schema', n.nspname, '', COALESCE(g.rolname, 'PUBLIC'), x.privilege_type
+FROM pg_namespace n
+CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) x
+LEFT JOIN pg_roles g ON g.oid = x.grantee
+WHERE {_USER_SCHEMA_SQL}
+UNION ALL
+SELECT CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'matview' ELSE 'table' END,
+       n.nspname, c.relname, COALESCE(g.rolname, 'PUBLIC'), x.privilege_type
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) x
+LEFT JOIN pg_roles g ON g.oid = x.grantee
+WHERE c.relkind IN ('r', 'p', 'v', 'm')
+  AND {_USER_SCHEMA_SQL}
+  AND c.relname <> 'alembic_version'
+  AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
+ORDER BY 1, 2, 3, 4, 5;
+"""
+
+_RELKIND_NAMES = {"r": "table", "p": "table", "v": "view", "m": "matview"}
+_KIND_LABELS = {
+    "table": "table",
+    "view": "view",
+    "matview": "materialized view",
+    "schema": "schema",
 }
-
-
-def _normalize_pg_sql_type(raw: str) -> str:
-    text = " ".join(raw.split()).lower()
-    text = re.sub(r"\s+collate\s+\S+", "", text)
-    arr_suffix = ""
-    while text.endswith("[]") or text.endswith(" array"):
-        arr_suffix += "[]"
-        text = text[:-2].strip() if text.endswith("[]") else text[:-6].strip()
-    mod = ""
-    if m := re.search(r"\(\s*([^)]+?)\s*\)", text):
-        inner = ",".join(part.strip() for part in m.group(1).split(","))
-        mod = f"({inner})"
-        text = " ".join(f"{text[: m.start()]} {text[m.end() :]}".split())
-    base = _SQL_TYPE_ALIASES.get(text, text)
-    return f"{base}{mod}{arr_suffix}"
-
-
-def _sql_type_matches_udt(target_sql_type: str, live_udt: str) -> bool:
-    return _normalize_pg_sql_type(target_sql_type) == _normalize_pg_sql_type(live_udt)
-
-
-_SQL_NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b", re.I)
-_SQL_SAFE_DEFAULT_RE = re.compile(r"\b(?:DEFAULT|GENERATED|IDENTITY)\b", re.I)
-
-
-def _strip_sql_comments_and_split(sql_text: str) -> list[str]:
-    """Strip ``--`` and ``/* ... */`` comments (preserving quotes) and split statements on ``;``."""
-    statements: list[str] = []
-    buf: list[str] = []
-    i = 0
-    n = len(sql_text)
-    while i < n:
-        ch = sql_text[i]
-        if ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
-            end = sql_text.find("\n", i + 2)
-            buf.append(" ")
-            i = n if end < 0 else end + 1
-            continue
-        if ch == "/" and i + 1 < n and sql_text[i + 1] == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if sql_text[i : i + 2] == "/*":
-                    depth += 1
-                    i += 2
-                elif sql_text[i : i + 2] == "*/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            buf.append(" ")
-            continue
-        if ch == "'":
-            start = i
-            i += 1
-            while i < n:
-                if sql_text[i] == "'" and i + 1 < n and sql_text[i + 1] == "'":
-                    i += 2
-                    continue
-                if sql_text[i] == "'":
-                    i += 1
-                    break
-                i += 1
-            buf.append(sql_text[start:i])
-            continue
-        if ch == "$":
-            tag_match = re.match(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$", sql_text[i:])
-            if tag_match:
-                tag = tag_match.group(0)
-                end = sql_text.find(tag, i + len(tag))
-                if end >= 0:
-                    buf.append(sql_text[i : end + len(tag)])
-                    i = end + len(tag)
-                    continue
-        if ch == ";":
-            stmt = " ".join("".join(buf).split())
-            if stmt:
-                statements.append(stmt)
-            buf.clear()
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    tail = " ".join("".join(buf).split())
-    if tail:
-        statements.append(tail)
-    return statements
-
-
-def _unquote_ident(raw: str) -> str:
-    return raw.strip().strip('"').strip()
-
-
-def _parse_sql_table(raw: str, *, default_schema: str = "public") -> tuple[str, str]:
-    cleaned = raw.strip()
-    if "." in cleaned:
-        schema_part, table_part = cleaned.split(".", 1)
-        return _unquote_ident(schema_part), _unquote_ident(table_part)
-    return default_schema, _unquote_ident(cleaned)
-
-
-def _split_top_level_commas(text: str) -> list[str]:
-    parts: list[str] = []
-    buf: list[str] = []
-    depth = 0
-    in_quote = False
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if ch == "'":
-            in_quote = not in_quote
-        elif not in_quote:
-            if ch == "(":
-                depth += 1
-            elif ch == ")" and depth > 0:
-                depth -= 1
-            elif ch == "," and depth == 0:
-                part = "".join(buf).strip()
-                if part:
-                    parts.append(part)
-                buf.clear()
-                i += 1
-                continue
-        buf.append(ch)
-        i += 1
-    tail = "".join(buf).strip()
-    if tail:
-        parts.append(tail)
-    return parts
-
-
-def _changed_sql_files_offline(sql_dir: Path) -> list[Path]:
-    """Return changed/untracked ``.sql`` files in ``sql_dir`` when inspecting offline."""
-    resolved = sql_dir.resolve()
-    try:
-        proc = subprocess.run(
-            ["git", "status", "--porcelain", "--", str(resolved)],
-            cwd=resolved.parent,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        proc = None
-    if proc is not None and proc.returncode == 0:
-        changed: list[Path] = []
-        git_root_proc = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=resolved.parent,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        root = Path(git_root_proc.stdout.strip()) if git_root_proc.returncode == 0 else resolved
-        for line in proc.stdout.splitlines():
-            rel = line[3:].strip().split(" -> ")[-1]
-            cand = (root / rel).resolve()
-            if cand.suffix.lower() == ".sql" and cand.is_file() and cand.is_relative_to(resolved):
-                changed.append(cand)
-        if changed:
-            return sorted(dict.fromkeys(changed))
-        if proc.stdout == "":
-            # Compare diff against HEAD~1 when available; shallow clones fall back to full scan.
-            diff = subprocess.run(
-                ["git", "diff", "--name-only", "HEAD~1", "HEAD", "--", str(resolved)],
-                cwd=resolved.parent,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if diff.returncode == 0:
-                if diff.stdout.strip():
-                    return sorted(
-                        (root / p.strip()).resolve()
-                        for p in diff.stdout.splitlines()
-                        if p.strip().endswith(".sql") and (root / p.strip()).is_file()
-                    )
-                return []
-    return sorted(p for p in resolved.rglob("*.sql") if p.is_file())
-
-
-def _has_sql_files(sql_dir: Path) -> bool:
-    """Whether the directory holds a ``.sql`` file at all: an empty one has nothing to check."""
-    return any(p.is_file() for p in sql_dir.rglob("*.sql"))
-
-
-def _scan_sql_migrations(
-    sql_dir: Path,
-    *,
-    live_tables: Mapping[tuple[str, str], Mapping[str, str]] | None,
-    default_schema: str = "public",
-    ignore_tables: Collection[tuple[str, str]] = (),
-) -> list[str]:
-    """Scan raw ``.sql`` migrations for destructive DDL and unsafe ``NOT NULL`` additions."""
-    if not sql_dir.is_dir():
-        raise GateNotEvaluated(f"sql_migrations_dir {sql_dir} is not a directory")
-    files = (
-        _changed_sql_files_offline(sql_dir)
-        if live_tables is None
-        else sorted(p for p in sql_dir.rglob("*.sql") if p.is_file())
-    )
-    ignored = {(str(s), str(t)) for s, t in ignore_tables}
-    findings: list[str] = []
-    temp_tables: set[str] = set()
-
-    def _is_temp(schema_name: str, table_name: str) -> bool:
-        return schema_name == "pg_temp" or table_name in temp_tables
-
-    for path in files:
-        text = path.read_text(encoding="utf-8")
-        for stmt in _strip_sql_comments_and_split(text):
-            if m := _SQL_CREATE_TEMP_RE.match(stmt):
-                _, tbl = _parse_sql_table(m.group("table"), default_schema=default_schema)
-                temp_tables.add(tbl)
-                continue
-            if m := _SQL_DROP_TABLE_RE.match(stmt):
-                for raw_target in _split_top_level_commas(m.group("targets")):
-                    tok = raw_target.split()[0]
-                    schema_name, tbl_name = _parse_sql_table(tok, default_schema=default_schema)
-                    key = (schema_name, tbl_name)
-                    if key in ignored or _is_temp(schema_name, tbl_name):
-                        continue
-                    if live_tables is None or key in live_tables:
-                        findings.append(f"{path.name}: DROP TABLE {schema_name}.{tbl_name}")
-                continue
-            if m := _SQL_TRUNCATE_RE.match(stmt):
-                for raw_target in _split_top_level_commas(m.group("targets")):
-                    tok = raw_target.split()[0]
-                    schema_name, tbl_name = _parse_sql_table(tok, default_schema=default_schema)
-                    key = (schema_name, tbl_name)
-                    if key in ignored or _is_temp(schema_name, tbl_name):
-                        continue
-                    if live_tables is None or key in live_tables:
-                        findings.append(f"{path.name}: TRUNCATE {schema_name}.{tbl_name}")
-                continue
-            if m := _SQL_ALTER_TABLE_RE.match(stmt):
-                schema_name, tbl_name = _parse_sql_table(
-                    m.group("table"), default_schema=default_schema
-                )
-                key = (schema_name, tbl_name)
-                if key in ignored or _is_temp(schema_name, tbl_name):
-                    continue
-                for clause in _split_top_level_commas(m.group("body")):
-                    if dc := _SQL_DROP_COL_RE.match(clause):
-                        col = _unquote_ident(dc.group("col"))
-                        if live_tables is None or (key in live_tables and col in live_tables[key]):
-                            findings.append(
-                                f"{path.name}: DROP COLUMN {schema_name}.{tbl_name}.{col}"
-                            )
-                    elif at := _SQL_ALTER_TYPE_RE.match(clause):
-                        col = _unquote_ident(at.group("col"))
-                        target_type = at.group("target_type")
-                        if live_tables is None or (
-                            key in live_tables
-                            and col in live_tables[key]
-                            and not _sql_type_matches_udt(target_type, live_tables[key][col])
-                        ):
-                            findings.append(
-                                f"{path.name}: ALTER COLUMN TYPE {schema_name}.{tbl_name}.{col}"
-                            )
-                    elif ac := _SQL_ADD_COL_RE.match(clause):
-                        col = _unquote_ident(ac.group("col"))
-                        spec = ac.group("spec")
-                        if (
-                            _SQL_NOT_NULL_RE.search(spec)
-                            and not _SQL_SAFE_DEFAULT_RE.search(spec)
-                            and (
-                                live_tables is None
-                                or (key in live_tables and col not in live_tables[key])
-                            )
-                        ):
-                            findings.append(
-                                f"{path.name}: ADD COLUMN NOT NULL without default "
-                                f"{schema_name}.{tbl_name}.{col}"
-                            )
-    return findings
 
 
 class GateNotEvaluated(RuntimeError):
@@ -470,6 +188,197 @@ def _fetch_db_columns(
     return tables, frozenset(needs_value), frozenset(owned)
 
 
+class CatalogColumn(ContractModel):
+    name: str
+    type: str
+    not_null: bool = False
+    # The default expression, or ``GENERATED AS IDENTITY``; empty for none.
+    default: str = ""
+
+
+class CatalogRelation(ContractModel):
+    schema_name: str
+    name: str
+    kind: Literal["table", "view", "matview"]
+    columns: tuple[CatalogColumn, ...] = ()
+
+
+class CatalogCheck(ContractModel):
+    schema_name: str
+    table_name: str
+    name: str
+    definition: str
+
+
+class CatalogGrant(ContractModel):
+    kind: Literal["schema", "table", "view", "matview"]
+    schema_name: str
+    # Empty for a schema.
+    object_name: str = ""
+    role: str
+    privilege: str
+
+
+class CatalogSnapshot(ContractModel):
+    """The catalog of a database at one point: tables, views, columns, CHECK constraints, grants.
+
+    ``check-schema --write-snapshot`` writes it and ``--against`` compares a database with it.
+    """
+
+    format: Literal[1]
+    relations: tuple[CatalogRelation, ...]
+    checks: tuple[CatalogCheck, ...]
+    grants: tuple[CatalogGrant, ...]
+
+
+def _read_catalog(cur: Any) -> CatalogSnapshot:
+    """Read the catalog snapshot with the cursor of a read-only connection."""
+    # `format_type` and `pg_get_expr` print a name without its schema when the search path shows
+    # it: with only pg_catalog on the path every user object is qualified, so a role or database
+    # `search_path` setting cannot change a type or a default between two snapshots.
+    cur.execute("SET search_path TO pg_catalog")
+    cur.execute(_CATALOG_RELATIONS_SQL)
+    relations: dict[tuple[str, str], tuple[str, list[CatalogColumn]]] = {}
+    for schema_name, rel_name, relkind, col_name, col_type, not_null, default in cur.fetchall():
+        key = (str(schema_name), str(rel_name))
+        columns = relations.setdefault(key, (_RELKIND_NAMES[str(relkind)], []))[1]
+        if col_name is not None:
+            columns.append(
+                CatalogColumn(
+                    name=str(col_name),
+                    type=str(col_type),
+                    not_null=bool(not_null),
+                    default=str(default or ""),
+                )
+            )
+    cur.execute(_CATALOG_CHECKS_SQL)
+    checks = tuple(
+        CatalogCheck(
+            schema_name=str(schema_name),
+            table_name=str(table_name),
+            name=str(name),
+            definition=str(definition),
+        )
+        for schema_name, table_name, name, definition in cur.fetchall()
+    )
+    cur.execute(_CATALOG_GRANTS_SQL)
+    grants = tuple(
+        CatalogGrant(
+            kind=kind,
+            schema_name=str(schema_name),
+            object_name=str(object_name),
+            role=str(role),
+            privilege=str(privilege),
+        )
+        for kind, schema_name, object_name, role, privilege in cur.fetchall()
+    )
+    return CatalogSnapshot(
+        format=1,
+        relations=tuple(
+            CatalogRelation(
+                schema_name=schema_name, name=rel_name, kind=kind, columns=tuple(columns)
+            )
+            for (schema_name, rel_name), (kind, columns) in relations.items()
+        ),
+        checks=checks,
+        grants=grants,
+    )
+
+
+def load_catalog_snapshot(path: str | Path) -> CatalogSnapshot:
+    """Read a snapshot file that ``write_catalog_snapshot`` wrote."""
+    try:
+        snapshot = CatalogSnapshot.model_validate_json(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise GateNotEvaluated(f"snapshot {path} cannot be read: {exc}") from None
+    if not snapshot.relations:
+        raise GateNotEvaluated(f"snapshot {path} holds no table or view: it compares nothing")
+    return snapshot
+
+
+def compare_catalogs(
+    older: CatalogSnapshot,
+    newer: CatalogSnapshot,
+    *,
+    ignore_tables: Collection[tuple[str, str]] = (),
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Name what the release of ``older`` loses on the database of ``newer``.
+
+    Returns ``(lost, review)``. ``lost`` blocks: a table, view or column of ``older`` that is
+    gone, a column whose type changed, a NOT NULL column without a default that an existing
+    table gained (the older release does not write it), and a schema grant that is gone.
+    ``review`` does not block: a CHECK constraint that is new or changed, a column that now
+    needs a value, and a table or view grant that is gone. An object that is gone is named once:
+    its columns, constraints and grants are not.
+    """
+    ignored = {(str(s), str(t)) for s, t in ignore_tables}
+
+    def relations(snapshot: CatalogSnapshot) -> dict[tuple[str, str], CatalogRelation]:
+        return {
+            (r.schema_name, r.name): r
+            for r in snapshot.relations
+            if (r.schema_name, r.name) not in ignored
+        }
+
+    before, after = relations(older), relations(newer)
+    lost: list[str] = []
+    review: list[str] = []
+    gone: set[tuple[str, str]] = set()
+    for key, old in sorted(before.items()):
+        new = after.get(key)
+        name = f"{key[0]}.{key[1]}"
+        if new is None or new.kind != old.kind:
+            gone.add(key)
+            lost.append(f"lost {_KIND_LABELS[old.kind]} {name}")
+            continue
+        new_columns = {c.name: c for c in new.columns}
+        for column in old.columns:
+            now = new_columns.get(column.name)
+            if now is None:
+                lost.append(f"lost column {name}.{column.name}")
+            elif now.type != column.type:
+                lost.append(f"type of {name}.{column.name}: {column.type} -> {now.type}")
+            elif now.not_null and not now.default and not (column.not_null and not column.default):
+                review.append(f"{name}.{column.name} now needs a value (NOT NULL, no default)")
+        if old.kind == "table":
+            old_columns = {c.name for c in old.columns}
+            lost.extend(
+                f"new NOT NULL column without default {name}.{c.name}"
+                for c in new.columns
+                if c.name not in old_columns and c.not_null and not c.default
+            )
+    old_checks = {(c.schema_name, c.table_name, c.name): c.definition for c in older.checks}
+    for check in newer.checks:
+        key = (check.schema_name, check.table_name)
+        if key in ignored or key in gone:
+            continue
+        previous = old_checks.get((*key, check.name))
+        if previous != check.definition:
+            state = "is new" if previous is None else "changed"
+            review.append(f"CHECK {check.name} of {key[0]}.{key[1]} {state}")
+    still_granted = {
+        (g.kind, g.schema_name, g.object_name, g.role, g.privilege) for g in newer.grants
+    }
+    for grant in older.grants:
+        if (grant.schema_name, grant.object_name) in ignored | gone:
+            continue
+        if (grant.kind, grant.schema_name, grant.object_name, grant.role, grant.privilege) in (
+            still_granted
+        ):
+            continue
+        target = (
+            grant.schema_name
+            if grant.kind == "schema"
+            else f"{grant.schema_name}.{grant.object_name}"
+        )
+        # A schema revoke takes the whole schema from a role. A table revoke narrows one
+        # object, and a least-privilege change does that on purpose (truealpha effe4f80).
+        (lost if grant.kind == "schema" else review).append(
+            f"revoked {grant.privilege} on {_KIND_LABELS[grant.kind]} {target} from {grant.role}"
+        )
+    return tuple(lost), tuple(review)
+
+
 def _check_alembic_pending(
     cur: Any,
     *,
@@ -478,7 +387,7 @@ def _check_alembic_pending(
 ) -> bool:
     if not alembic_config_path:
         return False
-    if not _SQL_IDENT_RE.fullmatch(default_schema):
+    if not _IDENT_RE.fullmatch(default_schema):
         raise ValueError(f"invalid schema identifier {default_schema!r}")
     try:
         alembic_cfg_mod = importlib.import_module("alembic.config")
@@ -643,6 +552,9 @@ class SchemaDiffReport(ContractModel):
     new_tables: tuple[tuple[str, str], ...] = ()
     dropped_tables: tuple[tuple[str, str], ...] = ()
     enum_discrepancies: tuple[EnumDiscrepancy, ...] = ()
+    # What the older release loses on the database (blocks), and what to review (does not).
+    catalog_changes: tuple[str, ...] = ()
+    catalog_review: tuple[str, ...] = ()
     migrations_pending: bool = False
     migrations_managed: bool = False
     rollback_class: Literal["A", "C"] = ROLLBACK_CLASS_A
@@ -787,6 +699,54 @@ def classify_rollback(
     return ROLLBACK_CLASS_A, ""
 
 
+_T = TypeVar("_T")
+
+
+def _read_database(database_url: str, connect_timeout: float, read: Callable[[Any], _T]) -> _T:
+    """Run ``read`` with the cursor of a read-only connection; every failure is "not evaluated"."""
+    psycopg = require_optional("psycopg", extra="postgres")
+    dsn = normalize_postgres_dsn(database_url)
+    timeout_arg = ceil_min_one(connect_timeout)
+    target_dsn, opts = merge_postgres_options(
+        dsn,
+        f"-c statement_timeout={timeout_arg * 1000}",
+        "-c default_transaction_read_only=on",
+    )
+    try:
+        conn = psycopg.connect(target_dsn, connect_timeout=timeout_arg, options=opts)
+    except Exception as exc:  # noqa: BLE001
+        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from None
+    try:
+        with conn, conn.cursor() as cur:
+            return read(cur)
+    except Exception as exc:  # noqa: BLE001
+        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from None
+
+
+def write_catalog_snapshot(
+    database_url: str,
+    path: str | Path,
+    *,
+    connect_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+) -> CatalogSnapshot:
+    """Read the catalog of the database and write it to ``path`` as JSON."""
+    connect_timeout = validate_positive_float(connect_timeout, label="connect_timeout")
+    if not database_url.strip():
+        raise GateNotEvaluated("DATABASE_URL is required")
+    snapshot = _read_database(database_url, connect_timeout, _read_catalog)
+    if not snapshot.relations:
+        raise GateNotEvaluated(
+            "the database holds no user table or view: a snapshot of nothing compares nothing"
+        )
+    try:
+        Path(path).write_text(
+            json.dumps(snapshot.to_dict(), indent=1, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    except OSError as exc:
+        raise GateNotEvaluated(f"snapshot {path} cannot be written: {exc}") from None
+    return snapshot
+
+
 def check_schema(
     database_url: str = "",
     *,
@@ -794,49 +754,25 @@ def check_schema(
     expected_tables: Mapping[tuple[str, str], Mapping[str, str]] | None = None,
     expected_enums: Sequence[EnumSchemaSpec] = (),
     alembic_config_path: str | None = None,
-    sql_migrations_dir: str | Path | None = None,
+    against: CatalogSnapshot | None = None,
     default_schema: str = "public",
     connect_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
     ignore_tables: Collection[tuple[str, str]] = (),
 ) -> SchemaDiffReport:
-    """Compare table names, column names and enum labels of the code with the database."""
+    """Compare the code and the older release (``against``) with the database."""
     connect_timeout = validate_positive_float(connect_timeout, label="connect_timeout")
-    sql_dir_path = Path(sql_migrations_dir) if sql_migrations_dir is not None else None
     if (
         metadata is None
         and not expected_tables
         and not expected_enums
         and not alembic_config_path
-        and sql_dir_path is None
+        and against is None
     ):
         raise GateNotEvaluated(
-            "nothing to compare: give --metadata, --alembic-config, or --sql-migrations-dir"
+            "nothing to compare: give --metadata, --alembic-config, or --against"
         )
     if not database_url.strip():
-        if sql_dir_path is None:
-            raise GateNotEvaluated("DATABASE_URL is required")
-        ignored = {(str(schema), str(table)) for schema, table in ignore_tables}
-        sql_findings = _scan_sql_migrations(
-            sql_dir_path,
-            live_tables=None,
-            default_schema=default_schema,
-            ignore_tables=ignored,
-        )
-        if not _has_sql_files(sql_dir_path):
-            raise GateNotEvaluated(f"sql_migrations_dir {sql_dir_path} holds no .sql file")
-        reason = (
-            f"sql migrations violate zero-downtime policy: {_name_list(sql_findings)}"
-            if sql_findings
-            else ""
-        )
-        return SchemaDiffReport(
-            migrations_managed=True,
-            rollback_class=ROLLBACK_CLASS_C if sql_findings else ROLLBACK_CLASS_A,
-            blocking_reason=reason,
-            checked=("sql_migrations",),
-        )
-    psycopg = require_optional("psycopg", extra="postgres")
-    dsn = normalize_postgres_dsn(database_url)
+        raise GateNotEvaluated("DATABASE_URL is required")
     target_tables = _normalize_expected_tables(
         expected_tables, metadata=metadata, default_schema=default_schema
     )
@@ -848,28 +784,34 @@ def check_schema(
             by_key.setdefault((spec.schema_name, spec.name), spec)
         merged_enums = list(by_key.values())
 
-    timeout_arg = ceil_min_one(connect_timeout)
-    target_dsn, opts = merge_postgres_options(
-        dsn,
-        f"-c statement_timeout={timeout_arg * 1000}",
-        "-c default_transaction_read_only=on",
-    )
-    try:
-        conn = psycopg.connect(target_dsn, connect_timeout=timeout_arg, options=opts)
-    except Exception as exc:  # noqa: BLE001
-        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from None
+    def read(cur: Any) -> tuple[Any, ...]:
+        live_enums, extension_enums = _fetch_db_enums(cur)
+        live_tables, needs_value, extension_tables = _fetch_db_columns(cur)
+        pending = _check_alembic_pending(
+            cur,
+            alembic_config_path=alembic_config_path,
+            default_schema=default_schema,
+        )
+        catalog = _read_catalog(cur) if against is not None else None
+        return (
+            live_enums,
+            extension_enums,
+            live_tables,
+            needs_value,
+            extension_tables,
+            pending,
+            catalog,
+        )
 
-    try:
-        with conn, conn.cursor() as cur:
-            live_enums, extension_enums = _fetch_db_enums(cur)
-            live_tables, needs_value, extension_tables = _fetch_db_columns(cur)
-            pending = _check_alembic_pending(
-                cur,
-                alembic_config_path=alembic_config_path,
-                default_schema=default_schema,
-            )
-    except Exception as exc:  # noqa: BLE001
-        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from None
+    (
+        live_enums,
+        extension_enums,
+        live_tables,
+        needs_value,
+        extension_tables,
+        pending,
+        catalog,
+    ) = _read_database(database_url, connect_timeout, read)
 
     ignored = {(str(schema), str(table)) for schema, table in ignore_tables}
     live_tables = {key: cols for key, cols in live_tables.items() if key not in ignored}
@@ -968,29 +910,29 @@ def check_schema(
         migrations_managed=managed,
     )
     checked = ("tables", "columns", "enum_labels") if compares_schema else ()
-    if sql_dir_path is not None:
-        sql_findings = _scan_sql_migrations(
-            sql_dir_path,
-            live_tables=live_tables,
-            default_schema=default_schema,
-            ignore_tables=ignored,
-        )
-        if _has_sql_files(sql_dir_path):
-            checked = (*checked, "sql_migrations")
-        if sql_findings:
-            sql_reason = f"sql migrations violate zero-downtime policy: {_name_list(sql_findings)}"
+    catalog_lost: tuple[str, ...] = ()
+    catalog_review: tuple[str, ...] = ()
+    if against is not None and catalog is not None:
+        catalog_lost, catalog_review = compare_catalogs(against, catalog, ignore_tables=ignored)
+        checked = (*checked, "catalog_snapshot")
+        if catalog_lost:
+            catalog_reason = (
+                f"the database lost what the older release needs: {_name_list(catalog_lost)}"
+            )
             rollback_class = ROLLBACK_CLASS_C
-            blocking_reason = f"{blocking_reason}; {sql_reason}" if blocking_reason else sql_reason
-    if sql_dir_path is not None and not checked and not managed:
-        raise GateNotEvaluated(f"sql_migrations_dir {sql_dir_path} holds no .sql file")
+            blocking_reason = (
+                f"{blocking_reason}; {catalog_reason}" if blocking_reason else catalog_reason
+            )
     return SchemaDiffReport(
         additive_columns=tuple(additive_cols),
         dropped_columns=tuple(dropped_cols),
         new_tables=tuple(new_tables),
         dropped_tables=tuple(dropped_tables),
         enum_discrepancies=enum_diffs,
+        catalog_changes=catalog_lost,
+        catalog_review=catalog_review,
         migrations_pending=pending,
-        migrations_managed=managed or sql_dir_path is not None,
+        migrations_managed=managed or against is not None,
         rollback_class=rollback_class,
         blocking_reason=blocking_reason,
         checked=checked + (("alembic_heads",) if managed else ()),
@@ -1000,7 +942,7 @@ def check_schema(
 def _qualified_table(name: str, *, default_schema: str = "public") -> tuple[str, str]:
     schema, sep, table = name.strip().rpartition(".")
     parts = (schema if sep else default_schema, table)
-    if not all(_SQL_IDENT_RE.fullmatch(part) for part in parts):
+    if not all(_IDENT_RE.fullmatch(part) for part in parts):
         raise ValueError(f"invalid table name {name!r}; use SCHEMA.TABLE")
     return parts
 
@@ -1039,10 +981,20 @@ def run_check_schema_cli(
     parser.add_argument("--metadata", help="Dotted module:ATTR pointing to MetaData or enum stub")
     parser.add_argument("--label", default="", help="Optional service label for output")
     parser.add_argument("--alembic-config")
-    parser.add_argument(
-        "--sql-migrations-dir",
+    snapshot_mode = parser.add_mutually_exclusive_group()
+    snapshot_mode.add_argument(
+        "--write-snapshot",
+        type=Path,
         default=None,
-        help="Directory of raw .sql migrations to scan against live DB (or git diff if offline)",
+        metavar="FILE",
+        help="Write the catalog of the database to FILE and exit; compare nothing",
+    )
+    snapshot_mode.add_argument(
+        "--against",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Snapshot of the older release: block when the database lost what it holds",
     )
     parser.add_argument(
         "--timeout",
@@ -1061,6 +1013,24 @@ def run_check_schema_cli(
     parser.add_argument("--json", action="store_true", dest="as_json")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.write_snapshot is not None:
+        if args.metadata or args.alembic_config or args.manifest or args.import_modules:
+            parser.error(
+                "--write-snapshot compares nothing: do not give --metadata, "
+                "--alembic-config, --manifest or --import"
+            )
+        try:
+            snapshot = write_catalog_snapshot(
+                args.database_url, args.write_snapshot, connect_timeout=args.timeout
+            )
+        except (RuntimeError, ValueError) as exc:
+            print(redact_value(exc, extra_secrets=(args.database_url,)), file=sys.stderr)
+            return EXIT_NOT_EVALUATED
+        print(
+            f"SNAPSHOT: {args.write_snapshot} relations={len(snapshot.relations)} "
+            f"checks={len(snapshot.checks)} grants={len(snapshot.grants)}"
+        )
+        return EXIT_OK
     try:
         schema_spec = None
         if args.manifest is not None:
@@ -1079,11 +1049,11 @@ def run_check_schema_cli(
                 schema_spec is None
                 and args.metadata is None
                 and args.alembic_config is None
-                and args.sql_migrations_dir is None
+                and args.against is None
             ):
                 raise GateNotEvaluated(
                     f"{args.manifest} has no schema_check; "
-                    "give --metadata, --alembic-config, or --sql-migrations-dir"
+                    "give --metadata, --alembic-config, or --against"
                 )
         import_modules = list(args.import_modules)
         if not import_modules and schema_spec is not None:
@@ -1108,26 +1078,10 @@ def run_check_schema_cli(
                 alembic_config = str(args.manifest.parent / cfg_path)
             else:
                 alembic_config = raw_cfg
-        sql_migrations_dir = args.sql_migrations_dir
-        if (
-            sql_migrations_dir is None
-            and schema_spec is not None
-            and getattr(schema_spec, "sql_migrations_dir", None)
-        ):
-            raw_sql = str(schema_spec.sql_migrations_dir)
-            sql_path = Path(raw_sql)
-            if (
-                not sql_path.is_absolute()
-                and not sql_path.exists()
-                and args.manifest is not None
-                and (args.manifest.parent / sql_path).is_dir()
-            ):
-                sql_migrations_dir = str(args.manifest.parent / sql_path)
-            else:
-                sql_migrations_dir = raw_sql
-        if not args.database_url and sql_migrations_dir is None:
+        if not args.database_url:
             print("DATABASE_URL is required", file=sys.stderr)
             return EXIT_NOT_EVALUATED
+        older = load_catalog_snapshot(args.against) if args.against is not None else None
         ignore_tables = list(args.ignore_tables)
         if not ignore_tables and schema_spec is not None:
             ignore_tables = list(getattr(schema_spec, "ignore_tables", ()) or ())
@@ -1142,7 +1096,7 @@ def run_check_schema_cli(
             args.database_url,
             metadata=metadata,
             alembic_config_path=alembic_config,
-            sql_migrations_dir=sql_migrations_dir,
+            against=older,
             connect_timeout=args.timeout,
             ignore_tables=[_qualified_table(name) for name in ignore_tables],
         )
@@ -1166,6 +1120,8 @@ def run_check_schema_cli(
         print(
             f"{prefix}ROLLBACK_CLASS: {report.rollback_class} pending={report.migrations_pending}"
         )
+        for item in report.catalog_review:
+            print(f"{prefix}REVIEW: {item}")
     if report.is_blocking:
         print(f"BLOCKED: {report.blocking_reason}", file=sys.stderr)
         return EXIT_BLOCKED
