@@ -170,10 +170,35 @@ def _load_stages_cached() -> tuple[Mapping[str, Any], Mapping[str, CellPolicy]]:
 if TYPE_CHECKING:
     CELL_POLICIES: Mapping[str, CellPolicy]
     STAGE_METADATA: Mapping[str, Any]
+    TRAIN_SLOT_CELLS: Mapping[str, tuple[str, ...]]
+
+# The release train starts after this stage: it runs the cells of each later stage and of each
+# flow. The cells of this stage and of the stage before it run in a git hook and in CI.
+_MERGE_STAGE = "github_ci.merge_authority"
 
 
 def _cell_policies() -> Mapping[str, CellPolicy]:
     return _load_stages_cached()[1]
+
+
+@functools.cache
+def _train_slot_cells() -> Mapping[str, tuple[str, ...]]:
+    """Each slot that the release train runs, with its cells, in the order of ``stages.yaml``.
+
+    A slot is the ``check_list`` of a cell when it is one name: the App fills that cell. A cell
+    with a list of checks is a platform cell and has no slot.
+    """
+    metadata, cells = _load_stages_cached()
+    stages = metadata["stages"]
+    merge_order = int(stages[_MERGE_STAGE]["order"])
+    slots: dict[str, list[str]] = {}
+    for cell, policy in cells.items():
+        stage = stages.get(policy.stage_id)  # a flow has no row in ``stages``
+        if isinstance(policy.check_list, str) and (
+            stage is None or int(stage["order"]) > merge_order
+        ):
+            slots.setdefault(policy.check_list, []).append(cell)
+    return MappingProxyType({slot: tuple(found) for slot, found in slots.items()})
 
 
 def __getattr__(name: str) -> Any:
@@ -181,6 +206,8 @@ def __getattr__(name: str) -> Any:
         return _cell_policies()
     if name == "STAGE_METADATA":
         return _load_stages_cached()[0]
+    if name == "TRAIN_SLOT_CELLS":
+        return _train_slot_cells()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -937,16 +964,6 @@ def _run_cell_cli(
     return 0 if passed else 1
 
 
-_TRAIN_REQUIRED_CELLS: tuple[str, ...] = (
-    "staging.operation",
-    "staging.post",
-    "prod.operation",
-    "prod.post",
-    "preview.post",
-    "scheduled_audit",
-)
-
-
 _INHERIT_HINT = '"inherit": "sdk"'
 
 
@@ -960,7 +977,8 @@ def _inherited_ids(manifest: RuntimeHooksManifest) -> list[str]:
 
 def _train_slot_problems(manifest: RuntimeHooksManifest) -> list[str]:
     """Return actionable errors for any empty train cell in ``manifest``."""
-    by_cell: dict[str, list[CheckRow]] = {cell: [] for cell in _TRAIN_REQUIRED_CELLS}
+    train_cells = [cell for cells in _train_slot_cells().values() for cell in cells]
+    by_cell: dict[str, list[CheckRow]] = {cell: [] for cell in train_cells}
     for check in manifest.checks:
         if check.off is not None and check.off.is_active(datetime.now(UTC)):
             continue
@@ -969,7 +987,7 @@ def _train_slot_problems(manifest: RuntimeHooksManifest) -> list[str]:
                 by_cell[cell].append(check)
     problems: list[str] = []
     hint = f", or set {_INHERIT_HINT}" if manifest.inherit is None else ""
-    for cell in _TRAIN_REQUIRED_CELLS:
+    for cell in train_cells:
         if by_cell[cell]:
             continue
         if cell.endswith(".operation"):
@@ -1116,7 +1134,7 @@ def _run_doctor(
         _record(
             "hooks_train_slots",
             not slot_errors,
-            "all 6 train cells covered" if not slot_errors else "; ".join(slot_errors),
+            "each train cell has a check" if not slot_errors else "; ".join(slot_errors),
         )
         budget_errors = _budget_problems(hooks_manifest)
         _record(
@@ -1619,7 +1637,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     chk.add_argument(
         "--strict-train",
         action="store_true",
-        help="Require all 6 release-train cells (including smoke id) to be non-empty.",
+        help="Require a check in each release-train cell (including smoke id).",
     )
 
     doc_p = sub.add_parser(
@@ -1795,6 +1813,7 @@ __all__ = (
     "CheckRow",
     "RuntimeHooksManifest",
     "STAGE_METADATA",
+    "TRAIN_SLOT_CELLS",
     "run_hook_process",
 )
 

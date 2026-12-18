@@ -15,6 +15,7 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra wh
 | `CELL_POLICIES` | The 10 active cells of `stages.yaml`, read only: `local.pre`, `ci.pre`, `preview.post`, `staging.{pre,operation,post}`, `prod.{pre,operation,post}`, and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
 | `STAGE_METADATA` | `policy_version`, `bootstrap_cap_seconds`, 5 linear `stages` (`0..4`), and `operational_flows` (`staging.provider_regression`) of `stages.yaml`, read only. The infra2 runner reads it. An App does not import it. |
+| `TRAIN_SLOT_CELLS` | Each slot that the release train runs, with its cells, read only and derived from `stages.yaml`: the one-name `check_list` of each cell of a stage after `github_ci.merge_authority`, and of each flow. The infra2 train reads it. An App does not |
 | `run_hook_process` | Executes one hook command in its own session (`start_new_session=True`), enforcing timeout/stall bounds and killing the process group on exit; returns `(exit_code, stdout, stderr, timeout_kind)`. An App does not import it. |
 
 Checks can declare an explicit `cells: [...]` list (which validates ownership, `writes` in `prod`,
@@ -28,7 +29,7 @@ stripped on historical rollback reads (`strict=False`).
 | Command | Exit |
 |---|---|
 | `python -m infra2_sdk.delivery run <cell> [--cwd .] [--manifest runtime-hooks.manifest.json] [--app-url <url>] [--version-ref local] [--json <path>]` | 0 each check passed; 1 a check failed, no check of the App is in the cell, or the cell is not one the App runs |
-| `python -m infra2_sdk.delivery check-hooks <manifest.json> [--strict-train]` | 0 valid; 1 invalid (with `--strict-train`, requires all 6 release-train cells: `preview.post`, `staging.{operation,post}`, `prod.{operation,post}`, `scheduled_audit`) |
+| `python -m infra2_sdk.delivery check-hooks <manifest.json> [--strict-train]` | 0 valid; 1 invalid (with `--strict-train`, requires a check in each cell of `TRAIN_SLOT_CELLS`) |
 | `python -m infra2_sdk.delivery doctor [--cwd .] [--env-manifest env.manifest.json] [--hooks-manifest runtime-hooks.manifest.json] [--json]` | 0 when env & hooks manifests (strict), train slots, stage budgets, and script paths pass; 1 otherwise |
 | `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--expected-sha <hex>] [--expected-digest <digest>] [--timeout-seconds 60] [--interval-seconds 2]` | 0 when HTTP 200 with a healthy body (`status: degraded` does not pass) and all requested identity fields match (exact `==` version, hex-only SHA, digest); 1 at timeout |
 | `python -m infra2_sdk.delivery surface [--url <url>] [--component name=url] [--expected-sha <hex>] [--expected-version <v>] [--expected-digest <digest>] [--sha-field <field>] [--expect-status METHOD:/path=CODE[,CODE2]] [--timeout-seconds 80] [--interval-seconds 5] [--json]` | 0 when all health targets, orthogonal 3-axis identity checks, and `--expect-status` assertions pass (`--url` defaults from `$APP_URL`; when `--url` is omitted, `--expected-version` defaults from `$APP_VERSION_REF` if non-empty and not `"local"` and `--expected-sha` defaults from `$APP_COMMIT_SHA`); 1 otherwise |

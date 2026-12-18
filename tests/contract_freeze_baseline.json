@@ -13,6 +13,7 @@
     "delivery.CheckRow",
     "delivery.RuntimeHooksManifest",
     "delivery.STAGE_METADATA",
+    "delivery.TRAIN_SLOT_CELLS",
     "delivery.run_hook_process",
     "http.RateLimitWindow",
     "http.create_async_http_client",

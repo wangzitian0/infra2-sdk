@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **`delivery`**: `delivery.TRAIN_SLOT_CELLS`, a read-only map from each slot that the release train runs (`preview_gate`, `smoke`, `staging_gate`, `prod_gate`, `scheduled_audit`) to its cells. It is derived from `stages.yaml`, and `check-hooks --strict-train` and `doctor` read it in place of a literal list of cells. The `doctor` detail of `hooks_train_slots` is now `each train cell has a check` (#418).
+
 ## [4.16.10] - 2026-12-18
 
 ### Fixed
