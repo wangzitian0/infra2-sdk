@@ -597,6 +597,9 @@ def test_a_token_after_a_json_unicode_escape_is_hidden() -> None:
     # A letter, a digit, `_` or `-` before the prefix keeps the word whole, an escape or not.
     for word in ("risk_free_rate", "\\u0072isk_free_rate", "backup_" + token, "id-" + token):
         assert redact(word) == word, word
+    # Only a lowercase `\\u` and four hex digits are an escape: `\\U0041` and `\\u00ZZ` are words.
+    for word in ("\\U0041" + token, "\\u00ZZ" + token, "\\u041" + token):
+        assert redact(word) == word, word
 
 
 def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:

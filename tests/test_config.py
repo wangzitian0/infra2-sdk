@@ -415,6 +415,20 @@ def test_extra_values_go_one_after_the_other_longest_first(order: tuple[str, ...
     )
 
 
+def test_equal_length_extra_values_that_overlap_go_in_the_order_of_their_values() -> None:
+    """The extra values are a set: the order of the call, and the order of a set of strings,
+    which changes with the hash seed, must not decide which one keeps its tail."""
+    pairs = [("ab", "bc"), ("de", "ef"), ("gh", "hi"), ("kl", "lm"), ("mn", "no"), ("pq", "qr")]
+    for first, second in pairs:
+        for given in ((first, second), (second, first)):
+            assert redact(first + second[-1], extra_secrets=given) == f"[REDACTED]{second[-1]}"
+
+
+def test_an_empty_extra_value_hides_nothing() -> None:
+    assert redact("abc", extra_secrets=("",)) == "abc"
+    assert redact("abc b", extra_secrets=("", "b")) == "a[REDACTED]c [REDACTED]"
+
+
 def test_a_value_that_a_secret_variable_also_holds_is_a_secret() -> None:
     env = {
         "A_ENDPOINT": "https://shared.partner.example",
