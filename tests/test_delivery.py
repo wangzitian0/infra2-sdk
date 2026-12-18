@@ -21,6 +21,7 @@ import pytest
 from infra2_sdk.delivery import (
     CELL_POLICIES,
     STAGE_METADATA,
+    TRAIN_SLOT_CELLS,
     CellPolicy,
     CheckRow,
     RuntimeHooksManifest,
@@ -237,6 +238,48 @@ def test_stages_cell_policies_and_hooks_manifest_validation(tmp_path: Path) -> N
                 "checks": [{"id": "unit", "argv": ["true"]}],
             }
         )
+
+
+def test_train_slot_cells_are_the_app_cells_after_the_merge_stage() -> None:
+    """`TRAIN_SLOT_CELLS` maps each slot that the release train runs to its cells. It comes from
+    `stages.yaml`: the one-name `check_list` of each cell of a stage after the merge authority,
+    and of each flow. `local_pre` and `ci_pre` run before the train, and a platform cell (a list
+    of checks) has no slot."""
+    assert dict(TRAIN_SLOT_CELLS) == {
+        "preview_gate": ("preview.post",),
+        "smoke": ("staging.operation", "prod.operation"),
+        "staging_gate": ("staging.post",),
+        "prod_gate": ("prod.post",),
+        "scheduled_audit": ("scheduled_audit",),
+    }
+    for slot, cells in TRAIN_SLOT_CELLS.items():
+        assert {CELL_POLICIES[cell].check_list for cell in cells} == {slot}
+    with pytest.raises(TypeError):
+        TRAIN_SLOT_CELLS["smoke"] = ()  # type: ignore[index]
+
+
+def test_strict_train_names_each_empty_cell_of_the_slot_map(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`check-hooks --strict-train` reads the slot map: a manifest with one `local.pre` check
+    leaves each train cell empty, and the error names each of them."""
+    mfile = tmp_path / "runtime-hooks.manifest.json"
+    mfile.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "x/app",
+                "checks": [{"id": "unit", "argv": ["true"], "cells": ["local.pre"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _run_delivery_cli(monkeypatch, ["check-hooks", str(mfile), "--strict-train"]) == 1
+    printed = capsys.readouterr()
+    text = printed.out + printed.err
+    for cells in TRAIN_SLOT_CELLS.values():
+        for cell in cells:
+            assert f"cell {cell!r} has no check" in text
 
 
 def test_cell_policies_are_the_stage_table() -> None:
