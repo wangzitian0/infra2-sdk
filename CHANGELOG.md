@@ -4,6 +4,16 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **`delivery`**: `delivery.run_checks`, `delivery.Step` and `delivery.StepResult` are public: the runner of `delivery run`, which infra2 now calls for the cells after a deploy. `run_checks` takes `stall_seconds` (the stall detail prints the limit used, not the default), a bootstrap entry as a shell line or an argv, `secrets` (more values to redact), `describe` (the caller gives the detail of a failed process; it reads the redacted end of each output, and when it raises the run goes on) and `on_result` (each row when the runner has it). `StepResult.timeout_kind` says whether the runner stopped the process, and `StepResult.ran` is false for a check that the runner did not try to start after a stop. A bootstrap that ran gives a first row `bootstrap` with its seconds, also when it passed, so `delivery run` prints one more row for a cell with a bootstrap, and each row of `delivery run --json` has the two new keys (#418).
+
+### Fixed
+
+- **`delivery run`**: a secret value goes from each detail and tail as its mark where the process prints it whole (`[REDACTED:<NAME>]` for a variable, as `redact_value` writes; values that overlap or touch print one mark), and so do the password of a URL value printed alone, what a pattern rule leaves of a URL value (its host and path) and its form in a URL query. The pattern rules read the raw output first, so a value never hides from them a key or a scheme that they need. Where a rule's match ends inside a value (`password=Xy7;kP2` stops at `;`), the rest of a value of at most 512 characters goes too when it is at least 2 characters and sits right before or after the rule's `[REDACTED…]` mark. Any other part of a value that a rule's match leaves can still show, as before this release (#438), and so can a value printed in another form (JSON-escaped, another case). New in this release: the rules read only the window (below), so a key outside it, on an earlier line or on a line of more than 2,000 characters just before it, is not read; a value that only such a key names can show in what `describe` reads and returns (#418).
+- **`delivery run`**: the pattern rules of the redaction read the last 8,000 characters of an output, from the start of a line (and the line before when it is at most 2,000 characters), not all of it; a longer line before the window is not in the tail. One unbroken token of 40 kB took them 8 s after the check had ended, outside the timeout and the budget. A window never starts inside a value; an output whose last 8,000 characters hold no line break before its last gives `[cut: no line break in the last 8000 characters]`. The seconds of a failed bootstrap row count all its entries (#418).
+- **`delivery run`**: a bootstrap that printed nothing for the stall limit says `bootstrap stalled with no output for N s`; a bootstrap that reached its cap says `bootstrap timed out after N s (bootstrap cap)` (#418).
+
 ## [4.17.3] - 2026-12-18
 
 ### Fixed
