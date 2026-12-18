@@ -1,0 +1,119 @@
+name: App release tag
+
+# A reusable workflow that an App calls on a schedule. It cuts the release tag `vX.Y.Z` of the
+# App on the newest commit of `main` whose own Preview check passed, and gives the images of
+# that commit the tag in the same run (`scripts/app_release_tag.py`, #423). The verdict is read
+# from the ledger branch of wangzitian0/infra2; nothing is written outside the App repository.
+#
+# A tag that a workflow pushes with its own token starts no workflow that runs on a tag push,
+# so the images are renamed here and not by the tag-push workflow of the App.
+#
+# The caller pins this file by an SDK tag, and the script is read from the same commit:
+#
+#   jobs:
+#     tag:
+#       permissions: {contents: write, packages: write}
+#       uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@<an SDK tag that holds this file>
+#       with:
+#         app: truealpha
+#         images: '["ghcr.io/<owner>/<image>"]'
+#         source_tag_prefix: "sha-"
+
+"on":
+  workflow_call:
+    inputs:
+      app:
+        description: "The unit name in the Preview record, app:<app>@<commit>"
+        type: string
+        required: true
+      images:
+        description: 'JSON list of lowercase GHCR repositories, for example ["ghcr.io/owner/app"]'
+        type: string
+        required: true
+      source_tag_prefix:
+        description: "Prefix of the 7-hex tag that CI gives the image of a main commit, for example sha-"
+        type: string
+        default: ""
+      bump:
+        description: "patch (the default), minor or major"
+        type: string
+        default: patch
+      dry_run:
+        description: "Print the chosen commit, version and images and write nothing"
+        type: boolean
+        default: false
+    outputs:
+      action:
+        description: "tagged, dry-run or none"
+        value: ${{ jobs.tag.outputs.action }}
+      tag:
+        description: "The tag that this run cut, or an empty string (also for a dry run)"
+        value: ${{ jobs.tag.outputs.tag }}
+      commit:
+        description: "The commit that the tag points at, or an empty string"
+        value: ${{ jobs.tag.outputs.commit }}
+
+jobs:
+  tag:
+    name: tag (newest commit with a passing Preview check)
+    # A schedule or a manual dispatch of the caller on main. Another ref never cuts a tag, and
+    # neither does another event of the caller (a workflow_run or issue_comment caller also
+    # runs with the ref of main).
+    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","workflow_dispatch"]'), github.event_name) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    # One run at a time for each App repository: a second run reads the tag of the first.
+    concurrency:
+      group: app-release-tag-${{ github.repository }}
+      cancel-in-progress: false
+    outputs:
+      action: ${{ steps.cut.outputs.action }}
+      tag: ${{ steps.cut.outputs.tag }}
+      commit: ${{ steps.cut.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false  # the script reads git locally and the API with the token
+      # The script and its registry helper come from the SDK commit of this workflow file.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .infra2-sdk
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+        if: ${{ !inputs.dry_run }}
+      - name: Log in to GHCR
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+      - name: Cut the tag
+        id: cut
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          INPUT_APP: ${{ inputs.app }}
+          INPUT_IMAGES: ${{ inputs.images }}
+          INPUT_SOURCE_TAG_PREFIX: ${{ inputs.source_tag_prefix }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          mapfile -t images < <(jq -r '.[]' <<<"$INPUT_IMAGES")
+          if [ "${#images[@]}" -eq 0 ]; then
+            echo "::error::the input images is an empty list" >&2
+            exit 1
+          fi
+          args=(--app "$INPUT_APP" --source-prefix "$INPUT_SOURCE_TAG_PREFIX" --bump "$INPUT_BUMP" --checkout "$GITHUB_WORKSPACE")
+          for image in "${images[@]}"; do args+=(--image "$image"); done
+          if [ "$INPUT_DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python3 .infra2-sdk/scripts/app_release_tag.py "${args[@]}"
