@@ -24,7 +24,7 @@ The `infra2-sdk` repository owns the public code contract between `infra2` and d
 
 ## Reference Apps
 
-`starter/` is the smallest App. `canary/todo` is the starter plus probes. They may differ only in which probes exist: a change to one goes to the other, or it is a probe. Known gap: `canary/todo` mounts its own `/api/health` (HTTP 503 when `unhealthy`), and the starter uses the route of `init_service`.
+`starter/` is the smallest App. `canary/todo` is the starter plus probes. They may differ only in which probes exist: a change to one goes to the other, or it is a probe.
 
 ## Four decision axes
 

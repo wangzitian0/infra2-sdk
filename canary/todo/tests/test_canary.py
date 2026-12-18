@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import math
@@ -21,13 +22,14 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from starlette.testclient import TestClient
 
+import infra2_sdk
 from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.delivery import RuntimeHooksManifest
 from infra2_sdk.http import create_http_client
 from infra2_sdk.service import ProbeResult
 
 
-def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
+def test_canary_endpoints_and_probes(monkeypatch) -> None:
     todo_mod = load_todo_module("todo_app_unit")
     store = wire_fake_todo_pg(monkeypatch)
     client = TestClient(todo_mod.fastapi_app)
@@ -99,21 +101,14 @@ def test_canary_endpoints_probes_and_status_cache(monkeypatch) -> None:
     assert client.get("/health").status_code == 200
     api_health = client.get("/api/health", headers={"X-Request-ID": "req-99"})
     assert api_health.status_code == 200 and api_health.headers["X-Request-ID"] == "req-99"
-    assert api_health.json()["canary"]["ok"] is True
-    assert api_health.json()["service"] == SERVICE_KEY, "the health reports INFRA_SERVICE_ID"
+    assert api_health.json()["status"] == "healthy"
+    assert api_health.json()["infra_service_id"] == SERVICE_KEY, "the health reports the key"
 
-    # /api/canary/status fails closed to 503; /health stays 200 liveness with status="degraded".
-    todo_mod._STATUS_CACHE = None
+    # /api/canary/status fails closed to 503 on the next request: it keeps no result.
     monkeypatch.setattr(
         todo_mod, "_check_redis", lambda _u: {"status": "fail", "latency_ms": 1.0, "detail": "down"}
     )
     assert client.get("/api/canary/status").status_code == 503
-    degraded = client.get("/health")
-    assert degraded.status_code == 200
-    degraded_body = degraded.json()
-    assert degraded_body["status"] == "degraded"
-    assert degraded_body["checks"]["redis"]["ok"] is False
-    assert degraded_body["checks"]["redis"]["detail"] == "failed"
 
     # Before the migrations: 503 that names the step, and no table made by the app.
     store.table_created = False
@@ -263,11 +258,11 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     assert by_id["staging_gate"] == {"staging.post"}
     assert by_id["prod_gate"] == {"prod.post"}
     assert by_id["scheduled_audit"] == {"scheduled_audit"}
-    # The deployed gates check SSO on the LLM route; the preview gate also runs on a local
-    # stack, which has no SSO.
+    # The deployed cells check SSO on the LLM route (the row `sso`); `preview.post` also runs on a
+    # local stack, which has no SSO. No gate reads the route itself.
     argv = {c.id: " ".join(c.argv) for c in hooks.checks}
-    assert all("--sso" in argv[g] for g in ("staging_gate", "prod_gate", "scheduled_audit"))
-    assert "--sso" not in argv["preview_gate"]
+    assert by_id["sso"] == {"staging.post", "prod.post", "scheduled_audit"}
+    assert all("--sso" not in argv[g] for g in argv)
     # The release gates check that the slot serves the release (APP_VERSION_REF).
     assert all(
         '--expected-version "${APP_VERSION_REF:?APP_VERSION_REF is not set}"' in argv[g]
@@ -353,7 +348,9 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
     client = TestClient(todo_mod.fastapi_app)
     status_body = client.get("/api/canary/status").json()
     assert status_body["service"] == "todo_v4_14/app"
-    assert client.get("/api/health").json()["service"] == "todo_v4_14/app"
+    health = client.get("/api/health").json()
+    assert health["infra_service_id"] == "todo_v4_14/app"
+    assert health["service"] == "platform-todo-slot-a", "the SDK reports the telemetry name"
     assert status_body["domain"] == "todo-slot-a.zitian.party"
     assert "canary:slot-a:probe:" in seen_prefixes and "canary/slot-a/" in seen_prefixes
     assert "todo-slot-a.zitian.party" in client.get("/").text
@@ -691,49 +688,226 @@ def test_attachments_presign_endpoint(monkeypatch) -> None:
     assert body["expires_in"] == 300
 
 
-def test_negative_status_cache_ttl_expires_faster_than_healthy_ttl(monkeypatch) -> None:
-    """Healthy verdicts cache for status_cache_ttl_seconds (30s); failures expire after 3s."""
-    todo_mod = load_todo_module("todo_app_neg_cache")
-    clock = [100.0]
-    outcomes = iter(
-        [
-            {"ok": False, "status": "fail", "checks": {}},
-            {"ok": True, "status": "healthy", "checks": {}},
-            {"ok": True, "status": "healthy", "checks": {}},
-        ]
+def _stub_gating(monkeypatch, todo_mod, *, delay: float = 0.05, **outcomes: str) -> list[str]:
+    """Each gating probe answers `pass`, unless `outcomes` names another status. The informational
+    probes get HTTP 200. Returns the names of the probes that ran, in order. Each probe must get
+    the setting that it reads."""
+    ran: list[str] = []
+    urls = {
+        "postgres": "postgresql://todo:pw@db:5432/todo",
+        "redis": "redis://:pw@cache:6379/0",
+    }
+    monkeypatch.setenv("DATABASE_URL", urls["postgres"])
+    monkeypatch.setenv("REDIS_URL", urls["redis"])
+
+    def _answer(name: str, arg: object) -> dict[str, Any]:
+        ran.append(name)
+        time.sleep(delay)  # a probe takes time: the deadline of the check is not a few ms
+        if name == "s3":
+            assert isinstance(arg, CanarySettings), arg
+        else:
+            assert arg == urls[name], (name, arg)
+        status = outcomes.get(name, "pass")
+        return {"status": status, "latency_ms": 1.0, "detail": "ok" if status == "pass" else status}
+
+    monkeypatch.setattr(todo_mod, "_check_postgres", lambda u: _answer("postgres", u))
+    monkeypatch.setattr(todo_mod, "_check_redis", lambda u: _answer("redis", u))
+    monkeypatch.setattr(todo_mod, "_check_s3", lambda c: _answer("s3", c))
+    monkeypatch.setattr(
+        todo_mod,
+        "create_async_http_client",
+        lambda **_k: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200))
+        ),
     )
-    calls = 0
+    return ran
 
-    def _fake_run() -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
-        return next(outcomes)
 
-    monkeypatch.setattr(todo_mod.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(todo_mod, "run_all_checks", _fake_run)
-    todo_mod._STATUS_CACHE = None
+def test_the_health_routes_are_the_sdk_routes_with_one_check_for_each_gating_dependency(
+    monkeypatch,
+) -> None:
+    todo_mod = load_todo_module("todo_app_health_routes")
+    _stub_gating(monkeypatch, todo_mod)
+    app = todo_mod.fastapi_app
+    own = [
+        r.path
+        for r in app.routes
+        if getattr(r, "path", None) in ("/health", "/api/health")
+        and r.endpoint.__module__ != "infra2_sdk.service"
+    ]
+    assert own == [], "the Canary has no health route of its own"
+    client = TestClient(app)
+    for path in ("/health", "/api/health"):
+        resp = client.get(path)
+        body = resp.json()
+        assert resp.status_code == 200 and body["status"] == "healthy", (path, body)
+        assert body["reasons"] == []
+        assert {n: c["ok"] for n, c in body["checks"].items()} == {
+            n: True for n in todo_mod.GATING_CHECKS
+        }
+        assert body["service"] == "platform-todo", "the telemetry name"
+        assert body["infra_service_id"] == SERVICE_KEY
+        assert body["sdk_version"] == infra2_sdk.__version__, "the gate reads it"
 
-    assert todo_mod.cached_canary_status()["ok"] is False
-    assert calls == 1
 
-    # Within negative TTL (3s): serves cached failure without re-probing.
-    clock[0] = 102.0
-    assert todo_mod.cached_canary_status()["ok"] is False
-    assert calls == 1
+@pytest.mark.parametrize("outcome", ["fail", "unconfigured"])
+@pytest.mark.parametrize("dep", ["postgres", "redis", "s3"])
+def test_a_gating_dependency_that_does_not_pass_turns_its_probe_red(
+    monkeypatch, dep: str, outcome: str
+) -> None:
+    """Only this probe is red. `/health` and `/api/health` answer 200 and say `degraded`; the
+    status route gives 503 and names the dependency under its own state."""
+    todo_mod = load_todo_module(f"todo_app_red_{dep}_{outcome}")
+    _stub_gating(monkeypatch, todo_mod, **{dep: outcome})
+    client = TestClient(todo_mod.fastapi_app)
+    for path in ("/health", "/api/health"):
+        resp = client.get(path)
+        body = resp.json()
+        assert resp.status_code == 200 and body["status"] == "degraded", (path, body)
+        assert {n: c["ok"] for n, c in body["checks"].items()} == {
+            n: n != dep for n in todo_mod.GATING_CHECKS
+        }
+        assert body["reasons"] == [f"{dep}: failed"]
+    status = client.get("/api/canary/status")
+    assert status.status_code == 503
+    assert status.json()["failed" if outcome == "fail" else "unconfigured"] == [dep]
 
-    # Past negative TTL (3s): refreshes even though healthy TTL is 30s.
-    clock[0] = 103.5
-    assert todo_mod.cached_canary_status()["ok"] is True
-    assert calls == 2
 
-    # Healthy verdict stays cached past 3s up to 30s, then refreshes at +30s.
-    clock[0] = 120.0
-    assert todo_mod.cached_canary_status()["ok"] is True
-    assert calls == 2
+def test_the_status_route_runs_each_probe_on_each_request(monkeypatch) -> None:
+    """The Canary keeps no second result of the checks: the SDK keeps the one of `/health`."""
+    todo_mod = load_todo_module("todo_app_no_status_cache")
+    ran = _stub_gating(monkeypatch, todo_mod)
+    client = TestClient(todo_mod.fastapi_app)
+    assert client.get("/api/canary/status").status_code == 200
+    assert sorted(ran) == ["postgres", "redis", "s3"]
+    assert client.get("/api/canary/status").status_code == 200
+    assert sorted(ran) == ["postgres", "postgres", "redis", "redis", "s3", "s3"]
 
-    clock[0] = 133.5
-    assert todo_mod.cached_canary_status()["ok"] is True
-    assert calls == 3
+
+def test_requests_that_arrive_together_share_one_run_of_the_probes(monkeypatch) -> None:
+    """The probe guard answers a second simultaneous run with a red "still blocked": two healthy
+    requests at once must not give 503. The followers take the answer of the run in flight, and
+    the answer is not kept."""
+    todo_mod = load_todo_module("todo_app_shared_status_run")
+    ran = _stub_gating(monkeypatch, todo_mod, delay=0.4)
+    client = TestClient(todo_mod.fastapi_app)
+    start = threading.Barrier(4)
+
+    def _get(_: int) -> Any:
+        start.wait()
+        return client.get("/api/canary/status")
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        responses = list(pool.map(_get, range(4)))
+    assert [r.status_code for r in responses] == [200] * 4, [r.json() for r in responses]
+    assert sorted(ran) == ["postgres", "redis", "s3"], "one run of the probes for the four requests"
+    assert client.get("/api/canary/status").status_code == 200
+    assert len(ran) == 6, "the answer of a run is not kept for the next request"
+
+
+def test_a_run_of_the_status_probes_that_raises_does_not_block_the_next_request(
+    monkeypatch,
+) -> None:
+    todo_mod = load_todo_module("todo_app_status_run_raises")
+    _stub_gating(monkeypatch, todo_mod)
+    real = todo_mod.run_all_checks
+    calls: list[int] = []
+
+    def _run() -> dict[str, Any]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("probe run broke")
+        return real()
+
+    monkeypatch.setattr(todo_mod, "run_all_checks", _run)
+    client = TestClient(todo_mod.fastapi_app, raise_server_exceptions=False)
+    assert client.get("/api/canary/status").status_code == 500
+    assert client.get("/api/canary/status").status_code == 200
+
+
+def test_a_run_of_the_status_probes_that_raises_fails_the_requests_that_wait_for_it(
+    monkeypatch,
+) -> None:
+    """A follower takes the failure of the run it waits for; it does not wait for ever."""
+    todo_mod = load_todo_module("todo_app_status_run_raises_for_followers")
+
+    def _run() -> dict[str, Any]:
+        time.sleep(0.4)
+        raise RuntimeError("probe run broke")
+
+    monkeypatch.setattr(todo_mod, "run_all_checks", _run)
+    client = TestClient(todo_mod.fastapi_app, raise_server_exceptions=False)
+    start = threading.Barrier(3)
+    codes: list[int | None] = [None] * 3
+
+    def _get(i: int) -> None:
+        start.wait()
+        codes[i] = client.get("/api/canary/status").status_code
+
+    # Daemon threads: a request that waits for ever must fail the test, not block the exit.
+    threads = [threading.Thread(target=_get, args=(i,), daemon=True) for i in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(t.is_alive() for t in threads), "a request waits for ever for a run that failed"
+    assert codes == [500, 500, 500]
+
+
+def test_a_run_that_stops_with_a_base_exception_fails_the_requests_that_wait_for_it(
+    monkeypatch,
+) -> None:
+    class Stop(BaseException):
+        pass
+
+    todo_mod = load_todo_module("todo_app_status_run_base_exception")
+
+    def _run() -> dict[str, Any]:
+        time.sleep(0.4)
+        raise Stop
+
+    monkeypatch.setattr(todo_mod, "run_all_checks", _run)
+    start = threading.Barrier(3)
+    seen: list[BaseException | None] = [None] * 3
+
+    def _call(i: int) -> None:
+        start.wait()
+        try:
+            todo_mod._shared_status_run()
+        except BaseException as exc:  # noqa: BLE001
+            seen[i] = exc
+
+    threads = [threading.Thread(target=_call, args=(i,), daemon=True) for i in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(t.is_alive() for t in threads), "a request waits for ever"
+    assert all(isinstance(e, Stop) for e in seen), seen
+    assert todo_mod._STATUS_RUN is None, "the failed run is not kept"
+
+
+def test_the_image_runs_as_the_user_of_the_platform_and_migrates_before_the_app() -> None:
+    dockerfile = (TODO_DIR / "Dockerfile").read_text()
+    assert "\nUSER 65532:65532\n" in dockerfile
+    assert "chown" not in dockerfile, "a chown of /app copies the 150 MB venv into a new layer"
+    assert (
+        'CMD ["sh", "-c", "alembic -c /app/alembic.ini upgrade head && exec python /app/app.py"]'
+        in (dockerfile)
+    )
+
+
+def test_the_stack_check_cuts_each_gating_dependency_of_the_app() -> None:
+    """`stack_check.py` is not a test module: it cuts the dependencies that it lists, so the list
+    must be the gating dependencies of the App."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("todo_stack_check", TODO_DIR / "stack_check.py")
+    assert spec is not None and spec.loader is not None
+    stack_check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stack_check)
+    todo_mod = load_todo_module("todo_app_stack_check_names")
+    assert set(stack_check.GATING) == set(todo_mod.GATING_CHECKS) == {"postgres", "redis", "s3"}
 
 
 def test_canary_app_module_import_skips_pydantic_ai_eager_load() -> None:
