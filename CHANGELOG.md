@@ -4,6 +4,8 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.17.0] - 2026-12-18
+
 ### Added
 
 - **CI**: the reusable workflow `.github/workflows/app-release-tag.yml` and `scripts/app_release_tag.py` cut the release tag of an App on the newest `main` commit whose own Preview check passed (read from the `delivery-ledger` branch of `infra2`), and give the images of that commit the tag in the same run (`#423`, T1). It adds no public Python name. See `docs/app-release-tag.md`.
