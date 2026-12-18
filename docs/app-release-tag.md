@@ -6,28 +6,35 @@ An App cuts its own release tag `vX.Y.Z` from the green Preview verdict of `wang
 
 ## What it does
 
-1. Finds the highest release tag on `origin/main` and takes the commits of `main` after it.
+1. Finds the highest release tag on `origin/main` and takes the commits on the first-parent line of
+   `main` after it. A merge commit counts, the commits of its branch do not, and the order is the
+   order of the line, not the date of a commit. The next version is the highest version of any
+   release tag in the repository plus one (the rule of `infra2`), so a tag off `main` never collides.
 2. Reads the ledger of `infra2` (the branch `delivery-ledger`, folder `runs/deploy`, this month
    and the month before; a depth-1 `git clone`, no token) and keeps, for each commit, the newest
    Preview record of a run on `main`.
 3. Picks the newest commit that has no tag and whose newest record of its own has `verdict`
    `pass`. A record of a later commit never covers an earlier one. No such commit: it exits 0 and
    writes nothing.
-4. Reads the source image `<source_tag_prefix><7 hex of the commit>` of every image. A missing
+4. If an image already carries the next version, a stopped run left it: the run finishes the
+   commit whose source digest equals it (even when a newer commit has passed since). When no
+   waiting commit has that digest, it stops. Then it looks the tag up again through the API and
+   stops when the tag exists now. It reads the source image `<source_tag_prefix><7 hex of the commit>` of every image. A missing
    one stops the run.
-5. Gives each image the tag image (`docker buildx imagetools create`). A tag image that exists
-   with another digest stops the run, and one with the same digest is kept.
+5. Gives each image the tag image (`docker buildx imagetools create --prefer-index=false`: a plain
+   manifest stays one and keeps its digest; an index is copied). A tag image that exists with
+   another digest stops the run, and one with the same digest is kept.
 6. Reads each tag image again and compares the digest.
 7. Creates the git tag at the commit through the API. An existing tag stops the run.
 
 The images come before the git tag. A run that stops leaves no git tag without images, and the
-next run computes the same version and the same digests. A tag that a workflow pushes with its
+next run finishes it (step 4). A tag that a workflow pushes with its
 own `GITHUB_TOKEN` starts no workflow that runs on a tag push, so the images cannot be left to
 one.
 
 ## Evidence
 
-The workflow reads six fields of a stage record and the `head_branch` of its run:
+The workflow reads these fields of a stage record, and the `head_branch` and `records` of its run:
 
 | Field | Value that counts |
 |---|---|
@@ -38,8 +45,12 @@ The workflow reads six fields of a stage record and the `head_branch` of its run
 | record `units` | contains `app:<app>@<same 40 hex>` |
 | record `verdict`, `finished_at` | `pass` or `fail`; the newest `finished_at` of a commit wins |
 
-An unreadable ledger, an unknown `schema` or a record that misses a field makes the run red
-(exit 2). It is never read as "no verdict". `infra2` owns the record (`common/deploy/stage_record.py`).
+An unreadable ledger, an unknown `schema`, an entry without `head_branch` or `records`, or a
+record that misses a field makes the run red (exit 3). It is never read as "no verdict". A
+ledger with no Preview record of the app in the window gives a warning: check the name in `app`.
+A malformed record of any app also makes every caller red until it leaves the window; that is
+the price of failing closed. A newer failing record of the same commit that the ledger does not
+hold yet cannot be seen: a Preview recheck after a pass needs the ledger to be fresh. `infra2` owns the record (`common/deploy/stage_record.py`).
 
 ## Call it
 
@@ -55,7 +66,7 @@ on:
 jobs:
   tag:
     permissions: {contents: write, packages: write}
-    uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@v4.17.0
+    uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@<an SDK tag that holds this file>
     with:
       app: truealpha                       # the unit name in the Preview record
       images: '["ghcr.io/<owner>/<image>"]'
@@ -65,7 +76,9 @@ jobs:
 ```
 
 Pin the workflow to an SDK tag: the script is read from the same commit (`job.workflow_sha`).
-The job runs only when the caller runs on `main`. A new Preview verdict reaches the ledger
+The job runs only for a `schedule` or `workflow_dispatch` event of the caller on `main`.
+`app_release_tag.py` exits 0 (done, a dry run, or nothing to tag), 1 (a step failed), 2 (a wrong
+argument, for example an image outside `ghcr.io`) or 3 (the evidence cannot be read). A new Preview verdict reaches the ledger
 within minutes only after `wangzitian0/infra2#2550`; before that, the harvest of the ledger runs
 every 4 hours.
 

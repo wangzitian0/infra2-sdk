@@ -13,7 +13,7 @@ name: App release tag
 #   jobs:
 #     tag:
 #       permissions: {contents: write, packages: write}
-#       uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@v4.17.0
+#       uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@<an SDK tag that holds this file>
 #       with:
 #         app: truealpha
 #         images: '["ghcr.io/<owner>/<image>"]'
@@ -43,8 +43,11 @@ name: App release tag
         type: boolean
         default: false
     outputs:
+      action:
+        description: "tagged, dry-run or none"
+        value: ${{ jobs.tag.outputs.action }}
       tag:
-        description: "The tag that this run cut, or an empty string"
+        description: "The tag that this run cut, or an empty string (also for a dry run)"
         value: ${{ jobs.tag.outputs.tag }}
       commit:
         description: "The commit that the tag points at, or an empty string"
@@ -53,8 +56,10 @@ name: App release tag
 jobs:
   tag:
     name: tag (newest commit with a passing Preview check)
-    # A dispatch of the caller from another ref never cuts a tag.
-    if: ${{ github.ref == 'refs/heads/main' }}
+    # A schedule or a manual dispatch of the caller on main. Another ref never cuts a tag, and
+    # neither does another event of the caller (a workflow_run or issue_comment caller also
+    # runs with the ref of main).
+    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","workflow_dispatch"]'), github.event_name) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -65,6 +70,7 @@ jobs:
       group: app-release-tag-${{ github.repository }}
       cancel-in-progress: false
     outputs:
+      action: ${{ steps.cut.outputs.action }}
       tag: ${{ steps.cut.outputs.tag }}
       commit: ${{ steps.cut.outputs.commit }}
     steps:
@@ -72,6 +78,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false  # the script reads git locally and the API with the token
       # The script and its registry helper come from the SDK commit of this workflow file.
       - uses: actions/checkout@v4
         with:
