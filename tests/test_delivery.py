@@ -3141,6 +3141,26 @@ def test_schema_gate_sql_migrations_dir_live_catalog_and_offline(
     assert json.loads(capsys.readouterr().out)["rollback_class"] == "C"
 
 
+def test_the_schema_gate_rounds_its_connect_timeout_up_to_a_whole_second(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    (migrations / "001.sql").write_text("CREATE TABLE orders (id BIGINT PRIMARY KEY);\n")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db:5432/appdb")
+    seen: list[dict[str, Any]] = []
+
+    def _connect(_dsn: str, **kwargs: Any) -> None:
+        seen.append(kwargs)
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(psycopg, "connect", _connect)
+    argv = ["check-schema", "--sql-migrations-dir", str(migrations), "--timeout", "2.1"]
+    assert _run_delivery_cli(monkeypatch, argv) == 3
+    assert seen[0]["connect_timeout"] == 3
+    assert "-c statement_timeout=3000" in seen[0]["options"]
+
+
 def test_schema_gate_empty_sql_migrations_dir_is_not_evaluated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
