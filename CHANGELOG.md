@@ -4,6 +4,8 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.17.3] - 2026-12-18
+
 ### Fixed
 
 - **`analytics.track_event`**: An event property whose name is a secret key name is not sent to OpenPanel. The filter had its own list of names and passed `private_key`, `auth`, `dsn`, `webhook`, `signature`, `sig` and `prompt` (in every release since `track_event` exists, `v4.15.6`). It now also drops each name that `is_sensitive_log_key` treats as secret, one rule for the logs and for the events: those names and their prefix and suffix forms (`is_auth`, `x_sig`, `db_dsn`, `raw_prompt`, `response_body`), and the keys that the manifest or `refresh_redaction(extra_sensitive_keys=...)` registers as secret (`prompt` has been a secret key name in the logs since `v4.16.6`). An App that sent such a property, for example `auth`, `sig` or `prompt`, loses it from the event. `webhook_url`, `passphrase`, `bearer` and `jwt` stay (the shared rule does not name them; `#413`, S9).
