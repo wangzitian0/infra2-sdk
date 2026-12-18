@@ -98,8 +98,10 @@ def _run_probe(
             )
         except Exception as exc:  # noqa: BLE001
             detail = redact_value(exc, extra_secrets=extra_secrets)
-            span.set_attribute("error.detail", detail)
-            span.set_status(trace.StatusCode.ERROR, detail)
+            # A span is a label that people search: it keeps the config values of the text.
+            span_detail = redact_value(exc, extra_secrets=extra_secrets, config_tier=False)
+            span.set_attribute("error.detail", span_detail)
+            span.set_status(trace.StatusCode.ERROR, span_detail)
             return ProbeResult(
                 name=name,
                 ok=False,

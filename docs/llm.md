@@ -18,7 +18,8 @@ retries, and provider errors without provider text. Install the `llm` extra.
 
 - `provider` is `openai`, `openai-compatible`, `openrouter` or `zai`. `zai` and `openrouter`
   have a default `base_url`; `openai-compatible` needs one.
-- `api_key` must be printable ASCII with no space; `repr()` and `to_dict()` hide it.
+- `api_key` must be printable ASCII with no space; `repr()`, `to_dict()`, `model_dump()` and
+  `model_dump_json()` hide it (`to_dict(reveal_secrets=True)` shows it).
 - `role_model("small")` gives the model of a role and names the missing variable when it is
   blank.
 

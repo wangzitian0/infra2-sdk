@@ -265,10 +265,24 @@ class ContractModel(BaseModel):
             return data
         if isinstance(data, dict):
             for name, field in type(self).model_fields.items():
-                key = (field.serialization_alias or field.alias or name) if info.by_alias else name
-                if not field.repr and data.get(key) is not None:
-                    data[key] = "[REDACTED]"
+                if field.repr:
+                    continue
+                for key in {name, field.alias, field.serialization_alias} - {None}:
+                    if data.get(key) is not None:
+                        data[key] = "[REDACTED]"
         return data
+
+    @model_validator(mode="after")
+    def _refuse_a_masked_secret(self) -> Self:
+        """A dump hides each secret field, so a load of that dump holds the placeholder. It
+        fails here, not later with a credential that is the text ``[REDACTED]``."""
+        for name, field in type(self).model_fields.items():
+            if not field.repr and getattr(self, name, None) == "[REDACTED]":
+                raise ValueError(
+                    f"{name} holds the placeholder of a masked dump; "
+                    "dump with to_dict(reveal_secrets=True) to load it again"
+                )
+        return self
 
     def to_dict(self, *, reveal_secrets: bool = False) -> dict[str, Any]:
         """The fields as JSON values. A field with ``repr=False`` holds a secret: it is
@@ -583,8 +597,9 @@ class _Redaction:
     """The values that ``redact_value`` hides, each mapped to the name of its variable.
 
     A secret value is hidden wherever it appears. A config value is hidden as a whole token
-    only: the characters around it are no letters, digits or ``_``, and not ``.`` or ``-``
-    followed by one of them, so ``example.com`` stays in ``api.example.com``.
+    only: no ASCII letter, digit or ``_`` touches it, and no ``@`` precedes it (the domain of
+    an e-mail address is left to the e-mail pass). ``partner.example.com`` is hidden in
+    ``api.partner.example.com`` and not in ``partner.example.company``.
     """
 
     secrets: Mapping[str, str]
@@ -603,10 +618,29 @@ def _by_value(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
     return out
 
 
-def _bounded(value: str) -> str:
-    left = r"(?<!\w)(?<!\w[.-])" if re.match(r"\w", value) else ""
-    right = r"(?!\w)(?![.-]\w)" if re.search(r"\w\Z", value) else ""
-    return f"{left}{re.escape(value)}{right}"
+#: A hidden value or a placeholder that is already there. The passes skip a placeholder, so a
+#: value that equals a variable name does not cut ``[REDACTED:<NAME>]``.
+_PLACEHOLDER_RE = re.compile(r"\[REDACTED(?::[A-Za-z0-9_]+)?\]")
+
+
+def _alternation(values: Iterable[str], *, bounded: bool = False) -> str:
+    """One regex for the values, the longest first, after an existing placeholder."""
+    parts = sorted(values, key=lambda v: (-len(v), v))
+    body = "|".join(re.escape(v) for v in parts)
+    if bounded:
+        body = rf"(?<![A-Za-z0-9_@])(?:{body})(?![A-Za-z0-9_])"
+    return rf"{_PLACEHOLDER_RE.pattern}|{body}"
+
+
+def _sub_values(pattern: re.Pattern[str] | None, names: Mapping[str, str], text: str) -> str:
+    if pattern is None:
+        return text
+
+    def replace(match: re.Match[str]) -> str:
+        found = match.group(0)
+        return found if _PLACEHOLDER_RE.fullmatch(found) else f"[REDACTED:{names[found]}]"
+
+    return pattern.sub(replace, text)
 
 
 def _build_redaction(secrets: Mapping[str, str], config: Mapping[str, str]) -> _Redaction:
@@ -614,12 +648,8 @@ def _build_redaction(secrets: Mapping[str, str], config: Mapping[str, str]) -> _
     return _Redaction(
         MappingProxyType(dict(secrets)),
         MappingProxyType(config),
-        re.compile("|".join(re.escape(v) for v in sorted(secrets, key=lambda v: (-len(v), v))))
-        if secrets
-        else None,
-        re.compile("|".join(_bounded(v) for v in sorted(config, key=lambda v: (-len(v), v))))
-        if config
-        else None,
+        re.compile(_alternation(secrets)) if secrets else None,
+        re.compile(_alternation(config, bounded=True)) if config else None,
     )
 
 
@@ -631,10 +661,15 @@ def _identity_names() -> frozenset[str]:
 
 def _scrubbed_form(value: str) -> str | None:
     """A URL value as the pattern passes of ``redact_value`` leave it (no userinfo, no secret
-    query value), or None. The value pass runs after them and must match that text."""
-    if _INLINE_CRED_URL_RE.fullmatch(value) and (form := _scrub_patterns(value)) != value:
-        return form
-    return None
+    query value), or None. The value pass runs after them and must match that text. The form
+    needs a host and the length of a config value: ``https://`` hides nothing and everything."""
+    if not _INLINE_CRED_URL_RE.fullmatch(value) or (form := _scrub_patterns(value)) == value:
+        return None
+    try:
+        has_host = bool(urlsplit(form).hostname)
+    except ValueError:
+        has_host = False
+    return form if has_host and len(form) >= _CONFIG_MIN_LEN else None
 
 
 def _collect_redaction_values(
@@ -680,12 +715,12 @@ def _collect_redaction_values(
             and cleaned not in identity_values
         ):
             config.append((cleaned, key))
-            if form := _scrubbed_form(cleaned):
-                config.append((form, key))
         for value in found:
             secrets.append((value, key))
+        # The form of a URL is no secret: it is a config value of the same variable.
+        for value in (cleaned, *found):
             if form := _scrubbed_form(value):
-                secrets.append((form, key))
+                config.append((form, key))
     return _by_value(secrets), _by_value(config)
 
 
@@ -805,21 +840,20 @@ def redact_value(
             _by_value([*snapshot.secrets.items(), *secrets.items()]),
             _by_value([*snapshot.config.items(), *config.items()]),
         )
-    if snapshot.secrets_re is not None:
-        scrubbed = snapshot.secrets_re.sub(
-            lambda m: f"[REDACTED:{snapshot.secrets[m.group(0)]}]", scrubbed
-        )
+    scrubbed = _sub_values(snapshot.secrets_re, snapshot.secrets, scrubbed)
     expanded_extra: set[str] = set()
     for raw_sec in extra_secrets:
         if raw_sec:
             expanded_extra.add(raw_sec)
             expanded_extra.update(_extract_url_secrets(raw_sec))
-    for secret in sorted(expanded_extra, key=len, reverse=True):
-        scrubbed = scrubbed.replace(secret, "[REDACTED]")
-    if config_tier and snapshot.config_re is not None:
-        scrubbed = snapshot.config_re.sub(
-            lambda m: f"[REDACTED:{snapshot.config[m.group(0)]}]", scrubbed
+    if expanded_extra:
+        scrubbed = re.sub(
+            _alternation(expanded_extra),
+            lambda m: m.group(0) if _PLACEHOLDER_RE.fullmatch(m.group(0)) else "[REDACTED]",
+            scrubbed,
         )
+    if config_tier:
+        scrubbed = _sub_values(snapshot.config_re, snapshot.config, scrubbed)
     return _EMAIL_RE.sub("[EMAIL]", scrubbed)
 
 

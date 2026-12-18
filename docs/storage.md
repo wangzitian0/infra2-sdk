@@ -46,4 +46,6 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 `repr()`, `to_dict()`, `model_dump()` and `model_dump_json()` show `[REDACTED]` for
 `Postgres.url`, `Redis.url`, `S3.access_key_id` and `S3.secret_access_key`.
 `to_dict(reveal_secrets=True)` and `model_dump(context={"reveal_secrets": True})` give the
-values.
+values. A masked dump does not load again: `model_validate` of it raises, and names
+`to_dict(reveal_secrets=True)`. A subclass that defines its own `model_serializer` replaces the
+mask and must hide the fields itself.

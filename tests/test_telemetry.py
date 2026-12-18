@@ -393,7 +393,9 @@ def test_a_declared_value_leaves_logs_as_its_key_and_stays_in_spans_and_metrics(
     collector: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     url = "https://api.partner.example/v2"
+    listed = "https://list.partner.example/v3"
     monkeypatch.setenv("UPSTREAM_API_URL", url)
+    monkeypatch.setenv("LISTED_URL", listed)
     monkeypatch.setenv("CUSTOM_WORKER_KEY", SECRET)
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
     manifest = EnvironmentManifest.from_dict(
@@ -401,6 +403,7 @@ def test_a_declared_value_leaves_logs_as_its_key_and_stays_in_spans_and_metrics(
             "source": "worker",
             "fields": [
                 {"field": "upstream", "env": "UPSTREAM_API_URL", "empty_ok": True},
+                {"field": "listed", "env": "LISTED_URL", "empty_ok": True},
                 {"field": "key", "env": "CUSTOM_WORKER_KEY", "sensitive": True, "empty_ok": True},
             ],
         }
@@ -409,20 +412,28 @@ def test_a_declared_value_leaves_logs_as_its_key_and_stays_in_spans_and_metrics(
         Telemetry.init("labels", manifest=manifest),
         trace.get_tracer("t").start_as_current_span(f"GET {url}") as span,
     ):
-        span.set_attributes({"http.url": url, "sql": f"pw {SECRET}"})
+        span.set_attributes({"http.url": url, "sql": f"pw {SECRET}", "urls": [listed, listed]})
         span.add_event(f"retry {url}", {"detail": url})
+        span.set_status(Status(StatusCode.ERROR, f"failed {url}"))
         logging.getLogger("t").info("calling %s", url, extra={"target": url})
         metrics.get_meter("t").create_counter("calls.count").add(
-            1, {"url": url, "key": f"v {SECRET}"}
+            1, {"url": url, "key": f"v {SECRET}", "urls": (listed, listed)}
         )
 
     # A span is a label that people search: it keeps the value, and hides the secret.
     (query,) = collector.spans().values()
     assert query.name == f"GET {url}"
-    assert _attributes(query) == {"http.url": url, "sql": "pw [REDACTED:CUSTOM_WORKER_KEY]"}
+    assert _attributes(query) == {
+        "http.url": url,
+        "sql": "pw [REDACTED:CUSTOM_WORKER_KEY]",
+        "urls": "",  # a list: its strings are in the bytes check below
+    }
     assert [(e.name, _attributes(e)) for e in query.events] == [(f"retry {url}", {"detail": url})]
+    assert query.status.message == f"failed {url}"
+    assert listed.encode() in b"".join(collector.bodies["traces"])
     metric_bytes = b"".join(collector.bodies["metrics"])
-    assert url.encode() in metric_bytes and SECRET.encode() not in metric_bytes
+    assert url.encode() in metric_bytes and listed.encode() in metric_bytes
+    assert SECRET.encode() not in metric_bytes
     # A log shows the key, on stdout and over OTLP.
     (record,) = [item for item in collector.logs() if item.body.string_value.startswith("calling")]
     assert record.body.string_value == "calling [REDACTED:UPSTREAM_API_URL]"

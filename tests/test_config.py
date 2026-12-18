@@ -322,11 +322,19 @@ def test_a_declared_value_prints_its_key_and_not_its_value() -> None:
         ("mail partner.example.com down", "mail [REDACTED:PARTNER_DOMAIN] down"),
         ("see partner.example.com.", "see [REDACTED:PARTNER_DOMAIN]."),
         ("(partner.example.com)", "([REDACTED:PARTNER_DOMAIN])"),
-        # The value is not a whole token here.
-        ("api.partner.example.com", "api.partner.example.com"),
+        ("api.partner.example.com", "api.[REDACTED:PARTNER_DOMAIN]"),
+        ("partner.example.com-eu", "[REDACTED:PARTNER_DOMAIN]-eu"),
+        ("连接partner.example.com失败", "连接[REDACTED:PARTNER_DOMAIN]失败"),
+        ("read /data/exports/2026/file", "read [REDACTED:EXPORT_DIR]/file"),
+        # An e-mail address is left to the e-mail pass: its local part does not stay.
+        ("contact bob.smith@partner.example.com now", "contact [EMAIL] now"),
+        # A letter, a digit or "_" touches the value: it is not a whole token.
         ("partner.example.company", "partner.example.company"),
         ("xpartner.example.com", "xpartner.example.com"),
-        ("partner.example.com-eu", "partner.example.com-eu"),
+        ("partner.example.com_x", "partner.example.com_x"),
+        ("/mnt/data/exports/2026/file", "/mnt/data/exports/2026/file"),
+        ("File canary-todo/app.py", "File canary-todo/app.py"),
+        ("a key canary-todo/ here", "a key [REDACTED:KEY_PREFIX] here"),
         # One plain word, one number, and a short value are never hidden.
         ("connect to localhost:5432 failed", "connect to localhost:5432 failed"),
         ("running in production", "running in production"),
@@ -337,6 +345,8 @@ def test_a_declared_value_prints_its_key_and_not_its_value() -> None:
 def test_a_declared_value_is_hidden_as_a_whole_token_only(text: str, expected: str) -> None:
     env = {
         "PARTNER_DOMAIN": "partner.example.com",
+        "EXPORT_DIR": "/data/exports/2026",
+        "KEY_PREFIX": "canary-todo/",
         "DB_HOST": "localhost",
         "TIER_NAME": "production",
         "ORDER_NUMBER": "123456789012",
@@ -396,6 +406,35 @@ def test_a_url_value_prints_its_key_although_the_url_pass_strips_it_first() -> N
     assert redact(f"connect {db_url} failed") == "connect [REDACTED:DATABASE_URL] failed"
     assert redact(f"post {callback} now") == "post [REDACTED:CALLBACK_URL] now"
     assert "pw-secret-123" not in redact("bare pw-secret-123 password")
+
+
+def test_the_form_of_a_url_value_is_a_bounded_config_value_with_a_host() -> None:
+    db_url = "postgresql://app:pw-secret-123@db.internal:5432/app"
+    env = {"DATABASE_URL": db_url, "PROXY_URL": "https://user:pw@"}
+    assert_env(_declare(env, secret=("DATABASE_URL",)), env)
+    # The URL without its password is the same variable, whole token only.
+    assert redact("connect postgresql://db.internal:5432/app ok") == (
+        "connect [REDACTED:DATABASE_URL] ok"
+    )
+    assert redact("postgresql://db.internal:5432/app_staging") == (
+        "postgresql://db.internal:5432/app_staging"
+    )
+    # A form without a host ("https://") would hide every URL: it is not registered.
+    assert redact("visit https://example.com/docs") == "visit https://example.com/docs"
+    assert redact("use https:// only") == "use https:// only"
+
+
+def test_a_value_pass_does_not_cut_a_placeholder() -> None:
+    env = {"SOME_API_TOKEN": "token-value-12345", "ECHO_NAME": "SOME_API_TOKEN"}
+    assert_env(_declare(env, secret=("SOME_API_TOKEN",)), env)
+    # A config value that equals the name in a placeholder, and an extra secret that is a
+    # substring of it, leave the placeholder whole.
+    assert redact("pw token-value-12345 and SOME_API_TOKEN") == (
+        "pw [REDACTED:SOME_API_TOKEN] and [REDACTED:ECHO_NAME]"
+    )
+    assert redact("pw token-value-12345 TOKEN", extra_secrets=("TOKEN",)) == (
+        "pw [REDACTED:SOME_API_TOKEN] [REDACTED]"
+    )
 
 
 def test_a_later_assert_env_keeps_the_earlier_declared_values() -> None:

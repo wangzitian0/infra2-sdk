@@ -17,6 +17,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
+from infra2_sdk.config import EnvironmentManifest, assert_env
 from infra2_sdk.storage import S3, Postgres, Redis
 
 
@@ -400,6 +401,62 @@ def test_to_dict_masks_each_secret_field_unless_revealed() -> None:
         assert {k: v for k, v in shown.items() if k not in secret_fields} == {
             k: v for k, v in revealed.items() if k not in secret_fields
         }
+
+
+def test_a_masked_dump_cannot_be_loaded_again_by_mistake() -> None:
+    from infra2_sdk.llm import LlmSettings
+
+    pg = Postgres(url="postgresql://app:pg-secret-1@db:5432/app")
+    s3 = S3(
+        endpoint_url="http://s3:9000",
+        bucket="b",
+        access_key_id="ak-secret-3",
+        secret_access_key="sk-secret-4",
+    )
+    llm = LlmSettings(provider="openai", api_key="llm-secret-5", small_model="m")
+    # The masked placeholder is no credential: the load fails and names the way out.
+    for model in (s3, llm):
+        with pytest.raises(ValueError, match=r"to_dict\(reveal_secrets=True\)"):
+            type(model).model_validate(model.model_dump())
+    with pytest.raises(ValueError):
+        Postgres.model_validate(pg.model_dump(round_trip=True))
+    # A revealed dump loads.
+    revealed = s3.to_dict(reveal_secrets=True)
+    assert S3.model_validate(revealed).to_dict(reveal_secrets=True) == revealed
+    revealed = llm.to_dict(reveal_secrets=True)
+    assert LlmSettings.model_validate(revealed).to_dict(reveal_secrets=True) == revealed
+    # Only the boolean True reveals.
+    assert s3.model_dump(context={"reveal_secrets": 1})["secret_access_key"] == "[REDACTED]"
+
+
+def test_a_probe_failure_hides_a_declared_value_in_its_detail_but_not_on_its_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "https://api.partner.example/v2"
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "svc",
+            "fields": [{"field": "upstream", "env": "UPSTREAM_API_URL", "empty_ok": True}],
+        }
+    )
+    assert_env(manifest, {"UPSTREAM_API_URL": url})
+    exporter = InMemorySpanExporter()
+    tp = TracerProvider()
+    tp.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(otel_trace, "get_tracer", lambda name: tp.get_tracer(name))
+    monkeypatch.setattr(
+        psycopg,
+        "connect",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError(f"cannot reach {url}")),
+    )
+    result = Postgres(url="postgresql://app:pw@db.internal:5432/appdb").probe()
+    assert result.ok is False
+    assert result.detail == "RuntimeError: cannot reach [REDACTED:UPSTREAM_API_URL]"
+    span = exporter.get_finished_spans()[-1]
+    assert span.attributes is not None
+    assert span.attributes["error.detail"] == f"RuntimeError: cannot reach {url}"
+    assert span.status.description == f"RuntimeError: cannot reach {url}"
+    tp.shutdown()
 
 
 def test_s3_from_env_names_missing_variables_without_leaking_secrets() -> None:

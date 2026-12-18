@@ -40,16 +40,22 @@ A log shows the key of a declared variable, not its value. There are two tiers:
 
 - A hit by value prints `[REDACTED:<NAME>]`. A hit by pattern (a token prefix, a URL password, a
   `key=value` pair) or by `extra_secrets` prints `[REDACTED]`.
-- A config value is hidden as a whole token: `partner.example.com` is hidden in
-  `mail partner.example.com down` and stays in `api.partner.example.com`. A longer value wins
-  over a shorter one that it contains.
+- A config value is hidden as a whole token: no ASCII letter, digit or `_` touches it, and no
+  `@` precedes it (the domain of an e-mail address is left to the e-mail pass, which hides the
+  whole address). `partner.example.com` is hidden in `mail partner.example.com down` and in
+  `api.partner.example.com`, and stays in `partner.example.company`. A longer value wins over a
+  shorter one that it contains. A URL value is also hidden without its credentials (`DATABASE_URL`
+  prints its key where the URL pass has removed the password).
 - Two variables with the same value: a secret wins over a config value, then the name that sorts
   first is printed.
 - **Not hidden:** a config value of fewer than 8 characters; a value that is one plain word or
-  one number (`localhost`, `production`, `123456789012`); the values of the `runtime_identity`
+  one number (`localhost`, `production`, `openrouter`, `123456789012`); a value that touches a
+  letter or digit (`partner.example.company`); the values of the `runtime_identity`
   group (`shared_env.yaml`, 9 names) and of `OTEL_SERVICE_NAME`, and a copy of one under another
   name; every config value in a span, a metric or an analytics event (a label that people
-  search).
+  search). Any other value is hidden wherever it stands as a token, also when it is common text
+  (a region `us-east-1`, a type `application/json`): declare a variable for a secret or a
+  deployment fact, not for a constant.
 - `Telemetry.init(manifest=...)` and `init_service(manifest=...)` register the variables of
   their manifest in the same way.
 
