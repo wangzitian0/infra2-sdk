@@ -18,6 +18,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 from infra2_sdk.config import EnvironmentManifest, assert_env
+from infra2_sdk.service import ProbeResult
 from infra2_sdk.storage import S3, Postgres, Redis
 
 
@@ -425,6 +426,8 @@ def test_a_masked_dump_cannot_be_loaded_again_by_mistake() -> None:
     assert S3.model_validate(revealed).to_dict(reveal_secrets=True) == revealed
     revealed = llm.to_dict(reveal_secrets=True)
     assert LlmSettings.model_validate(revealed).to_dict(reveal_secrets=True) == revealed
+    # A field that shows in the repr may hold the text: it is no secret.
+    assert ProbeResult(name="p", ok=False, detail="[REDACTED]").detail == "[REDACTED]"
     # Only the boolean True reveals.
     assert s3.model_dump(context={"reveal_secrets": 1})["secret_access_key"] == "[REDACTED]"
 

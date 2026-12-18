@@ -36,7 +36,7 @@ A log shows the key of a declared variable, not its value. There are two tiers:
 | Tier | Which variables | Where the value is hidden |
 |---|---|---|
 | Secret | `sensitive`, or a name that looks like a secret (`*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `*_KEY`, ...) | Log text, exception bodies, span attributes, metric attributes, and the analytics events |
-| Config | Each other declared variable | Log text and exception bodies only |
+| Config | Each other declared variable, and the form without credentials of any URL value that has them | Log text and exception bodies only |
 
 - A hit by value prints `[REDACTED:<NAME>]`. A hit by pattern (a token prefix, a URL password, a
   `key=value` pair) or by `extra_secrets` prints `[REDACTED]`.

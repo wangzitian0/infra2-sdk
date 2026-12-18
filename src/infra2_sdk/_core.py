@@ -279,7 +279,7 @@ class ContractModel(BaseModel):
         for name, field in type(self).model_fields.items():
             if not field.repr and getattr(self, name, None) == "[REDACTED]":
                 raise ValueError(
-                    f"{name} holds the placeholder of a masked dump; "
+                    f"{name} holds the placeholder [REDACTED], the text of a masked dump; "
                     "dump with to_dict(reveal_secrets=True) to load it again"
                 )
         return self
@@ -604,7 +604,9 @@ class _Redaction:
 
     secrets: Mapping[str, str]
     config: Mapping[str, str]
-    secrets_re: re.Pattern[str] | None
+    #: One pattern per secret, the longest first: a secret hides whole before a shorter one
+    #: that overlaps it, as the passes of 4.16 did.
+    secret_res: tuple[tuple[re.Pattern[str], str], ...]
     config_re: re.Pattern[str] | None
 
 
@@ -624,12 +626,24 @@ _PLACEHOLDER_RE = re.compile(r"\[REDACTED(?::[A-Za-z0-9_]+)?\]")
 
 
 def _alternation(values: Iterable[str], *, bounded: bool = False) -> str:
-    """One regex for the values, the longest first, after an existing placeholder."""
+    """One regex for the values, the longest first, then an existing placeholder (which the
+    pass leaves whole, unless a value starts with it)."""
     parts = sorted(values, key=lambda v: (-len(v), v))
     body = "|".join(re.escape(v) for v in parts)
     if bounded:
         body = rf"(?<![A-Za-z0-9_@])(?:{body})(?![A-Za-z0-9_])"
-    return rf"{_PLACEHOLDER_RE.pattern}|{body}"
+    return rf"{body}|{_PLACEHOLDER_RE.pattern}"
+
+
+def _sub_secrets(secret_res: tuple[tuple[re.Pattern[str], str], ...], text: str) -> str:
+    for pattern, name in secret_res:
+        text = pattern.sub(
+            lambda m, name=name: (
+                m.group(0) if _PLACEHOLDER_RE.fullmatch(m.group(0)) else f"[REDACTED:{name}]"
+            ),
+            text,
+        )
+    return text
 
 
 def _sub_values(pattern: re.Pattern[str] | None, names: Mapping[str, str], text: str) -> str:
@@ -648,7 +662,10 @@ def _build_redaction(secrets: Mapping[str, str], config: Mapping[str, str]) -> _
     return _Redaction(
         MappingProxyType(dict(secrets)),
         MappingProxyType(config),
-        re.compile(_alternation(secrets)) if secrets else None,
+        tuple(
+            (re.compile(_alternation([value])), secrets[value])
+            for value in sorted(secrets, key=lambda v: (-len(v), v))
+        ),
         re.compile(_alternation(config, bounded=True)) if config else None,
     )
 
@@ -840,7 +857,7 @@ def redact_value(
             _by_value([*snapshot.secrets.items(), *secrets.items()]),
             _by_value([*snapshot.config.items(), *config.items()]),
         )
-    scrubbed = _sub_values(snapshot.secrets_re, snapshot.secrets, scrubbed)
+    scrubbed = _sub_secrets(snapshot.secret_res, scrubbed)
     expanded_extra: set[str] = set()
     for raw_sec in extra_secrets:
         if raw_sec:

@@ -365,6 +365,24 @@ def test_two_variables_with_one_value_print_the_name_that_sorts_first(
     assert redact("to https://shared.partner.example now") == "to [REDACTED:A_ENDPOINT] now"
 
 
+def test_a_secret_is_hidden_wherever_it_stands_and_the_longer_one_goes_first() -> None:
+    env = {
+        "A_TOKEN": "bcdefghij",
+        "B_TOKEN": "zzabcdef",
+        "C_TOKEN": "[REDACTED]xyz12345",
+        "D_TOKEN": "secret-value-77",
+    }
+    assert_env(_declare(env, secret=tuple(env)), env)
+    # No whole-token rule on the secret tier: a neighbour of any kind does not save the value.
+    assert redact("xsecret-value-77y 连接secret-value-77失败") == (
+        "x[REDACTED:D_TOKEN]y 连接[REDACTED:D_TOKEN]失败"
+    )
+    # Overlap: the longer secret goes first, the shorter one keeps what is left of it.
+    assert redact("zzabcdefghij") == "zza[REDACTED:A_TOKEN]"
+    # A secret that starts like a placeholder is hidden whole.
+    assert redact("val [REDACTED]xyz12345 end") == "val [REDACTED:C_TOKEN] end"
+
+
 def test_a_value_that_a_secret_variable_also_holds_is_a_secret() -> None:
     env = {
         "A_ENDPOINT": "https://shared.partner.example",
