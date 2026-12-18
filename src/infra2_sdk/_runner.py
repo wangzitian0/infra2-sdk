@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -53,6 +54,10 @@ _REDACTED = "[REDACTED]"
 _CUT = f"[cut: no line break in the last {_PATTERN_WINDOW} characters]"
 # A short line before the window is read too: a key on it may name the value below.
 _LINE_BEFORE = 2000
+# A mark that ``redact_value`` writes; a value inside one is left there.
+_MARK = re.compile(r"\[REDACTED(?::[A-Za-z0-9_]+)?\]")
+# The rest of a value next to a rule's mark is searched for values up to this length.
+_FRAGMENT_LIMIT = 512
 _BUDGET_SLACK = 0.05
 
 
@@ -117,6 +122,18 @@ def hook_env(
 Marks = Sequence[tuple[str, str]]
 
 
+def _merge(found: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """Spans merged where they overlap or touch: one mark each, ``[REDACTED]`` for two marks."""
+    merged: list[tuple[int, int, str]] = []
+    for start, end, mark in sorted(found):
+        if merged and start <= merged[-1][1]:
+            first, last, kept = merged[-1]
+            merged[-1] = (first, max(last, end), kept if kept == mark else _REDACTED)
+        else:
+            merged.append((start, end, mark))
+    return merged
+
+
 def _spans(text: str, marks: Marks) -> list[tuple[int, int, str]]:
     """Where the values are in ``text``, merged where they overlap or touch: one mark each."""
     found: list[tuple[int, int, str]] = []
@@ -125,15 +142,32 @@ def _spans(text: str, marks: Marks) -> list[tuple[int, int, str]]:
         while at != -1:
             found.append((at, at + len(value), mark))
             at = text.find(value, at + 1)
-    found.sort()
-    merged: list[tuple[int, int, str]] = []
-    for start, end, mark in found:
-        if merged and start <= merged[-1][1]:
-            first, last, kept = merged[-1]
-            merged[-1] = (first, max(last, end), kept if kept == mark else _REDACTED)
-        else:
-            merged.append((start, end, mark))
-    return merged
+    return _merge(found)
+
+
+def _fragments(
+    text: str, rule_marks: Sequence[tuple[int, int]], marks: Marks
+) -> list[tuple[int, int, str]]:
+    """The rest of a value next to a mark that a pattern rule wrote in its place.
+
+    A rule's match can end inside a value (``password=Xy7;kP2`` stops at ``;``, a token at
+    ``!``); the part of the value right after the mark, or right before it, goes too. Values
+    longer than ``_FRAGMENT_LIMIT`` are skipped: the search grows with the square of a value.
+    """
+    found: list[tuple[int, int, str]] = []
+    for start, end in rule_marks:
+        for value, mark in marks:
+            if len(value) > _FRAGMENT_LIMIT:
+                continue
+            for k in range(1, len(value) - 1):
+                if text.startswith(value[k:], end):
+                    found.append((end, end + len(value) - k, mark))
+                    break
+            for k in range(len(value) - 1, 1, -1):
+                if text.endswith(value[:k], 0, start):
+                    found.append((start - k, start, mark))
+                    break
+    return found
 
 
 def _forms(marks: Marks) -> list[tuple[str, str]]:
@@ -151,14 +185,26 @@ def _forms(marks: Marks) -> list[tuple[str, str]]:
         if ruled != value and any(piece in ruled for piece in pieces):
             forms.append((ruled, mark))
         forms += [(part, mark) for part in _extract_url_secrets(value) if len(part) >= _MIN_SECRET]
+        # ``redact_url`` writes the query of a URL again, so a value in a query is encoded.
+        query = redact_value(f"https://redaction.invalid/?q={value}").partition("?q=")[2]
+        if query and query != value and len(query) >= _MIN_SECRET:
+            forms.append((query, mark))
     return forms
 
 
 def _hide(text: str, marks: Marks) -> str:
-    """Each value, and each form of it, as its mark; values that overlap or touch, one mark."""
+    """Each value, each form of it and each rest of it next to a rule's mark, as its mark;
+    values that overlap or touch, one mark. A value inside a mark (a value ``REDACTED``) is
+    left there."""
+    rule_marks = [(m.start(), m.end()) for m in _MARK.finditer(text)]
+    found = [
+        span
+        for span in _spans(text, _forms(marks))
+        if not any(a <= span[0] and span[1] <= b for a, b in rule_marks)
+    ]
     parts: list[str] = []
     last = 0
-    for start, end, mark in _spans(text, _forms(marks)):
+    for start, end, mark in _merge(found + _fragments(text, rule_marks, marks)):
         parts += [text[last:start], mark]
         last = end
     parts.append(text[last:])
@@ -196,9 +242,13 @@ def _first(text: str, size: int, values: Sequence[str]) -> str:
     if len(text) <= size:
         return text
     end = text.rfind("\n", 0, size)
-    for value_start, value_end, _ in _spans(text, [(v, "") for v in values]):
-        if value_start < end < value_end:
-            end = text.rfind("\n", 0, value_start)
+    spans = _spans(text, [(v, "") for v in values])
+    moved = True
+    while moved and end > 0:
+        moved = False
+        for value_start, value_end, _ in spans:
+            if value_start < end < value_end:
+                end, moved = text.rfind("\n", 0, value_start), True
     return text[:end] if end > 0 else ""
 
 

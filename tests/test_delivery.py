@@ -3508,3 +3508,70 @@ def test_text_of_an_answer_that_looks_like_a_held_mark_is_kept(tmp_path: Path) -
         describe=lambda err, out: "MARKN0X stays",
     )
     assert row.detail == "MARKN0X stays"
+
+
+def test_the_rest_of_a_value_next_to_a_rules_mark_goes_too(tmp_path: Path) -> None:
+    """Fourth review of #426: a rule's match can end inside a value and leave the rest."""
+    cases = [
+        ({"DB_PASSWORD": "Xy7;kP2&mQ9z"}, "password=Xy7;kP2&mQ9z", "kP2&mQ9z"),
+        ({"API_TOKEN": "abcd!efgh5678"}, "auth: Bearer abcd!efgh5678", "efgh5678"),
+        (
+            {"API_KEY": "AbC1+dEf/GhI2=="},
+            "get https://api.example.com/x?cursor=AbC1+dEf/GhI2==&n=1",
+            "GhI2",
+        ),
+    ]
+    for env, line, hidden in cases:
+        code = f"import sys; print({line!r}); sys.exit(1)"
+        (row,) = _checks(
+            tmp_path,
+            _step(code),
+            env={"PATH": os.environ["PATH"], **env},
+            describe=lambda err, out: out.strip(),
+        )
+        assert hidden not in row.stdout_tail + row.detail, (line, row.stdout_tail)
+
+
+def test_a_value_inside_a_rules_mark_is_left_there(tmp_path: Path) -> None:
+    code = "print('password=hunter2hunter2 REDACTED')"
+    (row,) = _checks(tmp_path, _step(code), secrets=("REDACTED",))
+    assert row.stdout_tail == "password=[REDACTED] [REDACTED]\n"
+
+
+def test_a_cut_of_an_answer_never_lands_inside_a_value_before_another(
+    tmp_path: Path,
+) -> None:
+    """Two values: the first ends on the line where the second starts."""
+    first = "AAAA-first-line-secret\n" + "a" * 4000 + "\nAAAA-last"
+    second = "BBBB-" + "b" * 4400
+    (row,) = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(1)"),
+        secrets=(first, second),
+        describe=lambda err, out: "x" * 100 + "\n" + first + " " + second,
+    )
+    assert "AAAA" not in row.detail and "BBBB" not in row.detail
+    assert row.detail == "x" * 100
+
+
+def test_an_answer_that_names_a_value_is_redacted(tmp_path: Path) -> None:
+    token = "opaque-token-abcdefgh"
+    (row,) = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(1)"),
+        secrets=(token,),
+        describe=lambda err, out: f"token {token} refused",
+    )
+    assert row.detail == "token [REDACTED] refused"
+
+
+def test_a_value_that_a_rule_hides_whole_gives_no_name_to_other_marks(
+    tmp_path: Path,
+) -> None:
+    code = "print('password=xyz123456')"
+    (row,) = _checks(
+        tmp_path,
+        _step(code),
+        env={"PATH": os.environ["PATH"], "API_TOKEN": "sk-abcdefghijklmnop"},
+    )
+    assert row.stdout_tail == "password=[REDACTED]\n"
