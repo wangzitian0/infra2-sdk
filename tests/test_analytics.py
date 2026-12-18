@@ -44,8 +44,25 @@ def test_an_event_property_that_is_named_like_a_secret_is_not_sent() -> None:
         "set-cookie",
         "refresh_token",
         "db_password",
+        " auth ",  # the name is stripped before the check
+        "OTEL_EXPORTER_OTLP_HEADERS",  # a shared secret variable name
+        "MY_REGISTERED_SECRET",  # a key that the App registered as secret
     )
-    plain_names = ("plan", "step", "page", "retry_count")
+    plain_names = ("plan", "step", "page", "retry_count", "author", "design", "signup", "code")
+    declared = EnvironmentManifest.from_dict(
+        {
+            "source": "svc",
+            "fields": [
+                {
+                    "field": "my_registered_secret",
+                    "env": "MY_REGISTERED_SECRET",
+                    "sensitive": True,
+                    "empty_ok": True,
+                }
+            ],
+        }
+    )
+    Telemetry.init("analytics-keys", manifest=declared, log_level=None)
     props = {name: "plain-value-12345" for name in (*secret_names, *plain_names)}
     try:
         assert track_event(
@@ -58,10 +75,10 @@ def test_an_event_property_that_is_named_like_a_secret_is_not_sent() -> None:
     finally:
         server.shutdown()
     sent = received[0]["payload"]["properties"]
-    leaked = [name for name in secret_names if name in sent]
+    leaked = [name for name in secret_names if name.strip() in sent]
     assert leaked == [], f"sent to OpenPanel: {leaked}"
     # What is not a secret name still goes out: the filter is not a blanket.
-    assert {"plan", "step", "page", "retry_count"} <= set(sent)
+    assert set(plain_names) <= set(sent)
 
 
 def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
