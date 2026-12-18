@@ -46,6 +46,10 @@ def test_an_event_property_that_is_named_like_a_secret_is_not_sent() -> None:
         "refresh_token",
         "db_password",
         " auth ",  # the name is stripped before the check
+        "webhook_url",
+        "passphrase",
+        "bearer",
+        "jwt",
         "OTEL_EXPORTER_OTLP_HEADERS",  # a shared secret variable name
         "MY_REGISTERED_SECRET",  # a key that the App registered as secret
     )
