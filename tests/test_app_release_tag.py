@@ -1,0 +1,808 @@
+"""`scripts/app_release_tag.py` cuts an App release tag from the green Preview verdict of the
+infra2 ledger (#423).
+
+The selection runs against real git repositories (the App checkout and a ledger branch cloned
+over `file://`). The registry and the tag API are replaced by recorders, so each test reads
+what the run would have done to them. The records follow the shape of a real entry of the
+`delivery-ledger` branch of `wangzitian0/infra2` (2026-12-18).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "app_release_tag", ROOT / "scripts" / "app_release_tag.py"
+)
+assert SPEC and SPEC.loader
+art = importlib.util.module_from_spec(SPEC)
+sys.modules["app_release_tag"] = art
+SPEC.loader.exec_module(art)
+
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "test",
+    "GIT_AUTHOR_EMAIL": "test@example.invalid",
+    "GIT_COMMITTER_NAME": "test",
+    "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+NOW = datetime(2026, 12, 18, 6, 0, tzinfo=UTC)
+APP = "truealpha"
+IMAGES = ["ghcr.io/o/app-web", "ghcr.io/o/data-engine"]
+
+
+def git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env={**os.environ, **GIT_ENV},
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return result.stdout.strip()
+
+
+def commit(cwd: Path, name: str) -> str:
+    (cwd / name).write_text(name, encoding="utf-8")
+    git(cwd, "add", name)
+    git(cwd, "commit", "-q", "-m", name)
+    return git(cwd, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def app(tmp_path: Path) -> dict[str, Any]:
+    """An App checkout: c1 tagged v0.3.1, then c2, c3, c4 on main (origin/main = c4)."""
+    repo = tmp_path / "app"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    c1 = commit(repo, "c1")
+    git(repo, "tag", "v0.3.1")
+    c2, c3, c4 = commit(repo, "c2"), commit(repo, "c3"), commit(repo, "c4")
+    git(repo, "update-ref", "refs/remotes/origin/main", c4)
+    return {"path": repo, "c1": c1, "c2": c2, "c3": c3, "c4": c4}
+
+
+def record(
+    sha: str, verdict: str = "pass", *, finished: str = "2026-12-18T04:00:00Z", **over: Any
+) -> dict:
+    body = {
+        "env": "preview.runtime",
+        "phase": "post",
+        "schema": 1,
+        "subject": f"sha:{sha}",
+        "units": [f"app:{APP}@{sha}", "sdk:4.16.9"],
+        "verdict": verdict,
+        "uncovered": [],
+        "finished_at": finished,
+    }
+    body.update(over)
+    return {"fresh": True, "record": body}
+
+
+def entry(*records: dict, branch: str = "main", run_id: int = 1, schema: int = 1) -> dict:
+    return {
+        "schema": schema,
+        "workflow": "deploy.yml",
+        "run_id": run_id,
+        "head_branch": branch,
+        "records": list(records),
+        "records_complete": True,
+    }
+
+
+class World:
+    """The registry and the tag API of one run, with what each one was asked to do."""
+
+    def __init__(self, digests: dict[tuple[str, str], str] | None = None) -> None:
+        self.digests = dict(digests or {})
+        self.retags: list[tuple[str, str, str]] = []
+        self.tags: list[tuple[str, str]] = []
+        self.fail_tag = False
+        self.remote_tags: set[str] = set()
+
+    def remote_exists(self, tag: str) -> bool:
+        return tag in self.remote_tags
+
+    def digest_of(self, image: str, tag: str) -> str:
+        return self.digests.get((image, tag), "")
+
+    def retag(self, image: str, digest: str, tag: str) -> None:
+        self.retags.append((image, digest, tag))
+        self.digests[(image, tag)] = digest
+
+    def create_tag(self, tag: str, sha: str) -> None:
+        if self.fail_tag:
+            raise art.StepError("create tag: HTTP 422")
+        self.tags.append((tag, sha))
+
+
+def sources(sha: str, prefix: str = "sha-") -> dict[tuple[str, str], str]:
+    return {
+        (image, f"{prefix}{sha[:7]}"): f"sha256:{sha[:12]}-{i}" for i, image in enumerate(IMAGES)
+    }
+
+
+def go(
+    app: dict,
+    entries: list[dict],
+    world: World,
+    *,
+    dry_run: bool = False,
+    bump: str = "patch",
+    source_prefix: str = "sha-",
+    retag: Any = None,
+) -> dict:
+    return art.run(
+        checkout=app["path"],
+        branch="main",
+        app=APP,
+        images=IMAGES,
+        source_prefix=source_prefix,
+        bump=bump,
+        dry_run=dry_run,
+        now=NOW,
+        read_ledger=lambda months: entries,
+        digest_of=world.digest_of,
+        retag=retag or world.retag,
+        create_tag=world.create_tag,
+        tag_exists_remote=world.remote_exists,
+    )
+
+
+# --- selection -----------------------------------------------------------------------------
+
+
+def test_the_newest_commit_with_its_own_passing_record_is_tagged_with_the_next_patch(app) -> None:
+    world = World(sources(app["c3"]))
+    result = go(app, [entry(record(app["c2"]), record(app["c3"]))], world)
+    assert (result["action"], result["tag"], result["commit"]) == ("tagged", "v0.3.2", app["c3"])
+    assert world.tags == [("v0.3.2", app["c3"])]
+    assert [t for _, _, t in world.retags] == ["v0.3.2", "v0.3.2"]
+
+
+def test_a_failing_record_of_the_newest_commit_leaves_the_older_green_commit_to_be_tagged(
+    app,
+) -> None:
+    world = World(sources(app["c2"]))
+    result = go(app, [entry(record(app["c2"]), record(app["c4"], "fail"))], world)
+    assert result["commit"] == app["c2"]
+
+
+def test_no_record_means_nothing_to_tag_and_nothing_is_written(app) -> None:
+    world = World(sources(app["c4"]))
+    result = go(app, [entry()], world)
+    assert result["action"] == "none"
+    assert world.retags == [] and world.tags == []
+
+
+def test_a_failing_record_alone_means_nothing_to_tag(app) -> None:
+    world = World(sources(app["c4"]))
+    assert go(app, [entry(record(app["c4"], "fail"))], world)["action"] == "none"
+    assert world.tags == []
+
+
+def test_a_record_of_a_descendant_does_not_cover_its_ancestor(app) -> None:
+    """Only c4 has a passing record: the newest commit is tagged, c2 and c3 are not."""
+    world = World(sources(app["c4"]))
+    result = go(app, [entry(record(app["c4"]))], world)
+    assert result["commit"] == app["c4"]
+    assert world.tags == [("v0.3.2", app["c4"])]
+
+
+def test_the_newest_record_of_a_commit_wins(app) -> None:
+    red_later = [
+        record(app["c3"], "pass", finished="2026-12-18T03:00:00Z"),
+        record(app["c3"], "fail", finished="2026-12-18T05:00:00Z"),
+    ]
+    assert go(app, [entry(*red_later)], World(sources(app["c3"])))["action"] == "none"
+    green_later = [
+        record(app["c3"], "fail", finished="2026-12-18T03:00:00Z"),
+        record(app["c3"], "pass", finished="2026-12-18T05:00:00Z"),
+    ]
+    assert go(app, [entry(*green_later)], World(sources(app["c3"])))["commit"] == app["c3"]
+
+
+def test_a_commit_that_already_has_a_tag_is_not_a_candidate(app) -> None:
+    git(app["path"], "tag", "v0.3.2", app["c4"])
+    git(app["path"], "tag", "-a", "-m", "annotated", "v0.3.3", app["c3"])
+    # The newest tag is v0.3.3 on c3: c4 is after it, but it carries v0.3.2 already.
+    world = World(sources(app["c4"]))
+    assert go(app, [entry(record(app["c4"]))], world)["action"] == "none"
+
+
+def test_a_commit_that_is_not_after_the_newest_tag_is_not_a_candidate(app) -> None:
+    """c1 carries v0.3.1 and c2 is older than the newest tag v0.3.2 on c3."""
+    git(app["path"], "tag", "v0.3.2", app["c3"])
+    world = World(sources(app["c2"]))
+    assert go(app, [entry(record(app["c2"]), record(app["c1"]))], world)["action"] == "none"
+    assert world.tags == []
+
+
+def test_a_record_of_another_app_or_of_a_run_of_another_branch_is_ignored(app) -> None:
+    other_app = record(app["c4"], units=[f"app:finance_report@{app['c4']}"])
+    world = World(sources(app["c4"]))
+    assert (
+        go(app, [entry(other_app), entry(record(app["c4"]), branch="feat/x")], world)["action"]
+        == "none"
+    )
+
+
+def test_a_minor_bump_resets_the_patch(app) -> None:
+    result = go(
+        app, [entry(record(app["c4"]))], World(sources(app["c4"])), bump="minor", dry_run=True
+    )
+    assert result["tag"] == "v0.4.0"
+
+
+def test_a_higher_version_tag_off_main_raises_the_next_version_as_infra2_does(app) -> None:
+    git(app["path"], "checkout", "-q", "-b", "side", app["c1"])
+    off = commit(app["path"], "off")
+    git(app["path"], "tag", "v0.3.7", off)  # a hotfix line: not on origin/main
+    git(app["path"], "checkout", "-q", "main")
+    result = go(app, [entry(record(app["c4"]))], World(sources(app["c4"])), dry_run=True)
+    assert result["tag"] == "v0.3.8" and result["base"] == "v0.3.1"
+
+
+def test_a_tag_that_appeared_while_the_run_read_the_registry_stops_it_before_any_image_moves(
+    app,
+) -> None:
+    world = World(sources(app["c4"]))
+    world.remote_tags.add("v0.3.2")
+    with pytest.raises(art.StepError, match="v0.3.2 exists"):
+        go(app, [entry(record(app["c4"]))], world)
+    assert world.retags == [] and world.tags == []
+
+
+def test_an_annotated_tag_on_a_later_commit_takes_that_commit_out_of_the_candidates(app) -> None:
+    git(app["path"], "tag", "-a", "-m", "annotated", "v0.2.9", app["c4"])
+    world = World({**sources(app["c3"]), **sources(app["c4"])})
+    result = go(app, [entry(record(app["c3"]), record(app["c4"]))], world)
+    assert result["commit"] == app["c3"]
+
+
+def test_a_merge_commit_is_the_candidate_and_the_commits_of_its_branch_are_not(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "merged"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    commit(repo, "c1")
+    git(repo, "tag", "v1.0.0")
+    git(repo, "checkout", "-q", "-b", "pr")
+    p1 = commit(repo, "p1")
+    git(repo, "checkout", "-q", "main")
+    commit(repo, "c2")
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge pr", "pr")
+    merge = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", merge)
+    box = {"path": repo}
+    only_branch = go(box, [entry(record(p1))], World(sources(p1)))
+    assert only_branch["action"] == "none"  # a record of a branch commit tags nothing
+    result = go(box, [entry(record(merge))], World(sources(merge)))
+    assert result["commit"] == merge and result["tag"] == "v1.0.1"
+
+
+def test_a_commit_that_lacks_the_newest_tagged_commit_is_no_candidate(tmp_path: Path) -> None:
+    """The tag v1.0.1 sits on a branch commit that main merged later: c3 does not contain it."""
+    repo = tmp_path / "late-merge"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    commit(repo, "c1")
+    git(repo, "tag", "v1.0.0")
+    git(repo, "checkout", "-q", "-b", "pr")
+    p1 = commit(repo, "p1")
+    git(repo, "tag", "v1.0.1")  # cut by hand on the branch commit
+    git(repo, "checkout", "-q", "main")
+    c3 = commit(repo, "c3")
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge pr", "pr")
+    merge = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", merge)
+    assert art.commits_after(repo, "main", p1) == [merge]
+    assert c3 not in art.commits_after(repo, "main", p1)
+
+
+def test_a_local_branch_named_like_a_tag_does_not_hide_the_tag(app) -> None:
+    git(app["path"], "tag", "v0.2.0", app["c4"])
+    git(app["path"], "branch", "v0.2.0", app["c1"])  # `%(refname:short)` would read tags/v0.2.0
+    assert app["c4"] in art.tagged_commits(app["path"])
+
+
+def test_the_walk_over_main_stops_at_the_newest_tag_and_does_not_read_the_whole_history(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "long"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    for i in range(30):
+        commit(repo, f"old{i}")
+    git(repo, "tag", "v1.0.0")
+    tip = commit(repo, "new")
+    git(repo, "update-ref", "refs/remotes/origin/main", tip)
+    calls: list[str] = []
+    real = art._is_ancestor
+    monkeypatch.setattr(
+        art, "_is_ancestor", lambda c, sha, base: calls.append(sha) or real(c, sha, base)
+    )
+    assert art.commits_after(repo, "main", git(repo, "rev-parse", "v1.0.0^{commit}")) == [tip]
+    assert len(calls) <= 4  # the new commit twice and the tagged commit once
+
+
+def test_a_commit_with_only_a_prerelease_tag_still_waits_for_its_release_tag(app) -> None:
+    git(app["path"], "tag", "v0.4.0-rc1", app["c4"])
+    assert app["c4"] not in art.tagged_commits(app["path"])
+    git(app["path"], "tag", "v0.2.0", app["c4"])
+    assert app["c4"] in art.tagged_commits(app["path"])
+
+
+def test_no_release_tag_on_main_stops_the_run(tmp_path: Path) -> None:
+    repo = tmp_path / "bare-app"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    c = commit(repo, "c")
+    git(repo, "update-ref", "refs/remotes/origin/main", c)
+    with pytest.raises(art.StepError, match="first tag is cut by hand"):
+        art.newest_tag(repo, "main")
+
+
+# --- the evidence fails closed ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        entry(schema=2),
+        entry(record("c" * 40, schema=2)),
+        entry(record("c" * 40, subject="tag:v1")),
+        entry(record("c" * 40, verdict="maybe")),
+        entry({"fresh": True}),
+        entry(record("c" * 40, units="app:x")),
+    ],
+    ids=["entry-schema", "record-schema", "subject", "verdict", "no-record-object", "units"],
+)
+def test_a_ledger_that_cannot_be_read_as_evidence_is_an_error_not_no_verdict(app, bad) -> None:
+    with pytest.raises(art.EvidenceError):
+        go(app, [bad], World())
+
+
+@pytest.mark.parametrize("field", ["head_branch", "records"])
+def test_an_entry_that_misses_head_branch_or_records_is_an_error_not_a_skip(app, field) -> None:
+    broken = entry(record(app["c4"]))
+    del broken[field]
+    with pytest.raises(art.EvidenceError, match=field):
+        go(app, [broken], World())
+
+
+def test_a_run_without_a_branch_is_not_main_and_is_skipped_as_in_infra2(app) -> None:
+    no_branch = entry(record(app["c4"]))
+    no_branch["head_branch"] = None  # the API gives a run no branch now and then
+    result = go(app, [no_branch], World(sources(app["c4"])))
+    assert result["action"] == "none"
+    wrong = entry(record(app["c4"]))
+    wrong["head_branch"] = 7
+    with pytest.raises(art.EvidenceError, match="head_branch"):
+        go(app, [wrong], World())
+
+
+def test_a_ledger_with_no_record_of_the_app_at_all_warns_about_the_name(app) -> None:
+    result = go(app, [entry(record(app["c4"], units=["app:other@x"]))], World())
+    assert result["action"] == "none" and "no Preview record of app" in result["warning"]
+    assert "warning" not in go(app, [entry(record(app["c4"], "fail"))], World())
+
+
+def test_a_missing_field_of_a_preview_record_is_an_error(app) -> None:
+    broken = record(app["c4"])
+    del broken["record"]["verdict"]
+    with pytest.raises(art.EvidenceError, match="verdict"):
+        go(app, [entry(broken)], World())
+
+
+# --- the order of the promotion ---------------------------------------------------------------
+
+
+def test_a_missing_source_image_stops_the_run_before_any_image_or_tag_is_written(app) -> None:
+    digests = sources(app["c3"])
+    del digests[(IMAGES[1], f"sha-{app['c3'][:7]}")]
+    world = World(digests)
+    with pytest.raises(art.StepError, match="not in the registry"):
+        go(app, [entry(record(app["c3"]))], world)
+    assert world.retags == [] and world.tags == []
+
+
+def test_a_tag_image_with_another_digest_stops_the_run(app) -> None:
+    digests = sources(app["c3"])
+    digests[(IMAGES[0], "v0.3.2")] = "sha256:other"
+    world = World(digests)
+    with pytest.raises(art.StepError, match="exist with digests that no commit"):
+        go(app, [entry(record(app["c3"]))], world)
+    assert world.retags == [] and world.tags == []
+
+
+def test_the_promotion_itself_refuses_a_tag_image_whose_digest_is_not_the_source(app) -> None:
+    """The source image can change between the resume and the rename (a CI re-push)."""
+    digests = sources(app["c3"])
+    digests[(IMAGES[0], "v0.3.2")] = "sha256:other"
+    world = World(digests)
+    with pytest.raises(art.StepError, match="exists with digest"):
+        art.promote(IMAGES, "sha-", app["c3"][:7], "v0.3.2", world.digest_of, world.retag)
+    assert world.retags == []
+
+
+def test_a_second_image_with_another_digest_stops_before_any_image_is_renamed(app) -> None:
+    digests = sources(app["c3"])
+    digests[(IMAGES[0], "v0.3.2")] = digests[(IMAGES[0], f"sha-{app['c3'][:7]}")]
+    digests[(IMAGES[1], "v0.3.2")] = "sha256:other"  # the first image matches c3, this one not
+    world = World(digests)
+    with pytest.raises(art.StepError, match="exist with digests that no commit"):
+        go(app, [entry(record(app["c3"]))], world)
+    assert world.retags == [] and world.tags == []
+
+
+def test_a_tag_image_with_the_same_digest_is_kept_and_the_tag_is_cut(app) -> None:
+    """A run that stopped after the images: the next run repeats the version and the digests."""
+    digests = sources(app["c3"])
+    digests[(IMAGES[0], "v0.3.2")] = digests[(IMAGES[0], f"sha-{app['c3'][:7]}")]
+    world = World(digests)
+    go(app, [entry(record(app["c3"]))], world)
+    assert [image for image, _, _ in world.retags] == [IMAGES[1]]
+    assert world.tags == [("v0.3.2", app["c3"])]
+
+
+def test_a_stopped_run_is_finished_for_its_commit_before_a_newer_commit_gets_the_version(
+    app,
+) -> None:
+    """c3 got its images but no git tag; c4 passed since. The next run tags c3, then c4."""
+    digests = {**sources(app["c3"]), **sources(app["c4"])}
+    for image in IMAGES:
+        digests[(image, "v0.3.2")] = digests[(image, f"sha-{app['c3'][:7]}")]
+    world = World(digests)
+    first = go(app, [entry(record(app["c3"]), record(app["c4"]))], world)
+    assert (first["commit"], first["tag"]) == (app["c3"], "v0.3.2")
+    assert world.retags == [] and world.tags == [("v0.3.2", app["c3"])]
+    git(app["path"], "tag", "v0.3.2", app["c3"])  # the tag that the run cut
+    second = go(app, [entry(record(app["c3"]), record(app["c4"]))], world)
+    assert (second["commit"], second["tag"]) == (app["c4"], "v0.3.3")
+
+
+def test_an_image_that_two_commits_share_does_not_decide_which_commit_a_stopped_run_was_for(
+    app,
+) -> None:
+    """The first image is the same on c3 and c4; only the second tells them apart."""
+    digests = {**sources(app["c3"]), **sources(app["c4"])}
+    shared = digests[(IMAGES[0], f"sha-{app['c3'][:7]}")]
+    digests[(IMAGES[0], f"sha-{app['c4'][:7]}")] = shared
+    for image in IMAGES:
+        digests[(image, "v0.3.2")] = digests[(image, f"sha-{app['c3'][:7]}")]
+    result = go(app, [entry(record(app["c3"]), record(app["c4"]))], World(digests))
+    assert result["commit"] == app["c3"]
+
+
+def test_a_stopped_run_that_renamed_only_the_second_image_is_finished(app) -> None:
+    digests = {**sources(app["c3"]), **sources(app["c4"])}
+    digests[(IMAGES[1], "v0.3.2")] = digests[(IMAGES[1], f"sha-{app['c3'][:7]}")]
+    world = World(digests)
+    result = go(app, [entry(record(app["c3"]), record(app["c4"]))], world)
+    assert result["commit"] == app["c3"]
+    assert [image for image, _, _ in world.retags] == [IMAGES[0]]
+
+
+def test_a_failed_tag_leaves_the_images_and_no_tag(app) -> None:
+    world = World(sources(app["c3"]))
+    world.fail_tag = True
+    with pytest.raises(art.StepError):
+        go(app, [entry(record(app["c3"]))], world)
+    assert len(world.retags) == 2 and world.tags == []
+
+
+def test_a_rename_that_reads_back_another_digest_stops_before_the_tag(app) -> None:
+    world = World(sources(app["c3"]))
+
+    def lying_retag(image: str, digest: str, tag: str) -> None:
+        world.digests[(image, tag)] = "sha256:wrong"
+
+    with pytest.raises(art.StepError, match="after the rename"):
+        go(app, [entry(record(app["c3"]))], world, retag=lying_retag)
+    assert world.tags == []
+
+
+def test_a_dry_run_writes_nothing_and_reads_no_registry(app) -> None:
+    world = World()  # an empty registry: a dry run must not need it
+    result = go(app, [entry(record(app["c3"]))], world, dry_run=True)
+    assert result["action"] == "dry-run" and result["tag"] == "v0.3.2"
+    assert result["images"] == [f"{image}:v0.3.2" for image in IMAGES]
+    assert world.retags == [] and world.tags == []
+
+
+def test_the_source_tag_of_an_app_with_no_prefix_is_the_seven_hex_of_the_commit(app) -> None:
+    world = World(sources(app["c3"], prefix=""))
+    go(app, [entry(record(app["c3"]))], world, source_prefix="")
+    assert world.tags == [("v0.3.2", app["c3"])]
+
+
+# --- the effects that the tests above replace ---------------------------------------------------
+
+
+def test_the_rename_keeps_the_manifest_format_so_that_the_digest_stays(monkeypatch) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(art.subprocess, "run", fake_run)
+    art._registry_retag("ghcr.io/o/app-web", "sha256:" + "a" * 64, "v0.3.2")
+    assert seen == [
+        [
+            "docker", "buildx", "imagetools", "create", "--prefer-index=false",
+            "-t", "ghcr.io/o/app-web:v0.3.2", "ghcr.io/o/app-web@sha256:" + "a" * 64,
+        ]
+    ]  # fmt: skip
+
+
+def test_the_registry_helper_runs_away_from_the_checkout_with_a_safe_python_path(
+    monkeypatch, tmp_path
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_run(cmd, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, "sha256:abc\n", "")
+
+    monkeypatch.setattr(art.subprocess, "run", fake_run)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REGISTRY_TOKEN", "tok")
+    digest = art._registry_digest(ROOT / "scripts" / "registry_tag_digest.sh")("ghcr.io/o/a", "t")
+    assert digest == "sha256:abc"
+    assert seen["cwd"] != str(tmp_path) and seen["env"]["PYTHONSAFEPATH"] == "1"
+    assert seen["env"]["REGISTRY_TOKEN"] == "tok"  # the helper reads the login from the env
+
+
+class _Answer:
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+    def __enter__(self) -> _Answer:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def _http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://x", code, "m", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
+
+
+def test_the_tag_is_created_with_the_ref_and_the_commit_and_a_refusal_is_a_step_error(
+    monkeypatch,
+) -> None:
+    sent: list[Any] = []
+
+    def ok(request, timeout):
+        sent.append(request)
+        return _Answer(201)
+
+    monkeypatch.setattr(art.urllib.request, "urlopen", ok)
+    art._api_create_tag("o/app", "tok")("v0.3.2", "a" * 40)
+    request = sent[0]
+    assert request.full_url == "https://api.github.com/repos/o/app/git/refs"
+    assert json.loads(request.data) == {"ref": "refs/tags/v0.3.2", "sha": "a" * 40}
+    assert request.get_header("Authorization") == "Bearer tok"
+
+    def refused(request, timeout):
+        raise _http_error(422)
+
+    monkeypatch.setattr(art.urllib.request, "urlopen", refused)
+    with pytest.raises(art.StepError, match="HTTP 422"):
+        art._api_create_tag("o/app", "tok")("v0.3.2", "a" * 40)
+
+
+def test_the_tag_lookup_reads_200_as_taken_404_as_free_and_any_other_answer_as_an_error(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(art.urllib.request, "urlopen", lambda request, timeout: _Answer(200))
+    assert art._api_tag_exists("o/app", "tok")("v0.3.2") is True
+
+    def answer(code: int):
+        def fail(request, timeout):
+            raise _http_error(code)
+
+        return fail
+
+    monkeypatch.setattr(art.urllib.request, "urlopen", answer(404))
+    assert art._api_tag_exists("o/app", "tok")("v0.3.2") is False
+    monkeypatch.setattr(art.urllib.request, "urlopen", answer(500))
+    with pytest.raises(art.StepError, match="HTTP 500"):
+        art._api_tag_exists("o/app", "tok")("v0.3.2")
+
+
+# --- the ledger read over git ------------------------------------------------------------------
+
+
+def make_ledger(tmp_path: Path, files: dict[str, Any]) -> str:
+    repo = tmp_path / "ledger-src"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q", "-b", art.LEDGER_BRANCH)
+    git(repo, "config", "uploadpack.allowFilter", "true")
+    git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    for path, content in files.items():
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(content) if not isinstance(content, str) else content)
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "ledger")
+    return repo.as_uri()
+
+
+def test_the_ledger_is_read_from_the_folders_of_this_and_the_last_month_only(
+    tmp_path: Path,
+) -> None:
+    url = make_ledger(
+        tmp_path,
+        {
+            "runs/deploy/2026/12/10-1.json": entry(run_id=10),
+            "runs/deploy/2026/11/9-1.json": entry(run_id=9),
+            "runs/deploy/2026/10/8-1.json": entry(run_id=8),
+            "runs/ops-checks/2026/12/7-1.json": "not json: another workflow is not read",
+        },
+    )
+    read = art.read_ledger_from_git(url, art._months(NOW))
+    assert sorted(e["run_id"] for e in read) == [9, 10]
+
+
+def test_a_ledger_that_cannot_be_cloned_is_an_evidence_error(tmp_path: Path) -> None:
+    with pytest.raises(art.EvidenceError, match="cannot clone"):
+        art.read_ledger_from_git((tmp_path / "nothing").as_uri(), ["2026/12"])
+
+
+def test_a_corrupt_entry_or_an_empty_window_is_an_evidence_error(tmp_path: Path) -> None:
+    corrupt = make_ledger(tmp_path, {"runs/deploy/2026/12/1-1.json": "{not json"})
+    with pytest.raises(art.EvidenceError, match="cannot read"):
+        art.read_ledger_from_git(corrupt, ["2026/12"])
+    empty = make_ledger(tmp_path / "e", {"runs/deploy/2026/05/1-1.json": entry()})
+    with pytest.raises(art.EvidenceError, match="no entry"):
+        art.read_ledger_from_git(empty, ["2026/12"])
+
+
+def test_the_months_of_january_reach_back_into_december() -> None:
+    assert art._months(datetime(2027, 1, 3, tzinfo=UTC)) == ["2027/01", "2026/12"]
+
+
+# --- the command line -----------------------------------------------------------------------
+
+
+def test_a_dry_run_from_the_command_line_prints_the_choice_and_exits_zero(
+    app, tmp_path, capsys
+) -> None:
+    url = make_ledger(
+        tmp_path / "l",
+        {f"runs/deploy/{NOW:%Y}/{NOW:%m}/1-1.json": entry(record(app["c3"]))},
+    )
+    code = art.main(
+        [
+            "--app",
+            APP,
+            "--image",
+            IMAGES[0],
+            "--checkout",
+            str(app["path"]),
+            "--ledger-url",
+            url,
+            "--dry-run",
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["commit"] == app["c3"] and out["action"] == "dry-run"
+
+
+def test_exit_codes_tell_the_evidence_a_failed_step_and_a_wrong_argument_apart(
+    app, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    base = ["--app", APP, "--image", IMAGES[0], "--checkout", str(app["path"])]
+    none = (tmp_path / "none").as_uri()
+    assert art.main([*base, "--ledger-url", none, "--dry-run"]) == art.EXIT_EVIDENCE == 3
+    assert art.main(base) == art.EXIT_STEP == 1  # no token outside a dry run
+    with pytest.raises(SystemExit) as wrong:
+        art.main(["--app", APP, "--image", "docker.io/x/y", "--dry-run"])
+    assert wrong.value.code == 2
+
+
+def test_a_timeout_of_a_command_is_a_failed_step_and_not_a_traceback(app, monkeypatch) -> None:
+    def hang(**kwargs):
+        raise subprocess.TimeoutExpired("git", 1)
+
+    monkeypatch.setattr(art, "run", hang)
+    assert art.main(["--app", APP, "--image", IMAGES[0], "--dry-run"]) == 1
+
+
+def test_a_tagged_run_exports_the_action_the_tag_and_the_commit(tmp_path, monkeypatch) -> None:
+    done = {"action": "tagged", "tag": "v0.3.2", "commit": "a" * 40, "images": []}
+    monkeypatch.setattr(art, "run", lambda **kwargs: done)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/app")
+    output = tmp_path / "out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    assert art.main(["--app", APP, "--image", IMAGES[0]]) == 0
+    assert output.read_text() == f"action=tagged\ntag=v0.3.2\ncommit={'a' * 40}\n"
+
+
+def test_git_that_cannot_answer_is_a_step_error_and_a_timeout_of_the_ledger_is_evidence(
+    tmp_path, monkeypatch
+) -> None:
+    with pytest.raises(art.StepError, match="is-ancestor"):
+        art._is_ancestor(tmp_path, "a" * 40, "b" * 40)  # not a repository: git exits 128
+
+    def hang(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, 1)
+
+    monkeypatch.setattr(art.subprocess, "run", hang)
+    with pytest.raises(art.EvidenceError, match="timed out"):
+        art.read_ledger_from_git("file:///nowhere", ["2026/12"])
+    with pytest.raises(art.StepError, match="timed out"):
+        art._git(tmp_path, "status")
+
+
+def test_a_dry_run_exports_the_action_and_no_tag_to_the_workflow_output(
+    app, tmp_path, monkeypatch
+) -> None:
+    url = make_ledger(
+        tmp_path / "l", {f"runs/deploy/{NOW:%Y}/{NOW:%m}/1-1.json": entry(record(app["c3"]))}
+    )
+    output = tmp_path / "out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    argv = ["--app", APP, "--image", IMAGES[0], "--checkout", str(app["path"])]
+    assert art.main([*argv, "--ledger-url", url, "--dry-run"]) == 0
+    assert output.read_text() == "action=dry-run\ntag=\ncommit=\n"
+
+
+# --- the reusable workflow ---------------------------------------------------------------------
+
+
+def test_the_reusable_workflow_runs_the_script_of_the_version_that_the_caller_pinned() -> None:
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "app-release-tag.yml").read_text())
+    assert set(doc["on"]) == {"workflow_call"}
+    inputs = doc["on"]["workflow_call"]["inputs"]
+    assert set(inputs) == {"app", "images", "source_tag_prefix", "bump", "dry_run"}
+    assert inputs["app"]["required"] and inputs["images"]["required"]
+    job = doc["jobs"]["tag"]
+    assert job["permissions"] == {"contents": "write", "packages": "write"}
+    # Only a schedule or a manual dispatch of the caller on main: the caller decides the event,
+    # and a workflow_run or issue_comment caller also runs with the ref of main.
+    assert job["if"] == (
+        "${{ github.ref == 'refs/heads/main' && "
+        'contains(fromJSON(\'["schedule","workflow_dispatch"]\'), github.event_name) }}'
+    )
+    assert set(doc["on"]["workflow_call"]["outputs"]) == {"action", "tag", "commit"}
+    assert job["concurrency"] == {
+        "group": "app-release-tag-${{ github.repository }}",
+        "cancel-in-progress": False,
+    }
+    checkouts = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+    app_checkout, sdk_checkout = checkouts
+    assert app_checkout["with"]["fetch-depth"] == 0
+    assert app_checkout["with"]["persist-credentials"] is False  # the API needs no git login
+    # The script comes from the SDK at the commit of this workflow file, not from the App.
+    assert sdk_checkout["with"]["repository"] == "${{ job.workflow_repository }}"
+    assert sdk_checkout["with"]["ref"] == "${{ job.workflow_sha }}"
+    assert sdk_checkout["with"]["persist-credentials"] is False
+    runs = [s["run"] for s in job["steps"] if "run" in s]
+    assert any("app_release_tag.py" in r for r in runs)
+    # The caller's inputs reach the script through the environment, never through the shell text.
+    for step in job["steps"]:
+        assert "${{ inputs." not in step.get("run", ""), step

@@ -4,8 +4,22 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.17.1] - 2026-12-18
+
+Use 4.17.1 and not 4.17.0 (see the note at the top of 4.17.0).
+
+### Fixed
+
+- **`telemetry`**: `redact(..., extra_secrets=...)` hides the extra values one after the other, the longest first, as 4.16 did and as the declared secrets do. One regex over all of them took the leftmost match and left part of an overlapping value (`redact("abcde", extra_secrets=("abc", "bcde", "a"))` printed `[REDACTED]de`; it prints `[REDACTED][REDACTED]` again) (`#413`, S2 review).
+- **`telemetry`**: A token after a JSON unicode escape is hidden. `\u003cghp_...` (a JSON encoder writes `<` so) and `\u0020ghp_...` leaked from 4.16.10 on, because the last hex digit of the escape counted as a letter of the token. A letter, a digit, `_` or `-` before the prefix still keeps the word whole (`risk_free_rate`) (`#413`).
+
+## [4.17.0] - 2026-12-18
+
+**Do not adopt 4.17.0; use 4.17.1.** `redact(..., extra_secrets=...)` of 4.17.0 hides less than 4.16.10 when two extra values overlap: `redact("abcde", extra_secrets=("abc", "bcde", "a"))` prints `[REDACTED]de` (4.16.10 and 4.17.1: `[REDACTED][REDACTED]`). Callers pass URLs and DSNs as extra values. The tag stays; no App or infra2 pins 4.17.0.
+
 ### Added
 
+- **CI**: the reusable workflow `.github/workflows/app-release-tag.yml` and `scripts/app_release_tag.py` cut the release tag of an App on the newest `main` commit whose own Preview check passed (read from the `delivery-ledger` branch of `infra2`), and give the images of that commit the tag in the same run (`#423`, T1). It adds no public Python name. See `docs/app-release-tag.md`.
 - **`delivery`**: `delivery.TRAIN_SLOT_CELLS`, a read-only map from each slot that the release train runs (`preview_gate`, `smoke`, `staging_gate`, `prod_gate`, `scheduled_audit`) to its cells. It is derived from `stages.yaml`, and `check-hooks --strict-train` and `doctor` read it in place of a literal list of cells. The `doctor` detail of `hooks_train_slots` is now `each train cell has a check` (#418).
 
 ### Changed
