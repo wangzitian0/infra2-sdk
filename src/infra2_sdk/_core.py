@@ -98,7 +98,13 @@ SECRET_LOG_KEY_RE = re.compile(
     re.I,
 )
 
-PROBE_PATHS: frozenset[str] = frozenset({"/health", "/api/health"})
+HEALTH_PATH: Final = "/health"
+API_HEALTH_PATH: Final = "/api/health"
+PROBE_PATHS: frozenset[str] = frozenset({HEALTH_PATH, API_HEALTH_PATH})
+#: The header that carries a request id, in the case that a client sends.
+REQUEST_ID_HEADER: Final = "X-Request-ID"
+#: The name of an environment variable: upper case, digits and ``_``.
+ENV_NAME_RE: Final = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 _REQUEST_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 
 _EXPLICIT_SECRET_MIN_LEN = 4
@@ -676,7 +682,7 @@ def _by_value(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
 
 #: A hidden value or a placeholder that is already there. The passes skip a placeholder, so a
 #: value that equals a variable name does not cut ``[REDACTED:<NAME>]``.
-_PLACEHOLDER_RE = re.compile(r"\[REDACTED(?::[A-Za-z0-9_]+)?\]")
+PLACEHOLDER_RE = re.compile(r"\[REDACTED(?::[A-Za-z0-9_]+)?\]")
 
 
 def _alternation(values: Iterable[str], *, bounded: bool = False) -> str:
@@ -686,7 +692,7 @@ def _alternation(values: Iterable[str], *, bounded: bool = False) -> str:
     body = "|".join(re.escape(v) for v in parts)
     if bounded:
         body = rf"(?<![A-Za-z0-9_@])(?:{body})(?![A-Za-z0-9_])"
-    return rf"{body}|{_PLACEHOLDER_RE.pattern}"
+    return rf"{body}|{PLACEHOLDER_RE.pattern}"
 
 
 def _sub_secrets(secret_res: Iterable[tuple[re.Pattern[str], str | None]], text: str) -> str:
@@ -695,7 +701,7 @@ def _sub_secrets(secret_res: Iterable[tuple[re.Pattern[str], str | None]], text:
     for pattern, name in secret_res:
         mask = "[REDACTED]" if name is None else f"[REDACTED:{name}]"
         text = pattern.sub(
-            lambda m, mask=mask: m.group(0) if _PLACEHOLDER_RE.fullmatch(m.group(0)) else mask,
+            lambda m, mask=mask: m.group(0) if PLACEHOLDER_RE.fullmatch(m.group(0)) else mask,
             text,
         )
     return text
@@ -707,7 +713,7 @@ def _sub_values(pattern: re.Pattern[str] | None, names: Mapping[str, str], text:
 
     def replace(match: re.Match[str]) -> str:
         found = match.group(0)
-        return found if _PLACEHOLDER_RE.fullmatch(found) else f"[REDACTED:{names[found]}]"
+        return found if PLACEHOLDER_RE.fullmatch(found) else f"[REDACTED:{names[found]}]"
 
     return pattern.sub(replace, text)
 

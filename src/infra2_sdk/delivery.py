@@ -23,6 +23,9 @@ from pydantic import Field, field_validator, model_validator
 
 from infra2_sdk import _runner, _schema_gate
 from infra2_sdk._core import (
+    API_HEALTH_PATH,
+    ENV_NAME_RE,
+    HEALTH_PATH,
     ContractModel,
     compute_backoff_delay,
     default_user_agent,
@@ -72,7 +75,6 @@ _NeedKind = Literal[
     "real_provider",
 ]
 _CODE_ONLY_NEEDS: frozenset[str] = frozenset({"code"})
-_ENV_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 
 
 def _forbidden_hook_env_names() -> frozenset[str]:
@@ -83,7 +85,7 @@ def _validate_hook_env_names(names: tuple[str, ...], *, label: str = "manifest")
     forbidden = _forbidden_hook_env_names()
     seen: set[str] = set()
     for name in names:
-        if not _ENV_NAME_RE.fullmatch(name):
+        if not ENV_NAME_RE.fullmatch(name):
             raise ValueError(f"invalid env var {name!r} in runtime hooks {label}")
         if name in seen:
             raise ValueError(f"duplicate env var {name!r} in runtime hooks {label}")
@@ -725,31 +727,8 @@ _MAX_HEALTH_BODY_BYTES = 1_048_576
 def _default_http_get(
     url: str, timeout_seconds: float, *, include_headers: bool = False
 ) -> _HttpGetResult:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": default_user_agent(),
-            "Accept": "application/json",
-        },
-        method="GET",
-    )
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    try:
-        with opener.open(req, timeout=timeout_seconds) as resp:  # noqa: S310
-            body = resp.read(_MAX_HEALTH_BODY_BYTES)
-            return (
-                (int(resp.status), body, dict(resp.headers))
-                if include_headers
-                else (int(resp.status), body)
-            )
-    except urllib.error.HTTPError as exc:
-        with exc:
-            body = exc.read(_MAX_HEALTH_BODY_BYTES) if hasattr(exc, "read") else b""
-            return (
-                (int(exc.code), body, dict(exc.headers or {}))
-                if include_headers
-                else (int(exc.code), body)
-            )
+    status, body, headers = _default_http_request(url, timeout_seconds)
+    return (status, body, headers) if include_headers else (status, body)
 
 
 _DEFAULT_HTTP_GET_IMPL = _default_http_get
@@ -1217,12 +1196,12 @@ def _health_probe_urls(target_url: str) -> tuple[str, ...]:
     from urllib.parse import urlsplit
 
     path = urlsplit(target_url).path.rstrip("/")
-    if path.endswith(("/api/health", "/health", ".json")):
+    if path.endswith((API_HEALTH_PATH, HEALTH_PATH, ".json")):
         return (target_url,)
     base = target_url.rstrip("/")
     if not path:
-        return (f"{base}/api/health", f"{base}/health")
-    return (f"{base}/api/health", f"{base}/health", target_url)
+        return (f"{base}{API_HEALTH_PATH}", f"{base}{HEALTH_PATH}")
+    return (f"{base}{API_HEALTH_PATH}", f"{base}{HEALTH_PATH}", target_url)
 
 
 def _surface_root_url(base_url: str) -> str:
@@ -1230,7 +1209,7 @@ def _surface_root_url(base_url: str) -> str:
 
     parts = urlsplit(base_url)
     cleaned_path = parts.path.rstrip("/")
-    for suffix in ("/api/health", "/health"):
+    for suffix in (API_HEALTH_PATH, HEALTH_PATH):
         if cleaned_path.endswith(suffix):
             cleaned_path = cleaned_path[: -len(suffix)]
             break
