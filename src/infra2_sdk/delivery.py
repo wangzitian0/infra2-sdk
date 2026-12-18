@@ -589,16 +589,21 @@ class RuntimeHooksManifest(ContractModel):
         return top
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = False) -> RuntimeHooksManifest:
-        """Validate a runtime hooks manifest mapping (tolerant on unknown keys by default)."""
+    def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = True) -> RuntimeHooksManifest:
+        """Validate a runtime hooks manifest mapping.
+
+        An unknown key or a retired cell is an error, so a misspelled key (``write`` for
+        ``writes``) fails where it is read. ``strict=False`` strips them: use it only to read a
+        manifest that another repository wrote with another SDK version.
+        """
         if not isinstance(raw, Mapping):
             raise ValueError(f"{cls.__name__} requires a mapping")
         data = raw if strict else cls._strip_unknown_fields(raw)
         return cls.model_validate(data)
 
     @classmethod
-    def from_file(cls, path: str | Path, *, strict: bool = False) -> RuntimeHooksManifest:
-        """Load and validate a runtime-hooks.manifest.json file."""
+    def from_file(cls, path: str | Path, *, strict: bool = True) -> RuntimeHooksManifest:
+        """Load and validate a runtime-hooks.manifest.json file (see ``from_dict``)."""
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls.from_dict(raw, strict=strict)
 
@@ -1098,7 +1103,7 @@ def _run_doctor(
         try:
             from infra2_sdk.config import EnvironmentManifest
 
-            env_manifest = EnvironmentManifest.from_file(env_file, strict=True)
+            env_manifest = EnvironmentManifest.from_file(env_file)
             offline_errors = env_manifest.validate_offline()
             if offline_errors:
                 _record("env_manifest", False, "; ".join(offline_errors))
@@ -1116,7 +1121,7 @@ def _run_doctor(
         _record("hooks_manifest", False, f"missing file: {hooks_file}")
     else:
         try:
-            hooks_manifest = RuntimeHooksManifest.from_file(hooks_file, strict=True)
+            hooks_manifest = RuntimeHooksManifest.from_file(hooks_file)
             _record(
                 "hooks_manifest",
                 True,
@@ -1735,7 +1740,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 environ=os.environ,
             )
         if args.command == "check-hooks":
-            manifest = RuntimeHooksManifest.from_file(args.manifest, strict=True)
+            manifest = RuntimeHooksManifest.from_file(args.manifest)
             if args.strict_train and (slot_errors := _train_slot_problems(manifest)):
                 raise ValueError("; ".join(slot_errors))
             resolved = {c.id: c.resolve_cells() for c in manifest.checks}
