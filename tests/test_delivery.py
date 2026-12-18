@@ -3543,7 +3543,8 @@ def test_a_cut_of_an_answer_never_lands_inside_a_value_before_another(
 ) -> None:
     """Two values: the first ends on the line where the second starts."""
     first = "AAAA-first-line-secret\n" + "a" * 4000 + "\nAAAA-last"
-    second = "BBBB-" + "b" * 4400
+    # The cut first falls inside the second; moving before its line lands inside the first.
+    second = "BBBB-start\n" + "b" * 4400
     (row,) = _checks(
         tmp_path,
         _step("import sys; sys.exit(1)"),
