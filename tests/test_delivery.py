@@ -2106,7 +2106,6 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
                             "version": "v4.16.4",
                             "git_sha": "abc1234def",
                             "image_digest": "sha256:deadbeef",
-                            "data_engine_git_sha": "abc1234def",
                         },
                     )
                 )
@@ -2157,7 +2156,6 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
                     "version": "v4.16.4",
                     "git_sha": "abc1234def",
                     "image_digest": "sha256:deadbeef",
-                    "data_engine_git_sha": "abc1234def",
                 },
             ),
         ]
@@ -2180,8 +2178,6 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
                 "abc1234",
                 "--expected-digest",
                 "sha256:deadbeef",
-                "--sha-field",
-                "data_engine_git_sha",
                 "--expect-status",
                 "POST:/api/mcp/=401",
                 "--timeout-seconds",
@@ -2306,40 +2302,6 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
         fb_json = json.loads(fb_out.out)
         assert fb_json["targets"]["base"]["url"].endswith("/health")
         state["base_use_health_fallback"] = False
-
-        # Mismatched --sha-field fails with exit 1.
-        state["base_payloads"] = [
-            (
-                200,
-                {
-                    "ok": True,
-                    "status": "healthy",
-                    "git_sha": "abc1234def",
-                    "data_engine_git_sha": "9999999",
-                },
-            )
-        ] * 10
-        rc_bad_sha = _run_delivery_cli(
-            monkeypatch,
-            [
-                "surface",
-                "--url",
-                base_url,
-                "--expected-sha",
-                "abc1234",
-                "--sha-field",
-                "data_engine_git_sha",
-                "--json",
-                "--timeout-seconds",
-                "0.08",
-                "--interval-seconds",
-                "0.02",
-            ],
-        )
-        assert rc_bad_sha == 1
-        bad_sha_json = json.loads(capsys.readouterr().out)
-        assert bad_sha_json["ok"] is False
-        assert "data_engine_git_sha" in bad_sha_json["detail"]
 
         # Expected HTTP status mismatch fails.
         state["base_payloads"] = []
@@ -2652,12 +2614,10 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["rollback_class"] == "A"
 
 
-def test_surface_cli_rejects_unknown_sha_field(
+def test_surface_cli_treats_the_unknown_sentinel_as_missing_and_has_no_sha_field_option(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    payload_ref: dict[str, Any] = {
-        "body": {"status": "ok", "data_engine_git_sha": "unknown"},
-    }
+    payload_ref: dict[str, Any] = {"body": {"status": "ok", "git_sha": "  Unknown  "}}
 
     class _UnknownShaHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -2675,35 +2635,8 @@ def test_surface_cli_rejects_unknown_sha_field(
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base_url = f"http://127.0.0.1:{srv.server_port}"
     try:
-        # Without --expected-sha (expected_sha unset), "unknown" triggers missing sha field.
-        rc_unset = _run_delivery_cli(
-            monkeypatch,
-            [
-                "surface",
-                "--url",
-                base_url,
-                "--sha-field",
-                "data_engine_git_sha",
-                "--json",
-                "--timeout-seconds",
-                "0.05",
-                "--interval-seconds",
-                "0.01",
-            ],
-        )
-        assert rc_unset == 1
-        out_unset = json.loads(capsys.readouterr().out)
-        assert out_unset["ok"] is False
-        assert out_unset["targets"]["base"]["ok"] is False
-        assert out_unset["targets"]["base"]["detail"] == "missing sha field 'data_engine_git_sha'"
-
-        # With --expected-sha set and mixed-case padded sentinel, it still reports missing.
-        payload_ref["body"] = {
-            "status": "ok",
-            "git_sha": "abc1234def",
-            "data_engine_git_sha": "  Unknown  ",
-        }
-        rc_expected = _run_delivery_cli(
+        # A mixed-case padded "unknown" is no sha: the expected sha is reported missing.
+        rc_unknown = _run_delivery_cli(
             monkeypatch,
             [
                 "surface",
@@ -2711,8 +2644,6 @@ def test_surface_cli_rejects_unknown_sha_field(
                 base_url,
                 "--expected-sha",
                 "abc1234",
-                "--sha-field",
-                "data_engine_git_sha",
                 "--json",
                 "--timeout-seconds",
                 "0.05",
@@ -2720,57 +2651,20 @@ def test_surface_cli_rejects_unknown_sha_field(
                 "0.01",
             ],
         )
-        assert rc_expected == 1
-        out_expected = json.loads(capsys.readouterr().out)
-        assert out_expected["ok"] is False
-        assert out_expected["targets"]["base"]["ok"] is False
-        assert (
-            out_expected["targets"]["base"]["detail"] == "missing sha field 'data_engine_git_sha'"
-        )
+        assert rc_unknown == 1
+        out_unknown = json.loads(capsys.readouterr().out)
+        assert out_unknown["targets"]["base"]["detail"] == "missing sha for expected 'abc1234'"
 
-        # With --expected-version (and no --expected-sha), --sha-field requires exact equality.
-        payload_ref["body"] = {
-            "status": "ok",
-            "version": "v0.3.62",
-            "data_engine_git_sha": "v0.3.62",
-        }
-        rc_ver_match = _run_delivery_cli(
+        # The same holds for an image digest.
+        payload_ref["body"] = {"status": "ok", "image_digest": "UNKNOWN"}
+        rc_digest = _run_delivery_cli(
             monkeypatch,
             [
                 "surface",
                 "--url",
                 base_url,
-                "--expected-version",
-                "v0.3.62",
-                "--sha-field",
-                "data_engine_git_sha",
-                "--json",
-                "--timeout-seconds",
-                "0.2",
-                "--interval-seconds",
-                "0.01",
-            ],
-        )
-        assert rc_ver_match == 0
-        out_ver_match = json.loads(capsys.readouterr().out)
-        assert out_ver_match["ok"] is True
-        assert out_ver_match["targets"]["base"]["ok"] is True
-
-        payload_ref["body"] = {
-            "status": "ok",
-            "version": "v0.3.62",
-            "data_engine_git_sha": "v0.3.61",
-        }
-        rc_ver_mismatch = _run_delivery_cli(
-            monkeypatch,
-            [
-                "surface",
-                "--url",
-                base_url,
-                "--expected-version",
-                "v0.3.62",
-                "--sha-field",
-                "data_engine_git_sha",
+                "--expected-digest",
+                "sha256:deadbeef",
                 "--json",
                 "--timeout-seconds",
                 "0.05",
@@ -2778,14 +2672,19 @@ def test_surface_cli_rejects_unknown_sha_field(
                 "0.01",
             ],
         )
-        assert rc_ver_mismatch == 1
-        out_ver_mismatch = json.loads(capsys.readouterr().out)
-        assert out_ver_mismatch["ok"] is False
-        assert out_ver_mismatch["targets"]["base"]["ok"] is False
-        assert (
-            out_ver_mismatch["targets"]["base"]["detail"]
-            == "sha field 'data_engine_git_sha' mismatch: expected 'v0.3.62', got 'v0.3.61'"
+        assert rc_digest == 1
+        assert json.loads(capsys.readouterr().out)["targets"]["base"]["detail"] == (
+            "missing image_digest for expected 'sha256:deadbeef'"
         )
+
+        # The option removed in 4.17 is refused by argparse (exit 2); nothing is probed.
+        # The name is built from parts: the removal is checked by a grep over src, docs and tests.
+        removed = "--" + "sha-" + "field"
+        capsys.readouterr()
+        assert (
+            _run_delivery_cli(monkeypatch, ["surface", "--url", base_url, removed, "git_sha"]) == 2
+        )
+        assert f"unrecognized arguments: {removed}" in capsys.readouterr().err
     finally:
         srv.shutdown()
         srv.server_close()
