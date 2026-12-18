@@ -24,17 +24,29 @@ MANIFEST = REPO / "canary/todo/runtime-hooks.manifest.json"
 ROWS: dict[str, CheckRow] = {c.id: c for c in RuntimeHooksManifest.from_file(MANIFEST).checks}
 # The rows that the file writes. The other rows are the default checks of the SDK (`inherit`).
 OWN_ROWS = tuple(c["id"] for c in json.loads(MANIFEST.read_text(encoding="utf-8"))["checks"])
-# Each row of the Canary that checks a running service runs Canary code, which needs the
-# service key.
+# The rows that check a running service, and the ones among them that run `gate.py`, which needs
+# the service key. The row `sso` runs the SDK check `delivery surface`.
 SERVICE_ROWS = tuple(i for i in OWN_ROWS if "running_service" in ROWS[i].needs)
+GATE_ROWS = tuple(i for i in SERVICE_ROWS if "INFRA_SERVICE_ID" in ROWS[i].required_env)
+# `POST /api/todos/summary` without a login: an SSO answer, never 200.
+SSO_STATUSES = frozenset({301, 302, 303, 307, 308, 401, 403})
 # The service key that the platform sets in the App and in the hook (`INFRA_SERVICE_ID`).
 KEY = "todo_v4_16/app"
 
 
-def _run_row(row_id: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """One row of the hooks manifest as the platform runs it: its argv from the repository root."""
+def _run_row(
+    row_id: str, env: dict[str, str], *, deadline: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """One row of the hooks manifest as the platform runs it: its argv from the repository root.
+
+    `deadline` replaces the 30 s of `--timeout-seconds` of a row, so that a failing row ends soon.
+    """
+    argv = list(ROWS[row_id].argv)
+    if deadline is not None:
+        assert "--timeout-seconds 30" in argv[-1], argv
+        argv[-1] = argv[-1].replace("--timeout-seconds 30", f"--timeout-seconds {deadline}")
     return subprocess.run(
-        list(ROWS[row_id].argv),
+        argv,
         cwd=REPO,
         # The interpreter of this test first: a row runs `python3`, which must have the SDK also
         # when pytest runs from a virtual environment that is not active (no `uv run`).
@@ -67,7 +79,7 @@ def _slot(
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/api/health":
+            if self.path in ("/api/health", "/health"):
                 self._send(health_status, json.dumps(body).encode())
             else:
                 self._send(404, b"{}")
@@ -75,9 +87,7 @@ def _slot(
         def do_POST(self) -> None:  # noqa: N802
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
             headers = (
-                {"Location": "https://sso.example/login"}
-                if summary_status in gate.SSO_STATUSES
-                else {}
+                {"Location": "https://sso.example/login"} if summary_status in SSO_STATUSES else {}
             )
             self._send(summary_status, b"{}", headers)
 
@@ -105,7 +115,7 @@ def _slot(
 def test_a_healthy_slot_passes_each_gate() -> None:
     with _slot() as url:
         assert gate.check(url, service=KEY) == []
-        assert gate.check(url, service=KEY, sso=True, expected_version="v4.16.9") == []
+        assert gate.check(url, service=KEY, expected_version="v4.16.9") == []
         assert gate.check(url, service=KEY, expected_version="local") == [
             "--expected-version 'local' is not a release tag vX.Y.Z"
         ], "a release gate needs a release"
@@ -115,7 +125,7 @@ def test_a_healthy_slot_passes_each_gate() -> None:
         assert gate.check(url, service=KEY, expected_version="") == [
             "--expected-version '' is not a release tag vX.Y.Z"
         ], "an empty release is not a release"
-        assert gate.main([url, "--service", KEY, "--sso"]) == 0
+        assert gate.main([url, "--service", KEY]) == 0
 
 
 @pytest.mark.parametrize(
@@ -146,12 +156,7 @@ def test_each_failed_check_is_named(health: dict, kwargs: dict, problem: str) ->
     assert any(problem in p for p in problems), problems
 
 
-def test_an_open_llm_route_or_a_failed_health_route_fails() -> None:
-    with _slot(summary_status=200) as url:
-        assert gate.check(url, service=KEY, sso=True) == [
-            "POST /api/todos/summary without a login: HTTP 200"
-        ]
-        assert gate.check(url, service=KEY) == [], "without --sso the route is not checked"
+def test_a_failed_health_route_fails() -> None:
     for status_code in (404, 500, 503):
         with _slot(health_status=status_code) as url:
             assert gate.check(url, service=KEY) == [f"GET /api/health: HTTP {status_code}"]
@@ -201,6 +206,35 @@ def test_a_body_that_is_not_a_json_object_fails(monkeypatch: pytest.MonkeyPatch,
     assert len(problems) == 1 and "the body is not" in problems[0], problems
 
 
+def test_the_sso_row_is_the_sdk_check_of_the_login_wall_of_the_llm_route() -> None:
+    """The gate does not read the route: `delivery surface --expect-status` does, and tries again
+    until its deadline, which a single request of the gate did not."""
+    row = ROWS["sso"]
+    assert row.resolve_cells() == ("staging.post", "prod.post", "scheduled_audit")
+    assert "infra2_sdk.delivery surface" in row.argv[-1]
+    assert row.required_env == ("APP_URL",)
+    expected = [a for a in row.argv[-1].split("'") if a.startswith("POST:")]
+    assert len(expected) == 1, row.argv
+    method_path, codes = expected[0].split("=")
+    assert method_path == "POST:/api/todos/summary"
+    assert {int(c) for c in codes.split(",")} == SSO_STATUSES
+    # No gate row reads it a second time.
+    assert all("--sso" not in " ".join(ROWS[i].argv) for i in GATE_ROWS)
+
+
+def test_the_sso_row_passes_a_login_wall_and_fails_an_open_route() -> None:
+    with _slot(summary_status=302) as url:
+        passed = _run_row("sso", {"APP_URL": url})
+    assert passed.returncode == 0, (passed.stdout, passed.stderr)
+    for status_code in (200, 500):
+        with _slot(summary_status=status_code) as url:
+            failed = _run_row("sso", {"APP_URL": url}, deadline="1")
+        assert failed.returncode != 0, status_code
+        assert f"POST /api/todos/summary returned HTTP {status_code}" in (
+            failed.stdout + failed.stderr
+        ), (failed.stdout, failed.stderr)
+
+
 @pytest.mark.parametrize("row_id", ["staging_gate", "prod_gate"])
 def test_a_release_gate_row_stops_without_app_version_ref(row_id: str) -> None:
     proc = _run_row(row_id, {"APP_URL": "http://127.0.0.1:9", "INFRA_SERVICE_ID": KEY})
@@ -215,13 +249,14 @@ def test_the_gate_needs_a_service_key() -> None:
 
 
 def test_the_rows_of_a_running_service_are_the_default_checks_and_the_four_gates() -> None:
-    assert SERVICE_ROWS == ("preview_gate", "staging_gate", "prod_gate", "scheduled_audit")
+    assert GATE_ROWS == ("preview_gate", "staging_gate", "prod_gate", "scheduled_audit")
+    assert (*GATE_ROWS, "sso") == SERVICE_ROWS
     # The Canary writes no smoke: the two default checks of the SDK come with the one line.
     assert [i for i in ROWS if i not in OWN_ROWS] == ["smoke", "health"]
     assert all("infra2_sdk.delivery poll" in " ".join(ROWS[i].argv) for i in ("smoke", "health"))
 
 
-@pytest.mark.parametrize("row_id", SERVICE_ROWS)
+@pytest.mark.parametrize("row_id", GATE_ROWS)
 def test_a_row_of_a_running_service_stops_without_infra_service_id(row_id: str) -> None:
     # The runner gives a row only the names that it lists (`hook_env`).
     assert "INFRA_SERVICE_ID" in ROWS[row_id].required_env, row_id

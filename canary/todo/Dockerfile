@@ -46,7 +46,6 @@ COPY canary/todo/migrations /app/migrations
 ARG GIT_COMMIT_SHA=unknown
 ENV PYTHONPATH=/app \
     GIT_COMMIT_SHA=${GIT_COMMIT_SHA}
-RUN chown -R 65532:65532 /app
 USER 65532:65532
 
 EXPOSE 8000

@@ -103,7 +103,7 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --sso --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\""
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\""
       ],
       "needs": [
         "code",
@@ -125,7 +125,7 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --sso --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\""
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --expected-version \"${APP_VERSION_REF:?APP_VERSION_REF is not set}\""
       ],
       "needs": [
         "code",
@@ -147,7 +147,7 @@
       "argv": [
         "sh",
         "-c",
-        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\" --sso"
+        "g=canary/todo/gate.py; [ -f gate.py ] && g=gate.py; exec python3 \"$g\" \"${TARGET_URL:-$APP_URL}\" --service \"${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}\""
       ],
       "needs": [
         "code",
@@ -161,6 +161,28 @@
       "accepts_scale": false,
       "timeout_seconds": 90,
       "cells": [
+        "scheduled_audit"
+      ]
+    },
+    {
+      "id": "sso",
+      "argv": [
+        "sh",
+        "-c",
+        "exec python3 -m infra2_sdk.delivery surface --url \"${TARGET_URL:-$APP_URL}\" --timeout-seconds 30 --expect-status 'POST:/api/todos/summary=301,302,303,307,308,401,403'"
+      ],
+      "needs": [
+        "running_service"
+      ],
+      "required_env": [
+        "APP_URL"
+      ],
+      "writes": false,
+      "accepts_scale": false,
+      "timeout_seconds": 60,
+      "cells": [
+        "staging.post",
+        "prod.post",
         "scheduled_audit"
       ]
     }

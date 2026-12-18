@@ -3,7 +3,7 @@
 Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
 `scheduled_audit`) runs this script through `python -m infra2_sdk.delivery run <cell>`:
 
-    python3 gate.py <base_url> --service <key> [--expected-version vX.Y.Z] [--sso]
+    python3 gate.py <base_url> --service <key> [--expected-version vX.Y.Z]
 
 The gate reads the slot once. It does not wait: in each of these cells the check `health` that
 the manifest inherits from the SDK (`delivery poll`) runs first and waits until the slot answers
@@ -20,8 +20,10 @@ the manifest inherits from the SDK (`delivery poll`) runs first and waits until 
   value fails, also an empty one: `local`, the default of `delivery run`, names no release, so a
   release gate needs `--version-ref vX.Y.Z`. The release gates pass `APP_VERSION_REF`, and their
   shell stops when it is not set.
-- `--sso`: a `POST /api/todos/summary` without a login gets an SSO answer (301, 302, 303, 307,
-  308, 401 or 403), never 200: the LLM route is not open.
+
+The login wall of the LLM route (`POST /api/todos/summary` without a login gets 301, 302, 303,
+307, 308, 401 or 403, never 200) is the row `sso` of the manifest: the SDK check
+`delivery surface --expect-status` reads it and tries again until its deadline.
 
 The platform checks its own facts (the image digest, the infra2 commit of a deploy) in its own code.
 Exit 0 when each check passes, else 1 with one line for each failed check.
@@ -38,7 +40,6 @@ import urllib.request
 from collections.abc import Sequence
 
 RELEASE_TAG = re.compile(r"v(\d+\.\d+\.\d+)")
-SSO_STATUSES = frozenset({301, 302, 303, 307, 308, 401, 403})
 TIMEOUT_SECONDS = 10.0
 USER_AGENT = "canary-todo-gate/1.0"
 
@@ -82,7 +83,6 @@ def check(
     *,
     service: str,
     expected_version: str | None = None,
-    sso: bool = False,
 ) -> list[str]:
     """The failed checks of the slot at ``base_url``; an empty list when each check passes."""
     base = base_url.rstrip("/")
@@ -104,10 +104,6 @@ def check(
         problems.append(f"infra_service_id is {doc.get('infra_service_id')!r}, not {service!r}")
     if expected_version is not None:
         problems.extend(_release_problems(doc, expected_version))
-    if sso:
-        sso_status, _ = _request(f"{base}/api/todos/summary", method="POST", data=b"{}")
-        if sso_status not in SSO_STATUSES:
-            problems.append(f"POST /api/todos/summary without a login: HTTP {sso_status}")
     return problems
 
 
@@ -116,14 +112,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("base_url")
     parser.add_argument("--service", required=True)
     parser.add_argument("--expected-version", default=None)
-    parser.add_argument("--sso", action="store_true")
     args = parser.parse_args(argv)
     try:
         problems = check(
             args.base_url,
             service=args.service,
             expected_version=args.expected_version,
-            sso=args.sso,
         )
     except OSError as exc:
         problems = [f"{args.base_url}: no HTTP answer: {exc}"]

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import contextvars
 import functools
@@ -799,6 +800,36 @@ async def validation_exception_handler(
     )
 
 
+_STATUS_LOCK = threading.Lock()
+_STATUS_RUN: concurrent.futures.Future[dict[str, Any]] | None = None
+
+
+def _shared_status_run() -> dict[str, Any]:
+    """One run of `run_all_checks` for the requests that arrive while it runs, and no longer.
+
+    The probe guard of `_run_sync_in_daemon_thread` answers a second simultaneous run with a red
+    "previous probe thread is still blocked": two healthy requests at once would give 503. The
+    followers wait for the run of the first and take its answer; the answer is not kept.
+    """
+    global _STATUS_RUN
+    with _STATUS_LOCK:
+        run = _STATUS_RUN
+        leader = run is None
+        if run is None:
+            run = _STATUS_RUN = concurrent.futures.Future()
+    if not leader:
+        return run.result()
+    try:
+        run.set_result(run_all_checks())
+    except BaseException as exc:
+        run.set_exception(exc)
+        raise
+    finally:
+        with _STATUS_LOCK:
+            _STATUS_RUN = None
+    return run.result()
+
+
 @fastapi_app.get(
     "/api/canary/status",
     tags=["Observability"],
@@ -807,7 +838,7 @@ async def validation_exception_handler(
 )
 @fastapi_app.head("/api/canary/status", include_in_schema=False)
 def fastapi_api_canary_status() -> Response:
-    result = run_all_checks()
+    result = _shared_status_run()
     return JSONResponse(status_code=200 if result.get("ok") else 503, content=result)
 
 

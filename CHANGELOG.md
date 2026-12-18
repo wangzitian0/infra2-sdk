@@ -4,6 +4,12 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.17.2] - 2026-12-18
+
+### Changed
+
+- **`canary/todo`**: The Canary is a plain App for its health (`#413`, S5). It passes no `include_api_health=False`, serves no `/api/health` of its own, keeps no second status cache (`STATUS_CACHE_TTL_SECONDS` and `cache_seconds=0` are gone) and has no `db-init` service (the image runs `alembic upgrade head` before the app, as `starter/` does, under `USER 65532:65532`). Each gating dependency is one entry of `checks=`. `/health` and `/api/health` are the routes of `init_service`: HTTP 200 with `status` `healthy` or `degraded`, and `checks` and `reasons`. The body has no `ok` and no `canary` object, and `service` is the telemetry name; the service key is `infra_service_id`. `/api/canary/status` keeps its shape (503 on a failed or unconfigured gating dependency) and has no `age_seconds`; it runs the probes on each request, and requests that arrive together share the run in flight (nothing is kept after it). The gate reads `/api/health` once and has no `--cold-start-seconds`, no `--max-verdict-age` and no `--sso`: the check `health` of the SDK (`delivery poll`), which runs before it in each cell, does the waiting, and the new row `sso` (`delivery surface --expect-status`, in `staging.post`, `prod.post` and `scheduled_audit`) reads the login wall of the LLM route and tries again until its deadline. `stack_check.py` stops Redis, S3 and PostgreSQL in turn and expects `degraded` for each. Upgrade for a reader of the Canary (infra2): read `status` (and `checks`) of `/api/health`, not `ok` and `canary.ok` (`common/deploy/promotion_guard.py` and `verify_canary` of `common/observability/canary_verify.py` read them); the service key is `infra_service_id`, not `service`; the row of the new line has no `STATUS_CACHE_TTL_SECONDS`; `HEAD /api/health` answers 405.
+
 ## [4.17.1] - 2026-12-18
 
 Use 4.17.1 and not 4.17.0 (see the note at the top of 4.17.0).
@@ -31,7 +37,6 @@ Use 4.17.1 and not 4.17.0 (see the note at the top of 4.17.0).
 
 ### Removed
 
-- **`canary/todo`**: The Canary is a plain App for its health (`#413`, S5). It passes no `include_api_health=False`, serves no `/api/health` of its own, keeps no second status cache (`STATUS_CACHE_TTL_SECONDS` and `cache_seconds=0` are gone) and has no `db-init` service (the image runs `alembic upgrade head` before the app, as `starter/` does, under `USER 65532:65532`). Each gating dependency is one entry of `checks=`. `/health` and `/api/health` are the routes of `init_service`: HTTP 200 with `status` `healthy` or `degraded`, and `checks` and `reasons`. The body has no `ok` and no `canary` object, and `service` is the telemetry name; the service key is `infra_service_id`. `/api/canary/status` keeps its shape (503 on a failed or unconfigured gating dependency), runs the probes on each request and has no `age_seconds`. Upgrade for a reader of the Canary (infra2): read `status` (and `checks`) of `/api/health`, not `ok` and `canary.ok`; the service key is `infra_service_id`, not `service`; the gate has no `--cold-start-seconds` and no `--max-verdict-age`, and the check `health` of the SDK (`delivery poll`), which runs before it in each cell, does the waiting.
 - **`delivery`**: `delivery surface --sha-field` is removed (`#413`, S4). It compared a second SHA field of a health payload. No App, Canary or starter passes it (truealpha and finance_report at `main`: no hit). Upgrade: a `surface` call that still passes it exits 2, because argparse refuses the option; drop it. There is no replacement: a second SHA is checked by exposing it as `git_sha` of a `--component` health URL. The private `_probe_surface` and `_evaluate_surface_health` lose their `sha_fields` parameter; `surface` with no `--sha-field` returns the same result as before on 25920 payload and expectation combinations.
 
 ## [4.16.10] - 2026-12-18

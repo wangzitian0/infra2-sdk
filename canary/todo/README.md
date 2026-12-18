@@ -14,7 +14,7 @@ Staging, with a real LLM call, before an App moves to the release.
 | `env.manifest.json` | The environment manifest of `CanarySettings`, from `python -m infra2_sdk.config export canary_settings:CanarySettings --json env.manifest.json --source canary/todo` in `canary/todo`; the check `env_manifest` keeps it current, and infra2 syncs and validates it for each Canary App |
 | `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
 | `runtime-hooks.manifest.json` | The one hooks manifest: `env_manifest`, `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and, for the stages after a deploy, `"inherit": "sdk"` (the default checks `smoke` and `health` of the SDK, [docs/delivery.md](../../docs/delivery.md)), the three gates and `scheduled_audit`. Its `schema_check` names the schema for `delivery check-schema` and for the infra2 schema gate before a deploy |
-| `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), the release (`version` and the installed `sdk_version`), and SSO on the LLM route. The check `health` of the SDK, which runs before it, does the waiting |
+| `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The check `health` of the SDK, which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
 | `ui.py` | The page at `/` |
 
@@ -77,7 +77,7 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
   health routes, Todo CRUD, the LLM summary and its SSE stream, the worker and the OTLP export.
   Then it runs the gates of the App against the stack as in a preview
   (`delivery run preview.post --app-url http://127.0.0.1:8000`), and stops Redis, S3 and PostgreSQL in turn (the probe of each turns red, `/api/health` says
-  `degraded`, `/api/canary/status` gives 503 and the gate fails; then each starts again). It needs a container runtime and about one minute (55 s on a laptop), so it is not in `local.pre`.
+  `degraded`, `/api/canary/status` gives 503 and the gate fails; then each starts again). It needs a container runtime and about two minutes (105 s to 135 s on a laptop, with the image built), so it is not in `local.pre`.
 - Image: `Dockerfile` installs the built wheel from `dist/` (`uv build --wheel`), as an App
   installs the SDK, and the `canary` group from `uv.lock`. `.dockerignore` keeps `src/` out of
   the build context. `scripts/check_canary_image_sdk.sh` fails when the image runs another SDK

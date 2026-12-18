@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import math
@@ -257,11 +258,11 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     assert by_id["staging_gate"] == {"staging.post"}
     assert by_id["prod_gate"] == {"prod.post"}
     assert by_id["scheduled_audit"] == {"scheduled_audit"}
-    # The deployed gates check SSO on the LLM route; the preview gate also runs on a local
-    # stack, which has no SSO.
+    # The deployed cells check SSO on the LLM route (the row `sso`); `preview.post` also runs on a
+    # local stack, which has no SSO. No gate reads the route itself.
     argv = {c.id: " ".join(c.argv) for c in hooks.checks}
-    assert all("--sso" in argv[g] for g in ("staging_gate", "prod_gate", "scheduled_audit"))
-    assert "--sso" not in argv["preview_gate"]
+    assert by_id["sso"] == {"staging.post", "prod.post", "scheduled_audit"}
+    assert all("--sso" not in argv[g] for g in argv)
     # The release gates check that the slot serves the release (APP_VERSION_REF).
     assert all(
         '--expected-version "${APP_VERSION_REF:?APP_VERSION_REF is not set}"' in argv[g]
@@ -687,7 +688,7 @@ def test_attachments_presign_endpoint(monkeypatch) -> None:
     assert body["expires_in"] == 300
 
 
-def _stub_gating(monkeypatch, todo_mod, **outcomes: str) -> list[str]:
+def _stub_gating(monkeypatch, todo_mod, *, delay: float = 0.05, **outcomes: str) -> list[str]:
     """Each gating probe answers `pass`, unless `outcomes` names another status. The informational
     probes get HTTP 200. Returns the names of the probes that ran, in order. Each probe must get
     the setting that it reads."""
@@ -701,7 +702,7 @@ def _stub_gating(monkeypatch, todo_mod, **outcomes: str) -> list[str]:
 
     def _answer(name: str, arg: object) -> dict[str, Any]:
         ran.append(name)
-        time.sleep(0.05)  # a probe takes time: the deadline of the check is not a few ms
+        time.sleep(delay)  # a probe takes time: the deadline of the check is not a few ms
         if name == "s3":
             assert isinstance(arg, CanarySettings), arg
         else:
@@ -781,6 +782,60 @@ def test_the_status_route_runs_each_probe_on_each_request(monkeypatch) -> None:
     assert sorted(ran) == ["postgres", "redis", "s3"]
     assert client.get("/api/canary/status").status_code == 200
     assert sorted(ran) == ["postgres", "postgres", "redis", "redis", "s3", "s3"]
+
+
+def test_requests_that_arrive_together_share_one_run_of_the_probes(monkeypatch) -> None:
+    """The probe guard answers a second simultaneous run with a red "still blocked": two healthy
+    requests at once must not give 503. The followers take the answer of the run in flight, and
+    the answer is not kept."""
+    todo_mod = load_todo_module("todo_app_shared_status_run")
+    ran = _stub_gating(monkeypatch, todo_mod, delay=0.4)
+    client = TestClient(todo_mod.fastapi_app)
+    start = threading.Barrier(4)
+
+    def _get(_: int) -> Any:
+        start.wait()
+        return client.get("/api/canary/status")
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        responses = list(pool.map(_get, range(4)))
+    assert [r.status_code for r in responses] == [200] * 4, [r.json() for r in responses]
+    assert sorted(ran) == ["postgres", "redis", "s3"], "one run of the probes for the four requests"
+    assert client.get("/api/canary/status").status_code == 200
+    assert len(ran) == 6, "the answer of a run is not kept for the next request"
+
+
+def test_a_run_of_the_status_probes_that_raises_does_not_block_the_next_request(
+    monkeypatch,
+) -> None:
+    todo_mod = load_todo_module("todo_app_status_run_raises")
+    _stub_gating(monkeypatch, todo_mod)
+    real = todo_mod.run_all_checks
+    calls: list[int] = []
+
+    def _run() -> dict[str, Any]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("probe run broke")
+        return real()
+
+    monkeypatch.setattr(todo_mod, "run_all_checks", _run)
+    client = TestClient(todo_mod.fastapi_app, raise_server_exceptions=False)
+    assert client.get("/api/canary/status").status_code == 500
+    assert client.get("/api/canary/status").status_code == 200
+
+
+def test_the_stack_check_cuts_each_gating_dependency_of_the_app() -> None:
+    """`stack_check.py` is not a test module: it cuts the dependencies that it lists, so the list
+    must be the gating dependencies of the App."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("todo_stack_check", TODO_DIR / "stack_check.py")
+    assert spec is not None and spec.loader is not None
+    stack_check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stack_check)
+    todo_mod = load_todo_module("todo_app_stack_check_names")
+    assert set(stack_check.GATING) == set(todo_mod.GATING_CHECKS) == {"postgres", "redis", "s3"}
 
 
 def test_canary_app_module_import_skips_pydantic_ai_eager_load() -> None:
