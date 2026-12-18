@@ -106,7 +106,12 @@ def _sanitize_event_properties(
         return safe
     for raw_key, value in properties.items():
         key = str(raw_key).strip()
-        if not key or value is None or _OPENPANEL_PII_KEY_RE.search(key):
+        if (
+            not key
+            or value is None
+            or _OPENPANEL_PII_KEY_RE.search(key)
+            or _core.is_sensitive_log_key(key)
+        ):
             continue
         if isinstance(value, (bool, int)) or (isinstance(value, float) and math.isfinite(value)):
             safe[key] = value
