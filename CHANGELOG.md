@@ -2,7 +2,15 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.18.0] - 2026-12-18
+
+Upgrading from 4.17: the changes that an App can see, each described below.
+
+- **Removed**: `init_service(..., include_api_health=...)` (a `TypeError` for an App that passes it).
+- **Breaking**: `delivery check-schema` compares catalog snapshots; `--sql-migrations-dir` is gone (argparse exit 2).
+- **Changed**: `deployment_environment` of an OpenPanel event is the slot name in a preview and `github_ci` in CI; log and trace names are `github_ci` (not `local_test`) with `GITHUB_ACTIONS=1` or `yes`; the message of an HTTP URL with a bad port.
+- **Fixed**: a Redis URL with port `0` is refused; the redaction hides PEM private-key blocks, random 40-to-128-character base64 values (so a base64 SHA-256 `profile_id` is dropped from `analytics`) and the key names `jwt`, `bearer`, `passphrase` and `webhook_url`.
+- **Added**: `delivery.run_checks`, `Step` and `StepResult` are public.
 
 ### Added
 
