@@ -74,12 +74,12 @@ def _resolve_openpanel_environment(environment: str | None) -> str:
         return environment.strip()
     if op_env := os.environ.get(_core.RuntimeEnvKey.OPENPANEL_ENVIRONMENT.value, "").strip():
         return op_env
-    if raw_env := os.environ.get(_core.RuntimeEnvKey.ENVIRONMENT.value, "").strip():
-        try:
-            return _core.resolve_tier(raw_env).value
-        except ValueError:
-            return raw_env
-    return ""
+    return _core.environment_name(
+        os.environ.get(_core.RuntimeEnvKey.ENVIRONMENT.value, ""),
+        github_actions=_core.is_github_actions(
+            os.environ.get(_core.RuntimeEnvKey.GITHUB_ACTIONS.value)
+        ),
+    )
 
 
 def _sanitize_profile_id(profile_id: str | None) -> str | None:
