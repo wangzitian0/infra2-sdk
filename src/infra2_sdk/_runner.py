@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from infra2_sdk._core import _extract_url_secrets, redact_value
+from infra2_sdk._core import _extract_url_secrets, is_secret_env_name, redact_value
 
 # The process gets only these ambient variables, plus the variables that the manifest names.
 PASSTHROUGH_ENV = frozenset(
@@ -36,10 +36,6 @@ PASSTHROUGH_ENV = frozenset(
         "UV_CACHE_DIR",
         "PLAYWRIGHT_BROWSERS_PATH",
     }
-)
-# A word of a variable name that marks a secret: DB_PASSWORD, LLM_API_KEY, not LLM_MAX_TOKENS.
-_SECRET_WORDS = frozenset(
-    {"KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASS", "PWD", "CREDENTIAL", "CREDENTIALS"}
 )
 STALL_SECONDS = 90.0
 TIMEOUT_EXIT = 124
@@ -413,7 +409,7 @@ def _kill_group(pgid: int) -> None:
 
 
 def _is_secret(name: str, value: str) -> bool:
-    return len(value) >= _MIN_SECRET and bool(_SECRET_WORDS & set(name.upper().split("_")))
+    return len(value) >= _MIN_SECRET and is_secret_env_name(name)
 
 
 def run_checks(
@@ -439,9 +435,10 @@ def run_checks(
     the run, and each check after it has a row with ``ran`` false. A process that prints
     nothing for ``stall_seconds`` is stopped; 0 or less turns that off.
 
-    The value of each variable of ``env`` with a secret word in its name, and each value of
-    ``secrets``, is redacted from each detail and tail, as the whole value and without the
-    space around it: ``[REDACTED:<NAME>]`` for a variable, ``[REDACTED]`` for a value of
+    The value of each variable of ``env`` with a secret name (the last word is ``PASSWORD``,
+    ``TOKEN``, ``KEY``, ...: ``is_secret_env_name``), and each value of ``secrets``, is
+    redacted from each detail and tail, as the whole value and without the space around it:
+    ``[REDACTED:<NAME>]`` for a variable, ``[REDACTED]`` for a value of
     ``secrets`` or for values that overlap. ``describe(stderr, stdout)`` gives the detail of a
     process that exits with a non-zero code, or that could not start. It gets the redacted end
     of each output (at most 8,000 characters, from the start of a line), and the runner
