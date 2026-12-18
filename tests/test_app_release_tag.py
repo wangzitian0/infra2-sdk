@@ -317,6 +317,12 @@ def test_a_commit_that_lacks_the_newest_tagged_commit_is_no_candidate(tmp_path: 
     assert c3 not in art.commits_after(repo, "main", p1)
 
 
+def test_a_local_branch_named_like_a_tag_does_not_hide_the_tag(app) -> None:
+    git(app["path"], "tag", "v0.2.0", app["c4"])
+    git(app["path"], "branch", "v0.2.0", app["c1"])  # `%(refname:short)` would read tags/v0.2.0
+    assert app["c4"] in art.tagged_commits(app["path"])
+
+
 def test_the_walk_over_main_stops_at_the_newest_tag_and_does_not_read_the_whole_history(
     tmp_path: Path, monkeypatch
 ) -> None:

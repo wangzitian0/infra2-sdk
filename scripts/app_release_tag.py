@@ -217,12 +217,12 @@ def tagged_commits(checkout: Path) -> set[str]:
         checkout,
         "for-each-ref",
         "refs/tags/v*",
-        "--format=%(refname:short) %(objectname) %(*objectname)",
+        "--format=%(refname) %(objectname) %(*objectname)",
     )
     found: set[str] = set()
     for line in out.splitlines():
         name, *shas = line.split()
-        if parse_tag(name):
+        if parse_tag(name.removeprefix("refs/tags/")):
             found.update(sha for sha in shas if SHA_RE.match(sha))
     return found
 
