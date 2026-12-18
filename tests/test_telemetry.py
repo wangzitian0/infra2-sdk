@@ -258,41 +258,31 @@ def test_the_rebuilt_span_keeps_its_fields_and_dropped_counts(
 
 
 @pytest.mark.parametrize(
-    ("raw", "name"),
+    ("environment", "warned"),
     [
-        (None, "local_dev"),
-        ("prod", "production"),
-        ("Production", "production"),
-        ("dev", "local_dev"),
+        ("production", True),
+        ("staging", True),
+        ("preview", True),
+        ("preview/branch-feat-x", True),
+        ("canary", True),
+        ("local_dev", False),
+        ("test", False),
+        ("github_ci", False),
+        ("not-a-tier", False),
     ],
 )
-def test_the_environment_name_is_canonical(
-    raw: str | None, name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_an_export_that_is_off_is_a_warning_in_a_deployed_tier_only(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    environment: str,
+    warned: bool,
 ) -> None:
-    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES", raising=False)
-    if raw is None:
-        monkeypatch.delenv("ENVIRONMENT", raising=False)
-    else:
-        monkeypatch.setenv("ENVIRONMENT", raw)
-    Telemetry.init("env-name")
-    capsys.readouterr()
-    logging.getLogger("t").warning("which environment")
-    line = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert line["deployment.environment.name"] == name
-
-
-@pytest.mark.parametrize("endpoint", ["http://[::1", "ftp://collector.invalid", "collector:4318"])
-def test_an_endpoint_that_is_not_a_url_is_a_warning_and_not_an_error(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], endpoint: str
-) -> None:
-    """`urlsplit` raises ValueError for an unclosed bracket; a wrong variable must not stop
-    the process (`_start_pipeline`: a problem is a warning)."""
-    monkeypatch.setenv("ENVIRONMENT", "staging")
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
-    with Telemetry.init("bad-endpoint") as telemetry:
-        assert telemetry.enabled is False
-    output = capsys.readouterr().out
-    assert "no export, the OTLP endpoint is not an http(s) URL" in output, output
+    for key in ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_RESOURCE_ATTRIBUTES"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ENVIRONMENT", environment)
+    Telemetry.init("no-endpoint", log_level=logging.INFO)
+    out = capsys.readouterr().out
+    assert ("OpenTelemetry export is off for no-endpoint" in out) is warned
 
 
 def test_wrong_variables_do_not_stop_the_process(

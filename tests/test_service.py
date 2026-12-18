@@ -265,6 +265,7 @@ def test_init_service_checks_timeouts_redaction_and_health_extra(
     with TestClient(custom_app) as client:
         assert client.get("/health").json()["status"] == "healthy"
         assert client.get("/api/health").json() == {"custom": "route"}
+    assert [getattr(r, "path", None) for r in custom_app.routes].count("/api/health") == 1
 
 
 async def test_sse_response_ok_429_503_midstream_and_custom_error(

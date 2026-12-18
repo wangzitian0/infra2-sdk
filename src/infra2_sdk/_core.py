@@ -213,7 +213,7 @@ DEPLOYED_TIERS: Final[frozenset[EnvironmentTier]] = frozenset(
 
 def is_github_actions(value: str | None) -> bool:
     """True for the values of ``GITHUB_ACTIONS`` that mean a GitHub Actions run."""
-    return (value or "").strip().lower() in {"1", "true", "yes"}
+    return str(value or "").strip().lower() in {"1", "true", "yes"}
 
 
 def environment_name(raw: str, *, github_actions: bool = False) -> str:
