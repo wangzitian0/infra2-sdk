@@ -47,8 +47,12 @@ _SENSITIVE_WORD_STEMS = (
     r"secret[_-]?key|private[_-]?key|credential|authorization|auth|cookies?|"
     r"set[_-]?cookie|dsn|webhook|webhook[_-]?url|signature|sig|passphrase|bearer|jwt"
 )
+# A variable whose last word is one of these holds a secret: DB_PASSWORD, LLM_API_KEY,
+# VAULT_SECRET_ID, not REDIS_KEY_PREFIX or LLM_MAX_TOKENS. ``PWD`` alone is the working
+# directory of a shell, so only ``DB_PWD`` and the like are secret.
 _SECRET_ENV_RE = re.compile(
-    r"(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|KEY|AUTH|CREDENTIAL|COOKIE|WEBHOOK|DSN)(?:_URL)?$",
+    r"(?:^|_)(?:SECRET_ID|(?:SECRET|TOKEN|PASSWORD|PASSWD|PASS|PASSPHRASE|KEY|APIKEY|AUTH|"
+    r"CREDENTIALS?|COOKIE|WEBHOOK|DSN|BEARER|JWT)(?:_URL)?)$|_PWD$",
     re.I,
 )
 _PRIVATE_KEY_BLOCK_RE = re.compile(
@@ -744,6 +748,11 @@ def _scrubbed_form(value: str) -> str | None:
     return form if has_host and len(form) >= _CONFIG_MIN_LEN else None
 
 
+def is_secret_env_name(name: str) -> bool:
+    """Whether the value of the environment variable ``name`` is a secret, by its name."""
+    return bool(_SECRET_ENV_RE.search(name))
+
+
 def _collect_redaction_values(
     environ: Mapping[str, str],
     *,
@@ -776,7 +785,7 @@ def _collect_redaction_values(
             found.update(_extract_url_secrets(cleaned))
             if key == RuntimeEnvKey.OTEL_EXPORTER_OTLP_HEADERS.value:
                 found.update(_extract_header_secrets(cleaned))
-        elif _SECRET_ENV_RE.search(key):
+        elif is_secret_env_name(key):
             if len(cleaned) >= _HEURISTIC_SECRET_MIN_LEN:
                 found.add(cleaned)
             found.update(_extract_url_secrets(cleaned))
