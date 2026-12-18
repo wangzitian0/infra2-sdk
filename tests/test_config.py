@@ -286,6 +286,126 @@ def test_a_later_assert_env_or_telemetry_init_keeps_the_earlier_secrets(
     assert not {process_secret, custom_secret, third_secret} & set(scrubbed.split())
 
 
+UPSTREAM = "https://api.partner.example/v2"
+
+
+def _declare(env: dict[str, str], *, secret: tuple[str, ...] = ()) -> EnvironmentManifest:
+    """A manifest that declares each variable of ``env``."""
+    return EnvironmentManifest.from_dict(
+        {
+            "source": "svc",
+            "fields": [
+                {"field": name.lower(), "env": name, "sensitive": name in secret, "empty_ok": True}
+                for name in env
+            ],
+        }
+    )
+
+
+def test_a_declared_value_prints_its_key_and_not_its_value() -> None:
+    env = {"UPSTREAM_API_URL": UPSTREAM, "MY_SERVICE_SECRET": "ultra-secret-value-991"}
+    assert_env(_declare(env, secret=("MY_SERVICE_SECRET",)), env)
+
+    assert redact(f"GET {UPSTREAM}/items failed") == "GET [REDACTED:UPSTREAM_API_URL]/items failed"
+    assert redact(ValueError(f"cannot reach {UPSTREAM}")) == (
+        "ValueError: cannot reach [REDACTED:UPSTREAM_API_URL]"
+    )
+    assert redact("pw ultra-secret-value-991") == "pw [REDACTED:MY_SERVICE_SECRET]"
+    # A hit by pattern or by an extra value has no variable: it stays plain.
+    assert redact("Bearer abcdefghijkl1234") == "[REDACTED]"
+    assert redact("x extra-value-77", extra_secrets=("extra-value-77",)) == "x [REDACTED]"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("mail partner.example.com down", "mail [REDACTED:PARTNER_DOMAIN] down"),
+        ("see partner.example.com.", "see [REDACTED:PARTNER_DOMAIN]."),
+        ("(partner.example.com)", "([REDACTED:PARTNER_DOMAIN])"),
+        # The value is not a whole token here.
+        ("api.partner.example.com", "api.partner.example.com"),
+        ("partner.example.company", "partner.example.company"),
+        ("xpartner.example.com", "xpartner.example.com"),
+        ("partner.example.com-eu", "partner.example.com-eu"),
+        # One plain word, one number, and a short value are never hidden.
+        ("connect to localhost:5432 failed", "connect to localhost:5432 failed"),
+        ("running in production", "running in production"),
+        ("order 123456789012 shipped", "order 123456789012 shipped"),
+        ("pick host-a", "pick host-a"),
+    ],
+)
+def test_a_declared_value_is_hidden_as_a_whole_token_only(text: str, expected: str) -> None:
+    env = {
+        "PARTNER_DOMAIN": "partner.example.com",
+        "DB_HOST": "localhost",
+        "TIER_NAME": "production",
+        "ORDER_NUMBER": "123456789012",
+        "SHORT_HOST": "host-a",
+    }
+    assert_env(_declare(env), env)
+    assert redact(text) == expected
+
+
+@pytest.mark.parametrize("order", [("A_ENDPOINT", "B_ENDPOINT"), ("B_ENDPOINT", "A_ENDPOINT")])
+def test_two_variables_with_one_value_print_the_name_that_sorts_first(
+    order: tuple[str, str],
+) -> None:
+    env = dict.fromkeys(order, "https://shared.partner.example")
+    assert_env(_declare(env), env)
+    assert redact("to https://shared.partner.example now") == "to [REDACTED:A_ENDPOINT] now"
+
+
+def test_a_value_that_a_secret_variable_also_holds_is_a_secret() -> None:
+    env = {
+        "A_ENDPOINT": "https://shared.partner.example",
+        "Z_SERVICE_TOKEN": "https://shared.partner.example",
+    }
+    assert_env(_declare(env, secret=("Z_SERVICE_TOKEN",)), env)
+    assert redact("to https://shared.partner.example/x") == "to [REDACTED:Z_SERVICE_TOKEN]/x"
+
+
+def test_a_declared_value_inside_a_longer_one_does_not_cut_the_longer_one() -> None:
+    env = {"BASE_URL": "https://api.partner.example", "VERSIONED_URL": f"{UPSTREAM}"}
+    assert_env(_declare(env), env)
+    assert redact(f"a {UPSTREAM} b https://api.partner.example c") == (
+        "a [REDACTED:VERSIONED_URL] b [REDACTED:BASE_URL] c"
+    )
+
+
+def test_the_identity_variables_and_their_copies_stay_in_the_logs() -> None:
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    env = {
+        "GIT_COMMIT_SHA": sha,
+        "SERVICE_VERSION": "release-2026-12-18",
+        "OTEL_SERVICE_NAME": "platform-todo-api",
+        # The Canary repeats the service name in an own variable.
+        "CANARY_SERVICE_NAME": "platform-todo-api",
+        "UPSTREAM_API_URL": UPSTREAM,
+    }
+    assert_env(_declare(env), env)
+    text = f"{sha} release-2026-12-18 platform-todo-api"
+    assert redact(text) == text
+    assert redact(UPSTREAM) == "[REDACTED:UPSTREAM_API_URL]"
+
+
+def test_a_url_value_prints_its_key_although_the_url_pass_strips_it_first() -> None:
+    db_url = "postgresql://app:pw-secret-123@db.internal:5432/app"
+    callback = "https://hooks.partner.example/cb?token=abc123456789"
+    env = {"DATABASE_URL": db_url, "CALLBACK_URL": callback}
+    assert_env(_declare(env, secret=("DATABASE_URL",)), env)
+    assert redact(f"connect {db_url} failed") == "connect [REDACTED:DATABASE_URL] failed"
+    assert redact(f"post {callback} now") == "post [REDACTED:CALLBACK_URL] now"
+    assert "pw-secret-123" not in redact("bare pw-secret-123 password")
+
+
+def test_a_later_assert_env_keeps_the_earlier_declared_values() -> None:
+    first, second = "https://first.partner.example", "https://second.partner.example"
+    manifest = _declare({"UPSTREAM_API_URL": ""})
+    assert_env(manifest, {"UPSTREAM_API_URL": first})
+    assert_env(manifest, {"UPSTREAM_API_URL": second})
+    assert redact(f"{first} {second}") == "[REDACTED:UPSTREAM_API_URL] [REDACTED:UPSTREAM_API_URL]"
+
+
 def test_config_cli_export_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     manifest_file = tmp_path / "manifest.json"

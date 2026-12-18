@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Changed
+
+- **`config` / `telemetry` / `service` / `storage` / `llm`**: A log shows the key of a declared variable, not its value (`#413`, S2). `assert_env`, `Telemetry.init(manifest=...)` and `init_service(manifest=...)` register every variable of the manifest; `redact()` prints `[REDACTED:<NAME>]` for the value of a declared variable (a hit by pattern stays `[REDACTED]`). A secret value is hidden everywhere as before; the value of another variable (8 characters or more, not one plain word or number, not an identity value) is hidden as a whole token in log text and exception bodies, not in spans, metrics or analytics events. `model_dump()` and `model_dump_json()` of `Postgres`, `Redis`, `S3` and `LlmSettings` give `[REDACTED]` for the secret fields; `model_dump(context={"reveal_secrets": True})` gives the values. Upgrade: a log search or alert that matches the value of a declared variable, or the text `[REDACTED]` for a secret value, matches the key placeholder `[REDACTED:<NAME>]` now; code that reads a secret through `model_dump()` reads `to_dict(reveal_secrets=True)` or the attribute instead.
+
 ## [4.16.10] - 2026-12-18
 
 ### Fixed

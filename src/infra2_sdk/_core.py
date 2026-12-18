@@ -14,9 +14,10 @@ import ssl
 import sys
 import threading
 import uuid
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
@@ -27,7 +28,14 @@ from types import MappingProxyType, ModuleType
 from typing import Any, Self
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 _UNDERSCORE_PREVIEW_RE = re.compile(
     r"\A(?P<prefix>branch|commit|tag)_(?P<rest>[a-z0-9][a-z0-9._-]*)\Z"
@@ -87,7 +95,8 @@ LOG_CONTEXT_VAR: ContextVar[Mapping[str, Any] | None] = ContextVar("infra2_log_c
 
 _REDACTION_LOCK = threading.Lock()
 _REGISTERED_SENSITIVE_KEYS: set[str] = set()
-_REDACTION_SNAPSHOT: tuple[str, ...] | None = None
+_REGISTERED_DECLARED_KEYS: set[str] = set()
+_REDACTION_SNAPSHOT: _Redaction | None = None
 
 
 class EnvironmentTier(StrEnum):
@@ -244,15 +253,27 @@ class ContractModel(BaseModel):
         hide_input_in_errors=True,
     )
 
+    # No return annotation on purpose: an annotation would replace the serialization schema of
+    # the model (the OpenAPI output of a FastAPI route) with the schema of the annotation.
+    @model_serializer(mode="wrap")
+    def _hide_secret_fields(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
+        """``model_dump`` and ``model_dump_json`` give ``[REDACTED]`` for a field with
+        ``repr=False``, unless the serialization context holds ``reveal_secrets=True``."""
+        data = handler(self)
+        context = info.context
+        if isinstance(context, Mapping) and context.get("reveal_secrets") is True:
+            return data
+        if isinstance(data, dict):
+            for name, field in type(self).model_fields.items():
+                key = (field.serialization_alias or field.alias or name) if info.by_alias else name
+                if not field.repr and data.get(key) is not None:
+                    data[key] = "[REDACTED]"
+        return data
+
     def to_dict(self, *, reveal_secrets: bool = False) -> dict[str, Any]:
         """The fields as JSON values. A field with ``repr=False`` holds a secret: it is
         ``[REDACTED]`` unless ``reveal_secrets`` is True."""
-        data = self.model_dump(mode="json")
-        if not reveal_secrets:
-            for name, info in type(self).model_fields.items():
-                if not info.repr and data.get(name) is not None:
-                    data[name] = "[REDACTED]"
-        return data
+        return self.model_dump(mode="json", context={"reveal_secrets": reveal_secrets})
 
     def to_json(self, *, reveal_secrets: bool = False) -> str:
         return (
@@ -550,66 +571,164 @@ def _extract_header_secrets(raw_headers: str) -> set[str]:
     return secrets
 
 
-def _collect_secret_values(
+#: A declared value of this length or longer is hidden in log text and exception bodies.
+_CONFIG_MIN_LEN = 8
+#: One plain word or one number is not hidden: it would hide that word or number in unrelated
+#: text (``production``, ``localhost``, ``3600000``).
+_PLAIN_VALUE_RE = re.compile(r"[A-Za-z]+|[0-9]+")
+
+
+@dataclass(frozen=True)
+class _Redaction:
+    """The values that ``redact_value`` hides, each mapped to the name of its variable.
+
+    A secret value is hidden wherever it appears. A config value is hidden as a whole token
+    only: the characters around it are no letters, digits or ``_``, and not ``.`` or ``-``
+    followed by one of them, so ``example.com`` stays in ``api.example.com``.
+    """
+
+    secrets: Mapping[str, str]
+    config: Mapping[str, str]
+    secrets_re: re.Pattern[str] | None
+    config_re: re.Pattern[str] | None
+
+
+def _by_value(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Map each value to one name. Two variables with the same value: the name that sorts
+    first wins, so a placeholder does not depend on the order of the environment."""
+    out: dict[str, str] = {}
+    for value, name in pairs:
+        if value not in out or name < out[value]:
+            out[value] = name
+    return out
+
+
+def _bounded(value: str) -> str:
+    left = r"(?<!\w)(?<!\w[.-])" if re.match(r"\w", value) else ""
+    right = r"(?!\w)(?![.-]\w)" if re.search(r"\w\Z", value) else ""
+    return f"{left}{re.escape(value)}{right}"
+
+
+def _build_redaction(secrets: Mapping[str, str], config: Mapping[str, str]) -> _Redaction:
+    config = {value: name for value, name in config.items() if value not in secrets}
+    return _Redaction(
+        MappingProxyType(dict(secrets)),
+        MappingProxyType(config),
+        re.compile("|".join(re.escape(v) for v in sorted(secrets, key=lambda v: (-len(v), v))))
+        if secrets
+        else None,
+        re.compile("|".join(_bounded(v) for v in sorted(config, key=lambda v: (-len(v), v))))
+        if config
+        else None,
+    )
+
+
+@functools.cache
+def _identity_names() -> frozenset[str]:
+    """The variables that health and telemetry report. Their values are never hidden."""
+    return shared_env_group_names("runtime_identity") | {RuntimeEnvKey.OTEL_SERVICE_NAME.value}
+
+
+def _scrubbed_form(value: str) -> str | None:
+    """A URL value as the pattern passes of ``redact_value`` leave it (no userinfo, no secret
+    query value), or None. The value pass runs after them and must match that text."""
+    if _INLINE_CRED_URL_RE.fullmatch(value) and (form := _scrub_patterns(value)) != value:
+        return form
+    return None
+
+
+def _collect_redaction_values(
     environ: Mapping[str, str],
     *,
     explicit_keys: Collection[str],
-) -> tuple[str, ...]:
-    vals: set[str] = set()
+    declared_keys: Collection[str] = (),
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The secret values and the config values of ``environ``, each mapped to its variable.
+
+    A secret variable is marked sensitive, or its name looks like a secret. A config value
+    is the value of any other declared variable with 8 or more characters that is not one
+    plain word or one number. The value of an identity variable is never hidden, nor a copy of
+    it under another name (``CANARY_SERVICE_NAME`` repeats the service name)."""
+    secrets: list[tuple[str, str]] = []
+    config: list[tuple[str, str]] = []
     explicit_set = set(explicit_keys) | set(sensitive_shared_env_names())
+    config_keys = set(declared_keys) - explicit_set
+    identity_values = {
+        str(environ[key]).strip() for key in _identity_names() if isinstance(environ.get(key), str)
+    }
     for key, raw in environ.items():
         if not isinstance(raw, str):
             continue
         cleaned = raw.strip()
         if not cleaned:
             continue
-        is_explicit = key in explicit_set
-        if is_explicit:
+        found: set[str] = set()
+        if key in explicit_set:
             if len(cleaned) >= _EXPLICIT_SECRET_MIN_LEN:
-                vals.add(cleaned)
-            vals.update(_extract_url_secrets(cleaned))
+                found.add(cleaned)
+            found.update(_extract_url_secrets(cleaned))
             if key == RuntimeEnvKey.OTEL_EXPORTER_OTLP_HEADERS.value:
-                vals.update(_extract_header_secrets(cleaned))
+                found.update(_extract_header_secrets(cleaned))
         elif _SECRET_ENV_RE.search(key):
             if len(cleaned) >= _HEURISTIC_SECRET_MIN_LEN:
-                vals.add(cleaned)
-            vals.update(_extract_url_secrets(cleaned))
-    return tuple(sorted(vals, key=len, reverse=True))
+                found.add(cleaned)
+            found.update(_extract_url_secrets(cleaned))
+        elif (
+            key in config_keys
+            and len(cleaned) >= _CONFIG_MIN_LEN
+            and not _PLAIN_VALUE_RE.fullmatch(cleaned)
+            and cleaned not in identity_values
+        ):
+            config.append((cleaned, key))
+            if form := _scrubbed_form(cleaned):
+                config.append((form, key))
+        for value in found:
+            secrets.append((value, key))
+            if form := _scrubbed_form(value):
+                secrets.append((form, key))
+    return _by_value(secrets), _by_value(config)
+
+
+def _snapshot_locked() -> _Redaction:
+    """The process snapshot. The caller holds ``_REDACTION_LOCK``."""
+    global _REDACTION_SNAPSHOT
+    if _REDACTION_SNAPSHOT is None:
+        _REDACTION_SNAPSHOT = _build_redaction(
+            *_collect_redaction_values(
+                os.environ,
+                explicit_keys=_REGISTERED_SENSITIVE_KEYS,
+                declared_keys=_REGISTERED_DECLARED_KEYS,
+            )
+        )
+    return _REDACTION_SNAPSHOT
 
 
 def refresh_redaction(
     environ: Mapping[str, str] | None = None,
     *,
     extra_sensitive_keys: Collection[str] = (),
-) -> tuple[str, ...]:
-    """Add the secret values of the target environment to the cached process snapshot.
+    extra_declared_keys: Collection[str] = (),
+) -> None:
+    """Add the values of the target environment to the cached process snapshot.
 
-    The snapshot only grows: a value that an earlier call or the process variables gave stays
-    masked after a later call with another environment.
+    ``extra_sensitive_keys`` are the secret variables, ``extra_declared_keys`` the other
+    variables that a manifest declares. The snapshot only grows: a value that an earlier call
+    or the process variables gave stays hidden after a later call with another environment.
     """
-    with _REDACTION_LOCK:
-        _REGISTERED_SENSITIVE_KEYS.update(str(k) for k in extra_sensitive_keys if str(k).strip())
-        target = os.environ if environ is None else environ
-        collected = _collect_secret_values(target, explicit_keys=_REGISTERED_SENSITIVE_KEYS)
-        global _REDACTION_SNAPSHOT
-        earlier = (
-            _REDACTION_SNAPSHOT
-            if _REDACTION_SNAPSHOT is not None
-            else _collect_secret_values(os.environ, explicit_keys=_REGISTERED_SENSITIVE_KEYS)
-        )
-        _REDACTION_SNAPSHOT = tuple(sorted({*earlier, *collected}, key=len, reverse=True))
-        return _REDACTION_SNAPSHOT
-
-
-def _get_secret_snapshot() -> tuple[str, ...]:
     global _REDACTION_SNAPSHOT
     with _REDACTION_LOCK:
-        if _REDACTION_SNAPSHOT is not None:
-            return _REDACTION_SNAPSHOT
-        _REDACTION_SNAPSHOT = _collect_secret_values(
-            os.environ, explicit_keys=_REGISTERED_SENSITIVE_KEYS
+        _REGISTERED_SENSITIVE_KEYS.update(str(k) for k in extra_sensitive_keys if str(k).strip())
+        _REGISTERED_DECLARED_KEYS.update(str(k) for k in extra_declared_keys if str(k).strip())
+        earlier = _snapshot_locked()
+        secrets, config = _collect_redaction_values(
+            os.environ if environ is None else environ,
+            explicit_keys=_REGISTERED_SENSITIVE_KEYS,
+            declared_keys=_REGISTERED_DECLARED_KEYS,
         )
-        return _REDACTION_SNAPSHOT
+        _REDACTION_SNAPSHOT = _build_redaction(
+            _by_value([*earlier.secrets.items(), *secrets.items()]),
+            _by_value([*earlier.config.items(), *config.items()]),
+        )
 
 
 def redact_url(url: str) -> str:
@@ -653,31 +772,43 @@ def _sub_secret_kv(match: re.Match[str]) -> str:
     return f"{prefix}[REDACTED]"
 
 
+def _scrub_patterns(text: str) -> str:
+    """The pattern passes: URL credentials, token prefixes, ``key=value`` secrets."""
+    scrubbed = _INLINE_CRED_URL_RE.sub(lambda m: redact_url(m.group(0)), text)
+    scrubbed = _SECRET_VAL_RE.sub("[REDACTED]", scrubbed)
+    return _SECRET_KV_RE.sub(_sub_secret_kv, scrubbed)
+
+
 def redact_value(
     value: str | BaseException,
     *,
     extra_secrets: Collection[str] = (),
     environ: Mapping[str, str] | None = None,
+    config_tier: bool = True,
 ) -> str:
-    """Scrub URLs, protocol secrets, emails, extra values, and init-cached secret values."""
+    """Scrub URLs, protocol secrets, emails, extra values, and the values of declared variables.
+
+    The value of a declared variable prints ``[REDACTED:<NAME>]``, a hit by pattern or by an
+    extra value ``[REDACTED]``. ``config_tier=False`` hides the secret values only: the labels
+    of spans and metrics keep the values of the other declared variables.
+    """
     text = f"{type(value).__name__}: {value}" if isinstance(value, BaseException) else str(value)
-    scrubbed = _INLINE_CRED_URL_RE.sub(lambda m: redact_url(m.group(0)), text)
-    scrubbed = _SECRET_VAL_RE.sub("[REDACTED]", scrubbed)
-    scrubbed = _SECRET_KV_RE.sub(_sub_secret_kv, scrubbed)
+    scrubbed = _scrub_patterns(text)
+    with _REDACTION_LOCK:
+        snapshot = _snapshot_locked()
+        sensitive, declared = set(_REGISTERED_SENSITIVE_KEYS), set(_REGISTERED_DECLARED_KEYS)
     if environ is not None:
-        with _REDACTION_LOCK:
-            reg = tuple(_REGISTERED_SENSITIVE_KEYS)
-        secret_vals = tuple(
-            sorted(
-                {*_get_secret_snapshot(), *_collect_secret_values(environ, explicit_keys=reg)},
-                key=len,
-                reverse=True,
-            )
+        secrets, config = _collect_redaction_values(
+            environ, explicit_keys=sensitive, declared_keys=declared
         )
-    else:
-        secret_vals = _get_secret_snapshot()
-    for val in secret_vals:
-        scrubbed = scrubbed.replace(val, "[REDACTED]")
+        snapshot = _build_redaction(
+            _by_value([*snapshot.secrets.items(), *secrets.items()]),
+            _by_value([*snapshot.config.items(), *config.items()]),
+        )
+    if snapshot.secrets_re is not None:
+        scrubbed = snapshot.secrets_re.sub(
+            lambda m: f"[REDACTED:{snapshot.secrets[m.group(0)]}]", scrubbed
+        )
     expanded_extra: set[str] = set()
     for raw_sec in extra_secrets:
         if raw_sec:
@@ -685,6 +816,10 @@ def redact_value(
             expanded_extra.update(_extract_url_secrets(raw_sec))
     for secret in sorted(expanded_extra, key=len, reverse=True):
         scrubbed = scrubbed.replace(secret, "[REDACTED]")
+    if config_tier and snapshot.config_re is not None:
+        scrubbed = snapshot.config_re.sub(
+            lambda m: f"[REDACTED:{snapshot.config[m.group(0)]}]", scrubbed
+        )
     return _EMAIL_RE.sub("[EMAIL]", scrubbed)
 
 

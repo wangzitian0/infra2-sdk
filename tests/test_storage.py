@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import AbstractContextManager
 from typing import Any
 
@@ -387,6 +388,14 @@ def test_to_dict_masks_each_secret_field_unless_revealed() -> None:
         revealed = contract.to_dict(reveal_secrets=True)
         assert {k for k, v in shown.items() if v == "[REDACTED]"} == secret_fields
         assert "-secret-" not in contract.to_json()
+        # The plain dumps hide the secret fields too; the context reveals them.
+        assert {k for k, v in contract.model_dump().items() if v == "[REDACTED]"} == secret_fields
+        dumped_json = json.loads(contract.model_dump_json())
+        assert {k for k, v in dumped_json.items() if v == "[REDACTED]"} == secret_fields
+        assert "-secret-" not in str(contract.model_dump(mode="json"))
+        dumped = contract.model_dump(context={"reveal_secrets": True})
+        assert all("-secret-" in dumped[name] for name in secret_fields)
+        assert "-secret-" in contract.model_dump_json(context={"reveal_secrets": True})
         assert all("-secret-" in str(revealed[name]) for name in secret_fields)
         assert {k: v for k, v in shown.items() if k not in secret_fields} == {
             k: v for k, v in revealed.items() if k not in secret_fields

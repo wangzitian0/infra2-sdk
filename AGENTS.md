@@ -33,7 +33,7 @@ New code and review follow these four rules (`infra2-sdk#413`):
 1. **Manifest:** an App reads its own manifest strictly. A tolerant read is an explicit argument, for a reader of another repository's manifest. Today `from_dict` and `from_file` still default to `strict=False`.
 2. **Health:** health is read from the body (`status`). HTTP 200 means that the process answers.
 3. **Retry:** a retry lives in one layer.
-4. **Redaction:** redaction does not damage ordinary words.
+4. **Redaction:** redaction does not damage ordinary words. A log shows the key of a declared variable, not its value.
 
 **Adapter standard.** An adapter is built from the environment (`from_env`), hands out the native client (`client()` on `Redis` and `S3`; `connect()`, `connection()` and `pool()` on `Postgres`), and has a redacted `probe()`. `storage.py` meets it.
 

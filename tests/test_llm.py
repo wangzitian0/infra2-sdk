@@ -150,6 +150,15 @@ def _secrets_in(error: BaseException) -> list[str]:
     return [secret for secret in (BODY_SECRET, COOKIE_SECRET) if secret in text]
 
 
+def test_llm_settings_dumps_hide_the_api_key_unless_the_context_reveals_it() -> None:
+    settings = LlmSettings(provider="openai", api_key="llm-secret-5", small_model="m")
+    assert settings.model_dump()["api_key"] == "[REDACTED]"
+    assert json.loads(settings.model_dump_json())["api_key"] == "[REDACTED]"
+    assert settings.model_dump(context={"reveal_secrets": True})["api_key"] == "llm-secret-5"
+    assert "llm-secret-5" not in repr(settings)
+    assert settings.api_key == "llm-secret-5"
+
+
 def test_llm_settings_from_env_and_decoding_spec_validation() -> None:
     with pytest.raises(ValueError, match="LLM_PROVIDER"):
         LlmSettings.from_env({})

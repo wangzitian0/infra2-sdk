@@ -17,7 +17,8 @@ text as SSE. Install the `fastapi` extra.
 ## `init_service`
 
 - It starts the JSON logs and telemetry of the process, as `telemetry.Telemetry.init` does, and
-  registers the sensitive variables of `manifest` for redaction.
+  registers the variables of `manifest` for redaction (a log shows the key of a declared
+  variable, not its value).
 - It adds a middleware: a safe incoming `X-Request-ID` stays, else a new one is made; the answer
   carries it, and the logs and the request span name it.
 - FastAPI makes the request spans and metrics; requests to `/health` and `/api/health` make none

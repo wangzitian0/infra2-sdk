@@ -74,7 +74,9 @@ def _json_safe(val: Any) -> Any:
     return val
 
 
-def scrub_log_value(val: Any, key: str | None = None) -> Any:
+def scrub_log_value(val: Any, key: str | None = None, *, config_tier: bool = True) -> Any:
+    """Scrub a log or span value. ``config_tier=False`` keeps the values of the variables that
+    are not secret: a span attribute is a label that people search."""
     if key and is_sensitive_log_key(key):
         return "[REDACTED]"
     if val is None or isinstance(val, (bool, int)):
@@ -82,15 +84,15 @@ def scrub_log_value(val: Any, key: str | None = None) -> Any:
     if isinstance(val, float):
         return val if math.isfinite(val) else str(val)
     if isinstance(val, str):
-        return redact_value(val)
+        return redact_value(val, config_tier=config_tier)
     if isinstance(val, Mapping):
-        return {str(k): scrub_log_value(v, str(k)) for k, v in val.items()}
+        return {str(k): scrub_log_value(v, str(k), config_tier=config_tier) for k, v in val.items()}
     if isinstance(val, list):
-        return [scrub_log_value(x) for x in val]
+        return [scrub_log_value(x, config_tier=config_tier) for x in val]
     if isinstance(val, tuple):
-        return tuple(scrub_log_value(x) for x in val)
+        return tuple(scrub_log_value(x, config_tier=config_tier) for x in val)
     try:
-        return redact_value(str(val))
+        return redact_value(str(val), config_tier=config_tier)
     except Exception as exc:  # noqa: BLE001
         return f"<unformattable {type(val).__name__}: {type(exc).__name__}>"
 
@@ -302,7 +304,9 @@ def _is_placeholder(provider: Any) -> bool:
 
 
 def _scrubbed(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
-    return {str(k): scrub_log_value(v, str(k)) for k, v in (attributes or {}).items()}
+    return {
+        str(k): scrub_log_value(v, str(k), config_tier=False) for k, v in (attributes or {}).items()
+    }
 
 
 def _redacting_span_exporter(exporter: Any) -> Any:
@@ -328,10 +332,13 @@ def _redacting_span_exporter(exporter: Any) -> Any:
     def redacted(span: Any) -> ReadableSpan:
         # The rebuild keeps each field, and the counts of what the span limits dropped.
         text = span.status.description
-        events = [Event(redact_value(e.name), attrs(e), e.timestamp) for e in span.events]
+        events = [
+            Event(redact_value(e.name, config_tier=False), attrs(e), e.timestamp)
+            for e in span.events
+        ]
         links = [Link(link.context, attrs(link)) for link in span.links]
         return ReadableSpan(
-            name=redact_value(span.name),
+            name=redact_value(span.name, config_tier=False),
             context=span.context,
             parent=span.parent,
             resource=span.resource,
@@ -339,7 +346,10 @@ def _redacting_span_exporter(exporter: Any) -> Any:
             events=bounded(events, span.dropped_events),
             links=bounded(links, span.dropped_links),
             kind=span.kind,
-            status=Status(span.status.status_code, redact_value(text) if text else None),
+            status=Status(
+                span.status.status_code,
+                redact_value(text, config_tier=False) if text else None,
+            ),
             start_time=span.start_time,
             end_time=span.end_time,
             instrumentation_scope=span.instrumentation_scope,
@@ -411,12 +421,15 @@ def _scrub_metric_attrs(attributes: Mapping[str, Any] | None) -> Mapping[str, An
             clean[key] = "[REDACTED]"
             changed = True
         elif isinstance(v, str):
-            red = redact_value(v)
+            red = redact_value(v, config_tier=False)
             clean[key] = red
             if red != v:
                 changed = True
         elif isinstance(v, (tuple, list)):
-            seq = [redact_value(item) if isinstance(item, str) else item for item in v]
+            seq = [
+                redact_value(item, config_tier=False) if isinstance(item, str) else item
+                for item in v
+            ]
             out_seq: Any = tuple(seq) if isinstance(v, tuple) else seq
             clean[key] = out_seq
             if out_seq != v:
@@ -626,13 +639,14 @@ def start_process(
     name: str,
     *,
     sensitive_keys: Collection[str] = (),
+    declared_keys: Collection[str] = (),
     log_level: int | None = logging.INFO,
     suppress_probes: bool = False,
 ) -> bool:
     """Start the redaction, the JSON logs and the OpenTelemetry pipeline of a process."""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("name must not be blank")
-    refresh_redaction(extra_sensitive_keys=sensitive_keys)
+    refresh_redaction(extra_sensitive_keys=sensitive_keys, extra_declared_keys=declared_keys)
     identity = process_identity(name.strip())
     configure_logging(identity, level=log_level, suppress_probes=suppress_probes)
     exporting = _start_pipeline(identity)

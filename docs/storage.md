@@ -43,6 +43,7 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 
 ## Secrets
 
-`repr()` and `to_dict()` show `[REDACTED]` for `Postgres.url`, `Redis.url`,
-`S3.access_key_id` and `S3.secret_access_key`. `to_dict(reveal_secrets=True)` gives the
+`repr()`, `to_dict()`, `model_dump()` and `model_dump_json()` show `[REDACTED]` for
+`Postgres.url`, `Redis.url`, `S3.access_key_id` and `S3.secret_access_key`.
+`to_dict(reveal_secrets=True)` and `model_dump(context={"reveal_secrets": True})` give the
 values.

@@ -121,7 +121,7 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
             "principal_kind": "admin",
             "count": 2,
             "valid": True,
-            "note": "ok [REDACTED]",
+            "note": "ok [REDACTED:CUSTOM_TOKEN]",
         }
 
         # ENVIRONMENT fallback canonicalizes "prod" -> "production"; empty env omits field.
