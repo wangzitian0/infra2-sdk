@@ -349,7 +349,10 @@ def test_functional_tests_use_public_surface_only() -> None:
 # Public names that only infra2 uses: an App does not import them (`docs/delivery.md`).
 INFRA2_ONLY_NAMES = {
     "delivery.STAGE_METADATA": "the infra2 runner reads the stage table",
+    "delivery.Step": "infra2 gives the checks of a cell to run_checks",
+    "delivery.StepResult": "infra2 reads the result of each check of a cell",
     "delivery.TRAIN_SLOT_CELLS": "the infra2 train maps a hook slot to its cells",
+    "delivery.run_checks": "infra2 runs the checks of a cell after a deploy",
     "delivery.run_hook_process": "the infra2 runner runs the hook commands",
 }
 
