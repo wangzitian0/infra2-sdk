@@ -50,7 +50,7 @@ JOIN pg_namespace n ON n.oid = t.typnamespace
 JOIN pg_enum e ON e.enumtypid = t.oid
 WHERE t.typtype = 'e'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_%'
+  AND n.nspname NOT LIKE 'pg\\_%'
 ORDER BY n.nspname, t.typname, e.enumsortorder;
 """
 
@@ -67,7 +67,7 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_attribute a ON a.attrelid = c.oid
 WHERE c.relkind IN ('r', 'p')
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_%'
+  AND n.nspname NOT LIKE 'pg\\_%'
   AND c.relname <> 'alembic_version'
   AND a.attnum > 0
   AND NOT a.attisdropped
@@ -77,7 +77,7 @@ ORDER BY n.nspname, c.relname, a.attnum;
 _IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 
 _USER_SCHEMA_SQL = (
-    "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_%'"
+    "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'"
 )
 
 # The catalog snapshot: what an older release of the App needs from the database. Each query
@@ -111,23 +111,23 @@ WHERE k.contype = 'c'
 ORDER BY n.nspname, c.relname, k.conname;
 """
 
-# One row per role and privilege. The owner holds its privileges with no grant, so its rows
-# are left out. A role that is NULL in `pg_roles` is PUBLIC.
+# One row per role and privilege. A NULL ACL means the default one (the owner holds every
+# privilege), so `acldefault` makes the owner's rows appear: an owner change then shows as the
+# old owner losing its privileges. A role that is NULL in `pg_roles` is PUBLIC.
 _CATALOG_GRANTS_SQL = f"""
 SELECT 'schema', n.nspname, '', COALESCE(g.rolname, 'PUBLIC'), x.privilege_type
 FROM pg_namespace n
-CROSS JOIN LATERAL aclexplode(n.nspacl) x
+CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) x
 LEFT JOIN pg_roles g ON g.oid = x.grantee
-WHERE x.grantee <> n.nspowner AND {_USER_SCHEMA_SQL}
+WHERE {_USER_SCHEMA_SQL}
 UNION ALL
 SELECT CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'matview' ELSE 'table' END,
        n.nspname, c.relname, COALESCE(g.rolname, 'PUBLIC'), x.privilege_type
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
-CROSS JOIN LATERAL aclexplode(c.relacl) x
+CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) x
 LEFT JOIN pg_roles g ON g.oid = x.grantee
 WHERE c.relkind IN ('r', 'p', 'v', 'm')
-  AND x.grantee <> c.relowner
   AND {_USER_SCHEMA_SQL}
   AND c.relname <> 'alembic_version'
   AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
@@ -225,14 +225,18 @@ class CatalogSnapshot(ContractModel):
     ``check-schema --write-snapshot`` writes it and ``--against`` compares a database with it.
     """
 
-    format: Literal[1] = 1
-    relations: tuple[CatalogRelation, ...] = ()
-    checks: tuple[CatalogCheck, ...] = ()
-    grants: tuple[CatalogGrant, ...] = ()
+    format: Literal[1]
+    relations: tuple[CatalogRelation, ...]
+    checks: tuple[CatalogCheck, ...]
+    grants: tuple[CatalogGrant, ...]
 
 
 def _read_catalog(cur: Any) -> CatalogSnapshot:
     """Read the catalog snapshot with the cursor of a read-only connection."""
+    # `format_type` and `pg_get_expr` print a name without its schema when the search path shows
+    # it: with only pg_catalog on the path every user object is qualified, so a role or database
+    # `search_path` setting cannot change a type or a default between two snapshots.
+    cur.execute("SET search_path TO pg_catalog")
     cur.execute(_CATALOG_RELATIONS_SQL)
     relations: dict[tuple[str, str], tuple[str, list[CatalogColumn]]] = {}
     for schema_name, rel_name, relkind, col_name, col_type, not_null, default in cur.fetchall():
@@ -269,6 +273,7 @@ def _read_catalog(cur: Any) -> CatalogSnapshot:
         for kind, schema_name, object_name, role, privilege in cur.fetchall()
     )
     return CatalogSnapshot(
+        format=1,
         relations=tuple(
             CatalogRelation(
                 schema_name=schema_name, name=rel_name, kind=kind, columns=tuple(columns)
@@ -283,9 +288,12 @@ def _read_catalog(cur: Any) -> CatalogSnapshot:
 def load_catalog_snapshot(path: str | Path) -> CatalogSnapshot:
     """Read a snapshot file that ``write_catalog_snapshot`` wrote."""
     try:
-        return CatalogSnapshot.model_validate_json(Path(path).read_text(encoding="utf-8"))
+        snapshot = CatalogSnapshot.model_validate_json(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise GateNotEvaluated(f"snapshot {path} cannot be read: {exc}") from None
+    if not snapshot.relations:
+        raise GateNotEvaluated(f"snapshot {path} holds no table or view: it compares nothing")
+    return snapshot
 
 
 def compare_catalogs(
@@ -726,6 +734,10 @@ def write_catalog_snapshot(
     if not database_url.strip():
         raise GateNotEvaluated("DATABASE_URL is required")
     snapshot = _read_database(database_url, connect_timeout, _read_catalog)
+    if not snapshot.relations:
+        raise GateNotEvaluated(
+            "the database holds no user table or view: a snapshot of nothing compares nothing"
+        )
     try:
         Path(path).write_text(
             json.dumps(snapshot.to_dict(), indent=1, sort_keys=True) + "\n", encoding="utf-8"
@@ -1002,11 +1014,16 @@ def run_check_schema_cli(
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.write_snapshot is not None:
+        if args.metadata or args.alembic_config or args.manifest or args.import_modules:
+            parser.error(
+                "--write-snapshot compares nothing: do not give --metadata, "
+                "--alembic-config, --manifest or --import"
+            )
         try:
             snapshot = write_catalog_snapshot(
                 args.database_url, args.write_snapshot, connect_timeout=args.timeout
             )
-        except (GateNotEvaluated, ValueError) as exc:
+        except (RuntimeError, ValueError) as exc:
             print(redact_value(exc, extra_secrets=(args.database_url,)), file=sys.stderr)
             return EXIT_NOT_EVALUATED
         print(
@@ -1103,6 +1120,8 @@ def run_check_schema_cli(
         print(
             f"{prefix}ROLLBACK_CLASS: {report.rollback_class} pending={report.migrations_pending}"
         )
+        for item in report.catalog_review:
+            print(f"{prefix}REVIEW: {item}")
     if report.is_blocking:
         print(f"BLOCKED: {report.blocking_reason}", file=sys.stderr)
         return EXIT_BLOCKED

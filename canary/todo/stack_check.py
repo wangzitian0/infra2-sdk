@@ -307,7 +307,8 @@ def check_app(compose: list[str]) -> None:
         )
 
     snapshot = "/tmp/catalog-snapshot.json"
-    run_sql("ALTER TABLE todos ADD COLUMN snapshot_probe text")
+    run_sql("ALTER TABLE todos ADD COLUMN snapshot_probe text, ADD COLUMN snapshot_probe_n integer")
+    run_sql("CREATE VIEW snapshot_probe_view AS SELECT id FROM todos")
     try:
         subprocess.run(schema_cmd("--write-snapshot", snapshot), check=True, timeout=60)
         same = subprocess.run(
@@ -318,18 +319,32 @@ def check_app(compose: list[str]) -> None:
             timeout=60,
         )
         assert json.loads(same.stdout.splitlines()[-1])["catalog_changes"] == [], same.stdout
+        # The "migration": a lost column, a lost view and a changed type.
+        run_sql("DROP VIEW snapshot_probe_view")
+        run_sql("ALTER TABLE todos DROP COLUMN snapshot_probe")
+        run_sql("ALTER TABLE todos ALTER COLUMN snapshot_probe_n TYPE bigint")
+        lost = subprocess.run(
+            schema_cmd("--against", snapshot, "--json"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
     finally:
-        run_sql("ALTER TABLE todos DROP COLUMN IF EXISTS snapshot_probe")
-    lost = subprocess.run(
-        schema_cmd("--against", snapshot, "--json"),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+        run_sql("DROP VIEW IF EXISTS snapshot_probe_view")
+        run_sql(
+            "ALTER TABLE todos DROP COLUMN IF EXISTS snapshot_probe, "
+            "DROP COLUMN IF EXISTS snapshot_probe_n"
+        )
     assert lost.returncode == 1, (lost.returncode, lost.stdout, lost.stderr)
     changes = json.loads(lost.stdout.splitlines()[-1])["catalog_changes"]
-    assert changes == ["lost column public.todos.snapshot_probe"], changes
-    print("stack: delivery check-schema --against names the dropped column (class C)")
+    assert sorted(changes) == sorted(
+        [
+            "lost view public.snapshot_probe_view",
+            "lost column public.todos.snapshot_probe",
+            "type of public.todos.snapshot_probe_n: integer -> bigint",
+        ]
+    ), changes
+    print("stack: delivery check-schema --against names a lost view, column and type (class C)")
 
     def otlp_ready() -> bool:
         try:

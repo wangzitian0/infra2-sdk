@@ -3022,6 +3022,8 @@ class _CatalogDb:
         self.checks: dict[tuple[str, str, str], str] = {
             ("public", "orders", "orders_note_check"): "CHECK ((length(note) < 100))"
         }
+        #: the `options` of each connection that the command opened
+        self.connect_options: list[str] = []
         #: (kind, schema, object, role, privilege)
         self.grants: set[tuple[str, str, str, str, str]] = {
             ("schema", "staging", "", "app_runtime", "USAGE"),
@@ -3064,7 +3066,11 @@ def _install_catalog_db(monkeypatch: pytest.MonkeyPatch, db: _CatalogDb) -> None
         def cursor(self) -> _Cur:
             return _Cur()
 
-    monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: _Conn())
+    def _connect(*_a: Any, **kwargs: Any) -> _Conn:
+        db.connect_options.append(str(kwargs.get("options", "")))
+        return _Conn()
+
+    monkeypatch.setattr(psycopg, "connect", _connect)
 
 
 def test_schema_gate_snapshot_names_what_the_older_release_loses(
@@ -3084,6 +3090,8 @@ def test_schema_gate_snapshot_names_what_the_older_release_loses(
         capsys.readouterr().out.strip()
         == f"SNAPSHOT: {snapshot_path} relations=3 checks=1 grants=3"
     )
+    # The snapshot reads through a read-only connection: no command can change the database.
+    assert "default_transaction_read_only=on" in db.connect_options[-1]
     written = json.loads(snapshot_path.read_text(encoding="utf-8"))
     assert written["format"] == 1
     assert [r["name"] for r in written["relations"]] == ["orders", "order_notes", "raw_orders"]
@@ -3097,6 +3105,7 @@ def test_schema_gate_snapshot_names_what_the_older_release_loses(
     # The database that the snapshot came from, and one that only gained things: class A.
     against = ["check-schema", "--against", str(snapshot_path), "--json"]
     assert _run_delivery_cli(monkeypatch, against) == 0
+    assert "default_transaction_read_only=on" in db.connect_options[-1]
     same = json.loads(capsys.readouterr().out)
     assert same["rollback_class"] == "A" and same["checked"] == ["catalog_snapshot"]
     assert same["catalog_changes"] == [] and same["catalog_review"] == []
@@ -3139,6 +3148,12 @@ def test_schema_gate_snapshot_names_what_the_older_release_loses(
     assert "the database lost what the older release needs" in report["blocking_reason"]
     assert "BLOCKED:" in captured.err
 
+    # The text output lists the lines for review too, not only `--json`.
+    assert _run_delivery_cli(monkeypatch, against[:-1]) == 1
+    text = capsys.readouterr().out
+    assert "ROLLBACK_CLASS: C" in text
+    assert "REVIEW: CHECK orders_note_check of public.orders changed" in text
+
     # `--ignore-table` leaves a table out of both sides.
     ignored = [*against, "--ignore-table", "public.orders", "--ignore-table", "staging.raw_orders"]
     assert _run_delivery_cli(monkeypatch, ignored) == 1
@@ -3151,20 +3166,78 @@ def test_schema_gate_snapshot_names_what_the_older_release_loses(
 def test_schema_gate_snapshot_refuses_what_it_cannot_judge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _install_catalog_db(monkeypatch, _CatalogDb())
+    db = _CatalogDb()
+    _install_catalog_db(monkeypatch, db)
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db:5432/appdb")
     snapshot = tmp_path / "base.json"
     assert _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(snapshot)]) == 0
     capsys.readouterr()
 
-    # No snapshot file, a file that is no snapshot, or a snapshot of another format: exit 3.
-    for content in (None, "not json", '{"format": 2}', '{"relations": [{"name": "x"}]}'):
+    # No snapshot file, a file that is no snapshot, a snapshot of another format, or one that lacks
+    # a key (it would load as an empty catalog and pass every comparison): exit 3.
+    bad_files = (
+        None,
+        "not json",
+        '{"format": 2}',
+        '{"relations": [{"name": "x"}]}',
+        "{}",
+        '{"format": 1}',
+        '{"format": 1, "relations": [], "checks": []}',
+    )
+    for content in bad_files:
         target = tmp_path / "other.json"
         target.unlink(missing_ok=True)
         if content is not None:
             target.write_text(content, encoding="utf-8")
         assert _run_delivery_cli(monkeypatch, ["check-schema", "--against", str(target)]) == 3
         assert f"snapshot {target} cannot be read" in capsys.readouterr().err
+
+    # A snapshot of no table or view compares nothing, so it is refused when it is read ...
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"format": 1, "relations": [], "checks": [], "grants": []}', encoding="utf-8")
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--against", str(empty)]) == 3
+    assert f"snapshot {empty} holds no table or view" in capsys.readouterr().err
+    # ... and when it would be written, for a database that holds none (wrong database).
+    saved = dict(db.relations)
+    db.relations.clear()
+    target = tmp_path / "wrong.json"
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(target)]) == 3
+    assert "holds no user table or view" in capsys.readouterr().err
+    assert not target.exists()
+    db.relations.update(saved)
+
+    # A writer takes no metadata, Alembic config, manifest or import: it compares nothing.
+    for extra in (["--metadata", "m:M"], ["--alembic-config", "a.ini"], ["--manifest", "m.json"]):
+        write = ["check-schema", "--write-snapshot", str(target), *extra]
+        assert _run_delivery_cli(monkeypatch, write) == 2
+        assert "--write-snapshot compares nothing" in capsys.readouterr().err
+
+    # Without psycopg the writer says "not evaluated" (3), not "blocked" (1) after a traceback.
+    with monkeypatch.context() as no_psycopg:
+        no_psycopg.setitem(sys.modules, "psycopg", None)
+        write = ["check-schema", "--write-snapshot", str(target)]
+        assert _run_delivery_cli(no_psycopg, write) == 3
+        assert "infra2-sdk[postgres]" in capsys.readouterr().err
+
+    # A manifest whose schema_check names only `sql_migrations_dir` (still a valid field) has
+    # nothing to compare: exit 3, and the field is not read by the gate.
+    sql_only = tmp_path / "sql-only.json"
+    sql_only.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "demo/app",
+                "schema_check": {
+                    "image_repository": "ghcr.io/example/demo",
+                    "sql_migrations_dir": "db/migrations",
+                },
+                "checks": [{"id": "unit", "argv": ["true"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--manifest", str(sql_only)]) == 3
+    assert "give --metadata, --alembic-config, or --against" in capsys.readouterr().err
 
     # No database, no comparison.
     monkeypatch.delenv("DATABASE_URL")
