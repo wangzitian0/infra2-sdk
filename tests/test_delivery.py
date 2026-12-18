@@ -3498,3 +3498,13 @@ def test_a_window_never_starts_inside_a_line(tmp_path: Path) -> None:
     (row,) = _checks(tmp_path, _step(code), describe=lambda err, out: out[:100])
     assert token not in row.detail
     assert row.detail == rest[:100]
+
+
+def test_text_of_an_answer_that_looks_like_a_held_mark_is_kept(tmp_path: Path) -> None:
+    """The marks of an answer are held under a random nonce while the rules run."""
+    (row,) = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(1)"),
+        describe=lambda err, out: "MARKN0X stays",
+    )
+    assert row.detail == "MARKN0X stays"
