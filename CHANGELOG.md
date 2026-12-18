@@ -4,8 +4,11 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.16.10] - 2026-12-18
+
 ### Fixed
 
+- **`starter`**: `migrations/script.py.mako` is added, so `alembic revision` works in a copy of the starter. The CI job `starter-copy` copies `starter/` out, locks it against the wheel of the run, builds and starts it with PostgreSQL, reads `/health` and `/api/health`, and adds a revision (`#413`).
 - **`telemetry` / `config`**: `redact()` no longer cuts a plain word that contains a token prefix (`risk_free_rate` was `ri[REDACTED]`): a prefix (`sk-`, `op_`, `ops_`, `ghp_`, `github_pat_`, `AKIA`, `eyJ`) needs a character before it that is not a letter, digit, `_` or `-`, except after an escape (`\n`, `\t`, `\x22`, `%22`). A token glued to an identifier (`auth_sk-...`) is no longer masked by this pattern. A later `assert_env(manifest, environ=...)` or `Telemetry.init` no longer drops the secret values that an earlier call registered; the registered values only grow.
 - **`service`**: `/health` encodes the `health_extra` result with FastAPI `jsonable_encoder` (a `datetime` is an ISO string, not HTTP 500). An object of a type that is not JSON data, a value that cannot be encoded, and a `NaN`, infinite number or lone surrogate make the answer HTTP 200 with `status: degraded`; the public body never shows the attributes of an object.
 - **`delivery`**: `check-schema --sql-migrations-dir` on a directory with no `.sql` file exits 3 (not evaluated) instead of 0 with `checked: ["sql_migrations"]`; with a database, `sql_migrations` is not in `checked` for such a directory.
