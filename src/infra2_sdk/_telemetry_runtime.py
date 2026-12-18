@@ -276,8 +276,11 @@ def _exports(signal: str) -> bool:
     )
     if not endpoint:
         return False
-    parts = urlsplit(endpoint)
-    if parts.scheme not in {"http", "https"} or not parts.netloc:
+    try:
+        parts = urlsplit(endpoint)
+    except ValueError:  # `http://[::1`: an unclosed bracket
+        parts = None
+    if parts is None or parts.scheme not in {"http", "https"} or not parts.netloc:
         _LOGGER.warning("%s: no export, the OTLP endpoint is not an http(s) URL", signal)
         return False
     protocol = (

@@ -4,6 +4,11 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Fixed
+
+- **`analytics.track_event`**: An event property whose name is a secret key name is not sent to OpenPanel. The filter had its own list of names and passed `private_key`, `auth`, `dsn`, `webhook`, `signature`, `sig` and `prompt` (it did so in every release since the filter exists, `v4.15.16` included); it now also drops each name that `is_sensitive_log_key` treats as secret in the logs, one rule for both. An App that sent such a property loses it from the event. `webhook_url`, `passphrase`, `bearer`, `jwt` stay (the shared rule does not name them; `#413`, S9).
+- **Telemetry**: An OTLP endpoint that `urlsplit` rejects (`OTEL_EXPORTER_OTLP_ENDPOINT=http://[::1`) is a warning and no export, as for every other wrong endpoint. It raised `ValueError: Invalid IPv6 URL` out of `Telemetry.init` and `init_service` (`v4.16.10` and `v4.17.x`).
+
 ## [4.17.2] - 2026-12-18
 
 ### Changed

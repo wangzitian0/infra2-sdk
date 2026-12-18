@@ -14,6 +14,56 @@ from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.telemetry import Telemetry
 
 
+def test_an_event_property_that_is_named_like_a_secret_is_not_sent() -> None:
+    """The names that `redact` and the logs treat as secret keys are not sent to OpenPanel
+    either: one rule for a secret name (`is_sensitive_log_key`), not a second list."""
+    received: list[dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            received.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    secret_names = (
+        "private_key",
+        "client_secret",
+        "auth",
+        "dsn",
+        "sentry_dsn",
+        "webhook",
+        "slack-webhook",
+        "signature",
+        "sig",
+        "set-cookie",
+        "refresh_token",
+        "db_password",
+    )
+    plain_names = ("plan", "step", "page", "retry_count")
+    props = {name: "plain-value-12345" for name in (*secret_names, *plain_names)}
+    try:
+        assert track_event(
+            "page_viewed",
+            props,
+            client_id="cid-1",
+            api_url=f"http://127.0.0.1:{server.server_port}/api",
+            background=False,
+        )
+    finally:
+        server.shutdown()
+    sent = received[0]["payload"]["properties"]
+    leaked = [name for name in secret_names if name in sent]
+    assert leaked == [], f"sent to OpenPanel: {leaked}"
+    # What is not a secret name still goes out: the filter is not a blanket.
+    assert {"plan", "step", "page", "retry_count"} <= set(sent)
+
+
 def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

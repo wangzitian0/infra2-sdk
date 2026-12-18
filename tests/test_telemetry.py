@@ -281,6 +281,20 @@ def test_the_environment_name_is_canonical(
     assert line["deployment.environment.name"] == name
 
 
+@pytest.mark.parametrize("endpoint", ["http://[::1", "ftp://collector.invalid", "collector:4318"])
+def test_an_endpoint_that_is_not_a_url_is_a_warning_and_not_an_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], endpoint: str
+) -> None:
+    """`urlsplit` raises ValueError for an unclosed bracket; a wrong variable must not stop
+    the process (`_start_pipeline`: a problem is a warning)."""
+    monkeypatch.setenv("ENVIRONMENT", "staging")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
+    with Telemetry.init("bad-endpoint") as telemetry:
+        assert telemetry.enabled is False
+    output = capsys.readouterr().out
+    assert "no export, the OTLP endpoint is not an http(s) URL" in output, output
+
+
 def test_wrong_variables_do_not_stop_the_process(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
