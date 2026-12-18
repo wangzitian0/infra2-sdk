@@ -30,7 +30,7 @@ The `infra2-sdk` repository owns the public code contract between `infra2` and d
 
 New code and review follow these four rules (`infra2-sdk#413`):
 
-1. **Manifest:** an App reads its own manifest strictly. A tolerant read is an explicit argument, for a reader of another repository's manifest. Today `from_dict` and `from_file` still default to `strict=False`.
+1. **Manifest:** an App reads its own manifest strictly. A tolerant read is an explicit `strict=False`, for a reader of a manifest that another repository wrote with another SDK version. `from_dict` and `from_file` of both manifest classes default to `strict=True`.
 2. **Health:** health is read from the body (`status`). HTTP 200 means that the process answers.
 3. **Retry:** a retry lives in one layer.
 4. **Redaction:** redaction does not damage ordinary words. A log shows the key of a declared variable, not its value.

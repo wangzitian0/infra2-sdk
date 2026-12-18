@@ -66,13 +66,12 @@ _FORBIDDEN_HOOK_ENV_PREFIXES: tuple[str, ...] = (
 
 _NeedKind = Literal[
     "code",
-    "recorded_llm",
     "running_service",
     "real_llm",
     "staging_data",
     "real_provider",
 ]
-_CODE_ONLY_NEEDS: frozenset[str] = frozenset({"code", "recorded_llm"})
+_CODE_ONLY_NEEDS: frozenset[str] = frozenset({"code"})
 _ENV_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 
 
@@ -590,16 +589,21 @@ class RuntimeHooksManifest(ContractModel):
         return top
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = False) -> RuntimeHooksManifest:
-        """Validate a runtime hooks manifest mapping (tolerant on unknown keys by default)."""
+    def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = True) -> RuntimeHooksManifest:
+        """Validate a runtime hooks manifest mapping.
+
+        An unknown key or a retired cell is an error, so a misspelled key (``write`` for
+        ``writes``) fails where it is read. ``strict=False`` strips them: use it only to read a
+        manifest that another repository wrote with another SDK version.
+        """
         if not isinstance(raw, Mapping):
             raise ValueError(f"{cls.__name__} requires a mapping")
         data = raw if strict else cls._strip_unknown_fields(raw)
         return cls.model_validate(data)
 
     @classmethod
-    def from_file(cls, path: str | Path, *, strict: bool = False) -> RuntimeHooksManifest:
-        """Load and validate a runtime-hooks.manifest.json file."""
+    def from_file(cls, path: str | Path, *, strict: bool = True) -> RuntimeHooksManifest:
+        """Load and validate a runtime-hooks.manifest.json file (see ``from_dict``)."""
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls.from_dict(raw, strict=strict)
 
@@ -1097,7 +1101,7 @@ def _run_doctor(
         try:
             from infra2_sdk.config import EnvironmentManifest
 
-            env_manifest = EnvironmentManifest.from_file(env_file, strict=True)
+            env_manifest = EnvironmentManifest.from_file(env_file)
             offline_errors = env_manifest.validate_offline()
             if offline_errors:
                 _record("env_manifest", False, "; ".join(offline_errors))
@@ -1115,7 +1119,7 @@ def _run_doctor(
         _record("hooks_manifest", False, f"missing file: {hooks_file}")
     else:
         try:
-            hooks_manifest = RuntimeHooksManifest.from_file(hooks_file, strict=True)
+            hooks_manifest = RuntimeHooksManifest.from_file(hooks_file)
             _record(
                 "hooks_manifest",
                 True,
@@ -1233,8 +1237,8 @@ def _surface_root_url(base_url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, cleaned_path.rstrip("/"), "", "")).rstrip("/")
 
 
-def _sha_field_value(payload: Mapping[str, Any], field: str) -> str:
-    """Return a stripped SHA field value, treating the 'unknown' sentinel as missing."""
+def _identity_field(payload: Mapping[str, Any], field: str) -> str:
+    """Return a stripped identity field of a health payload, 'unknown' counting as missing."""
     val = str(payload.get(field) or "").strip()
     return "" if val.lower() == "unknown" else val
 
@@ -1247,7 +1251,6 @@ def _evaluate_surface_health(
     expected_version: str | None,
     expected_sha: str | None,
     expected_digest: str | None,
-    sha_fields: Sequence[str],
     timeout_seconds: float,
     http_get: _HttpGet | None = None,
 ) -> tuple[dict[str, Any], float | None]:
@@ -1291,7 +1294,8 @@ def _evaluate_surface_health(
         if expected_version
         else _version_matches_exact("", payload)
     )
-    sha_candidates = [v for v in (_sha_field_value(payload, k) for k in ("git_sha",)) if v]
+    git_sha = _identity_field(payload, "git_sha")
+    sha_candidates = [git_sha] if git_sha else []
     observed_version = (
         sha_candidates[0]
         if sha_candidates and not version_candidates
@@ -1299,7 +1303,7 @@ def _evaluate_surface_health(
     )
     if not observed_version and sha_candidates:
         observed_version = sha_candidates[0]
-    digest_val = _sha_field_value(payload, "image_digest")
+    digest_val = _identity_field(payload, "image_digest")
     retry_after: float | None = None
     ok = False
     detail = ""
@@ -1310,17 +1314,8 @@ def _evaluate_surface_health(
             not is_base
             and "ok" not in payload
             and not status_val
-            and (
-                bool(expected_version or expected_sha)
-                or (not has_base and bool(expected_digest))
-                or any(sf in payload for sf in sha_fields)
-            )
-            and bool(
-                version_candidates
-                or sha_candidates
-                or digest_val
-                or any(_sha_field_value(payload, sf) for sf in sha_fields)
-            )
+            and (bool(expected_version or expected_sha) or (not has_base and bool(expected_digest)))
+            and bool(version_candidates or sha_candidates or digest_val)
         )
         if not json_valid:
             detail = "invalid health JSON"
@@ -1345,37 +1340,10 @@ def _evaluate_surface_health(
                 else f"missing image_digest for expected {expected_digest.strip()!r}"
             )
         elif expected_sha:
-            if sha_candidates and not _sha_matches_hex(expected_sha, sha_candidates):
-                detail = f"sha mismatch: expected {expected_sha!r}, got {sha_candidates!r}"
-            elif not sha_candidates and not sha_fields:
+            if not sha_candidates:
                 detail = f"missing sha for expected {expected_sha!r}"
-            else:
-                for sf in sha_fields:
-                    must_exist = is_base or not has_base or (sf in payload)
-                    if not must_exist:
-                        continue
-                    sf_val = _sha_field_value(payload, sf)
-                    if not sf_val:
-                        detail = f"missing sha field {sf!r}"
-                        break
-                    if not _sha_matches_hex(expected_sha, [sf_val]):
-                        detail = (
-                            f"sha field {sf!r} mismatch: expected {expected_sha!r}, got {sf_val!r}"
-                        )
-                        break
-                else:
-                    ok = True
-                    detail = "ok"
-        elif sha_fields and (is_base or not has_base):
-            expected_ver = expected_version.strip() if expected_version else ""
-            for sf in sha_fields:
-                sf_val = _sha_field_value(payload, sf)
-                if not sf_val:
-                    detail = f"missing sha field {sf!r}"
-                    break
-                if expected_ver and sf_val != expected_ver:
-                    detail = f"sha field {sf!r} mismatch: expected {expected_ver!r}, got {sf_val!r}"
-                    break
+            elif not _sha_matches_hex(expected_sha, sha_candidates):
+                detail = f"sha mismatch: expected {expected_sha!r}, got {sha_candidates!r}"
             else:
                 ok = True
                 detail = "ok"
@@ -1406,7 +1374,6 @@ def _probe_surface(
     expected_version: str | None = None,
     expected_sha: str | None = None,
     expected_digest: str | None = None,
-    sha_fields: Sequence[str] = (),
     expect_statuses: Sequence[str] = (),
     timeout_seconds: float = 80.0,
     request_timeout_seconds: float = 5.0,
@@ -1448,7 +1415,6 @@ def _probe_surface(
     for comp_name, comp_url in comp_map.items():
         targets.append((comp_name, comp_url, False))
 
-    cleaned_sha_fields = tuple(f.strip() for f in sha_fields if f.strip())
     deadline = monotonic() + timeout_seconds
     attempts = 0
     rate_limit_streak = 0
@@ -1475,7 +1441,6 @@ def _probe_surface(
                     expected_version=expected_version,
                     expected_sha=expected_sha,
                     expected_digest=expected_digest,
-                    sha_fields=cleaned_sha_fields,
                     timeout_seconds=eff_timeout,
                     http_get=http_get,
                 )
@@ -1681,13 +1646,6 @@ def _main(argv: Sequence[str] | None = None) -> int:
     )
     _add_identity_probe_args(surf_p, timeout_default=80.0, interval_default=5.0)
     surf_p.add_argument(
-        "--sha-field",
-        action="append",
-        dest="sha_fields",
-        default=[],
-        help="Additional JSON health payload SHA field name to verify (repeatable)",
-    )
-    surf_p.add_argument(
         "--expect-status",
         action="append",
         dest="expect_statuses",
@@ -1734,7 +1692,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 environ=os.environ,
             )
         if args.command == "check-hooks":
-            manifest = RuntimeHooksManifest.from_file(args.manifest, strict=True)
+            manifest = RuntimeHooksManifest.from_file(args.manifest)
             if args.strict_train and (slot_errors := _train_slot_problems(manifest)):
                 raise ValueError("; ".join(slot_errors))
             resolved = {c.id: c.resolve_cells() for c in manifest.checks}
@@ -1778,7 +1736,6 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 expected_version=expected_version,
                 expected_sha=expected_sha,
                 expected_digest=args.expected_digest,
-                sha_fields=args.sha_fields,
                 expect_statuses=args.expect_statuses,
                 timeout_seconds=args.timeout_seconds,
                 interval_seconds=args.interval_seconds,

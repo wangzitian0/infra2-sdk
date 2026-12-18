@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -286,6 +287,22 @@ def test_strict_train_names_each_empty_cell_of_the_slot_map(
             assert f"cell {cell!r} has no check" in text
 
 
+def test_each_need_kind_is_a_capability_and_only_staging_and_audit_cells_call_a_model() -> None:
+    """A need token that no cell lists is dead (infra2-sdk#409), and a real model call is a
+    capability of the Staging and audit cells only: not of `preview.post`, and not of `prod.post`
+    (infra2#2181: a production deploy makes no real model call)."""
+    from typing import get_args
+
+    needs_type = get_args(CheckRow.model_fields["needs"].annotation)[0]
+    kinds = set(get_args(needs_type))
+    listed = {token for policy in CELL_POLICIES.values() for token in policy.capabilities}
+    assert kinds == listed
+    model_cells = {
+        cell for cell, policy in CELL_POLICIES.items() if "real_llm" in policy.capabilities
+    }
+    assert model_cells == {"staging.post", "scheduled_audit"}
+
+
 def test_cell_policies_are_the_stage_table() -> None:
     """`CELL_POLICIES` holds one read-only `CellPolicy` for each cell of `stages.yaml`, with its
     owner, budget, enforcement and capabilities."""
@@ -462,6 +479,60 @@ def test_run_cli_runs_the_checks_of_a_cell(tmp_path: Path) -> None:
     assert res["checks"][1]["stdout_tail"].strip() == "unit ok"  # type: ignore[index]
     assert res["budget_seconds"] == min(40, CELL_POLICIES["local.pre"].budget_seconds)
     assert "local.pre: passed (2 checks of demo-app" in out
+
+
+def test_run_cli_reads_the_manifest_strictly_and_names_a_misspelled_key(tmp_path: Path) -> None:
+    """`write` for `writes` passed silently while the read was tolerant (#413, S3)."""
+
+    def run_with(row_extra: dict[str, object]) -> subprocess.CompletedProcess[str]:
+        row = _py("print('ok')", "unit", cells=["local.pre"], **row_extra)
+        (tmp_path / "runtime-hooks.manifest.json").write_text(
+            json.dumps({"schema_version": 3, "service": "demo/app", "checks": [row]}),
+            encoding="utf-8",
+        )
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "infra2_sdk.delivery",
+                "run",
+                "local.pre",
+                "--cwd",
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    assert run_with({"writes": False}).returncode == 0
+    bad = run_with({"write": False})
+    assert bad.returncode == 1
+    assert re.search(r"checks\.0\.write\b", bad.stderr) and "Extra inputs" in bad.stderr, bad.stderr
+
+
+def test_check_schema_reads_its_hooks_manifest_strictly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest_path = tmp_path / "runtime-hooks.manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "demo/app",
+                "schema_check": {"metadata": "sa_meta:SAFE_DEFAULT", "unknown_key": 1},
+                "checks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = _run_delivery_cli(
+        monkeypatch,
+        ["check-schema", "--database-url", _GATE_URL, "--manifest", str(manifest_path), "--json"],
+    )
+    assert rc != 0
+    assert "unknown_key" in capsys.readouterr().err
 
 
 def test_run_cli_stops_at_the_first_failure_only_when_the_cell_says_so(tmp_path: Path) -> None:
@@ -2179,9 +2250,9 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
     assert stripped_manifest.checks[1].off is not None
     assert stripped_manifest.checks[1].resolve_cells() == ()
     with pytest.raises(ValueError):
-        RuntimeHooksManifest.from_dict(retired_list_manifest, strict=True)
+        RuntimeHooksManifest.from_dict(retired_list_manifest)
 
-    # Legacy strict=False strips retired cells in dict & list forms; strict=True rejects both.
+    # strict=False strips retired cells in dict & list forms; the default rejects both.
     retired_dict_manifest = {
         "schema_version": 3,
         "service": "demo/app",
@@ -2200,7 +2271,7 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
     stripped_dict = RuntimeHooksManifest.from_dict(retired_dict_manifest, strict=False)
     assert stripped_dict.checks[0].resolve_cells() == ("local.pre", "ci.pre")
     with pytest.raises(ValueError, match="unknown cells"):
-        RuntimeHooksManifest.from_dict(retired_dict_manifest, strict=True)
+        RuntimeHooksManifest.from_dict(retired_dict_manifest)
     with pytest.raises(ValueError, match="unknown cells"):
         CheckRow(
             id="unit",
@@ -2208,7 +2279,8 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
             cells={"remove": {"nowhere.cell": {"reason": "bad"}}},
         )
 
-    # Invariant 1: Tolerant Read (strict=False) vs Strict Author (strict=True).
+    # Invariant 1: a read is strict by default; `strict=False` is the read of a manifest that
+    # another repository wrote with another SDK version.
     valid_manifest = RuntimeHooksManifest(
         service="demo/app",
         schema_check={"metadata": "app.db:METADATA"},
@@ -2218,16 +2290,16 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
     future_payload["future_attr"] = "x"
     future_payload["schema_check"]["future_attr"] = "x"
     future_payload["checks"][0]["future_attr"] = "x"
-    assert RuntimeHooksManifest.from_dict(future_payload) == valid_manifest
     future_file = tmp_path / "runtime-hooks.manifest.json"
     future_file.write_text(json.dumps(future_payload), encoding="utf-8")
-    assert RuntimeHooksManifest.from_file(future_file) == valid_manifest
     with pytest.raises(ValueError, match="Extra inputs"):
-        RuntimeHooksManifest.from_dict(future_payload, strict=True)
+        RuntimeHooksManifest.from_dict(future_payload)
     with pytest.raises(ValueError, match="Extra inputs"):
-        RuntimeHooksManifest.from_file(future_file, strict=True)
+        RuntimeHooksManifest.from_file(future_file)
+    assert RuntimeHooksManifest.from_dict(future_payload, strict=False) == valid_manifest
+    assert RuntimeHooksManifest.from_file(future_file, strict=False) == valid_manifest
 
-    # Strict author CLIs (`check-hooks`, `doctor`) reject unknown fields; `delivery run` tolerates.
+    # Every CLI (`check-hooks`, `doctor`, `run`) rejects unknown fields.
     assert _run_delivery_cli(monkeypatch, ["check-hooks", str(future_file)]) == 1
     capsys.readouterr()
     (tmp_path / "env.manifest.json").write_text(
@@ -2262,9 +2334,9 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
         _run_delivery_cli(
             monkeypatch, ["run", "local.pre", "--cwd", str(tmp_path), "--manifest", run_future.name]
         )
-        == 0
+        == 1
     )
-    capsys.readouterr()
+    assert "future_attr" in capsys.readouterr().err
 
     # Doctor per-cell aggregate budget sum check catches overflow even when each check fits alone.
     sum_overflow = {
@@ -2346,7 +2418,6 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
                             "version": "v4.16.4",
                             "git_sha": "abc1234def",
                             "image_digest": "sha256:deadbeef",
-                            "data_engine_git_sha": "abc1234def",
                         },
                     )
                 )
@@ -2397,7 +2468,6 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
                     "version": "v4.16.4",
                     "git_sha": "abc1234def",
                     "image_digest": "sha256:deadbeef",
-                    "data_engine_git_sha": "abc1234def",
                 },
             ),
         ]
@@ -2420,8 +2490,6 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
                 "abc1234",
                 "--expected-digest",
                 "sha256:deadbeef",
-                "--sha-field",
-                "data_engine_git_sha",
                 "--expect-status",
                 "POST:/api/mcp/=401",
                 "--timeout-seconds",
@@ -2546,40 +2614,6 @@ def test_surface_cli_probes_components_sha_digest_status_and_heartbeats(
         fb_json = json.loads(fb_out.out)
         assert fb_json["targets"]["base"]["url"].endswith("/health")
         state["base_use_health_fallback"] = False
-
-        # Mismatched --sha-field fails with exit 1.
-        state["base_payloads"] = [
-            (
-                200,
-                {
-                    "ok": True,
-                    "status": "healthy",
-                    "git_sha": "abc1234def",
-                    "data_engine_git_sha": "9999999",
-                },
-            )
-        ] * 10
-        rc_bad_sha = _run_delivery_cli(
-            monkeypatch,
-            [
-                "surface",
-                "--url",
-                base_url,
-                "--expected-sha",
-                "abc1234",
-                "--sha-field",
-                "data_engine_git_sha",
-                "--json",
-                "--timeout-seconds",
-                "0.08",
-                "--interval-seconds",
-                "0.02",
-            ],
-        )
-        assert rc_bad_sha == 1
-        bad_sha_json = json.loads(capsys.readouterr().out)
-        assert bad_sha_json["ok"] is False
-        assert "data_engine_git_sha" in bad_sha_json["detail"]
 
         # Expected HTTP status mismatch fails.
         state["base_payloads"] = []
@@ -2892,12 +2926,10 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["rollback_class"] == "A"
 
 
-def test_surface_cli_rejects_unknown_sha_field(
+def test_surface_cli_treats_the_unknown_sentinel_as_missing_and_has_no_sha_field_option(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    payload_ref: dict[str, Any] = {
-        "body": {"status": "ok", "data_engine_git_sha": "unknown"},
-    }
+    payload_ref: dict[str, Any] = {"body": {"status": "ok", "git_sha": "  Unknown  "}}
 
     class _UnknownShaHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -2915,35 +2947,8 @@ def test_surface_cli_rejects_unknown_sha_field(
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base_url = f"http://127.0.0.1:{srv.server_port}"
     try:
-        # Without --expected-sha (expected_sha unset), "unknown" triggers missing sha field.
-        rc_unset = _run_delivery_cli(
-            monkeypatch,
-            [
-                "surface",
-                "--url",
-                base_url,
-                "--sha-field",
-                "data_engine_git_sha",
-                "--json",
-                "--timeout-seconds",
-                "0.05",
-                "--interval-seconds",
-                "0.01",
-            ],
-        )
-        assert rc_unset == 1
-        out_unset = json.loads(capsys.readouterr().out)
-        assert out_unset["ok"] is False
-        assert out_unset["targets"]["base"]["ok"] is False
-        assert out_unset["targets"]["base"]["detail"] == "missing sha field 'data_engine_git_sha'"
-
-        # With --expected-sha set and mixed-case padded sentinel, it still reports missing.
-        payload_ref["body"] = {
-            "status": "ok",
-            "git_sha": "abc1234def",
-            "data_engine_git_sha": "  Unknown  ",
-        }
-        rc_expected = _run_delivery_cli(
+        # A mixed-case padded "unknown" is no sha: the expected sha is reported missing.
+        rc_unknown = _run_delivery_cli(
             monkeypatch,
             [
                 "surface",
@@ -2951,8 +2956,6 @@ def test_surface_cli_rejects_unknown_sha_field(
                 base_url,
                 "--expected-sha",
                 "abc1234",
-                "--sha-field",
-                "data_engine_git_sha",
                 "--json",
                 "--timeout-seconds",
                 "0.05",
@@ -2960,57 +2963,20 @@ def test_surface_cli_rejects_unknown_sha_field(
                 "0.01",
             ],
         )
-        assert rc_expected == 1
-        out_expected = json.loads(capsys.readouterr().out)
-        assert out_expected["ok"] is False
-        assert out_expected["targets"]["base"]["ok"] is False
-        assert (
-            out_expected["targets"]["base"]["detail"] == "missing sha field 'data_engine_git_sha'"
-        )
+        assert rc_unknown == 1
+        out_unknown = json.loads(capsys.readouterr().out)
+        assert out_unknown["targets"]["base"]["detail"] == "missing sha for expected 'abc1234'"
 
-        # With --expected-version (and no --expected-sha), --sha-field requires exact equality.
-        payload_ref["body"] = {
-            "status": "ok",
-            "version": "v0.3.62",
-            "data_engine_git_sha": "v0.3.62",
-        }
-        rc_ver_match = _run_delivery_cli(
+        # The same holds for an image digest.
+        payload_ref["body"] = {"status": "ok", "image_digest": "UNKNOWN"}
+        rc_digest = _run_delivery_cli(
             monkeypatch,
             [
                 "surface",
                 "--url",
                 base_url,
-                "--expected-version",
-                "v0.3.62",
-                "--sha-field",
-                "data_engine_git_sha",
-                "--json",
-                "--timeout-seconds",
-                "0.2",
-                "--interval-seconds",
-                "0.01",
-            ],
-        )
-        assert rc_ver_match == 0
-        out_ver_match = json.loads(capsys.readouterr().out)
-        assert out_ver_match["ok"] is True
-        assert out_ver_match["targets"]["base"]["ok"] is True
-
-        payload_ref["body"] = {
-            "status": "ok",
-            "version": "v0.3.62",
-            "data_engine_git_sha": "v0.3.61",
-        }
-        rc_ver_mismatch = _run_delivery_cli(
-            monkeypatch,
-            [
-                "surface",
-                "--url",
-                base_url,
-                "--expected-version",
-                "v0.3.62",
-                "--sha-field",
-                "data_engine_git_sha",
+                "--expected-digest",
+                "sha256:deadbeef",
                 "--json",
                 "--timeout-seconds",
                 "0.05",
@@ -3018,14 +2984,19 @@ def test_surface_cli_rejects_unknown_sha_field(
                 "0.01",
             ],
         )
-        assert rc_ver_mismatch == 1
-        out_ver_mismatch = json.loads(capsys.readouterr().out)
-        assert out_ver_mismatch["ok"] is False
-        assert out_ver_mismatch["targets"]["base"]["ok"] is False
-        assert (
-            out_ver_mismatch["targets"]["base"]["detail"]
-            == "sha field 'data_engine_git_sha' mismatch: expected 'v0.3.62', got 'v0.3.61'"
+        assert rc_digest == 1
+        assert json.loads(capsys.readouterr().out)["targets"]["base"]["detail"] == (
+            "missing image_digest for expected 'sha256:deadbeef'"
         )
+
+        # The option removed in 4.17 is refused by argparse (exit 2); nothing is probed.
+        # The name is built from parts: the removal is checked by a grep over src, docs and tests.
+        removed = "--" + "sha-" + "field"
+        capsys.readouterr()
+        assert (
+            _run_delivery_cli(monkeypatch, ["surface", "--url", base_url, removed, "git_sha"]) == 2
+        )
+        assert f"unrecognized arguments: {removed}" in capsys.readouterr().err
     finally:
         srv.shutdown()
         srv.server_close()

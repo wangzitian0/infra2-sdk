@@ -33,7 +33,7 @@ cells:
     scale: none
     enforcement: blocks
     stop_on_fail: true
-    capabilities: [code, recorded_llm]
+    capabilities: [code]
   ci.pre:
     stage: ci
     phase: pre
@@ -45,7 +45,7 @@ cells:
     scale: none
     enforcement: blocks
     stop_on_fail: false
-    capabilities: [code, recorded_llm]
+    capabilities: [code]
   preview.post:
     stage: preview
     phase: post
@@ -57,7 +57,7 @@ cells:
     scale: small
     enforcement: blocks
     stop_on_fail: false
-    capabilities: [code, running_service, real_llm]
+    capabilities: [code, running_service]
   staging.pre:
     stage: staging
     phase: pre
@@ -129,7 +129,7 @@ cells:
     scale: read_only
     enforcement: blocks
     stop_on_fail: false
-    capabilities: [code, running_service, real_llm, real_provider]
+    capabilities: [code, running_service, real_provider]
   scheduled_audit:
     stage: schedule
     phase: post

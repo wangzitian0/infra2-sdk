@@ -10,7 +10,7 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra wh
 
 | Name | What it gives |
 |---|---|
-| `RuntimeHooksManifest` | The `runtime-hooks.manifest.json` of an App: `schema_version` (3), `service`, `artifacts_dir`, `required_env`, `optional_env`, `inherit`, `schema_check`, `checks`; `from_dict(..., strict=False)` / `from_file(..., strict=False)` strip retired cells and unknown extra fields unless `strict=True` |
+| `RuntimeHooksManifest` | The `runtime-hooks.manifest.json` of an App: `schema_version` (3), `service`, `artifacts_dir`, `required_env`, `optional_env`, `inherit`, `schema_check`, `checks`; `from_dict` / `from_file` reject a retired cell or an unknown key (`write` for `writes`) and name it; `strict=False` strips them, only to read a manifest that another repository wrote with another SDK version |
 | `CheckRow` | One check: `id`, `argv`, `needs`, `writes`, `accepts_scale`, `timeout_seconds`, `bootstrap`, `required_env`, `optional_env`, `checkout_lineage`, `cells` (explicit list or `{add, remove}`), `off`; `resolve_cells()` gives the cells where it runs |
 | `CELL_POLICIES` | The 10 active cells of `stages.yaml`, read only: `local.pre`, `ci.pre`, `preview.post`, `staging.{pre,operation,post}`, `prod.{pre,operation,post}`, and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
@@ -24,8 +24,9 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra wh
 Checks can declare an explicit `cells: [...]` list (which validates ownership, `writes` in `prod`,
 and cell capabilities directly) or `{add, remove}` overrides. Retired cell names
 (`local.operation`, `local.post`, `ci.operation`, `ci.post`, `preview.pre`, `preview.operation`)
-are rejected by `strict=True` (`delivery doctor`, `check-hooks`, direct `CheckRow(...)`) and
-stripped on historical rollback reads (`strict=False`).
+are rejected by every read (`delivery run`, `delivery doctor`, `check-hooks`, `check-schema
+--manifest`, direct `CheckRow(...)`) and stripped only by an explicit `strict=False`, for a manifest
+that another repository wrote with another SDK version.
 
 ## Commands
 
@@ -35,7 +36,7 @@ stripped on historical rollback reads (`strict=False`).
 | `python -m infra2_sdk.delivery check-hooks <manifest.json> [--strict-train]` | 0 valid; 1 invalid (with `--strict-train`, requires a check in each cell of `TRAIN_SLOT_CELLS`) |
 | `python -m infra2_sdk.delivery doctor [--cwd .] [--env-manifest env.manifest.json] [--hooks-manifest runtime-hooks.manifest.json] [--json]` | 0 when env & hooks manifests (strict), train slots, stage budgets, and script paths pass; 1 otherwise |
 | `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--expected-sha <hex>] [--expected-digest <digest>] [--timeout-seconds 60] [--interval-seconds 2]` | 0 when HTTP 200 with a healthy body (`status: degraded` does not pass) and all requested identity fields match (exact `==` version, hex-only SHA, digest); 1 at timeout |
-| `python -m infra2_sdk.delivery surface [--url <url>] [--component name=url] [--expected-sha <hex>] [--expected-version <v>] [--expected-digest <digest>] [--sha-field <field>] [--expect-status METHOD:/path=CODE[,CODE2]] [--timeout-seconds 80] [--interval-seconds 5] [--json]` | 0 when all health targets, orthogonal 3-axis identity checks, and `--expect-status` assertions pass (`--url` defaults from `$APP_URL`; when `--url` is omitted, `--expected-version` defaults from `$APP_VERSION_REF` if non-empty and not `"local"` and `--expected-sha` defaults from `$APP_COMMIT_SHA`); 1 otherwise |
+| `python -m infra2_sdk.delivery surface [--url <url>] [--component name=url] [--expected-sha <hex>] [--expected-version <v>] [--expected-digest <digest>] [--expect-status METHOD:/path=CODE[,CODE2]] [--timeout-seconds 80] [--interval-seconds 5] [--json]` | 0 when all health targets, orthogonal 3-axis identity checks, and `--expect-status` assertions pass (`--url` defaults from `$APP_URL`; when `--url` is omitted, `--expected-version` defaults from `$APP_VERSION_REF` if non-empty and not `"local"` and `--expected-sha` defaults from `$APP_COMMIT_SHA`); 1 otherwise |
 | `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--manifest <path> \| --hooks-manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--sql-migrations-dir <dir>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
 
 ## `check-schema`

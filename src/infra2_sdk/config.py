@@ -173,14 +173,21 @@ class EnvironmentManifest(ContractModel):
         return top
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = False) -> EnvironmentManifest:
+    def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = True) -> EnvironmentManifest:
+        """Validate an environment manifest mapping.
+
+        An unknown key is an error, so a misspelled key fails where it is read. ``strict=False``
+        strips unknown keys: use it only to read a manifest that another repository wrote with
+        another SDK version.
+        """
         if not isinstance(raw, Mapping):
             raise ValueError(f"{cls.__name__} requires a mapping")
         data = raw if strict else cls._strip_unknown_fields(raw)
         return cls.model_validate(data)
 
     @classmethod
-    def from_file(cls, path: str | Path, *, strict: bool = False) -> EnvironmentManifest:
+    def from_file(cls, path: str | Path, *, strict: bool = True) -> EnvironmentManifest:
+        """Load and validate an environment manifest file (see ``from_dict``)."""
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls.from_dict(raw, strict=strict)
 
@@ -392,7 +399,7 @@ def _handle_export_or_check(args: argparse.Namespace, *, check_only: bool) -> in
     text = manifest.to_json()
     path: Path = args.json
     if check_only and path.is_file():
-        EnvironmentManifest.from_file(path, strict=True)
+        EnvironmentManifest.from_file(path)
     current = path.read_text(encoding="utf-8") if path.exists() else ""
     if current == text:
         return 0
@@ -435,14 +442,14 @@ def _handle_assert(args: argparse.Namespace) -> int:
 
 
 def _handle_check_manifest(args: argparse.Namespace) -> int:
-    target = EnvironmentManifest.from_file(args.manifest, strict=True)
+    target = EnvironmentManifest.from_file(args.manifest)
     if offline_errors := target.validate_offline():
         for err in offline_errors:
             print(err, file=sys.stderr)
         return 1
     by_env = {fld.env: fld for fld in target.fields}
     for other_path in args.against:
-        other = EnvironmentManifest.from_file(other_path, strict=True)
+        other = EnvironmentManifest.from_file(other_path)
         if other_errors := other.validate_offline():
             for err in other_errors:
                 print(f"{other_path}: {err}", file=sys.stderr)

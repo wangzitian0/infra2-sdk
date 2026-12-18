@@ -120,17 +120,17 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
     assert by_env["LLM_API_KEY"].sensitive is True
     assert m1.validate_offline() == []
 
-    # Legacy preview_exclude & unknown keys: stripped when strict=False, rejected when strict=True.
+    # Legacy preview_exclude & unknown keys: rejected by default, stripped when strict=False.
     compat_payload = m1.to_dict()
     compat_payload["fields"][0]["preview_exclude"] = True
-    assert EnvironmentManifest.from_dict(compat_payload) == m1
     with pytest.raises(ValueError, match="Extra inputs are not permitted"):
-        EnvironmentManifest.from_dict(compat_payload, strict=True)
+        EnvironmentManifest.from_dict(compat_payload)
+    assert EnvironmentManifest.from_dict(compat_payload, strict=False) == m1
 
     rejected_payload = m1.to_dict()
     rejected_payload["fields"][0]["unknown_extra_attr"] = False
     with pytest.raises(ValueError, match="Extra inputs are not permitted"):
-        EnvironmentManifest.from_dict(rejected_payload, strict=True)
+        EnvironmentManifest.from_dict(rejected_payload)
 
     legacy_payload = m1.to_dict()
     for item in legacy_payload["fields"]:
@@ -740,18 +740,21 @@ def test_required_in_and_tolerant_read_strict_author(
         {"BASE_VAR": "ok", "ENVIRONMENT": "prod", "PROD_SECRET": "top-secret-val"},
     )
 
-    # Invariant 1: Tolerant Read (default strict=False) vs Strict Author (strict=True).
+    # Invariant 1: a read is strict by default (`from_dict`, `from_file`, `assert_env` of a path);
+    # `strict=False` is the read of a manifest that another repository wrote with another SDK.
     future_payload = manifest.to_dict()
     future_payload["future_attr"] = "x"
     future_payload["fields"][0]["future_attr"] = "x"
-    assert EnvironmentManifest.from_dict(future_payload) == manifest
     future_file = tmp_path / "future.env.manifest.json"
     future_file.write_text(json.dumps(future_payload), encoding="utf-8")
-    assert EnvironmentManifest.from_file(future_file) == manifest
     with pytest.raises(ValueError, match="Extra inputs"):
-        EnvironmentManifest.from_dict(future_payload, strict=True)
+        EnvironmentManifest.from_dict(future_payload)
     with pytest.raises(ValueError, match="Extra inputs"):
-        EnvironmentManifest.from_file(future_file, strict=True)
+        EnvironmentManifest.from_file(future_file)
+    with pytest.raises(ValueError, match="future_attr"):
+        assert_env(future_file, {"BASE_VAR": "ok"}, tier="local_dev")
+    assert EnvironmentManifest.from_dict(future_payload, strict=False) == manifest
+    assert EnvironmentManifest.from_file(future_file, strict=False) == manifest
 
     # Authoring CLI (`config check`) rejects extra fields with exit 1.
     repo_root = Path(__file__).resolve().parents[1]
