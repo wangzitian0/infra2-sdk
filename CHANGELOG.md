@@ -14,7 +14,18 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 - **`delivery run`**: the pattern rules of the redaction read the last 8,000 characters of an output, from the start of a line (and the line before when it is short), not all of it. One unbroken token of 40 kB took them 8 s after the check had ended, outside the timeout and the budget. A window never starts inside a value; an output whose last 8,000 characters hold no line break before its last gives `[cut: no line break in the last 8000 characters]`. The seconds of a failed bootstrap row count all its entries (#418).
 - **`delivery run`**: a bootstrap that printed nothing for the stall limit says `bootstrap stalled with no output for N s`; a bootstrap that reached its cap says `bootstrap timed out after N s (bootstrap cap)` (#418).
 
+## [4.17.1] - 2026-12-18
+
+Use 4.17.1 and not 4.17.0 (see the note at the top of 4.17.0).
+
+### Fixed
+
+- **`telemetry`**: `redact(..., extra_secrets=...)` hides the extra values one after the other, the longest first, as 4.16 did and as the declared secrets do. One regex over all of them took the leftmost match and left part of an overlapping value (`redact("abcde", extra_secrets=("abc", "bcde", "a"))` printed `[REDACTED]de`; it prints `[REDACTED][REDACTED]` again) (`#413`, S2 review).
+- **`telemetry`**: A token after a JSON unicode escape is hidden. `\u003cghp_...` (a JSON encoder writes `<` so) and `\u0020ghp_...` leaked from 4.16.10 on, because the last hex digit of the escape counted as a letter of the token. A letter, a digit, `_` or `-` before the prefix still keeps the word whole (`risk_free_rate`) (`#413`).
+
 ## [4.17.0] - 2026-12-18
+
+**Do not adopt 4.17.0; use 4.17.1.** `redact(..., extra_secrets=...)` of 4.17.0 hides less than 4.16.10 when two extra values overlap: `redact("abcde", extra_secrets=("abc", "bcde", "a"))` prints `[REDACTED]de` (4.16.10 and 4.17.1: `[REDACTED][REDACTED]`). Callers pass URLs and DSNs as extra values. The tag stays; no App or infra2 pins 4.17.0.
 
 ### Added
 
