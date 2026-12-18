@@ -825,6 +825,29 @@ def test_a_run_of_the_status_probes_that_raises_does_not_block_the_next_request(
     assert client.get("/api/canary/status").status_code == 200
 
 
+def test_a_run_of_the_status_probes_that_raises_fails_the_requests_that_wait_for_it(
+    monkeypatch,
+) -> None:
+    """A follower takes the failure of the run it waits for; it does not wait for ever."""
+    todo_mod = load_todo_module("todo_app_status_run_raises_for_followers")
+
+    def _run() -> dict[str, Any]:
+        time.sleep(0.4)
+        raise RuntimeError("probe run broke")
+
+    monkeypatch.setattr(todo_mod, "run_all_checks", _run)
+    client = TestClient(todo_mod.fastapi_app, raise_server_exceptions=False)
+    start = threading.Barrier(3)
+
+    def _get(_: int) -> int:
+        start.wait()
+        return client.get("/api/canary/status").status_code
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        codes = [f.result(timeout=10) for f in [pool.submit(_get, i) for i in range(3)]]
+    assert codes == [500, 500, 500]
+
+
 def test_the_stack_check_cuts_each_gating_dependency_of_the_app() -> None:
     """`stack_check.py` is not a test module: it cuts the dependencies that it lists, so the list
     must be the gating dependencies of the App."""
