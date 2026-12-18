@@ -8,13 +8,13 @@ Staging, with a real LLM call, before an App moves to the release.
 
 | File | Shows |
 |---|---|
-| `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; Todo CRUD on PostgreSQL (`/api/todos`); an LLM summary with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); `/api/canary/status`; `/api/health` |
+| `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; Todo CRUD on PostgreSQL (`/api/todos`); an LLM summary with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); `/api/canary/status`; the health routes are those of `init_service` |
 | `worker.py` | A worker: `Telemetry.init`, a log context and one HTTP probe with `create_http_client` (`--once`, `--health-url`, `--validate-env`) |
 | `canary_settings.py` | `CanarySettings`: each variable that the Canary code reads, with the shared names from `RuntimeEnvKey`; the manifest comes from it at start |
 | `env.manifest.json` | The environment manifest of `CanarySettings`, from `python -m infra2_sdk.config export canary_settings:CanarySettings --json env.manifest.json --source canary/todo` in `canary/todo`; the check `env_manifest` keeps it current, and infra2 syncs and validates it for each Canary App |
 | `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
 | `runtime-hooks.manifest.json` | The one hooks manifest: `env_manifest`, `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and, for the stages after a deploy, `"inherit": "sdk"` (the default checks `smoke` and `health` of the SDK, [docs/delivery.md](../../docs/delivery.md)), the three gates and `scheduled_audit`. Its `schema_check` names the schema for `delivery check-schema` and for the infra2 schema gate before a deploy |
-| `gate.py` | The gate of a running slot: `/api/health` with a fresh verdict, the service key (`--service`, required), the release (`version` and the installed `sdk_version`), and SSO on the LLM route |
+| `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The check `health` of the SDK, which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
 | `ui.py` | The page at `/` |
 
@@ -23,22 +23,24 @@ For a minimal new FastAPI App template with zero Canary probes or file renames, 
 ## Rules it keeps
 
 - **Migrations before the app.** `alembic -c alembic.ini upgrade head` with `DATABASE_URL` makes
-  the schema before the app serves (the local `compose.yaml` runs it in `db-init`).
+  the schema before the app serves (the start command of the image runs it, as in `starter/`).
   Request handlers run no DDL: a request without the `todos` table gets HTTP 503 that names
   the command. The first revision adopts a table that a platform made, with its rows, and has no
   downgrade.
 - **Three states for infra2.** `/api/canary/status` reports `pass`, `fail` or `unconfigured`
-  for each dependency, which infra2 reads. It keeps its result for `STATUS_CACHE_TTL_SECONDS`
-  (30 s by default), so `init_service` runs with `cache_seconds=0`: one cache, not two.
+  for each dependency, which infra2 reads. It runs the probes on each request and keeps no result; requests that arrive together share the run in flight.
+  `/health` and `/api/health` are the routes of `init_service`: HTTP 200, and `status` is
+  `healthy` or `degraded` with one entry in `checks` for each gating dependency (the SDK keeps
+  that result for 5 s). Read the body, not the status code.
 - **An explicit environment reader.** `CanarySettings` marks `DATABASE_URL` and
   `INFRA_SERVICE_ID` required, and `validate_startup_environment()` stops the app without them.
   An empty optional credential (`REDIS_URL`, `S3_*`, `LLM_API_KEY`) does not stop it:
   `/api/canary/status` reports that dependency as `unconfigured`.
 - **The service key comes from the platform.** The app, the worker and the gates read it only
   from `INFRA_SERVICE_ID`, which infra2 sets in each App container and hook environment.
-  Without it the app and the worker do not start, and each gate row stops. `/api/canary/status` and `/api/health` report it as `service`; `/health`
-  of the SDK reports the telemetry name (`CANARY_SERVICE_NAME`), which the platform also sets
-  for each instance. The image
+  Without it the app and the worker do not start, and each gate row stops. `/api/canary/status` reports it as `service`
+  and `/api/health` as `infra_service_id`; `service` of the SDK body is the telemetry name
+  (`CANARY_SERVICE_NAME`), which the platform also sets for each instance. The image
   holds no key, so one image runs as each service of its SDK line, for example `todo_v4_16/app`.
   The manifest `service` is `todo/app`. The local stack sets the key to that value.
 - **CORS only for a local run.** It is on only when `ENVIRONMENT` is `local_dev` or
@@ -74,8 +76,8 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
   migrations (`alembic check`), `delivery check-schema --manifest` (class A, no pending migration), the
   health routes, Todo CRUD, the LLM summary and its SSE stream, the worker and the OTLP export.
   Then it runs the gates of the App against the stack as in a preview
-  (`delivery run preview.post --app-url http://127.0.0.1:8000`), and stops Redis (503, then 200
-  again). It needs a container runtime and about one minute (55 s on a laptop), so it is not in `local.pre`.
+  (`delivery run preview.post --app-url http://127.0.0.1:8000`), and stops Redis, S3 and PostgreSQL in turn (the probe of each turns red, `/api/health` says
+  `degraded`, `/api/canary/status` gives 503 and the gate fails; then each starts again). It needs a container runtime and about two minutes (105 s with the image built, 145 s with the build), so it is not in `local.pre`.
 - Image: `Dockerfile` installs the built wheel from `dist/` (`uv build --wheel`), as an App
   installs the SDK, and the `canary` group from `uv.lock`. `.dockerignore` keeps `src/` out of
   the build context. `scripts/check_canary_image_sdk.sh` fails when the image runs another SDK

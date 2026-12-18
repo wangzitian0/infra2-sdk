@@ -46,6 +46,8 @@ COPY canary/todo/migrations /app/migrations
 ARG GIT_COMMIT_SHA=unknown
 ENV PYTHONPATH=/app \
     GIT_COMMIT_SHA=${GIT_COMMIT_SHA}
+USER 65532:65532
+
 EXPOSE 8000
 
-CMD ["python", "app.py"]
+CMD ["sh", "-c", "alembic -c /app/alembic.ini upgrade head && exec python /app/app.py"]

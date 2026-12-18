@@ -7,9 +7,9 @@ From the repository root:
 1. Set `INFRA_SERVICE_ID` to the `service` of the hooks manifest, as infra2 sets the service
    key in each App container and hook environment. The App and the gates read it.
    Start `canary/todo/compose.yaml` with `docker compose` or `podman compose`: PostgreSQL,
-   Redis, an S3 store, an OTLP stub, an LLM stub, the migrations (`db-init`) and the App. With
-   `SKIP_COMPOSE_BUILD=1` and a built `infra2-canary-todo:local` image, it does not build;
-   else it builds the wheel (`uv build --wheel`) and the image from it.
+   Redis, an S3 store, an OTLP stub, an LLM stub and the App (its start command runs the
+   migrations). With `SKIP_COMPOSE_BUILD=1` and a built `infra2-canary-todo:local` image, it
+   does not build; else it builds the wheel (`uv build --wheel`) and the image from it.
 2. Check the App: the status verdict and the health routes with the service key, Todo CRUD,
    the LLM summary and its SSE stream, the worker, `alembic check`, `delivery check-schema`,
    the OTLP export.
@@ -17,7 +17,9 @@ From the repository root:
    `smoke`, a default check of the SDK (the platform runs it; `delivery run` refuses an
    operation cell), and `delivery run preview.post --app-url ...` (the default check `health`,
    then `preview_gate`).
-4. Stop Redis (`/api/canary/status` gives 503; `/health` stays 200 degraded), then start it.
+4. Stop each gating dependency in turn (Redis, S3, PostgreSQL). Each stop turns its probe red:
+   `/api/health` stays 200 and its body says `degraded` and names the check, `/api/canary/status`
+   gives 503, and the gate fails. Then start the dependency: all of it is healthy again.
 The stack is removed at the end, also after a failure.
 """
 
@@ -44,6 +46,9 @@ MANIFEST = "canary/todo/runtime-hooks.manifest.json"
 # The release that the stack serves: `SERVICE_VERSION` of the App in `compose.yaml`.
 STACK_RELEASE = "local-standalone"
 DB_URL = "postgresql://todo:local-test-postgres@postgres:5432/todo"
+GATE = "canary/todo/gate.py"
+# The gating dependencies: the name of each check of `init_service` is the compose service.
+GATING = {"redis": True, "s3": True, "postgres": True}
 
 
 def _runtime() -> tuple[str, list[str]]:
@@ -72,7 +77,8 @@ def _call(
             text = resp.read().decode("utf-8")
             return resp.status, (json.loads(text) if text.startswith(("{", "[")) else text)
     except urllib.error.HTTPError as err:
-        return err.code, err.read().decode("utf-8", "replace")
+        text = err.read().decode("utf-8", "replace")
+        return err.code, (json.loads(text) if text.startswith(("{", "[")) else text)
 
 
 def _status(path: str) -> int:
@@ -149,15 +155,14 @@ def check_app(compose: list[str]) -> None:
         str(ui_html)[:300],
     )
 
-    # `/health` of the SDK reports the telemetry name (`init_service`); `/api/health` of the
-    # App reports the service key.
-    code, sdk_health = _call("GET", "/health")
-    assert code == 200 and sdk_health["status"] == "healthy", (code, sdk_health)  # type: ignore[index]
-    code, body = _call("GET", "/api/health")
-    assert code == 200, (code, body)
-    assert body["ok"] is True and body["status"] == "healthy" and body["canary"]["ok"] is True, body  # type: ignore[index]
-    assert body["service"] == service, body  # type: ignore[index]
-    print(f"stack: /health ok; /api/health ok with service {service}")
+    # Both routes are the routes of the SDK (`init_service`): `service` is the telemetry name,
+    # `checks` holds one entry for each gating dependency, and the App adds its service key.
+    for route in ("/health", "/api/health"):
+        code, body = _call("GET", route)
+        assert code == 200 and body["status"] == "healthy", (route, code, body)  # type: ignore[index]
+        assert {n: c["ok"] for n, c in body["checks"].items()} == GATING, body  # type: ignore[index,union-attr]
+        assert body["infra_service_id"] == service, body  # type: ignore[index]
+    print(f"stack: /health and /api/health healthy; service key {service}")
 
     code, created = _call("POST", "/api/todos", {"title": "stack-crud", "capability": "redis"})
     assert code == 201 and created["capability"] == "redis", (code, created)  # type: ignore[index]
@@ -339,50 +344,68 @@ def check_gates() -> None:
     print(f"stack: delivery run preview.post ok ({ids}; budget {budget:g} s)")
 
 
-def check_fault(compose: list[str]) -> None:
-    """Redis stops: /api/canary/status gives 503, /health stays 200 degraded, then recover."""
-    subprocess.run([*compose, "stop", "redis"], check=True, capture_output=True, timeout=60)
+def _checks_of(path: str) -> dict[str, bool]:
+    """``{check: ok}`` of a health route, empty when the route does not answer 200 JSON."""
+    try:
+        code, body = _call("GET", path)
+    except OSError:
+        return {}
+    if code != 200 or not isinstance(body, dict):
+        return {}
+    return {n: c.get("ok") is True for n, c in (body.get("checks") or {}).items()}
+
+
+def check_cut(compose: list[str], dep: str) -> None:
+    """One gating dependency stops. Its probe turns red and no other probe does: `/api/health`
+    answers 200 with `status: degraded` and names the check, `/api/canary/status` gives 503, and
+    the gate fails. After the dependency starts, the App is healthy again."""
+    others = {n: True for n in GATING if n != dep}
+    subprocess.run([*compose, "stop", dep], check=True, capture_output=True, timeout=60)
+    try:
+        _wait(
+            f"/api/health did not report degraded with {dep} failed after {dep} stopped",
+            lambda: _checks_of("/api/health") == {**others, dep: False},
+            40,
+            1.0,
+        )
+        code, body = _call("GET", "/api/health")
+        assert code == 200 and body["status"] == "degraded", (code, body)  # type: ignore[index]
+        assert any(r.startswith(f"{dep}:") for r in body["reasons"]), body  # type: ignore[index]
+        _wait(
+            f"no 503 on /api/canary/status with {dep} stopped",
+            lambda: _status("/api/canary/status") == 503,
+            20,
+            1.0,
+        )
+        _, canary = _call("GET", "/api/canary/status")
+        assert canary["failed"] == [dep] and canary["checks"][dep]["status"] == "fail", canary  # type: ignore[index]
+        gate = subprocess.run(
+            [sys.executable, GATE, APP, "--service", os.environ["INFRA_SERVICE_ID"]],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert gate.returncode == 1 and "status='degraded'" in gate.stderr, (gate.returncode, gate)
+        print(
+            f"stack: {dep} stopped: /api/health 200 degraded {body['reasons']}; "  # type: ignore[index]
+            f"/api/canary/status 503; gate exit {gate.returncode}: {gate.stderr.strip()}"
+        )
+    finally:
+        subprocess.run([*compose, "start", dep], check=True, capture_output=True, timeout=60)
     _wait(
-        "no 503 on /api/canary/status with Redis stopped",
-        lambda: _status("/api/canary/status") == 503,
-        30,
+        f"/api/health did not return to healthy after {dep} started",
+        lambda: _checks_of("/api/health") == GATING and _status("/api/canary/status") == 200,
+        60,
         1.0,
     )
+    print(f"stack: {dep} started: /api/health healthy, /api/canary/status 200")
 
-    def _health_degraded() -> bool:
-        h_code, h_body = _call("GET", "/health")
-        return (
-            h_code == 200
-            and isinstance(h_body, dict)
-            and h_body.get("status") == "degraded"
-            and h_body.get("checks", {}).get("redis", {}).get("ok") is False
-            and h_body.get("checks", {}).get("redis", {}).get("detail") == "failed"
-        )
 
-    _wait(
-        "/health did not report degraded with redis failed after Redis stopped",
-        _health_degraded,
-        15,
-        0.5,
-    )
-    subprocess.run([*compose, "start", "redis"], check=True, capture_output=True, timeout=60)
-
-    def _health_recovered() -> bool:
-        h_code, h_body = _call("GET", "/health")
-        return (
-            h_code == 200
-            and isinstance(h_body, dict)
-            and h_body.get("status") == "healthy"
-            and h_body.get("checks", {}).get("redis", {}).get("ok") is True
-        )
-
-    _wait(
-        "/health did not return to healthy after Redis started",
-        _health_recovered,
-        30,
-        1.0,
-    )
-    # The SDK surface probe proves /api/health recovery too.
+def check_faults(compose: list[str]) -> None:
+    for dep in GATING:
+        check_cut(compose, dep)
+    # The SDK surface probe proves the recovery too.
     subprocess.run(
         [
             sys.executable,
@@ -400,7 +423,7 @@ def check_fault(compose: list[str]) -> None:
         check=True,
         timeout=30,
     )
-    print("stack: Redis stop gives /api/canary/status 503 and /health 200 degraded; start recovers")
+    print(f"stack: each of {', '.join(GATING)} stopped and started; the App recovered")
 
 
 def main() -> int:
@@ -425,7 +448,7 @@ def main() -> int:
         check_app(compose)
         check_smoke()
         check_gates()
-        check_fault(compose)
+        check_faults(compose)
     finally:
         subprocess.run(
             [*compose, "down", "--volumes"], capture_output=True, check=False, timeout=300
