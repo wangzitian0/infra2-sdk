@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 import boto3
@@ -111,6 +111,123 @@ def test_postgres_from_env_dsn_connect_and_probe(monkeypatch: pytest.MonkeyPatch
     spans = exporter.get_finished_spans()
     assert spans[-1].status.status_code is StatusCode.ERROR
     tp.shutdown()
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["redis://h:0", "rediss://:pw@h:0/1", "redis://h:65536", "redis://h:99999/0", "redis://h:x"],
+)
+def test_a_redis_url_whose_port_is_not_between_1_and_65535_is_refused(url: str) -> None:
+    with pytest.raises(ValueError, match="Redis URL port must be between 1 and 65535"):
+        Redis(url=url)
+
+
+@pytest.mark.parametrize("url", ["postgresql://u:p@h:0/db", "postgresql://u:p@h:65536/db"])
+def test_a_postgres_url_whose_port_is_not_between_1_and_65535_is_refused(url: str) -> None:
+    with pytest.raises(ValueError, match="PostgreSQL DSN port must be between 1 and 65535"):
+        Postgres(url=url)
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "99999", "x", "-1"])
+@pytest.mark.parametrize("field", ["endpoint_url", "public_endpoint_url"])
+def test_an_http_url_whose_port_is_not_between_1_and_65535_is_refused(
+    field: str, port: str
+) -> None:
+    urls = {"endpoint_url": "http://platform-s3:9000", field: f"http://platform-s3:{port}"}
+    with pytest.raises(ValueError, match=f"S3 {field} port must be between 1 and 65535"):
+        S3(bucket="b", access_key="a", secret_key="s", **urls)
+
+
+@pytest.mark.parametrize(
+    ("connect_timeout", "statement_timeout", "connect_arg", "stmt_ms"),
+    [(0.2, 0.0004, 1, 1), (2.0, 1.5, 2, 1500), (2.1, 0.0011, 3, 2), (3.0, 2.5, 3, 2500)],
+)
+def test_the_connect_arguments_round_a_timeout_up_to_a_whole_number_of_at_least_one(
+    monkeypatch: pytest.MonkeyPatch,
+    connect_timeout: float,
+    statement_timeout: float,
+    connect_arg: int,
+    stmt_ms: int,
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_connect(dsn: str, **kwargs: Any) -> AbstractContextManager[object]:
+        calls.append((dsn, kwargs))
+        return nullcontext(object())
+
+    monkeypatch.setattr(psycopg, "connect", _fake_connect)
+    pg = Postgres(
+        url="postgresql://u:p@h:5432/db",
+        connect_timeout=connect_timeout,
+        statement_timeout=statement_timeout,
+    )
+    with pg.connect():
+        pass
+    assert calls[0][1]["connect_timeout"] == connect_arg
+    assert calls[0][1]["options"] == f"-c statement_timeout={stmt_ms}"
+
+
+def test_the_pool_and_the_probe_round_a_timeout_up_to_a_whole_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psycopg_pool
+
+    pools: list[dict[str, Any]] = []
+
+    class _Pool:
+        def __init__(self, dsn: str, **kwargs: Any) -> None:
+            pools.append(kwargs)
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    url = "postgresql://u:p@h:5432/db"
+    Postgres.close_pools()
+    monkeypatch.setattr(psycopg_pool, "ConnectionPool", _Pool)
+    try:
+        whole = Postgres(url=url, connect_timeout=2.0)
+        fraction = Postgres(url=url, connect_timeout=2.5)
+        # 2.0 and 2.5 s are two settings (2 and 3 s), so two pools.
+        assert whole.pool() is not fraction.pool()
+        assert [(p["timeout"], p["kwargs"]["connect_timeout"]) for p in pools] == [
+            (2.0, 2),
+            (3.0, 3),
+        ]
+    finally:
+        Postgres.close_pools()
+
+    connects: list[dict[str, Any]] = []
+
+    class _Cursor(AbstractContextManager["_Cursor"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execute(self, sql: str) -> None:
+            pass
+
+        def fetchone(self) -> tuple[int]:
+            return (1,)
+
+    class _Conn(AbstractContextManager["_Conn"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def cursor(self) -> _Cursor:
+            return _Cursor()
+
+    def _connect(dsn: str, **kwargs: Any) -> _Conn:
+        connects.append(kwargs)
+        return _Conn()
+
+    monkeypatch.setattr(psycopg, "connect", _connect)
+    # No statement timeout: it is the connect timeout (3 s) in ms; 1.1 ms rounds up to 2 ms.
+    assert Postgres(url=url, connect_timeout=2.1).probe().ok is True
+    assert Postgres(url=url, connect_timeout=2.1, statement_timeout=0.0011).probe().ok is True
+    assert [(c["connect_timeout"], c["options"]) for c in connects] == [
+        (3, "-c statement_timeout=3000"),
+        (3, "-c statement_timeout=2"),
+    ]
 
 
 def test_redis_from_env_clients_and_probe(monkeypatch: pytest.MonkeyPatch) -> None:
