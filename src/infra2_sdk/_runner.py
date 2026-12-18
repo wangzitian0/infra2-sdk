@@ -50,14 +50,8 @@ _TAIL = 2000
 _PATTERN_WINDOW = 8000
 _MIN_SECRET = 4  # a shorter value (a flag, a digit) is not redacted
 _REDACTED = "[REDACTED]"
-# A held value is a placeholder of private-use characters, which no pattern rule reads.
-_OPEN, _CLOSE = "\ue000", "\ue001"
-_HELD = re.compile("\ue000(\\d+)\ue001")
-# A character that cannot stand inside a URL or a token: a cut starts or ends at one, so no
-# rule reads a part of a token (a URL without its scheme or its host still holds its password).
-_EDGE = re.compile(r"[\s\"'<>`{}|\\^\[\]]")
-# The tail of an output whose last characters are one token, which no cut can keep whole.
-_CUT = f"[cut: no break in the last {_PATTERN_WINDOW} characters]"
+# The end of an output whose last characters hold no line break, which no cut can keep whole.
+_CUT = f"[cut: no line break in the last {_PATTERN_WINDOW} characters]"
 _BUDGET_SLACK = 0.05
 
 
@@ -141,53 +135,53 @@ def _spans(text: str, marks: Marks) -> list[tuple[int, int, str]]:
     return merged
 
 
-def _hold(text: str, marks: Marks) -> tuple[str, list[str]]:
-    """Each secret value, and each mark already in the text, as a placeholder.
+def _hold(text: str, marks: Marks) -> tuple[str, Callable[[str], str]]:
+    """Each secret value, and each mark already in the text, as a placeholder; and the
+    function that puts the marks back.
 
     The values go before any pattern rule reads the text: a rule could change a part of a
     value (the host of a URL, the start of a token) and leave the rest readable. A mark is
-    held too, so that a ``key=value`` rule does not read into it.
+    held too, so that a ``key=value`` rule does not read into it. A placeholder is letters and
+    digits with a random nonce: no pattern rule reads it, ``urlencode`` keeps it, and no
+    output holds it by chance.
     """
-    text = text.replace(_OPEN, "").replace(_CLOSE, "")
+    nonce = os.urandom(6).hex()
     seen = {mark for _, mark in marks} | {_REDACTED}
     held: list[str] = []
     parts: list[str] = []
     last = 0
     for start, end, mark in _spans(text, [*marks, *((m, m) for m in sorted(seen))]):
-        parts += [text[last:start], f"{_OPEN}{len(held)}{_CLOSE}"]
+        parts += [text[last:start], f"REDACTEDHOLD{nonce}N{len(held)}X"]
         held.append(mark)
         last = end
     parts.append(text[last:])
-    return "".join(parts), held
+    placeholder = re.compile(f"REDACTEDHOLD{nonce}N(\\d+)X")
 
+    def release(out: str) -> str:
+        return placeholder.sub(lambda m: held[int(m[1])], out)
 
-def _release(text: str, held: Sequence[str]) -> str:
-    """The marks in place of the placeholders; a placeholder that a cut broke goes."""
-    text = _HELD.sub(lambda m: held[int(m[1])] if int(m[1]) < len(held) else "", text)
-    return text.replace(_OPEN, "").replace(_CLOSE, "")
-
-
-def _masked(text: str, marks: Marks) -> str:
-    """The text with each secret value as its mark."""
-    return _release(*_hold(text, marks))
+    return "".join(parts), release
 
 
 def _last(text: str, size: int) -> str:
-    """At most ``size`` characters at the end, starting after an edge character."""
+    """At most ``size`` characters at the end, from the start of a line.
+
+    A cut inside a line could leave a token without the words before it that the pattern
+    rules read (``Bearer``, ``password:``, the scheme of a URL)."""
     if len(text) <= size:
         return text
     window = text[-size:]
-    edge = _EDGE.search(window)
-    return window[edge.end() :] if edge else ""
+    newline = window.find("\n")
+    return window[newline + 1 :] if newline >= 0 else ""
 
 
 def _first(text: str, size: int) -> str:
-    """At most ``size`` characters at the start, ending before an edge character."""
+    """At most ``size`` characters at the start, to the end of a line."""
     if len(text) <= size:
         return text
     window = text[:size]
-    edges = [m.start() for m in _EDGE.finditer(window)]
-    return window[: edges[-1]] if edges else ""
+    newline = window.rfind("\n")
+    return window[:newline] if newline >= 0 else ""
 
 
 def _rules(text: str, values: Sequence[str]) -> str:
@@ -195,18 +189,22 @@ def _rules(text: str, values: Sequence[str]) -> str:
     return redact_value(text, extra_secrets=values) if text else ""
 
 
-def _tail(text: str, marks: Marks) -> str:
-    """The redacted end of an output.
+def _clean_end(text: str, marks: Marks) -> str:
+    """The redacted end of an output, at most ``_PATTERN_WINDOW`` characters.
 
-    The values go from the whole output, so no value is cut in two. The pattern rules read
-    at most the last ``_PATTERN_WINDOW`` characters, so their time has a bound.
+    The values go from the whole output, so no value is cut in two; the pattern rules read
+    the window only, so their time has a bound.
     """
-    held_text, held = _hold(text, marks)
+    held_text, release = _hold(text, marks)
     window = _last(held_text, _PATTERN_WINDOW)
     if held_text and not window:
         return _CUT
-    values = [value for value, _ in marks]
-    return _release(_rules(window, values), held)[-_TAIL:]
+    return release(_rules(window, [value for value, _ in marks]))
+
+
+def _tail(text: str, marks: Marks) -> str:
+    """The last ``_TAIL`` characters of the redacted end of an output."""
+    return _clean_end(text, marks)[-_TAIL:]
 
 
 def _described(
@@ -218,18 +216,18 @@ def _described(
 ) -> str:
     """The redacted detail that the caller gives for a failed process, else ``fallback``.
 
-    ``describe`` reads the output with each secret value as its mark, so no cut or change of
-    a line that it makes can show a part of a value.
+    ``describe`` reads the redacted end of each output (``_clean_end``), so no cut or change of
+    a line that it makes can show a part of a value or of what a pattern rule hides.
     """
     if describe is None:
         return fallback
     try:
-        answer = str(describe(_masked(err, marks), _masked(out, marks)) or "")
+        answer = str(describe(_clean_end(err, marks), _clean_end(out, marks)) or "")
     except Exception as exc:  # noqa: BLE001 - the rows of the run go on
         return f"{fallback}; describe raised {type(exc).__name__}"
-    held_text, held = _hold(answer, marks)
+    held_text, release = _hold(answer, marks)
     values = [value for value, _ in marks]
-    return _release(_rules(_first(held_text, _PATTERN_WINDOW), values), held) or fallback
+    return release(_rules(_first(held_text, _PATTERN_WINDOW), values)) or fallback
 
 
 def _bootstrap_argvs(bootstrap: Sequence[str | Sequence[str]]) -> list[tuple[str, ...]]:
@@ -369,8 +367,9 @@ def run_checks(
     ``secrets``, is redacted from each detail and tail, as the whole value and without the
     space around it: ``[REDACTED:<NAME>]`` for a variable, ``[REDACTED]`` for a value of
     ``secrets`` or for values that overlap. ``describe(stderr, stdout)`` gives the detail of a
-    process that exits with a non-zero code, or that could not start. It gets the output with
-    each value as its mark, and the runner redacts what it returns. Without it, or when it
+    process that exits with a non-zero code, or that could not start. It gets the redacted end
+    of each output (at most 8,000 characters, from the start of a line), and the runner
+    redacts what it returns. Without it, or when it
     returns nothing, the detail is ``exited with code N``; when it raises, the run goes on with
     that detail and the name of the error. A process that the runner stopped does not ask
     ``describe``.

@@ -875,7 +875,7 @@ def test_the_redaction_of_a_long_output_has_a_bound(tmp_path: Path) -> None:
     assert row.passed and time.monotonic() - started < 8
     # No cut can keep the token whole, so no part of it shows: it could be a URL whose
     # scheme the cut took, with its password.
-    assert row.stdout_tail == "[cut: no break in the last 8000 characters]"
+    assert row.stdout_tail == "[cut: no line break in the last 8000 characters]"
     (lines,) = _checks(tmp_path, _step("print(('f' * 79 + chr(10)) * 800)"))
     assert lines.stdout_tail == (("f" * 79 + "\n") * 26 + "\n")[-2000:]
     # A secret value is hidden in the whole output: a cut never leaves a part of it.
@@ -3352,10 +3352,14 @@ def test_surface_cli_env_defaults_override_and_fail_closed(
 
 
 def test_no_cut_or_change_of_the_caller_shows_a_part_of_a_value(tmp_path: Path) -> None:
-    """Independent review of the runner (#426): ``describe`` read the output as written."""
+    """Reviews of the runner (#426): ``describe`` read the output as written, then the output
+    that the pattern rules had not read. It reads the redacted end of each output now."""
     key = "-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END KEY-----"
     token = "opaque-token-abcdefgh"
-    code = f"import sys; print({key!r}); print('boom ' + {token!r}, file=sys.stderr); sys.exit(1)"
+    code = (
+        f"import sys; print('before'); print({key!r}); print('after'); "
+        f"print('boom ' + {token!r}, file=sys.stderr); sys.exit(1)"
+    )
     for describe in (
         lambda err, out: out.splitlines()[1],
         lambda err, out: err[:20],
@@ -3365,10 +3369,27 @@ def test_no_cut_or_change_of_the_caller_shows_a_part_of_a_value(tmp_path: Path) 
         shown = row.detail + row.stdout_tail + row.stderr_tail
         assert "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" not in shown, row.detail
         assert "opaque-token" not in shown.lower(), row.detail
-    # A cut of the answer ends at an edge: a URL without its host still holds its password.
-    url = "https://admin:s3cr3tpassw0rd@db.example.com/x"
+        assert "describe raised" not in row.detail
+    # What the pattern rules hide is hidden before the caller cuts a line.
+    database = "postgresql://app:s3cretpw99@db.internal:5432/appdb"
+    lines = (
+        "connect failed: postgresql://app:hunter2hunter2@db:5432/app\n"
+        "Authorization: Bearer abcdefghijklmnop1234\n"
+        "auth failed (s3cretpw99)\n"
+    )
+    leak = f"import sys; print({lines!r}, file=sys.stderr); sys.exit(1)"
+    for describe in (
+        lambda err, out: (err + out).strip().splitlines()[0][:200],
+        lambda err, out: err.splitlines()[1].split()[-1],
+        lambda err, out: err.upper(),
+    ):
+        (row,) = _checks(tmp_path, _step(leak), secrets=(database,), describe=describe)
+        for part in ("hunter2hunter2", "abcdefghijklmnop1234", "s3cretpw99"):
+            assert part.lower() not in row.detail.lower(), row.detail
+    # A cut of the answer ends at a line end: a URL without its host still holds its password.
+    url = "https://admin:pa|ssw0rdXYZ@db.example.com/x"
     (cut,) = _checks(
-        tmp_path, _step("import sys; sys.exit(1)"), describe=lambda err, out: "d" * 7976 + url
+        tmp_path, _step("import sys; sys.exit(1)"), describe=lambda err, out: "d" * 7970 + " " + url
     )
     assert cut.detail == "exited with code 1"
 
@@ -3412,3 +3433,52 @@ def test_a_describe_that_raises_keeps_the_rows_of_the_run(tmp_path: Path) -> Non
     assert seen == ["a", "b"]
     assert rows[0].detail == "exited with code 3; describe raised ZeroDivisionError"
     assert rows[1].passed
+
+
+def test_a_cut_of_a_long_output_keeps_the_words_before_a_token(tmp_path: Path) -> None:
+    """Second review of #426: the window started at a space between ``Bearer`` and its token,
+    so no rule saw the token. It starts at a line now."""
+    code = "print('w ' * 600 + 'x' * 7500 + 'Bearer abcdefghijklmnop1234'); print('ok\\n' * 300)"
+    (row,) = _checks(tmp_path, _step(code))
+    assert "abcdefghijklmnop1234" not in row.stdout_tail
+    assert row.stdout_tail.endswith("ok\n\n")
+
+
+def test_values_that_touch_or_repeat_go_as_one_mark(tmp_path: Path) -> None:
+    code = "print('abcd1234efgh5678'); print('ababab')"
+    (row,) = _checks(tmp_path, _step(code), secrets=("abcd1234", "efgh5678", "abab"))
+    assert row.stdout_tail == "[REDACTED]\n[REDACTED]\n"
+
+
+def test_a_value_in_a_url_query_keeps_its_mark(tmp_path: Path) -> None:
+    """``redact_url`` encodes the query again: a placeholder must come through it."""
+    code = "print('callback https://api.example.com/cb?state=opaque-state-12345&x=1')"
+    (row,) = _checks(tmp_path, _step(code), secrets=("opaque-state-12345",))
+    assert "opaque-state-12345" not in row.stdout_tail
+    assert "%EE" not in row.stdout_tail and "REDACTEDHOLD" not in row.stdout_tail
+    assert "REDACTED" in row.stdout_tail
+
+
+def test_the_tail_is_cut_after_the_marks_go_back(tmp_path: Path) -> None:
+    secret = "opaque-" + "q" * 30
+    code = f"print('start ' + {secret!r} + ' ' + 'b' * 1990)"
+    (row,) = _checks(tmp_path, _step(code), secrets=(secret,))
+    assert row.stdout_tail == ("start [REDACTED] " + "b" * 1990 + "\n")[-2000:]
+
+
+def test_the_answer_of_describe_goes_through_the_pattern_rules(tmp_path: Path) -> None:
+    """``describe`` may add text that no output held (a file it reads, a client it calls)."""
+    (row,) = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(1)"),
+        describe=lambda err, out: "Authorization: Bearer abcdefghijklmnop1234",
+    )
+    assert "abcdefghijklmnop1234" not in row.detail
+    assert row.detail.startswith("Authorization:")
+
+
+def test_text_that_looks_like_a_placeholder_is_kept(tmp_path: Path) -> None:
+    """The placeholder carries a random nonce: printed text that names one stays as it is."""
+    code = "print('REDACTEDHOLDN0X and opaque-secret-123')"
+    (row,) = _checks(tmp_path, _step(code), secrets=("opaque-secret-123",))
+    assert row.stdout_tail == "REDACTEDHOLDN0X and [REDACTED]\n"
