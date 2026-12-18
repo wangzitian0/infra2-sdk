@@ -79,8 +79,6 @@ LOGGER = logging.getLogger(_BOOT_CFG.canary_service_name)
 SERVICE_TRACER_NAME = _BOOT_CFG.canary_service_name
 
 CHECK_DEADLINE_SECONDS = 8.0
-READINESS_TIMEOUT_SECONDS = CHECK_DEADLINE_SECONDS + 2.0
-NEGATIVE_STATUS_CACHE_TTL_SECONDS = 3.0
 PASS, FAIL, UNCONFIGURED = "pass", "fail", "unconfigured"
 GATING_CHECKS = ("postgres", "redis", "s3")
 INFORMATIONAL_CHECKS = ("signoz", "openpanel", "authentik")
@@ -94,8 +92,6 @@ TODO_SUMMARY_DECODING = DecodingSpec(
 )
 SUMMARY_RATE_LIMIT = RateLimitWindow(max_requests=30, window_seconds=60.0)
 
-_STATUS_LOCK = threading.Lock()
-_STATUS_CACHE: tuple[float, dict[str, Any]] | None = None
 _METER_LOCK = threading.Lock()
 _METER_INSTRUMENTS: tuple[Any, Any, Any] | None = None
 _STORAGE_LOCK = threading.Lock()
@@ -283,27 +279,6 @@ class TodoDeleteResponse(BaseModel):
     item: TodoItem
 
 
-class CanaryHealthSummary(BaseModel):
-    ok: bool
-    checked_at: str | None = None
-
-
-class TodoHealthResponse(BaseModel):
-    ok: bool
-    request_id: str | None = None
-    status: str
-    service: str
-    domain: str
-    environment: str = "unknown"
-    configuration_sha256: str = "unknown"
-    sdk_version: str = "unknown"
-    version: str
-    git_sha: str
-    image_digest: str | None = None
-    canary: CanaryHealthSummary
-    uptime_seconds: float
-
-
 class CanaryCheckOutcome(BaseModel):
     status: str
     latency_ms: float | None = None
@@ -320,7 +295,6 @@ class CanaryStatusResponse(BaseModel):
     gating: list[str]
     informational: list[str]
     checks: dict[str, CanaryCheckOutcome]
-    age_seconds: float | None = None
     capabilities: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -467,6 +441,31 @@ def _check_s3(cfg: CanarySettings) -> dict[str, Any]:
             )
     except Exception as exc:  # noqa: BLE001
         return _outcome(FAIL, redact(exc), latency_ms=_elapsed_ms(started))
+
+
+# Each gating dependency has one probe. `init_service` runs it for `/health` and `/api/health`,
+# and `run_all_checks` for `/api/canary/status`. A test replaces a `_check_*` function by name.
+_GATING_RUNNERS: dict[str, Callable[[CanarySettings], dict[str, Any]]] = {
+    "postgres": lambda cfg: _check_postgres(cfg.database_url),
+    "redis": lambda cfg: _check_redis(cfg.redis_url),
+    "s3": lambda cfg: _check_s3(cfg),
+}
+
+
+def _gating_probe(name: str) -> Callable[[], ProbeResult]:
+    """The check of `init_service` for one gating dependency: pass only when the probe passes
+    (`fail` and `unconfigured` both make `/health` report `degraded`)."""
+
+    def probe() -> ProbeResult:
+        outcome = _GATING_RUNNERS[name](_settings())
+        return ProbeResult(
+            name=name,
+            ok=outcome["status"] == PASS,
+            detail=str(outcome["detail"]),
+            duration_ms=float(outcome["latency_ms"]),
+        )
+
+    return probe
 
 
 async def _check_http(label: str, url: str, *, client: Any | None = None) -> dict[str, Any]:
@@ -626,13 +625,10 @@ def run_all_checks() -> dict[str, Any]:
                 timeout=3.0, max_attempts=2, backoff_base=0.05
             ) as http_client:
                 specs: tuple[tuple[str, Callable[[], Any], bool], ...] = (
-                    (
-                        "postgres",
-                        lambda: _check_postgres(CanarySettings.read(os.environ, "database_url")),
-                        False,
+                    *(
+                        (name, lambda name=name: _GATING_RUNNERS[name](cfg), False)
+                        for name in GATING_CHECKS
                     ),
-                    ("redis", lambda: _check_redis(cfg.redis_url), False),
-                    ("s3", lambda: _check_s3(cfg), False),
                     (
                         "signoz",
                         lambda: _check_http(
@@ -713,48 +709,17 @@ def run_all_checks() -> dict[str, Any]:
     }
 
 
-def cached_canary_status() -> dict[str, Any]:
-    """Return cached canary status with single-flight locking."""
-    global _STATUS_CACHE
-    ttl = _settings().status_cache_ttl_seconds
-    with _STATUS_LOCK:
-        cached = _STATUS_CACHE
-        effective_ttl = (
-            ttl
-            if cached is not None and cached[1].get("ok") is True
-            else min(ttl, NEGATIVE_STATUS_CACHE_TTL_SECONDS)
-        )
-        if cached is None or time.monotonic() - cached[0] >= effective_ttl:
-            cached = (time.monotonic(), run_all_checks())
-            _STATUS_CACHE = cached
-        doc = dict(cached[1])
-        doc["age_seconds"] = round(time.monotonic() - cached[0], 1)
-        return doc
-
-
-def _readiness_probe(dep_name: str) -> ProbeResult:
-    started = time.perf_counter()
-    entry = (cached_canary_status().get("checks") or {}).get(dep_name) or {}
-    return ProbeResult(
-        name=dep_name,
-        ok=(entry.get("status") == PASS),
-        detail=str(entry.get("detail") or entry.get("status") or "absent"),
-        duration_ms=max(0.0, float(entry.get("latency_ms") or _elapsed_ms(started))),
-    )
-
-
-def _todo_health_extra(verdict: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    doc = dict(verdict) if verdict is not None else dict(_STATUS_CACHE[1]) if _STATUS_CACHE else {}
-    canary_ok = doc.get("ok") is True
+def _todo_health_extra() -> dict[str, Any]:
+    """The facts of the slot that `/health` and `/api/health` add to the SDK body. The verdict
+    of the dependencies is the SDK `status` and `checks`, which the body already holds."""
     cfg = _settings()
     return {
-        "ok": canary_ok,
         "request_id": current_request_id(),
+        "infra_service_id": cfg.infra_service_id,
         "domain": cfg.canary_domain,
         "environment": cfg.environment or "unknown",
         "configuration_sha256": cfg.configuration_sha256 or "unknown",
         "sdk_version": _SDK_VERSION,
-        "canary": {"ok": canary_ok, "checked_at": doc.get("timestamp")},
         "uptime_seconds": round(time.time() - SERVER_START_TIME, 1),
     }
 
@@ -817,13 +782,10 @@ if _local_only_cors():
 init_service(
     fastapi_app,
     name=_BOOT_CFG.canary_service_name,
-    checks={dep: (lambda name=dep: _readiness_probe(name)) for dep in GATING_CHECKS},
+    checks={name: _gating_probe(name) for name in GATING_CHECKS},
     manifest=CANARY_ENV_MANIFEST,
-    check_timeout_seconds=READINESS_TIMEOUT_SECONDS,
-    # The status cache of this application holds the check results.
-    cache_seconds=0,
+    check_timeout_seconds=CHECK_DEADLINE_SECONDS,
     health_extra=_todo_health_extra,
-    include_api_health=False,
 )
 
 
@@ -838,33 +800,6 @@ async def validation_exception_handler(
 
 
 @fastapi_app.get(
-    "/api/health",
-    tags=["Observability"],
-    response_model=TodoHealthResponse,
-    responses={503: {"model": TodoHealthResponse}},
-)
-@fastapi_app.head("/api/health", include_in_schema=False)
-def fastapi_api_health() -> Response:
-    try:
-        verdict = cached_canary_status()
-    except Exception:  # noqa: BLE001
-        verdict = {"ok": False}
-    extra = _todo_health_extra(verdict)
-    canary_ok = bool(extra["ok"])
-    rel = getattr(fastapi_app.state, "service_release", {})
-    payload: dict[str, Any] = {
-        **extra,
-        "status": "healthy" if canary_ok else "unhealthy",
-        "service": _settings().infra_service_id,
-        "version": rel.get("version", "unknown"),
-        "git_sha": rel.get("git_sha", "unknown"),
-    }
-    if digest := rel.get("image_digest"):
-        payload["image_digest"] = digest
-    return JSONResponse(status_code=200 if canary_ok else 503, content=payload)
-
-
-@fastapi_app.get(
     "/api/canary/status",
     tags=["Observability"],
     response_model=CanaryStatusResponse,
@@ -872,7 +807,7 @@ def fastapi_api_health() -> Response:
 )
 @fastapi_app.head("/api/canary/status", include_in_schema=False)
 def fastapi_api_canary_status() -> Response:
-    result = cached_canary_status()
+    result = run_all_checks()
     return JSONResponse(status_code=200 if result.get("ok") else 503, content=result)
 
 

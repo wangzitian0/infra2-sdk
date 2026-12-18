@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,22 +48,20 @@ def _run_row(row_id: str, env: dict[str, str]) -> subprocess.CompletedProcess[st
     )
 
 
-def _now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
 @contextmanager
 def _slot(
     health: dict | None = None, *, health_status: int = 200, summary_status: int = 302
 ) -> Iterator[str]:
+    # The body of the SDK health route, with the service key that the App adds.
     body = {
-        "ok": True,
         "status": "healthy",
-        "service": KEY,
+        "checks": {name: {"ok": True, "detail": "ok"} for name in ("postgres", "redis", "s3")},
+        "reasons": [],
+        "service": "platform-todo",
+        "infra_service_id": KEY,
         "version": "v4.16.9",
         "git_sha": "abc1234",
         "sdk_version": "4.16.9",
-        "canary": {"ok": True, "checked_at": _now()},
         **(health or {}),
     }
 
@@ -124,13 +121,20 @@ def test_a_healthy_slot_passes_each_gate() -> None:
 @pytest.mark.parametrize(
     ("health", "kwargs", "problem"),
     [
-        ({"ok": False, "status": "unhealthy"}, {}, "GET /api/health: ok=False"),
-        ({"canary": {"ok": False, "checked_at": _now()}}, {}, "canary="),
-        ({"canary": {"ok": True, "checked_at": "2020-01-01T00:00:00Z"}}, {}, "verdict is"),
-        ({"canary": {"ok": True}}, {}, "verdict is None"),
-        ({"canary": {"ok": True, "checked_at": "2099-01-01T00:00:00Z"}}, {}, "verdict is -"),
-        ({}, {"service": "todo_v4_15/app"}, "service is 'todo_v4_16/app', not 'todo_v4_15/app'"),
-        ({}, {"service": ""}, "service is 'todo_v4_16/app', not ''"),
+        (
+            {
+                "status": "degraded",
+                "checks": {"redis": {"ok": False, "detail": "failed"}},
+                "reasons": ["redis: failed"],
+            },
+            {},
+            "status='degraded' reasons=['redis: failed']",
+        ),
+        ({"status": None}, {}, "status=None"),
+        ({}, {"service": "todo_v4_15/app"}, "infra_service_id is 'todo_v4_16/app', not"),
+        ({}, {"service": ""}, "infra_service_id is 'todo_v4_16/app', not ''"),
+        # `service` of the SDK body is the telemetry name: the gate does not read it as the key.
+        ({"infra_service_id": None, "service": KEY}, {}, "infra_service_id is None"),
         ({}, {"expected_version": "v9.9.9"}, "version is 'v4.16.9', not 'v9.9.9'"),
         ({"sdk_version": "4.16.8"}, {"expected_version": "v4.16.9"}, "sdk_version is '4.16.8'"),
         ({"sdk_version": None}, {"expected_version": "v4.16.9"}, "sdk_version is None"),
@@ -142,82 +146,59 @@ def test_each_failed_check_is_named(health: dict, kwargs: dict, problem: str) ->
     assert any(problem in p for p in problems), problems
 
 
-def test_an_open_llm_route_or_a_failed_health_route_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.0)
+def test_an_open_llm_route_or_a_failed_health_route_fails() -> None:
     with _slot(summary_status=200) as url:
         assert gate.check(url, service=KEY, sso=True) == [
             "POST /api/todos/summary without a login: HTTP 200"
         ]
         assert gate.check(url, service=KEY) == [], "without --sso the route is not checked"
-    with _slot(health_status=503) as url:
-        assert gate.check(url, service=KEY) == ["GET /api/health: HTTP 503"]
-        assert gate.main([url, "--service", KEY]) == 1
+    for status_code in (404, 500, 503):
+        with _slot(health_status=status_code) as url:
+            assert gate.check(url, service=KEY) == [f"GET /api/health: HTTP {status_code}"]
+            assert gate.main([url, "--service", KEY]) == 1
 
 
-def test_transient_503_on_health_recovers_within_retry_budget(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.0)
-    responses = iter(
-        [
-            (503, "{}"),
-            (
-                200,
-                json.dumps(
-                    {
-                        "ok": True,
-                        "status": "healthy",
-                        "service": KEY,
-                        "canary": {"ok": True, "checked_at": _now()},
-                    }
-                ),
-            ),
-        ]
-    )
+def test_the_gate_reads_the_slot_once_and_does_not_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wait belongs to the check `health` of the SDK: a degraded or a refused slot fails the
+    gate on the first read."""
     seen: list[str] = []
 
-    def _fake_request(url: str, **_: object) -> tuple[int, str]:
+    def _degraded(url: str, **_: object) -> tuple[int, str]:
         seen.append(url)
-        return next(responses)
+        return 200, json.dumps({"status": "degraded", "infra_service_id": KEY, "reasons": []})
 
-    monkeypatch.setattr(gate, "_request", _fake_request)
-    assert gate.check("https://todo.example.test", service=KEY) == []
-    assert len(seen) == 2
-
-
-@pytest.mark.parametrize("status_code", [404, 500])
-def test_non_retryable_health_status_fails_on_first_try(
-    monkeypatch: pytest.MonkeyPatch, status_code: int
-) -> None:
-    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.0)
-    seen: list[str] = []
-
-    def _fake_request(url: str, **_: object) -> tuple[int, str]:
-        seen.append(url)
-        return status_code, "{}"
-
-    monkeypatch.setattr(gate, "_request", _fake_request)
-    assert gate.check("https://todo.example.test", service=KEY) == [
-        f"GET /api/health: HTTP {status_code}"
+    monkeypatch.setattr(gate, "_request", _degraded)
+    assert gate.check("http://slot", service=KEY) == [
+        "GET /api/health: status='degraded' reasons=[]"
     ]
-    assert len(seen) == 1
+    assert seen == ["http://slot/api/health"]
 
+    seen.clear()
 
-def test_no_answer_is_tried_again_then_named(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.0)
-    tries: list[str] = []
-
-    def refuse(url: str, **_: object) -> tuple[int, str]:
-        tries.append(url)
+    def _refused(url: str, **_: object) -> tuple[int, str]:
+        seen.append(url)
         raise OSError("connection refused")
 
-    monkeypatch.setattr(gate, "_request", refuse)
-    with pytest.raises(OSError, match="no HTTP answer after 3 tries"):
-        gate.check("http://127.0.0.1:9", service=KEY)
-    assert len(tries) == gate.TRIES
+    monkeypatch.setattr(gate, "_request", _refused)
     assert gate.main(["http://127.0.0.1:9", "--service", KEY]) == 1
+    assert seen == ["http://127.0.0.1:9/api/health"]
+
+    seen.clear()
+
+    def _unavailable(url: str, **_: object) -> tuple[int, str]:
+        seen.append(url)
+        return 503, "{}"
+
+    monkeypatch.setattr(gate, "_request", _unavailable)
+    assert gate.check("http://slot", service=KEY) == ["GET /api/health: HTTP 503"]
+    assert seen == ["http://slot/api/health"]
+
+
+@pytest.mark.parametrize("body", ["not json", "[1, 2]"])
+def test_a_body_that_is_not_a_json_object_fails(monkeypatch: pytest.MonkeyPatch, body: str) -> None:
+    monkeypatch.setattr(gate, "_request", lambda _url, **_k: (200, body))
+    problems = gate.check("http://slot", service=KEY)
+    assert len(problems) == 1 and "the body is not" in problems[0], problems
 
 
 @pytest.mark.parametrize("row_id", ["staging_gate", "prod_gate"])
@@ -256,99 +237,17 @@ def test_a_gate_row_checks_the_service_key_of_the_hook() -> None:
         assert passed.returncode == 0, (passed.stdout, passed.stderr)
         other = _run_row("preview_gate", {"APP_URL": url, "INFRA_SERVICE_ID": "todo_v4_15/app"})
     assert other.returncode == 1
-    assert "service is 'todo_v4_16/app', not 'todo_v4_15/app'" in other.stderr, other.stderr
-
-
-def test_cold_start_polling_waits_until_checked_at_populates(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.01)
-    calls = 0
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            nonlocal calls
-            calls += 1
-            body = {
-                "ok": True,
-                "status": "healthy",
-                "service": KEY,
-                "canary": {"ok": True, **({"checked_at": _now()} if calls >= 2 else {})},
-            }
-            payload = json.dumps(body).encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def log_message(self, *args: object) -> None:
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(
-        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
-    ).start()
-    try:
-        problems = gate.check(
-            f"http://127.0.0.1:{server.server_address[1]}",
-            service=KEY,
-            cold_start_seconds=1.0,
-        )
-    finally:
-        server.shutdown()
-    assert problems == []
-    assert calls >= 2
-
-
-def test_cold_start_polling_waits_through_503_until_the_slot_answers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A slot that starts answers 503 longer than the 3 tries; the cold start window covers it."""
-    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.01)
-    answers = iter([(503, "{}")] * 5)
-    healthy = json.dumps(
-        {
-            "ok": True,
-            "status": "healthy",
-            "service": KEY,
-            "canary": {"ok": True, "checked_at": _now()},
-        }
+    assert "infra_service_id is 'todo_v4_16/app', not 'todo_v4_15/app'" in other.stderr, (
+        other.stderr
     )
-    calls = 0
-
-    def _fake_request(_url: str, **_kwargs: object) -> tuple[int, str]:
-        nonlocal calls
-        calls += 1
-        return next(answers, (200, healthy))
-
-    monkeypatch.setattr(gate, "_request", _fake_request)
-    assert gate.check("http://slot", service=KEY, cold_start_seconds=2.0) == []
-    assert calls == 6
 
 
-def test_cold_start_polling_stops_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.01)
-    monkeypatch.setattr(gate, "_request", lambda _url, **_k: (503, "{}"))
-    started = time.monotonic()
-    assert gate.check("http://slot", service=KEY, cold_start_seconds=0.3) == [
-        "GET /api/health: HTTP 503"
-    ]
-    assert time.monotonic() - started < 2.0
-
-
-def test_cold_start_polling_does_not_wait_on_a_non_retryable_status(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(gate, "PAUSE_SECONDS", 0.01)
-    calls = 0
-
-    def _fake_request(_url: str, **_kwargs: object) -> tuple[int, str]:
-        nonlocal calls
-        calls += 1
-        return 404, "{}"
-
-    monkeypatch.setattr(gate, "_request", _fake_request)
-    assert gate.check("http://slot", service=KEY, cold_start_seconds=5.0) == [
-        "GET /api/health: HTTP 404"
-    ]
-    assert calls == 1
+def test_each_cell_of_a_gate_runs_the_default_health_poll_of_the_sdk_first() -> None:
+    """The gate does not wait: the check `health` that the manifest inherits does, in each cell of
+    a gate and before it."""
+    order = list(ROWS)
+    health_cells = set(ROWS["health"].resolve_cells())
+    for row_id in SERVICE_ROWS:
+        assert set(ROWS[row_id].resolve_cells()) <= health_cells, row_id
+        assert order.index("health") < order.index(row_id), row_id
+        assert "--cold-start-seconds" not in " ".join(ROWS[row_id].argv), row_id

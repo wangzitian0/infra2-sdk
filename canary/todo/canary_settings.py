@@ -101,11 +101,6 @@ class CanarySettings(BaseModel):
         "canary:probe:", "Redis key prefix isolated per canary slot.", group="redis"
     )
     s3_key_prefix: str = _field("canary/", "S3 object prefix isolated per canary slot.", group="s3")
-    status_cache_ttl_seconds: float = _field(
-        30.0,
-        "Canary status probe cache TTL in seconds.",
-        group="canary",
-    )
 
     # Shared variables that the Canary code reads: their names come from `RuntimeEnvKey`.
     port: int = _shared(
