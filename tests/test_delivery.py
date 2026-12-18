@@ -283,6 +283,18 @@ def test_strict_train_names_each_empty_cell_of_the_slot_map(
             assert f"cell {cell!r} has no check" in text
 
 
+def test_each_need_kind_is_a_capability_of_a_cell_and_preview_has_no_real_llm() -> None:
+    """A need token that no cell lists is dead (infra2-sdk#409), and a real model call is not a
+    capability of `preview.post`."""
+    from typing import get_args
+
+    needs_type = get_args(CheckRow.model_fields["needs"].annotation)[0]
+    kinds = set(get_args(needs_type))
+    listed = {token for policy in CELL_POLICIES.values() for token in policy.capabilities}
+    assert kinds == listed
+    assert "real_llm" not in CELL_POLICIES["preview.post"].capabilities
+
+
 def test_cell_policies_are_the_stage_table() -> None:
     """`CELL_POLICIES` holds one read-only `CellPolicy` for each cell of `stages.yaml`, with its
     owner, budget, enforcement and capabilities."""

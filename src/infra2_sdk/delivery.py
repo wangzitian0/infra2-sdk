@@ -65,13 +65,12 @@ _FORBIDDEN_HOOK_ENV_PREFIXES: tuple[str, ...] = (
 
 _NeedKind = Literal[
     "code",
-    "recorded_llm",
     "running_service",
     "real_llm",
     "staging_data",
     "real_provider",
 ]
-_CODE_ONLY_NEEDS: frozenset[str] = frozenset({"code", "recorded_llm"})
+_CODE_ONLY_NEEDS: frozenset[str] = frozenset({"code"})
 _ENV_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 
 
