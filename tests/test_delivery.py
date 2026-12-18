@@ -283,7 +283,7 @@ def test_strict_train_names_each_empty_cell_of_the_slot_map(
             assert f"cell {cell!r} has no check" in text
 
 
-def test_each_need_kind_is_a_capability_of_a_cell_and_only_staging_and_audit_cells_call_a_model() -> None:
+def test_each_need_kind_is_a_capability_and_only_staging_and_audit_cells_call_a_model() -> None:
     """A need token that no cell lists is dead (infra2-sdk#409), and a real model call is a
     capability of the Staging and audit cells only: not of `preview.post`, and not of `prod.post`
     (infra2#2181: a production deploy makes no real model call)."""
@@ -293,10 +293,10 @@ def test_each_need_kind_is_a_capability_of_a_cell_and_only_staging_and_audit_cel
     kinds = set(get_args(needs_type))
     listed = {token for policy in CELL_POLICIES.values() for token in policy.capabilities}
     assert kinds == listed
-    assert {cell for cell, policy in CELL_POLICIES.items() if "real_llm" in policy.capabilities} == {
-        "staging.post",
-        "scheduled_audit",
+    model_cells = {
+        cell for cell, policy in CELL_POLICIES.items() if "real_llm" in policy.capabilities
     }
+    assert model_cells == {"staging.post", "scheduled_audit"}
 
 
 def test_cell_policies_are_the_stage_table() -> None:

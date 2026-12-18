@@ -129,7 +129,7 @@ cells:
     scale: read_only
     enforcement: blocks
     stop_on_fail: false
-    capabilities: [code, running_service, real_llm, real_provider]
+    capabilities: [code, running_service, real_provider]
   scheduled_audit:
     stage: schedule
     phase: post
