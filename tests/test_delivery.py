@@ -818,8 +818,9 @@ def test_run_checks_redacts_the_secrets_of_the_caller(tmp_path: Path) -> None:
     assert boot.stdout_tail.startswith("boot ") and boot.stdout_tail.strip() != "boot"
     (row,) = _checks(tmp_path, _step(leak), secrets=(secret, "ab"), describe=describe)
     assert secret not in "".join((row.detail, row.stdout_tail, row.stderr_tail))
-    # The caller reads the output as the process wrote it; the runner redacts its answer.
-    assert f"err {secret}\n" in seen and f"out {secret}\n" in seen
+    # The caller reads the output with each value as its mark; the runner redacts its answer.
+    assert "err [REDACTED]\n" in seen and "out [REDACTED]\n" in seen
+    assert not any(secret in text for text in seen)
     assert row.detail == "first line: err [REDACTED]"
     # A value under four characters is not a secret: redacting it would empty the output.
     (short,) = _checks(tmp_path, _step("print('cab')"), secrets=("ab",))
@@ -846,7 +847,9 @@ def test_a_secret_of_the_caller_goes_as_the_whole_value(tmp_path: Path) -> None:
     hidden = ("TAILPART", "XXXXXXXXXXXXXXXX", "db.internal", "appdb", spaced, "efgh", "tok-abc")
     for part in hidden:
         assert part not in row.stdout_tail, part
-    assert row.stdout_tail.count("[REDACTED]") == 6
+    assert row.stdout_tail.count("[REDACTED]") == 5
+    # A value of a variable of ``env`` names the variable, as ``redact_value`` does.
+    assert "[REDACTED:API_TOKEN]." in row.stdout_tail
     # The detail that the caller gives goes the same way.
     (failed,) = _checks(
         tmp_path,
@@ -870,7 +873,11 @@ def test_the_redaction_of_a_long_output_has_a_bound(tmp_path: Path) -> None:
     started = time.monotonic()
     (row,) = _checks(tmp_path, _step("print('f' * 60000)"), secrets=("opaque-value-1",))
     assert row.passed and time.monotonic() - started < 8
-    assert row.stdout_tail == "f" * 1999 + "\n"
+    # No cut can keep the token whole, so no part of it shows: it could be a URL whose
+    # scheme the cut took, with its password.
+    assert row.stdout_tail == "[cut: no break in the last 8000 characters]"
+    (lines,) = _checks(tmp_path, _step("print(('f' * 79 + chr(10)) * 800)"))
+    assert lines.stdout_tail == (("f" * 79 + "\n") * 26 + "\n")[-2000:]
     # A secret value is hidden in the whole output: a cut never leaves a part of it.
     secret = "opaque-" + "q" * 7000
     (cut,) = _checks(
@@ -3342,3 +3349,66 @@ def test_surface_cli_env_defaults_override_and_fail_closed(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_no_cut_or_change_of_the_caller_shows_a_part_of_a_value(tmp_path: Path) -> None:
+    """Independent review of the runner (#426): ``describe`` read the output as written."""
+    key = "-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END KEY-----"
+    token = "opaque-token-abcdefgh"
+    code = f"import sys; print({key!r}); print('boom ' + {token!r}, file=sys.stderr); sys.exit(1)"
+    for describe in (
+        lambda err, out: out.splitlines()[1],
+        lambda err, out: err[:20],
+        lambda err, out: err.strip().upper(),
+    ):
+        (row,) = _checks(tmp_path, _step(code), secrets=(key, token), describe=describe)
+        shown = row.detail + row.stdout_tail + row.stderr_tail
+        assert "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" not in shown, row.detail
+        assert "opaque-token" not in shown.lower(), row.detail
+    # A cut of the answer ends at an edge: a URL without its host still holds its password.
+    url = "https://admin:s3cr3tpassw0rd@db.example.com/x"
+    (cut,) = _checks(
+        tmp_path, _step("import sys; sys.exit(1)"), describe=lambda err, out: "d" * 7976 + url
+    )
+    assert cut.detail == "exited with code 1"
+
+
+def test_overlapping_values_and_a_key_of_a_variable_go_as_one_mark(tmp_path: Path) -> None:
+    code = "print('token-abc-123-xyz-long'); print('password=pw-12345678 and pw-12345678')"
+    (row,) = _checks(
+        tmp_path,
+        _step(code),
+        secrets=("token-abc-123", "abc-123-xyz-long"),
+        env={"PATH": os.environ["PATH"], "DB_PASSWORD": "pw-12345678"},
+    )
+    assert row.stdout_tail == "[REDACTED]\npassword=[REDACTED] and [REDACTED:DB_PASSWORD]\n"
+    # The detail of the caller reads the marks, and no rule reads into one.
+    (failed,) = _checks(
+        tmp_path,
+        _step(code + "; import sys; sys.exit(1)"),
+        env={"PATH": os.environ["PATH"], "DB_PASSWORD": "pw-12345678"},
+        describe=lambda err, out: out.splitlines()[1],
+    )
+    assert failed.detail == "password=[REDACTED] and [REDACTED:DB_PASSWORD]"
+    # A variable and a value of the caller that overlap give one mark, with no name.
+    (both,) = _checks(
+        tmp_path,
+        _step("print('tok-1234567890-more')"),
+        secrets=("1234567890-more",),
+        env={"PATH": os.environ["PATH"], "API_TOKEN": "tok-1234567890"},
+    )
+    assert both.stdout_tail == "[REDACTED]\n"
+
+
+def test_a_describe_that_raises_keeps_the_rows_of_the_run(tmp_path: Path) -> None:
+    seen: list[str] = []
+    rows = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(3)", "a"),
+        _step("print('ok')", "b"),
+        describe=lambda err, out: 1 / 0,
+        on_result=lambda row: seen.append(row.id),
+    )
+    assert seen == ["a", "b"]
+    assert rows[0].detail == "exited with code 3; describe raised ZeroDivisionError"
+    assert rows[1].passed

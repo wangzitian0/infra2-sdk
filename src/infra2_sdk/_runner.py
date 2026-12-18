@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -49,6 +50,14 @@ _TAIL = 2000
 _PATTERN_WINDOW = 8000
 _MIN_SECRET = 4  # a shorter value (a flag, a digit) is not redacted
 _REDACTED = "[REDACTED]"
+# A held value is a placeholder of private-use characters, which no pattern rule reads.
+_OPEN, _CLOSE = "\ue000", "\ue001"
+_HELD = re.compile("\ue000(\\d+)\ue001")
+# A character that cannot stand inside a URL or a token: a cut starts or ends at one, so no
+# rule reads a part of a token (a URL without its scheme or its host still holds its password).
+_EDGE = re.compile(r"[\s\"'<>`{}|\\^\[\]]")
+# The tail of an output whose last characters are one token, which no cut can keep whole.
+_CUT = f"[cut: no break in the last {_PATTERN_WINDOW} characters]"
 _BUDGET_SLACK = 0.05
 
 
@@ -67,8 +76,8 @@ class StepResult:
 
     ``timeout_kind`` is ``"overall"`` or ``"stall"`` when the runner stopped the process, and
     ``""`` otherwise: a process that exits 124 by itself is not a timeout. ``ran`` is false
-    for a check that did not start; its exit code -1 is also that of a process that a signal
-    ended.
+    for a check that the runner did not try to start, after a stop; its exit code -1 is also
+    that of a process that a signal ended. A program that cannot start ran, with exit 127.
     """
 
     id: str
@@ -109,38 +118,118 @@ def hook_env(
     return env
 
 
-def _hide(text: str, secrets: Sequence[str]) -> str:
-    """Replace each secret value by the mark, before any other rule reads the text.
+#: (value, mark) of each secret value: ``[REDACTED:<NAME>]`` for a variable of ``env``.
+Marks = Sequence[tuple[str, str]]
 
-    ``secrets`` has the longest value first. A pattern rule that ran first could change a part
-    of a value (the host of a URL, the start of a token) and leave the rest readable.
+
+def _spans(text: str, marks: Marks) -> list[tuple[int, int, str]]:
+    """Where the values are in ``text``, merged where they overlap or touch: one mark each."""
+    found: list[tuple[int, int, str]] = []
+    for value, mark in marks:
+        at = text.find(value)
+        while at != -1:
+            found.append((at, at + len(value), mark))
+            at = text.find(value, at + 1)
+    found.sort()
+    merged: list[tuple[int, int, str]] = []
+    for start, end, mark in found:
+        if merged and start <= merged[-1][1]:
+            first, last, kept = merged[-1]
+            merged[-1] = (first, max(last, end), kept if kept == mark else _REDACTED)
+        else:
+            merged.append((start, end, mark))
+    return merged
+
+
+def _hold(text: str, marks: Marks) -> tuple[str, list[str]]:
+    """Each secret value, and each mark already in the text, as a placeholder.
+
+    The values go before any pattern rule reads the text: a rule could change a part of a
+    value (the host of a URL, the start of a token) and leave the rest readable. A mark is
+    held too, so that a ``key=value`` rule does not read into it.
     """
-    for secret in secrets:
-        text = text.replace(secret, _REDACTED)
-    return text
+    text = text.replace(_OPEN, "").replace(_CLOSE, "")
+    seen = {mark for _, mark in marks} | {_REDACTED}
+    held: list[str] = []
+    parts: list[str] = []
+    last = 0
+    for start, end, mark in _spans(text, [*marks, *((m, m) for m in sorted(seen))]):
+        parts += [text[last:start], f"{_OPEN}{len(held)}{_CLOSE}"]
+        held.append(mark)
+        last = end
+    parts.append(text[last:])
+    return "".join(parts), held
 
 
-def _rules(text: str, secrets: Sequence[str]) -> str:
-    """The pattern rules, on a text whose secret values ``_hide`` has replaced."""
-    return redact_value(text, extra_secrets=secrets) if text else ""
+def _release(text: str, held: Sequence[str]) -> str:
+    """The marks in place of the placeholders; a placeholder that a cut broke goes."""
+    text = _HELD.sub(lambda m: held[int(m[1])] if int(m[1]) < len(held) else "", text)
+    return text.replace(_OPEN, "").replace(_CLOSE, "")
 
 
-def _tail(text: str, secrets: Sequence[str]) -> str:
+def _masked(text: str, marks: Marks) -> str:
+    """The text with each secret value as its mark."""
+    return _release(*_hold(text, marks))
+
+
+def _last(text: str, size: int) -> str:
+    """At most ``size`` characters at the end, starting after an edge character."""
+    if len(text) <= size:
+        return text
+    window = text[-size:]
+    edge = _EDGE.search(window)
+    return window[edge.end() :] if edge else ""
+
+
+def _first(text: str, size: int) -> str:
+    """At most ``size`` characters at the start, ending before an edge character."""
+    if len(text) <= size:
+        return text
+    window = text[:size]
+    edges = [m.start() for m in _EDGE.finditer(window)]
+    return window[: edges[-1]] if edges else ""
+
+
+def _rules(text: str, values: Sequence[str]) -> str:
+    """The pattern rules, on a text whose secret values ``_hold`` holds."""
+    return redact_value(text, extra_secrets=values) if text else ""
+
+
+def _tail(text: str, marks: Marks) -> str:
     """The redacted end of an output.
 
-    The secret values go from the whole output, so no value is cut in two. The pattern rules
-    read the last ``_PATTERN_WINDOW`` characters, so their time has a bound.
+    The values go from the whole output, so no value is cut in two. The pattern rules read
+    at most the last ``_PATTERN_WINDOW`` characters, so their time has a bound.
     """
-    return _rules(_hide(text, secrets)[-_PATTERN_WINDOW:], secrets)[-_TAIL:]
+    held_text, held = _hold(text, marks)
+    window = _last(held_text, _PATTERN_WINDOW)
+    if held_text and not window:
+        return _CUT
+    values = [value for value, _ in marks]
+    return _release(_rules(window, values), held)[-_TAIL:]
 
 
 def _described(
-    describe: Callable[[str, str], str] | None, err: str, out: str, secrets: Sequence[str]
+    describe: Callable[[str, str], str] | None,
+    err: str,
+    out: str,
+    marks: Marks,
+    fallback: str,
 ) -> str:
-    """The redacted detail that the caller gives for a failed process, or ``""``."""
+    """The redacted detail that the caller gives for a failed process, else ``fallback``.
+
+    ``describe`` reads the output with each secret value as its mark, so no cut or change of
+    a line that it makes can show a part of a value.
+    """
     if describe is None:
-        return ""
-    return _rules(_hide(str(describe(err, out) or ""), secrets)[:_PATTERN_WINDOW], secrets)
+        return fallback
+    try:
+        answer = str(describe(_masked(err, marks), _masked(out, marks)) or "")
+    except Exception as exc:  # noqa: BLE001 - the rows of the run go on
+        return f"{fallback}; describe raised {type(exc).__name__}"
+    held_text, held = _hold(answer, marks)
+    values = [value for value, _ in marks]
+    return _release(_rules(_first(held_text, _PATTERN_WINDOW), values), held) or fallback
 
 
 def _bootstrap_argvs(bootstrap: Sequence[str | Sequence[str]]) -> list[tuple[str, ...]]:
@@ -278,10 +367,13 @@ def run_checks(
 
     The value of each variable of ``env`` with a secret word in its name, and each value of
     ``secrets``, is redacted from each detail and tail, as the whole value and without the
-    space around it. ``describe(stderr, stdout)`` gives the detail of a process that exits with
-    a non-zero code, or that could not start. It gets the output as the process wrote it, and
-    the runner redacts what it returns. Without it, or when it returns nothing, the detail is
-    ``exited with code N``. A process that the runner stopped does not ask ``describe``.
+    space around it: ``[REDACTED:<NAME>]`` for a variable, ``[REDACTED]`` for a value of
+    ``secrets`` or for values that overlap. ``describe(stderr, stdout)`` gives the detail of a
+    process that exits with a non-zero code, or that could not start. It gets the output with
+    each value as its mark, and the runner redacts what it returns. Without it, or when it
+    returns nothing, the detail is ``exited with code N``; when it raises, the run goes on with
+    that detail and the name of the error. A process that the runner stopped does not ask
+    ``describe``.
 
     ``on_result`` gets each row when the runner has it, in order. A caller that is interrupted
     in a check then holds the rows of the steps before it.
@@ -289,9 +381,14 @@ def run_checks(
     if isinstance(bootstrap, str) or isinstance(secrets, str):
         # One string is a sequence of its characters: it would run ``sh -lc e`` or hide nothing.
         raise TypeError("bootstrap and secrets take a sequence of entries, not one string")
-    values = {v.strip() for k, v in env.items() if _is_secret(k, v.strip())}
-    values |= {value.strip() for value in secrets if len(value.strip()) >= _MIN_SECRET}
-    hidden = sorted(values, key=len, reverse=True)
+    named: dict[str, str] = {}
+    for name in sorted(env):
+        if _is_secret(name, value := env[name].strip()):
+            named.setdefault(value, f"[REDACTED:{name}]")
+    for value in (item.strip() for item in secrets):
+        if len(value) >= _MIN_SECRET:
+            named.setdefault(value, _REDACTED)
+    marks = sorted(named.items())
     groups: list[int] = []
     results: list[StepResult] = []
 
@@ -309,7 +406,7 @@ def run_checks(
             stop_on_fail,
             env,
             cwd,
-            hidden,
+            marks,
             groups,
             stall_seconds,
             describe,
@@ -329,7 +426,7 @@ def _run_all(
     stop_on_fail: bool,
     env: Mapping[str, str],
     cwd: Path,
-    secrets: Sequence[str],
+    marks: Marks,
     groups: list[int],
     stall_seconds: float,
     describe: Callable[[str, str], str] | None,
@@ -355,9 +452,7 @@ def _run_all(
             elif kind:
                 detail = f"bootstrap timed out after {bootstrap_cap_seconds:g} s (bootstrap cap)"
             else:
-                detail = (
-                    _described(describe, err, out, secrets) or f"bootstrap exited with code {code}"
-                )
+                detail = _described(describe, err, out, marks, f"bootstrap exited with code {code}")
             seconds = time.monotonic() - boot_start
             keep(
                 StepResult(
@@ -366,8 +461,8 @@ def _run_all(
                     code,
                     seconds,
                     detail,
-                    _tail(out, secrets),
-                    _tail(err, secrets),
+                    _tail(out, marks),
+                    _tail(err, marks),
                     kind,
                 )
             )
@@ -400,7 +495,7 @@ def _run_all(
         elif code == 0:
             detail = ""
         else:
-            detail = _described(describe, err, out, secrets) or f"exited with code {code}"
+            detail = _described(describe, err, out, marks, f"exited with code {code}")
         keep(
             StepResult(
                 step.id,
@@ -408,8 +503,8 @@ def _run_all(
                 code,
                 seconds,
                 detail,
-                _tail(out, secrets),
-                _tail(err, secrets),
+                _tail(out, marks),
+                _tail(err, marks),
                 kind,
             )
         )
