@@ -374,14 +374,13 @@ def init_service(
     check_timeout_seconds: float = _DEFAULT_CHECK_TIMEOUT_SECONDS,
     cache_seconds: float = 5.0,
     log_level: int | None = logging.INFO,
-    include_api_health: bool = True,
 ) -> None:
     """Mount the health routes and the request-ID middleware, and start logs and telemetry.
 
     The standard OpenTelemetry variables configure the export, as for ``Telemetry.init``.
     The shutdown of the application sends the buffered telemetry.
 
-    ``/health`` (and ``/api/health``, unless ``include_api_health`` is false) gives 200 when
+    ``/health`` and ``/api/health`` give 200 when
     the process answers, with ``status`` set to ``healthy`` or ``degraded`` and sanitized
     check outcomes in ``checks``. The checks run at the same time, each for
     ``check_timeout_seconds`` at most; then ``health_extra`` runs, for the same time at most. So
@@ -539,7 +538,7 @@ def init_service(
         return JSONResponse(body, status_code=code)
 
     has_api_health = any(getattr(route, "path", None) == "/api/health" for route in app.routes)
-    if include_api_health and not has_api_health:
+    if not has_api_health:
 
         @app.get(
             "/api/health",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -83,6 +84,86 @@ def test_an_event_property_that_is_named_like_a_secret_is_not_sent() -> None:
     assert leaked == [], f"sent to OpenPanel: {leaked}"
     # What is not a secret name still goes out: the filter is not a blanket.
     assert set(plain_names) <= set(sent)
+
+
+@pytest.mark.parametrize(
+    ("environment", "github_actions", "name"),
+    [
+        (None, "", "local_dev"),  # unset: local in the logs, no property in the event
+        (" ", "", "local_dev"),
+        ("prod", "", "production"),
+        ("Production ", "", "production"),
+        ("staging", "", "staging"),
+        ("dev", "", "local_dev"),
+        ("preview", "", "preview"),
+        ("PREVIEW", "", "preview"),
+        ("Preview/Branch-X", "", "branch-x"),
+        ("canary", "", "canary"),
+        ("preview/branch-feat-x", "", "branch-feat-x"),
+        ("tag_v1_2_3", "", "tag-v1-2-3"),
+        ("commit-abcdef1", "false", "commit-abcdef1"),
+        ("ci", "", "local_test"),
+        ("ci", "false", "local_test"),
+        ("ci", "true", "github_ci"),
+        ("ci", " TRUE ", "github_ci"),
+        ("ci", "Yes", "github_ci"),
+        ("ci", "on", "local_test"),
+        ("test", "1", "github_ci"),
+        ("testing", "yes", "github_ci"),
+        ("github_ci", "", "github_ci"),
+        ("  UNKNOWN  ", "", "UNKNOWN"),
+    ],
+)
+def test_the_logs_and_the_events_give_one_name_to_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    environment: str | None,
+    github_actions: str,
+    name: str,
+) -> None:
+    """The same `ENVIRONMENT` and `GITHUB_ACTIONS` give the same string in the log line
+    (`deployment.environment.name`) and in the event (`deployment_environment`). An unset
+    `ENVIRONMENT` is `local_dev` in the log line and no property in the event."""
+    received: list[dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            received.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for key in ("OTEL_RESOURCE_ATTRIBUTES", "OPENPANEL_ENVIRONMENT"):
+        monkeypatch.delenv(key, raising=False)
+    if environment is None:
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
+    else:
+        monkeypatch.setenv("ENVIRONMENT", environment)
+    monkeypatch.setenv("GITHUB_ACTIONS", github_actions)
+    try:
+        Telemetry.init("env-name", log_level=logging.INFO)
+        capsys.readouterr()
+        logging.getLogger("t").warning("which environment")
+        line = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert track_event(
+            "page_viewed",
+            client_id="cid-1",
+            api_url=f"http://127.0.0.1:{server.server_port}/api",
+            background=False,
+        )
+    finally:
+        server.shutdown()
+    assert line["deployment.environment.name"] == name
+    properties = received[0]["payload"]["properties"]
+    if environment is None or not environment.strip():
+        assert "deployment_environment" not in properties
+    else:
+        assert properties["deployment_environment"] == name
 
 
 def test_track_event_sends_sanitized_payload_and_flush_drains_worker(

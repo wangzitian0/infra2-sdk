@@ -26,7 +26,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from importlib.resources import files as _resource_files
 from types import MappingProxyType, ModuleType
-from typing import Any, Self
+from typing import Any, Final, Self
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from pydantic import (
@@ -219,6 +219,37 @@ def resolve_tier(value: str | EnvironmentTier, *, github_actions: bool = False) 
     if normalized in _PRODUCTION_VALUES:
         return EnvironmentTier.PRODUCTION
     raise ValueError(f"unknown environment: {value!r}")
+
+
+DEPLOYED_TIERS: Final[frozenset[EnvironmentTier]] = frozenset(
+    {EnvironmentTier.PREVIEW, EnvironmentTier.STAGING, EnvironmentTier.PRODUCTION}
+)
+
+
+def is_github_actions(value: str | None) -> bool:
+    """True for the values of ``GITHUB_ACTIONS`` that mean a GitHub Actions run."""
+    return str(value or "").strip().lower() in {"1", "true", "yes"}
+
+
+def environment_name(raw: str, *, github_actions: bool = False) -> str:
+    """The one name of an ``ENVIRONMENT`` value, for the logs, the traces and the events.
+
+    A tier alias is its tier (``prod`` is ``production``; ``ci`` is ``github_ci`` in a GitHub
+    Actions run, else ``local_test``), a preview slot keeps its canonical slot name
+    (``preview/branch-x`` is ``branch-x``), a value that names no tier stays as written, and a
+    blank value is ``""``. ``resolve_tier`` stays the owner of the tier.
+    """
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    try:
+        tier = resolve_tier(cleaned, github_actions=github_actions)
+    except ValueError:
+        return cleaned
+    if tier is EnvironmentTier.PREVIEW:
+        slot = canonicalize_preview_name(cleaned.lower())
+        return slot if slot != EnvironmentTier.PREVIEW.value else tier.value
+    return tier.value
 
 
 @functools.cache

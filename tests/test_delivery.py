@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -26,6 +27,9 @@ from infra2_sdk.delivery import (
     CellPolicy,
     CheckRow,
     RuntimeHooksManifest,
+    Step,
+    StepResult,
+    run_checks,
     run_hook_process,
 )
 
@@ -748,7 +752,9 @@ def test_a_bootstrap_helper_lives_through_the_checks_and_ends_with_the_run(tmp_p
     )
     code, out, res = _delivery(tmp_path, [check], "run", "ci.pre")
     assert code == 0, out
-    assert res["checks"][1]["stdout_tail"].strip() == "helper alive"  # type: ignore[index]
+    # The bootstrap that ran has its own row, before the checks of the App.
+    assert [c["id"] for c in res["checks"]] == ["hooks", "bootstrap", "uses_helper"]  # type: ignore[index]
+    assert res["checks"][2]["stdout_tail"].strip() == "helper alive"  # type: ignore[index]
     time.sleep(0.3)
     try:
         os.kill(int(pid_file.read_text().strip()), 0)
@@ -756,6 +762,312 @@ def test_a_bootstrap_helper_lives_through_the_checks_and_ends_with_the_run(tmp_p
         return
     os.kill(int(pid_file.read_text().strip()), 9)
     raise AssertionError("the helper of the bootstrap still runs after the run")
+
+
+def _checks(tmp_path: Path, *steps: Step, **options: Any) -> list[StepResult]:
+    """`run_checks` as a caller outside the SDK uses it: infra2, after a deploy (#418)."""
+    options.setdefault("bootstrap", [])
+    options.setdefault("bootstrap_cap_seconds", 20.0)
+    options.setdefault("budget_seconds", 60)
+    options.setdefault("stop_on_fail", False)
+    options.setdefault("env", {"PATH": os.environ["PATH"]})
+    return run_checks(list(steps), cwd=tmp_path, **options)
+
+
+def _step(code: str, step_id: str = "check", timeout: int = 20) -> Step:
+    return Step(step_id, (sys.executable, "-c", code), timeout)
+
+
+def test_run_checks_stops_a_silent_process_at_the_stall_limit_of_the_caller(
+    tmp_path: Path,
+) -> None:
+    started = time.monotonic()
+    (quiet,) = _checks(tmp_path, _step("import time; time.sleep(30)"), stall_seconds=1)
+    assert time.monotonic() - started < 15
+    assert (quiet.passed, quiet.exit_code, quiet.timeout_kind) == (False, 124, "stall")
+    # The detail names the limit that was used, not the default of the SDK.
+    assert quiet.detail == "stalled with no output for 1 s"
+    # 0 turns the stall limit off: the timeout of the check ends the process.
+    (slow,) = _checks(tmp_path, _step("import time; time.sleep(30)", timeout=1), stall_seconds=0)
+    assert (slow.exit_code, slow.timeout_kind) == (124, "overall")
+    assert slow.detail == "timed out after 1 s (check timeout)"
+    # The limit holds for a bootstrap entry too.
+    (boot,) = _checks(tmp_path, _step("print('never')"), bootstrap=["sleep 30"], stall_seconds=1)
+    assert (boot.id, boot.timeout_kind) == ("bootstrap", "stall")
+    # The detail names the stall limit, not the cap: the cap did not end this bootstrap.
+    assert boot.detail == "bootstrap stalled with no output for 1 s"
+    # The limit of a caller that gives none is that of the SDK.
+    assert inspect.signature(run_checks).parameters["stall_seconds"].default == 90.0
+
+
+def test_a_process_that_exits_124_by_itself_is_no_timeout(tmp_path: Path) -> None:
+    (own,) = _checks(tmp_path, _step("import sys; sys.exit(124)"))
+    assert (own.passed, own.exit_code, own.timeout_kind) == (False, 124, "")
+    assert own.detail == "exited with code 124"
+
+
+def test_a_bootstrap_entry_is_a_shell_line_or_an_argv_and_runs_once(tmp_path: Path) -> None:
+    log = tmp_path / "boot.log"
+    append = "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')"
+    argv = (sys.executable, "-c", append, str(log), "$HOME; echo no-shell")
+    line = f"echo shell-$((1 + 1)) >> {log}"
+    results = _checks(tmp_path, _step("print('ok')"), bootstrap=[argv, line, "  ", argv, line])
+    assert [(r.id, r.passed) for r in results] == [("bootstrap", True), ("check", True)]
+    # No shell reads the argv: its words arrive as they are. The shell line runs in a shell.
+    assert log.read_text("utf-8").splitlines() == ["$HOME; echo no-shell", "shell-2"]
+
+
+def test_a_bootstrap_that_ran_has_one_row_with_the_seconds_of_all_entries(
+    tmp_path: Path,
+) -> None:
+    results = _checks(tmp_path, _step("print('ok')"), bootstrap=["sleep 0.2", "sleep 0.3"])
+    assert [r.id for r in results] == ["bootstrap", "check"]
+    assert results[0].passed and 0.5 <= results[0].seconds < 10
+    assert results[0].to_dict()["timeout_kind"] == ""
+    # With no entry there is no row.
+    assert [r.id for r in _checks(tmp_path, _step("print('ok')"), bootstrap=["", "  "])] == [
+        "check"
+    ]
+
+
+def test_a_failed_bootstrap_ends_the_run_with_its_row(tmp_path: Path) -> None:
+    failing = "sleep 0.2; echo before; echo why >&2; exit 7"
+    (row,) = _checks(tmp_path, _step("print('never')"), bootstrap=["sleep 0.2", failing])
+    assert (row.id, row.passed, row.exit_code, row.timeout_kind) == ("bootstrap", False, 7, "")
+    assert row.detail == "bootstrap exited with code 7"
+    assert (row.stdout_tail.strip(), row.stderr_tail.strip()) == ("before", "why")
+    assert row.seconds >= 0.4, "the seconds of all entries, not of the failed one"
+    # The entries share one cap; the row says that the runner stopped the bootstrap.
+    (capped,) = _checks(
+        tmp_path, _step("print('never')"), bootstrap=["sleep 30"], bootstrap_cap_seconds=0.5
+    )
+    assert (capped.exit_code, capped.timeout_kind) == (124, "overall")
+    assert capped.detail == "bootstrap timed out after 0.5 s (bootstrap cap)"
+    # Two entries have one cap: the second gets what the first left, not a cap of its own.
+    (shared,) = _checks(
+        tmp_path,
+        _step("print('never')"),
+        bootstrap=["sleep 2", "sleep 30"],
+        bootstrap_cap_seconds=3.0,
+    )
+    assert shared.timeout_kind == "overall" and 2.9 <= shared.seconds < 4.5
+    # A tail is the end of the output, at most 2000 characters.
+    noisy = f"{sys.executable} -c \"print('a' * 3000 + 'b' * 2000)\"; exit 4"
+    (long,) = _checks(tmp_path, _step("print('never')"), bootstrap=[noisy])
+    assert len(long.stdout_tail) == 2000 and long.stdout_tail.count("b") == 1999
+
+
+def test_the_budget_of_the_checks_starts_after_the_bootstrap(tmp_path: Path) -> None:
+    results = _checks(
+        tmp_path,
+        _step("import time; time.sleep(0.3)", timeout=1),
+        bootstrap=["sleep 1.3"],
+        budget_seconds=1,
+    )
+    assert [(r.id, r.passed) for r in results] == [("bootstrap", True), ("check", True)]
+
+
+def test_run_checks_redacts_the_secrets_of_the_caller(tmp_path: Path) -> None:
+    """A caller knows secret values that no variable name marks: a database URL, a token."""
+    secret = "opaque-" + "z" * 24
+    leak = f"import sys; print('out {secret}'); print('err {secret}', file=sys.stderr); sys.exit(2)"
+    seen: list[str] = []
+
+    def describe(err: str, out: str) -> str:
+        seen.extend((err, out))
+        return f"first line: {err.strip()}"
+
+    results = _checks(
+        tmp_path,
+        _step(leak),
+        bootstrap=[f"echo boot {secret}; exit 3"],
+        secrets=(secret, "ab"),
+        describe=describe,
+    )
+    (boot,) = results
+    assert secret not in "".join((boot.detail, boot.stdout_tail, boot.stderr_tail))
+    assert boot.stdout_tail.startswith("boot ") and boot.stdout_tail.strip() != "boot"
+    (row,) = _checks(tmp_path, _step(leak), secrets=(secret, "ab"), describe=describe)
+    assert secret not in "".join((row.detail, row.stdout_tail, row.stderr_tail))
+    # The caller reads the output with each value as its mark; the runner redacts its answer.
+    assert "err [REDACTED]\n" in seen and "out [REDACTED]\n" in seen
+    assert not any(secret in text for text in seen)
+    assert row.detail == "first line: err [REDACTED]"
+    # A value under four characters is not a secret: redacting it would empty the output.
+    (short,) = _checks(tmp_path, _step("print('cab')"), secrets=("ab",))
+    assert short.stdout_tail.strip() == "cab"
+
+
+def test_a_secret_of_the_caller_goes_as_the_whole_value(tmp_path: Path) -> None:
+    """A rule that reads the text first can change a part of a value and leave the rest."""
+    token = "sk_test_abcdefgh1234+TAILPART/zz=="
+    hook = "https://Hooks.Example.com/services/T000/B000/XXXXXXXXXXXXXXXX"
+    database = "postgresql://app:s3cretpw@db.internal:5432/appdb"
+    spaced = "spaced-value-123456"
+    short, long = "abcd-1234", "abcd-1234-efgh-5678"
+    printed = "\n".join((token, hook, database, spaced, long))
+    # The values end a line here, with no line end of their own after them.
+    code = f"import os; print({printed!r} + '.'); print(os.environ['API_TOKEN'].strip() + '.')"
+    (row,) = _checks(
+        tmp_path,
+        _step(code),
+        secrets=(token, hook, database, f"  {spaced}\n", short, long),
+        env={"PATH": os.environ["PATH"], "API_TOKEN": "tok-abcdefgh12345\n"},
+    )
+    assert row.passed
+    hidden = ("TAILPART", "XXXXXXXXXXXXXXXX", "db.internal", "appdb", spaced, "efgh", "tok-abc")
+    for part in hidden:
+        assert part not in row.stdout_tail, part
+    assert row.stdout_tail.count("[REDACTED]") == 5
+    # A value of a variable of ``env`` names the variable, as ``redact_value`` does.
+    assert "[REDACTED:API_TOKEN]." in row.stdout_tail
+    # The detail that the caller gives goes the same way.
+    (failed,) = _checks(
+        tmp_path,
+        _step(f"import sys; print({token!r}, file=sys.stderr); sys.exit(1)"),
+        secrets=(token,),
+        describe=lambda err, out: f"first line: {err.strip()}",
+    )
+    assert failed.detail == "first line: [REDACTED]"
+    # The pattern rules still read what no value names: a bearer token in the output.
+    line = "Authorization: Bearer abcdefghijklmnop1234"
+    bearer = f"import sys; print({line!r}, file=sys.stderr); sys.exit(1)"
+    (unnamed,) = _checks(
+        tmp_path, _step(bearer), describe=lambda err, out: f"first line: {err.strip()}"
+    )
+    assert "abcdefghijklmnop1234" not in unnamed.stderr_tail + unnamed.detail
+    assert "Authorization" in unnamed.stderr_tail
+
+
+def test_the_redaction_of_a_long_output_has_a_bound(tmp_path: Path) -> None:
+    """One unbroken token of 60 kB took the pattern rules about 20 s (#418): outside each limit."""
+    started = time.monotonic()
+    (row,) = _checks(tmp_path, _step("print('f' * 60000)"), secrets=("opaque-value-1",))
+    assert row.passed and time.monotonic() - started < 8
+    # No cut can keep the token whole, so no part of it shows: it could be a URL whose
+    # scheme the cut took, with its password.
+    assert row.stdout_tail == "[cut: no line break in the last 8000 characters]"
+    (lines,) = _checks(tmp_path, _step("print(('f' * 79 + chr(10)) * 800)"))
+    assert lines.stdout_tail == (("f" * 79 + "\n") * 26 + "\n")[-2000:]
+    # A value is hidden in the whole output: a window never starts inside a value.
+    key = "BEGIN\n" + "\n".join(f"L{i:04d}" + "z" * 40 for i in range(200)) + "\nEND"
+    code = f"print('start'); print({key!r}); print('after-line')"
+    (cut,) = _checks(tmp_path, _step(code), secrets=(key,))
+    assert cut.stdout_tail == "after-line\n"
+    # The detail of the caller too.
+    (said,) = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(1)"),
+        secrets=(key,),
+        describe=lambda err, out: "first line\n" + key,
+    )
+    # The answer is longer than 8,000 characters: the cut ends before the value starts.
+    assert said.detail == "first line"
+
+
+def test_on_result_gives_each_row_when_the_runner_has_it(tmp_path: Path) -> None:
+    marker = tmp_path / "second-ran"
+    seen: list[tuple[str, bool, bool]] = []
+    results = _checks(
+        tmp_path,
+        _step("print(1)", "first"),
+        _step(f"open({str(marker)!r}, 'w')", "second"),
+        _step("import sys; sys.exit(1)", "third"),
+        _step("print(4)", "fourth"),
+        bootstrap=["true"],
+        stop_on_fail=True,
+        on_result=lambda row: seen.append((row.id, row.passed, marker.exists())),
+    )
+    assert seen == [
+        ("bootstrap", True, False),
+        ("first", True, False),
+        ("second", True, True),
+        ("third", False, True),
+        ("fourth", False, True),
+    ]
+    assert [(r.id, r.ran, r.exit_code) for r in results] == [
+        ("bootstrap", True, 0),
+        ("first", True, 0),
+        ("second", True, 0),
+        ("third", True, 1),
+        # A check that did not start: the exit code alone does not say so.
+        ("fourth", False, -1),
+    ]
+    assert results[-1].to_dict()["ran"] is False
+
+    # A caller that is interrupted holds the rows of the steps before the interrupt.
+    late = tmp_path / "third-ran"
+    held: list[str] = []
+
+    def stop(row: StepResult) -> None:
+        held.append(row.id)
+        if row.id == "second":
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _checks(
+            tmp_path,
+            _step("print(1)", "first"),
+            _step("print(2)", "second"),
+            _step(f"open({str(late)!r}, 'w')", "third"),
+            on_result=stop,
+        )
+    assert held == ["first", "second"] and not late.exists()
+
+
+def test_a_process_that_a_signal_ended_ran(tmp_path: Path) -> None:
+    (row,) = _checks(tmp_path, _step("import os, signal; os.kill(os.getpid(), signal.SIGHUP)"))
+    assert (row.passed, row.exit_code, row.ran) == (False, -1, True)
+
+
+def test_run_checks_refuses_one_string_for_a_sequence(tmp_path: Path) -> None:
+    """One string is a sequence of its characters: it would run `sh -lc e`, or hide nothing."""
+    with pytest.raises(TypeError, match="not one string"):
+        _checks(tmp_path, _step("print(1)"), bootstrap="echo hi")
+    with pytest.raises(TypeError, match="not one string"):
+        _checks(tmp_path, _step("print(1)"), secrets="opaque-value-1")
+
+
+def test_describe_gives_the_detail_of_a_failed_process_only(tmp_path: Path) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def describe(err: str, out: str) -> str:
+        calls.append((err.strip(), out.strip()))
+        return err.strip().upper()
+
+    failing = "import sys; print('collected'); print('assert 1 == 2', file=sys.stderr); sys.exit(1)"
+    results = _checks(
+        tmp_path,
+        _step("print('fine')", "green"),
+        _step(failing, "red"),
+        _step("import sys; sys.exit(5)", "silent"),
+        _step("import time; time.sleep(30)", "slow", timeout=1),
+        describe=describe,
+    )
+    assert [(r.id, r.detail) for r in results] == [
+        ("green", ""),
+        ("red", "ASSERT 1 == 2"),
+        # With no text from the caller, the exit code is the detail.
+        ("silent", "exited with code 5"),
+        # The runner stopped the process: it says so itself.
+        ("slow", "timed out after 1 s (check timeout)"),
+    ]
+    assert calls == [("assert 1 == 2", "collected"), ("", "")]
+    # A failed bootstrap asks the caller too.
+    (boot,) = _checks(tmp_path, bootstrap=["echo broken >&2; exit 1"], describe=describe)
+    assert (boot.detail, calls[-1]) == ("BROKEN", ("broken", ""))
+    # With no text from the caller, the exit code is the detail of a bootstrap too.
+    (quiet,) = _checks(tmp_path, bootstrap=["exit 3"], describe=describe)
+    assert quiet.detail == "bootstrap exited with code 3"
+    # The runner stopped the bootstrap: it does not ask the caller.
+    asked = len(calls)
+    (capped,) = _checks(
+        tmp_path, bootstrap=["sleep 30"], bootstrap_cap_seconds=0.5, describe=describe
+    )
+    assert capped.timeout_kind == "overall" and len(calls) == asked
+    # A process that could not start has the text of the system as its error output.
+    (missing,) = _checks(tmp_path, Step("missing", ("/no/such/program",), 5), describe=describe)
+    assert missing.exit_code == 127 and "NO SUCH FILE" in missing.detail
 
 
 def test_run_cli_refuses_an_empty_cell_and_a_cell_it_cannot_run(tmp_path: Path) -> None:
@@ -3008,3 +3320,259 @@ def test_surface_cli_env_defaults_override_and_fail_closed(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_no_cut_or_change_of_the_caller_shows_a_part_of_a_value(tmp_path: Path) -> None:
+    """Reviews of the runner (#426): ``describe`` read the output as written, then the output
+    that the pattern rules had not read. It reads the redacted end of each output now."""
+    key = "-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END KEY-----"
+    token = "opaque-token-abcdefgh"
+    code = (
+        f"import sys; print('before'); print({key!r}); print('after'); "
+        f"print('boom ' + {token!r}, file=sys.stderr); sys.exit(1)"
+    )
+    for describe in (
+        lambda err, out: out.splitlines()[1],
+        lambda err, out: err[:20],
+        lambda err, out: err.strip().upper(),
+    ):
+        (row,) = _checks(tmp_path, _step(code), secrets=(key, token), describe=describe)
+        shown = row.detail + row.stdout_tail + row.stderr_tail
+        assert "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" not in shown, row.detail
+        assert "opaque-token" not in shown.lower(), row.detail
+        assert "describe raised" not in row.detail
+    # What the pattern rules hide is hidden before the caller cuts a line.
+    database = "postgresql://app:s3cretpw99@db.internal:5432/appdb"
+    lines = (
+        "connect failed: postgresql://app:hunter2hunter2@db:5432/app\n"
+        "Authorization: Bearer abcdefghijklmnop1234\n"
+        "auth failed (s3cretpw99)\n"
+    )
+    leak = f"import sys; print({lines!r}, file=sys.stderr); sys.exit(1)"
+    for describe in (
+        lambda err, out: (err + out).strip().splitlines()[0][:200],
+        lambda err, out: err.splitlines()[1].split()[-1],
+        lambda err, out: err.upper(),
+    ):
+        (row,) = _checks(tmp_path, _step(leak), secrets=(database,), describe=describe)
+        for part in ("hunter2hunter2", "abcdefghijklmnop1234", "s3cretpw99"):
+            assert part.lower() not in row.detail.lower(), row.detail
+    # A cut of the answer ends at a line end: a URL without its host still holds its password.
+    url = "https://admin:pa|ssw0rdXYZ@db.example.com/x"
+    (cut,) = _checks(
+        tmp_path, _step("import sys; sys.exit(1)"), describe=lambda err, out: "d" * 7970 + " " + url
+    )
+    assert cut.detail == "exited with code 1"
+
+
+def test_overlapping_values_and_a_key_of_a_variable_go_as_one_mark(tmp_path: Path) -> None:
+    code = "print('token-abc-123-xyz-long'); print('password=pw-12345678 and pw-12345678')"
+    (row,) = _checks(
+        tmp_path,
+        _step(code),
+        secrets=("token-abc-123", "abc-123-xyz-long"),
+        env={"PATH": os.environ["PATH"], "DB_PASSWORD": "pw-12345678"},
+    )
+    assert row.stdout_tail == "[REDACTED]\npassword=[REDACTED] and [REDACTED:DB_PASSWORD]\n"
+    # The detail of the caller reads the marks, and no rule reads into one.
+    (failed,) = _checks(
+        tmp_path,
+        _step(code + "; import sys; sys.exit(1)"),
+        env={"PATH": os.environ["PATH"], "DB_PASSWORD": "pw-12345678"},
+        describe=lambda err, out: out.splitlines()[1],
+    )
+    assert failed.detail == "password=[REDACTED] and [REDACTED:DB_PASSWORD]"
+    # A variable and a value of the caller that overlap give one mark, with no name.
+    (both,) = _checks(
+        tmp_path,
+        _step("print('tok-1234567890-more')"),
+        secrets=("1234567890-more",),
+        env={"PATH": os.environ["PATH"], "API_TOKEN": "tok-1234567890"},
+    )
+    assert both.stdout_tail == "[REDACTED]\n"
+
+
+def test_a_describe_that_raises_keeps_the_rows_of_the_run(tmp_path: Path) -> None:
+    seen: list[str] = []
+    rows = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(3)", "a"),
+        _step("print('ok')", "b"),
+        describe=lambda err, out: 1 / 0,
+        on_result=lambda row: seen.append(row.id),
+    )
+    assert seen == ["a", "b"]
+    assert rows[0].detail == "exited with code 3; describe raised ZeroDivisionError"
+    assert rows[1].passed
+
+
+def test_a_cut_of_a_long_output_keeps_the_words_before_a_token(tmp_path: Path) -> None:
+    """Second review of #426: the window started at a space between ``Bearer`` and its token,
+    so no rule saw the token. It starts at a line now."""
+    code = "print('w ' * 600 + 'x' * 7500 + 'Bearer abcdefghijklmnop1234'); print('ok\\n' * 300)"
+    (row,) = _checks(tmp_path, _step(code))
+    assert "abcdefghijklmnop1234" not in row.stdout_tail
+    assert row.stdout_tail.endswith("ok\n\n")
+
+
+def test_values_that_touch_or_repeat_go_as_one_mark(tmp_path: Path) -> None:
+    code = "print('abcd1234efgh5678'); print('ababab')"
+    (row,) = _checks(tmp_path, _step(code), secrets=("abcd1234", "efgh5678", "abab"))
+    assert row.stdout_tail == "[REDACTED]\n[REDACTED]\n"
+
+
+def test_a_value_in_a_url_query_keeps_its_mark(tmp_path: Path) -> None:
+    """``redact_url`` encodes the query again: a placeholder must come through it."""
+    code = "print('callback https://api.example.com/cb?state=opaque-state-12345&x=1')"
+    (row,) = _checks(tmp_path, _step(code), secrets=("opaque-state-12345",))
+    assert "opaque-state-12345" not in row.stdout_tail
+    assert "%EE" not in row.stdout_tail and "REDACTEDHOLD" not in row.stdout_tail
+    assert "REDACTED" in row.stdout_tail
+
+
+def test_the_tail_is_cut_after_the_marks_go_back(tmp_path: Path) -> None:
+    secret = "opaque-" + "q" * 30
+    code = f"print('start ' + {secret!r} + ' ' + 'b' * 1990)"
+    (row,) = _checks(tmp_path, _step(code), secrets=(secret,))
+    assert row.stdout_tail == ("start [REDACTED] " + "b" * 1990 + "\n")[-2000:]
+
+
+def test_the_answer_of_describe_goes_through_the_pattern_rules(tmp_path: Path) -> None:
+    """``describe`` may add text that no output held (a file it reads, a client it calls)."""
+    (row,) = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(1)"),
+        describe=lambda err, out: "Authorization: Bearer abcdefghijklmnop1234",
+    )
+    assert "abcdefghijklmnop1234" not in row.detail
+    assert row.detail.startswith("Authorization:")
+
+
+def test_text_that_looks_like_a_placeholder_is_kept(tmp_path: Path) -> None:
+    """The placeholder carries a random nonce: printed text that names one stays as it is."""
+    code = "print('REDACTEDHOLDN0X and opaque-secret-123')"
+    (row,) = _checks(tmp_path, _step(code), secrets=("opaque-secret-123",))
+    assert row.stdout_tail == "REDACTEDHOLDN0X and [REDACTED]\n"
+
+
+def test_a_weak_value_does_not_hide_a_key_from_the_rules(tmp_path: Path) -> None:
+    """Third review of #426: a value held before the rules broke the key or scheme that a
+    rule reads, and the credential after it showed."""
+    cases = [
+        ({"JWT_SECRET": "secret"}, (), "client_secret=abc123XYZtopsecret", "abc123XYZtop"),
+        ({"REDIS_PASSWORD": "redis"}, (), "rediss://default:R3disPw999@cache:6380/0", "R3disPw999"),
+        ({"DB_PASSWORD": "password"}, (), "db_password: hunter2hunter2", "hunter2hunter2"),
+        ({}, ("pass",), "password=hunter2hunter2", "hunter2hunter2"),
+        ({"MY_TOKEN": "myid:"}, (), "id myid:ghp_abcdefghijklmnop1234", "abcdefghijklmnop1234"),
+    ]
+    for env, secrets, line, hidden in cases:
+        code = f"import sys; print({line!r}); print({line!r}, file=sys.stderr); sys.exit(1)"
+        (row,) = _checks(
+            tmp_path,
+            _step(code),
+            env={"PATH": os.environ["PATH"], **env},
+            secrets=secrets,
+            describe=lambda err, out: err.strip(),
+        )
+        assert hidden not in row.stdout_tail + row.stderr_tail + row.detail, (line, row.detail)
+
+
+def test_the_rules_see_a_key_on_the_line_before_the_window(tmp_path: Path) -> None:
+    code = (
+        "import sys; print('x' * 500 + ' password:'); print('  hunter2hunter2'); "
+        "print('o' * 7840); sys.exit(1)"
+    )
+    # ``describe`` reads the start of the window, where the value is.
+    (row,) = _checks(tmp_path, _step(code), describe=lambda err, out: out[:600])
+    assert "hunter2hunter2" not in row.detail
+    assert "password:" in row.detail
+
+
+def test_a_window_never_starts_inside_a_line(tmp_path: Path) -> None:
+    """The window would start between ``Bearer `` and its token if it started mid-line."""
+    token = "abcdefghijklmnop1234"
+    line = "w " * 1200 + "Bearer " + token
+    rest = "o" * (8000 - len(token) - 2) + "\n"
+    code = f"import sys; sys.stdout.write({line!r} + chr(10) + {rest!r}); sys.exit(1)"
+    # ``describe`` reads the start of the window, where the token would be.
+    (row,) = _checks(tmp_path, _step(code), describe=lambda err, out: out[:100])
+    assert token not in row.detail
+    assert row.detail == rest[:100]
+
+
+def test_text_of_an_answer_that_looks_like_a_held_mark_is_kept(tmp_path: Path) -> None:
+    """The marks of an answer are held under a random nonce while the rules run."""
+    (row,) = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(1)"),
+        describe=lambda err, out: "MARKN0X stays",
+    )
+    assert row.detail == "MARKN0X stays"
+
+
+def test_the_rest_of_a_value_next_to_a_rules_mark_goes_too(tmp_path: Path) -> None:
+    """Fourth review of #426: a rule's match can end inside a value and leave the rest."""
+    cases = [
+        ({"DB_PASSWORD": "Xy7;kP2&mQ9z"}, "password=Xy7;kP2&mQ9z", "kP2&mQ9z"),
+        ({"API_TOKEN": "abcd!efgh5678"}, "auth: Bearer abcd!efgh5678", "efgh5678"),
+        (
+            {"API_KEY": "AbC1+dEf/GhI2=="},
+            "get https://api.example.com/x?cursor=AbC1+dEf/GhI2==&n=1",
+            "GhI2",
+        ),
+    ]
+    for env, line, hidden in cases:
+        code = f"import sys; print({line!r}); sys.exit(1)"
+        (row,) = _checks(
+            tmp_path,
+            _step(code),
+            env={"PATH": os.environ["PATH"], **env},
+            describe=lambda err, out: out.strip(),
+        )
+        assert hidden not in row.stdout_tail + row.detail, (line, row.stdout_tail)
+
+
+def test_a_value_inside_a_rules_mark_is_left_there(tmp_path: Path) -> None:
+    code = "print('password=hunter2hunter2 REDACTED')"
+    (row,) = _checks(tmp_path, _step(code), secrets=("REDACTED",))
+    assert row.stdout_tail == "password=[REDACTED] [REDACTED]\n"
+
+
+def test_a_cut_of_an_answer_never_lands_inside_a_value_before_another(
+    tmp_path: Path,
+) -> None:
+    """Two values: the first ends on the line where the second starts."""
+    first = "AAAA-first-line-secret\n" + "a" * 4000 + "\nAAAA-last"
+    # The cut first falls inside the second; moving before its line lands inside the first.
+    second = "BBBB-start\n" + "b" * 4400
+    (row,) = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(1)"),
+        secrets=(first, second),
+        describe=lambda err, out: "x" * 100 + "\n" + first + " " + second,
+    )
+    assert "AAAA" not in row.detail and "BBBB" not in row.detail
+    assert row.detail == "x" * 100
+
+
+def test_an_answer_that_names_a_value_is_redacted(tmp_path: Path) -> None:
+    token = "opaque-token-abcdefgh"
+    (row,) = _checks(
+        tmp_path,
+        _step("import sys; sys.exit(1)"),
+        secrets=(token,),
+        describe=lambda err, out: f"token {token} refused",
+    )
+    assert row.detail == "token [REDACTED] refused"
+
+
+def test_a_value_that_a_rule_hides_whole_gives_no_name_to_other_marks(
+    tmp_path: Path,
+) -> None:
+    code = "print('password=xyz123456')"
+    (row,) = _checks(
+        tmp_path,
+        _step(code),
+        env={"PATH": os.environ["PATH"], "API_TOKEN": "sk-abcdefghijklmnop"},
+    )
+    assert row.stdout_tail == "password=[REDACTED]\n"
