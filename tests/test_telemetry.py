@@ -583,6 +583,22 @@ def test_redact_keeps_plain_words_that_contain_a_token_prefix() -> None:
     assert "eyJhbGciOiJIUzI1NiJ9.e30.sig" not in redact("jwt eyJhbGciOiJIUzI1NiJ9.e30.sig end")
 
 
+def test_a_token_after_a_json_unicode_escape_is_hidden() -> None:
+    """A JSON encoder writes `<` as `\\u003c` and a space as `\\u0020`: the last hex digit of
+    the escape is not a letter of the token. A plain word is still not cut."""
+    token = "ghp_A1b2C3d4E5f6G7h8"
+    for text in (
+        f"<{token}>",
+        f"\\u003c{token}\\u003e",
+        f"\\u0020{token}",
+        f'{{"msg":"\\u003c{token}"}}',
+    ):
+        assert token not in redact(text), text
+    # A letter, a digit, `_` or `-` before the prefix keeps the word whole, an escape or not.
+    for word in ("risk_free_rate", "\\u0072isk_free_rate", "backup_" + token, "id-" + token):
+        assert redact(word) == word, word
+
+
 def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:
     json_blob = (
         '{"password": "MyS3cret(Pass) with, spaces", '

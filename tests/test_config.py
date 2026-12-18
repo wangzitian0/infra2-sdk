@@ -383,6 +383,38 @@ def test_a_secret_is_hidden_wherever_it_stands_and_the_longer_one_goes_first() -
     assert redact("val [REDACTED]xyz12345 end") == "val [REDACTED:C_TOKEN] end"
 
 
+@pytest.mark.parametrize("order", [("A_TOKEN", "Z_TOKEN"), ("Z_TOKEN", "A_TOKEN")])
+def test_equal_length_secrets_that_overlap_go_in_the_order_of_their_values(
+    order: tuple[str, str],
+) -> None:
+    """Not in the order of the environment and not in the order of the names: the text has the
+    same masks on each run."""
+    values = {"Z_TOKEN": "abcdefgh1", "A_TOKEN": "bcdefgh12"}
+    env = {name: values[name] for name in order}
+    assert_env(_declare(env, secret=tuple(env)), env)
+    assert redact("abcdefgh12") == "[REDACTED:Z_TOKEN]2"
+
+
+def test_a_secret_that_equals_a_piece_of_a_placeholder_does_not_cut_it() -> None:
+    env = {"X_TOKEN": "abcdefghijklm", "Y_PASSWORD": "REDACTED"}
+    assert_env(_declare(env, secret=tuple(env)), env)
+    assert redact("abcdefghijklm REDACTED") == "[REDACTED:X_TOKEN] [REDACTED:Y_PASSWORD]"
+
+
+@pytest.mark.parametrize(
+    "order", [("abc", "bcde", "a"), ("a", "bcde", "abc"), ("bcde", "a", "abc")]
+)
+def test_extra_values_go_one_after_the_other_longest_first(order: tuple[str, ...]) -> None:
+    """One regex over all of them takes the leftmost match and leaves part of an overlapping
+    value (`[REDACTED]de` for the first text)."""
+    assert redact("abcde", extra_secrets=order) == "[REDACTED][REDACTED]"
+    assert redact("abcd", extra_secrets=("ab", "bcd")) == "a[REDACTED]"
+    # An extra value that is a piece of a placeholder does not cut it.
+    assert redact("[REDACTED:A_TOKEN] pw", extra_secrets=("A_TOKEN", "pw")) == (
+        "[REDACTED:A_TOKEN] [REDACTED]"
+    )
+
+
 def test_a_value_that_a_secret_variable_also_holds_is_a_secret() -> None:
     env = {
         "A_ENDPOINT": "https://shared.partner.example",

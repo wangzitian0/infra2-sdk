@@ -4,6 +4,11 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Fixed
+
+- **`telemetry`**: `redact(..., extra_secrets=...)` hides the extra values one after the other, the longest first, as 4.16 did and as the declared secrets do. One regex over all of them took the leftmost match and left part of an overlapping value (`redact("abcde", extra_secrets=("abc", "bcde", "a"))` printed `[REDACTED]de`; it prints `[REDACTED][REDACTED]` again) (`#413`, S2 review).
+- **`telemetry`**: A token after a JSON unicode escape is hidden. `\u003cghp_...` (a JSON encoder writes `<` so) and `\u0020ghp_...` leaked from 4.16.10 on, because the last hex digit of the escape counted as a letter of the token. A letter, a digit, `_` or `-` before the prefix still keeps the word whole (`risk_free_rate`) (`#413`).
+
 ## [4.17.0] - 2026-12-18
 
 ### Added
