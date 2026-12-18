@@ -28,7 +28,7 @@ For a minimal new FastAPI App template with zero Canary probes or file renames, 
   the command. The first revision adopts a table that a platform made, with its rows, and has no
   downgrade.
 - **Three states for infra2.** `/api/canary/status` reports `pass`, `fail` or `unconfigured`
-  for each dependency, which infra2 reads. It runs the probes on each request and keeps no result.
+  for each dependency, which infra2 reads. It runs the probes on each request and keeps no result; requests that arrive together share the run in flight.
   `/health` and `/api/health` are the routes of `init_service`: HTTP 200, and `status` is
   `healthy` or `degraded` with one entry in `checks` for each gating dependency (the SDK keeps
   that result for 5 s). Read the body, not the status code.
@@ -77,7 +77,7 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
   health routes, Todo CRUD, the LLM summary and its SSE stream, the worker and the OTLP export.
   Then it runs the gates of the App against the stack as in a preview
   (`delivery run preview.post --app-url http://127.0.0.1:8000`), and stops Redis, S3 and PostgreSQL in turn (the probe of each turns red, `/api/health` says
-  `degraded`, `/api/canary/status` gives 503 and the gate fails; then each starts again). It needs a container runtime and about two minutes (105 s to 135 s on a laptop, with the image built), so it is not in `local.pre`.
+  `degraded`, `/api/canary/status` gives 503 and the gate fails; then each starts again). It needs a container runtime and about two minutes (105 s with the image built, 145 s with the build), so it is not in `local.pre`.
 - Image: `Dockerfile` installs the built wheel from `dist/` (`uv build --wheel`), as an App
   installs the SDK, and the `canary` group from `uv.lock`. `.dockerignore` keeps `src/` out of
   the build context. `scripts/check_canary_image_sdk.sh` fails when the image runs another SDK

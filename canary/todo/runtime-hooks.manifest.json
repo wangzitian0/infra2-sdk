@@ -169,7 +169,7 @@
       "argv": [
         "sh",
         "-c",
-        "exec python3 -m infra2_sdk.delivery surface --url \"${TARGET_URL:-$APP_URL}\" --timeout-seconds 30 --expect-status 'POST:/api/todos/summary=301,302,303,307,308,401,403'"
+        "exec python3 -m infra2_sdk.delivery surface --url \"${TARGET_URL:-$APP_URL}\" --timeout-seconds 10 --interval-seconds 4 --expect-status 'POST:/api/todos/summary=301,302,303,307,308,401,403'"
       ],
       "needs": [
         "running_service"
@@ -179,7 +179,7 @@
       ],
       "writes": false,
       "accepts_scale": false,
-      "timeout_seconds": 60,
+      "timeout_seconds": 30,
       "cells": [
         "staging.post",
         "prod.post",

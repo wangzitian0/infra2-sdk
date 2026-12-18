@@ -39,12 +39,12 @@ def _run_row(
 ) -> subprocess.CompletedProcess[str]:
     """One row of the hooks manifest as the platform runs it: its argv from the repository root.
 
-    `deadline` replaces the 30 s of `--timeout-seconds` of a row, so that a failing row ends soon.
+    `deadline` replaces the 10 s of `--timeout-seconds` of a row, so that a failing row ends soon.
     """
     argv = list(ROWS[row_id].argv)
     if deadline is not None:
-        assert "--timeout-seconds 30" in argv[-1], argv
-        argv[-1] = argv[-1].replace("--timeout-seconds 30", f"--timeout-seconds {deadline}")
+        assert "--timeout-seconds 10 " in argv[-1], argv
+        argv[-1] = argv[-1].replace("--timeout-seconds 10 ", f"--timeout-seconds {deadline} ")
     return subprocess.run(
         argv,
         cwd=REPO,
@@ -213,6 +213,12 @@ def test_the_sso_row_is_the_sdk_check_of_the_login_wall_of_the_llm_route() -> No
     assert row.resolve_cells() == ("staging.post", "prod.post", "scheduled_audit")
     assert "infra2_sdk.delivery surface" in row.argv[-1]
     assert row.required_env == ("APP_URL",)
+    # An open route is POSTed again until the deadline of the check: few attempts (the route may
+    # call the model), and the row outlives its own deadline.
+    deadline = int(row.argv[-1].split("--timeout-seconds ")[1].split()[0])
+    interval = int(row.argv[-1].split("--interval-seconds ")[1].split()[0])
+    assert deadline // interval <= 3, (deadline, interval)
+    assert row.timeout_seconds > deadline
     expected = [a for a in row.argv[-1].split("'") if a.startswith("POST:")]
     assert len(expected) == 1, row.argv
     method_path, codes = expected[0].split("=")

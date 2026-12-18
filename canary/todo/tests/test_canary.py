@@ -838,14 +838,63 @@ def test_a_run_of_the_status_probes_that_raises_fails_the_requests_that_wait_for
     monkeypatch.setattr(todo_mod, "run_all_checks", _run)
     client = TestClient(todo_mod.fastapi_app, raise_server_exceptions=False)
     start = threading.Barrier(3)
+    codes: list[int | None] = [None] * 3
 
-    def _get(_: int) -> int:
+    def _get(i: int) -> None:
         start.wait()
-        return client.get("/api/canary/status").status_code
+        codes[i] = client.get("/api/canary/status").status_code
 
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        codes = [f.result(timeout=10) for f in [pool.submit(_get, i) for i in range(3)]]
+    # Daemon threads: a request that waits for ever must fail the test, not block the exit.
+    threads = [threading.Thread(target=_get, args=(i,), daemon=True) for i in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(t.is_alive() for t in threads), "a request waits for ever for a run that failed"
     assert codes == [500, 500, 500]
+
+
+def test_a_run_that_stops_with_a_base_exception_fails_the_requests_that_wait_for_it(
+    monkeypatch,
+) -> None:
+    class Stop(BaseException):
+        pass
+
+    todo_mod = load_todo_module("todo_app_status_run_base_exception")
+
+    def _run() -> dict[str, Any]:
+        time.sleep(0.4)
+        raise Stop
+
+    monkeypatch.setattr(todo_mod, "run_all_checks", _run)
+    start = threading.Barrier(3)
+    seen: list[BaseException | None] = [None] * 3
+
+    def _call(i: int) -> None:
+        start.wait()
+        try:
+            todo_mod._shared_status_run()
+        except BaseException as exc:  # noqa: BLE001
+            seen[i] = exc
+
+    threads = [threading.Thread(target=_call, args=(i,), daemon=True) for i in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(t.is_alive() for t in threads), "a request waits for ever"
+    assert all(isinstance(e, Stop) for e in seen), seen
+    assert todo_mod._STATUS_RUN is None, "the failed run is not kept"
+
+
+def test_the_image_runs_as_the_user_of_the_platform_and_migrates_before_the_app() -> None:
+    dockerfile = (TODO_DIR / "Dockerfile").read_text()
+    assert "\nUSER 65532:65532\n" in dockerfile
+    assert "chown" not in dockerfile, "a chown of /app copies the 150 MB venv into a new layer"
+    assert (
+        'CMD ["sh", "-c", "alembic -c /app/alembic.ini upgrade head && exec python /app/app.py"]'
+        in (dockerfile)
+    )
 
 
 def test_the_stack_check_cuts_each_gating_dependency_of_the_app() -> None:
