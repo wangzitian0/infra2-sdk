@@ -75,6 +75,11 @@ def _all_names(tree: ast.Module) -> list[str]:
 
 
 def _literal_all(tree: ast.Module) -> list[str] | None:
+    if any(
+        isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name) and n.target.id == "__all__"
+        for n in ast.walk(tree)
+    ):
+        return None
     for node in tree.body:
         targets: list[ast.expr] = []
         value: ast.expr | None = None

@@ -204,7 +204,13 @@ def test_a_positional_parameter_that_becomes_keyword_only_is_a_break() -> None:
 
 
 @pytest.mark.parametrize(
-    "all_line", ['__all__ = ("a", *OTHER)', "__all__ = list(OTHER)", "__all__ += ['x']"]
+    "all_line",
+    [
+        '__all__ = ("a", *OTHER)',
+        "__all__ = list(OTHER)",
+        "__all__ += ['x']",
+        '__all__ = ["a"]\n__all__ += ["x"]',
+    ],
 )
 def test_an_all_that_is_not_a_literal_gives_no_answer(all_line: str) -> None:
     with pytest.raises(guard.NoAnswer):
