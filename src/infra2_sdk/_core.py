@@ -225,9 +225,28 @@ DEPLOYED_TIERS: Final[frozenset[EnvironmentTier]] = frozenset(
 )
 
 
+_TRUE_WORDS: Final[frozenset[str]] = frozenset({"1", "true", "yes"})
+_FALSE_WORDS: Final[frozenset[str]] = frozenset({"0", "false", "no"})
+
+
 def is_github_actions(value: str | None) -> bool:
     """True for the values of ``GITHUB_ACTIONS`` that mean a GitHub Actions run."""
-    return str(value or "").strip().lower() in {"1", "true", "yes"}
+    return str(value or "").strip().lower() in _TRUE_WORDS
+
+
+def parse_bool_env(raw: str | None, *, default: bool, label: str) -> bool:
+    """A boolean variable: ``1``, ``true`` or ``yes``, ``0``, ``false`` or ``no``, in any case.
+
+    A variable that is unset or blank has the default, as for every other variable of the SDK;
+    any other word is a ``ValueError`` that names ``label``."""
+    word = (raw or "").strip().lower()
+    if not word:
+        return default
+    if word in _TRUE_WORDS:
+        return True
+    if word in _FALSE_WORDS:
+        return False
+    raise ValueError(f"{label} must be a boolean (true/false), got {word!r}")
 
 
 def environment_name(raw: str, *, github_actions: bool = False) -> str:
