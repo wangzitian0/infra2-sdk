@@ -8,6 +8,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 - **CI**: `scripts/check_minor_bump.py` refuses a new minor or major line when the public API has no removal, rename or incompatible signature change since the previous release tag, and names the patch version to use. It runs in the `package` job and in `release.yml` before the tag is published (`#413`). Replay: `v4.16.10` to `v4.17.0` and `v4.17.3` to `v4.18.0` are allowed (each removes a command-line option or a parameter).
 
+### Fixed
+
+- **`app-release-tag`**: a 403 from the creation of the tag (`HTTP 403 Resource not accessible by integration`, which GitHub gives when the commit lies after a commit that edits `.github/workflows` and the token of an Actions run lacks the `workflows` permission) fails the run with one message: it names the version, the commit, the `workflows` permission and the recovery (a person with write access creates the tag at that commit; the images already carry it, and the next run continues). It was the bare `HTTP 403` of every scheduled run until a person tagged by hand. `docs/app-release-tag.md` has a row for it (#445).
+
 ## [4.18.0] - 2026-12-18
 
 Upgrading from 4.17: the changes that an App can see, each described below.

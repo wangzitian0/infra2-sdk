@@ -459,9 +459,33 @@ def _api_create_tag(repo: str, token: str) -> CreateTag:
                 if response.status != 201:
                     raise StepError(f"create tag {tag}: HTTP {response.status}")
         except urllib.error.HTTPError as exc:
+            accepted = str(
+                exc.headers.get("X-Accepted-Github-Permissions", "") if exc.headers else ""
+            )
+            if exc.code == 403 and "workflows" in accepted:
+                raise StepError(_forbidden_tag_message(tag, sha)) from exc
             raise StepError(f"create tag {tag}: HTTP {exc.code} {exc.read()[:200]!r}") from exc
 
     return create_tag
+
+
+def _forbidden_tag_message(tag: str, sha: str) -> str:
+    """The one message for a 403 on tag creation (#445).
+
+    The response header `X-Accepted-Github-Permissions` asks for `workflows=write` when the
+    commit lies after a commit that edits `.github/workflows`; the token of an Actions run
+    cannot hold that permission. A 403 without that header (a caller without `contents: write`,
+    a rate limit) keeps the generic message. The images already carry the tag, so a person
+    creates the ref and the next run goes on from there.
+    """
+    return (
+        f"create tag {tag} at {sha}: HTTP 403 (Resource not accessible by integration). "
+        "GitHub asks for the `workflows` permission to create this ref, and the token of an "
+        "Actions run cannot hold it. The images already carry "
+        f"{tag}. Recovery: a person with write access creates the tag at this commit "
+        f"(`git tag {tag} {sha} && git push origin {tag}`); the next run continues from it. "
+        "See docs/app-release-tag.md of infra2-sdk, section `A run that stays red`."
+    )
 
 
 def _api_tag_exists(repo: str, token: str) -> RefExists:
