@@ -61,7 +61,17 @@ trains.
    and what replaces it. For each removed name or parameter, a search of infra2,
    finance_report and truealpha. *Manual*.
 3. **Compatibility** — the rule of README "Versions": a line that an App pins changes
-   incompatibly only on a new minor line. *Manual*.
+   incompatibly only on a new minor line, and a new minor line needs an incompatible change.
+   *Auto*: `scripts/check_minor_bump.py` (the `package` job and `release.yml`) compares the
+   public API with the newest older release tag and refuses a new minor or major line when
+   nothing was removed, renamed or narrowed; its message names the patch version to use. It
+   reads `__all__` of the public modules (parameters, fields, `Literal` members, methods, enum
+   members), the command-line options and sub-commands, the cells and capabilities of
+   `stages.yaml`, and the inputs, outputs and secrets of each reusable workflow. It cannot see
+   a stricter validator or a narrower type: declare such a change in the `## [X.Y.0]` section
+   of the CHANGELOG as a line `- **Incompatible**: <what an App changes>`. Run it before the
+   release pull request: `uv run --no-project --with pyyaml python scripts/check_minor_bump.py`.
+   *Manual*: the rest.
 4. **Merged changes** — each pull request of the release passed CI and, for a change of
    behavior, an independent review with no open high or middle finding. *Manual*.
 5. **Documents** — README and `docs/<module>.md` state only what the code does.

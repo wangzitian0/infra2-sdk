@@ -81,10 +81,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.11"
           enable-cache: true
+      # A new minor line needs an incompatible change of the public API (README Versions).
+      - name: A new minor line has an incompatible change
+        run: uv run --no-project --with pyyaml python scripts/check_minor_bump.py --head HEAD
       - run: uv build
       - uses: actions/upload-artifact@v4
         with:

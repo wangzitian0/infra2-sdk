@@ -30,6 +30,8 @@ jobs:
         run: |
           branch="$(scripts/check_release_branch.sh "$GITHUB_REF_NAME" "$GITHUB_SHA")"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
+      - name: Verify a new minor line has an incompatible change of the public API
+        run: uv run --no-project --with pyyaml python scripts/check_minor_bump.py --head "$GITHUB_SHA"
       - name: Verify tag matches package version
         run: |
           package_version="$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
