@@ -47,15 +47,22 @@ _SENSITIVE_WORD_STEMS = (
     r"secret[_-]?key|private[_-]?key|credential|authorization|auth|cookies?|"
     r"set[_-]?cookie|dsn|webhook|webhook[_-]?url|signature|sig|passphrase|bearer|jwt"
 )
-# A variable whose last word is one of these holds a secret: DB_PASSWORD, LLM_API_KEY,
-# VAULT_SECRET_ID, not REDIS_KEY_PREFIX or LLM_MAX_TOKENS. A word that only says how the value
-# is written follows it (SECRET_KEY_BASE, TOKEN_VALUE, API_KEY_1, SIGNING_KEY_B64): the runner
-# hid those before, and a missing secret is a leak. ``PWD`` alone is the working
-# directory of a shell, so only ``DB_PWD`` and the like are secret.
+# A variable that has one of these words holds a secret (DB_PASSWORD, LLM_API_KEY,
+# VAULT_SECRET_ID, SECRET_KEY_BASE, GOOGLE_CREDENTIALS_JSON), unless a word after it says the
+# value is no secret (REDIS_KEY_PREFIX, KEY_ID, TOKEN_FILE, TOKEN_TTL). A missing secret is a
+# leak, an extra one is noise: a word after the secret word that is not in the list below keeps
+# the variable secret. ``PWD`` alone is the working directory of a shell, so only ``DB_PWD``
+# and the like are secret.
+_NOT_A_VALUE_WORDS = (
+    "PREFIX|SUFFIX|TTL|IDS?|FILE|PATH|DIR|NAME|LENGTH|LEN|SIZE|MIN|MAX|COUNT|EXPIRY|EXPIRES|"
+    "EXPIRATION|HEADER|HINT|HASH|URL|ENDPOINT|HOST|PORT|TIMEOUT|SECONDS|INTERVAL|ENABLED|"
+    "DISABLED|MODE|TYPE|KIND|ROLE|VERSION|FORMAT|ALGORITHM|ALG|PROVIDER|DOMAIN|REALM|SCOPE|"
+    "LINE|FIELD|LABEL|TITLE|COMMAND|CMD|FLAG|POLICY|LIFETIME|ROTATION|REQUIRED|DEFAULT"
+)
 _SECRET_ENV_RE = re.compile(
     r"(?:^|_)(?:SECRET_ID|(?:SECRET|TOKEN|PASSWORD|PASSWD|PASS|PASSPHRASE|KEY|APIKEY|AUTH|"
     r"CREDENTIALS?|COOKIE|WEBHOOK|DSN|BEARER|JWT)(?:_URL)?)"
-    r"(?:_(?:VALUE|BASE|DATA|CONTENT|STRING|TEXT|B64|BASE64|PEM|[0-9]+))*$|_PWD$",
+    rf"(?:_(?!(?:{_NOT_A_VALUE_WORDS})(?:_|$))[A-Z0-9]+)*$|_PWD$",
     re.I,
 )
 _PRIVATE_KEY_BLOCK_RE = re.compile(
