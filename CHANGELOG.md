@@ -2,6 +2,12 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Added
+
+- **CI**: `scripts/check_minor_bump.py` refuses a new minor or major line when the public API has no removal, rename or incompatible signature change since the previous release tag, and names the patch version to use. It runs in the `package` job and in `release.yml` before the tag is published (`#413`). Replay: `v4.16.10` to `v4.17.0` and `v4.17.3` to `v4.18.0` are allowed (each removes a command-line option or a parameter).
+
 ## [4.18.0] - 2026-12-18
 
 Upgrading from 4.17: the changes that an App can see, each described below.
