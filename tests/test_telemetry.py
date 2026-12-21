@@ -29,6 +29,7 @@ from opentelemetry.trace import Link, SpanKind, Status, StatusCode
 from pydantic import ValidationError
 
 from infra2_sdk.config import EnvironmentManifest
+from infra2_sdk.delivery import Step, run_checks
 from infra2_sdk.http import create_http_client
 from infra2_sdk.llm import LlmSettings
 from infra2_sdk.storage import Postgres, Redis
@@ -741,6 +742,94 @@ def test_a_declared_secret_that_is_a_random_token_keeps_its_name(
     Telemetry.init("label", log_level=None)
     assert redact(f"pw {token} ok") == "pw [REDACTED:CUSTOM_TOKEN] ok"
     assert redact(f"other {_spread(31, 41)} ok") == "other [REDACTED] ok"
+
+
+# Is the value of this environment variable a secret? Its last word says so.
+_SECRET_ENV_NAMES = {
+    "DB_PASSWORD": True,
+    "LLM_API_KEY": True,
+    "GITHUB_TOKEN": True,
+    "PG_PASS": True,
+    "DEPLOY_SSH_KEY": True,
+    "DB_PWD": True,
+    "MY_APIKEY": True,
+    "AWS_CREDENTIALS": True,
+    "VAULT_SECRET_ID": True,
+    "FEISHU_WEBHOOK_URL": True,
+    "SENTRY_DSN": True,
+    "REDISCLI_AUTH": True,
+    "KEY_PASSPHRASE": True,
+    "USER_JWT": True,
+    "BEARER": True,
+    "SECRET_KEY_BASE": True,  # the runner hid these through "any word"
+    "PASSWORD_VALUE": True,
+    "TOKEN_VALUE": True,
+    "API_KEY_1": True,
+    "SIGNING_KEY_B64": True,
+    "KEY_PEM": True,
+    "GOOGLE_CREDENTIALS_JSON": True,
+    "SIGNING_KEY_HEX": True,
+    "SECRET_KEY_BASE_DEV": True,
+    "API_TOKEN_B64URL": True,
+    "SECRET_FILE_CONTENT": True,  # a word after FILE says it is the content
+    "ADMIN_PASSWORD_DEFAULT": True,
+    "AUTH_DEBUG": False,
+    "COOKIE_SECURE": False,
+    "DB_PWD_VALUE": True,
+    "VAULT_SECRET_ID_PATH": False,
+    "SECRET_ID_URL": True,
+    "DB_PASSWORD_FILE": False,
+    "TOKEN_BASE_URL": False,
+    "TOKEN_TTL": False,
+    "PASSWORD_HASH": False,
+    "PWD": False,  # the working directory of a shell
+    "OLDPWD": False,
+    "REDIS_KEY_PREFIX": False,
+    "LLM_MAX_TOKENS": False,
+    "KEY_ID": False,
+    "TOKEN_FILE": False,
+    "PASS_LINE": False,
+    "DEFAULT_API_KEY_NAME": False,
+    "MIN_PASSWORD_LENGTH": False,
+    "VAULT_ROLE_ID": False,
+}
+
+
+def _values_of_the_names() -> dict[str, str]:
+    return {name: f"value-of-{n}-for-the-test" for n, name in enumerate(_SECRET_ENV_NAMES)}
+
+
+def _check_the_names(surface: str, values: dict[str, str], text: str) -> None:
+    for name, secret in _SECRET_ENV_NAMES.items():
+        assert (values[name] not in text) is secret, f"{surface}: {name}"
+        if secret:
+            assert f"[REDACTED:{name}]" in text, f"{surface}: {name}"
+
+
+def test_the_redaction_hides_the_value_of_a_variable_that_has_a_secret_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values = _values_of_the_names()
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    Telemetry.init("env-rule", log_level=None)
+    _check_the_names("redact", values, redact("\n".join(values.values())))
+
+
+def test_the_runner_hides_the_value_of_a_variable_that_has_a_secret_name(tmp_path: Path) -> None:
+    """The variables are in the ``env`` of the run only: the process holds none of them."""
+    values = _values_of_the_names()
+    code = f"print({chr(10).join(values.values())!r})"
+    (row,) = run_checks(
+        [Step("print", (sys.executable, "-c", code), 20)],
+        bootstrap=[],
+        bootstrap_cap_seconds=20.0,
+        budget_seconds=60,
+        stop_on_fail=False,
+        env={"PATH": os.environ["PATH"], **values},
+        cwd=tmp_path,
+    )
+    _check_the_names("run_checks", values, row.stdout_tail)
 
 
 def test_the_pattern_passes_take_linear_time_on_a_long_unbroken_value() -> None:

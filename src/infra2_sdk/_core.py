@@ -47,10 +47,32 @@ _SENSITIVE_WORD_STEMS = (
     r"secret[_-]?key|private[_-]?key|credential|authorization|auth|cookies?|"
     r"set[_-]?cookie|dsn|webhook|webhook[_-]?url|signature|sig|passphrase|bearer|jwt"
 )
-_SECRET_ENV_RE = re.compile(
-    r"(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|KEY|AUTH|CREDENTIAL|COOKIE|WEBHOOK|DSN)(?:_URL)?$",
-    re.I,
-)
+# The words of a variable name (split at ``_``). A variable holds a secret when it has a secret
+# word and its last word does not say that the value is something else (REDIS_KEY_PREFIX,
+# KEY_ID, TOKEN_FILE, TOKEN_TTL, AUTH_PROVIDER). Anything else after the secret word keeps it
+# secret (DB_PASSWORD, SECRET_KEY_BASE, SECRET_FILE_CONTENT, GOOGLE_CREDENTIALS_JSON,
+# SIGNING_KEY_HEX): a missing secret is a leak, an extra one is noise. ``WEBHOOK_URL`` and
+# ``DSN_URL`` are secret: the word before ``URL`` is a secret word. ``PWD`` alone is the
+# working directory of a shell, so only ``DB_PWD`` and the like are secret.
+_SECRET_ENV_WORDS = frozenset(
+    {
+        "SECRET", "TOKEN", "PASSWORD", "PASSWD", "PASS", "PASSPHRASE", "KEY", "APIKEY",
+        "AUTH", "CREDENTIAL", "CREDENTIALS", "COOKIE", "WEBHOOK", "DSN", "BEARER", "JWT",
+    }
+)  # fmt: skip
+_NOT_A_VALUE_WORDS = frozenset(
+    {
+        "PREFIX", "SUFFIX", "TTL", "ID", "IDS", "FILE", "PATH", "DIR", "NAME", "LENGTH", "LEN",
+        "SIZE", "MIN", "MAX", "COUNT", "EXPIRY", "EXPIRES", "EXPIRATION", "HEADER", "HINT",
+        "HASH", "URL", "ENDPOINT", "HOST", "PORT", "TIMEOUT", "SECONDS", "MINUTES", "HOURS",
+        "DAYS", "RETRIES", "ATTEMPTS", "INTERVAL", "ENABLED", "DISABLED", "MODE", "TYPE", "KIND",
+        "ROLE", "VERSION", "FORMAT", "ALGORITHM", "ALG", "PROVIDER", "DOMAIN", "REALM", "SCOPE",
+        "LINE", "FIELD", "LABEL", "TITLE", "COMMAND", "CMD", "FLAG", "POLICY", "LIFETIME",
+        "ROTATION", "REQUIRED", "DEBUG", "LEVEL", "SECURE", "SAMESITE", "SOCK", "CACHE",
+        "BACKEND", "METHOD", "STRATEGY", "SERVER", "CLIENT", "ISSUER", "AUDIENCE", "USER",
+        "REGION", "JAR",
+    }
+)  # fmt: skip
 _PRIVATE_KEY_BLOCK_RE = re.compile(
     # A PEM private key, also with its newlines escaped; a block that is cut off goes to the end.
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
@@ -769,6 +791,23 @@ def _scrubbed_form(value: str) -> str | None:
     return form if has_host and len(form) >= _CONFIG_MIN_LEN else None
 
 
+def is_secret_env_name(name: str) -> bool:
+    """Whether the value of the environment variable ``name`` is a secret, by its name."""
+    words = name.upper().split("_")
+    if words[-1] == "PWD" and len(words) > 1:
+        return True
+    if words[-2:] == ["SECRET", "ID"] or words[-3:] == ["SECRET", "ID", "URL"]:
+        return True
+    last = words[-1]
+    if last == "URL" and len(words) > 1 and words[-2] in _SECRET_ENV_WORDS:
+        return True
+    if last in _NOT_A_VALUE_WORDS:
+        return False
+    if len(words) > 1 and "PWD" in words:
+        return True
+    return any(word in _SECRET_ENV_WORDS for word in words)
+
+
 def _collect_redaction_values(
     environ: Mapping[str, str],
     *,
@@ -801,7 +840,7 @@ def _collect_redaction_values(
             found.update(_extract_url_secrets(cleaned))
             if key == RuntimeEnvKey.OTEL_EXPORTER_OTLP_HEADERS.value:
                 found.update(_extract_header_secrets(cleaned))
-        elif _SECRET_ENV_RE.search(key):
+        elif is_secret_env_name(key):
             if len(cleaned) >= _HEURISTIC_SECRET_MIN_LEN:
                 found.add(cleaned)
             found.update(_extract_url_secrets(cleaned))
