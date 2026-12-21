@@ -16,6 +16,7 @@ from typing import Any
 from opentelemetry import propagate
 
 from infra2_sdk._core import (
+    REQUEST_ID_HEADER,
     TRANSIENT_HTTP_STATUSES,
     compute_backoff_delay,
     default_user_agent,
@@ -30,8 +31,8 @@ _IDEMPOTENT_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "PUT", "DELETE",
 
 
 def _inject_correlation_headers(headers: Any) -> None:
-    if "X-Request-ID" not in headers and (rid := current_request_id()):
-        headers["X-Request-ID"] = rid
+    if REQUEST_ID_HEADER not in headers and (rid := current_request_id()):
+        headers[REQUEST_ID_HEADER] = rid
     propagate.inject(headers)
 
 

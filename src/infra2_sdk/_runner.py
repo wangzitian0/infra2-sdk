@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -20,7 +19,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from infra2_sdk._core import _extract_url_secrets, is_secret_env_name, redact_value
+from infra2_sdk._core import (
+    PLACEHOLDER_RE,
+    _extract_url_secrets,
+    is_secret_env_name,
+    redact_value,
+)
 
 # The process gets only these ambient variables, plus the variables that the manifest names.
 PASSTHROUGH_ENV = frozenset(
@@ -50,8 +54,6 @@ _REDACTED = "[REDACTED]"
 _CUT = f"[cut: no line break in the last {_PATTERN_WINDOW} characters]"
 # A short line before the window is read too: a key on it may name the value below.
 _LINE_BEFORE = 2000
-# A mark that ``redact_value`` writes; a value inside one is left there.
-_MARK = re.compile(r"\[REDACTED(?::[A-Za-z0-9_]+)?\]")
 # The rest of a value next to a rule's mark is searched for values up to this length.
 _FRAGMENT_LIMIT = 512
 _BUDGET_SLACK = 0.05
@@ -192,7 +194,7 @@ def _hide(text: str, marks: Marks) -> str:
     """Each value, each form of it and each rest of it next to a rule's mark, as its mark;
     values that overlap or touch, one mark. A value inside a mark (a value ``REDACTED``) is
     left there."""
-    rule_marks = [(m.start(), m.end()) for m in _MARK.finditer(text)]
+    rule_marks = [(m.start(), m.end()) for m in PLACEHOLDER_RE.finditer(text)]
     found = [
         span
         for span in _spans(text, _forms(marks))

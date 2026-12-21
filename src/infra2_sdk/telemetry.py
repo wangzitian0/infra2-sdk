@@ -45,7 +45,7 @@ class Telemetry:
         configuration as it is. ``manifest`` names the variables to redact: the value of
         each is hidden in log text.
         """
-        sensitive, declared = _redaction_keys(manifest) if manifest is not None else ((), ())
+        sensitive, declared = _redaction_keys(manifest)
         enabled = _telemetry_runtime.start_process(
             name, sensitive_keys=sensitive, declared_keys=declared, log_level=log_level
         )
