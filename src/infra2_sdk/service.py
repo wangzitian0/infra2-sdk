@@ -27,7 +27,10 @@ from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, create_model
 
 from infra2_sdk._core import (
+    API_HEALTH_PATH,
+    HEALTH_PATH,
     PROBE_PATHS,
+    REQUEST_ID_HEADER,
     ProbeResult,
     RuntimeEnvKey,
     bind_request_id,
@@ -41,6 +44,7 @@ from infra2_sdk.config import EnvironmentManifest, _redaction_keys
 from infra2_sdk.telemetry import redact
 
 _HTTP_OK = 200
+_REQUEST_ID_HEADER = REQUEST_ID_HEADER.lower().encode("ascii")  # as ASGI names it
 _LOGGER = logging.getLogger("infra2_sdk.service")
 #: The default time of one check of ``/health``. A container check gets a few seconds.
 _DEFAULT_CHECK_TIMEOUT_SECONDS = 2.0
@@ -332,17 +336,17 @@ async def _rid_middleware(inner: Any, scope: Any, receive: Any, send: Any) -> No
     if scope["type"] != "http":
         await inner(scope, receive, send)
         return
-    raw = next((v for k, v in scope.get("headers") or () if k.lower() == b"x-request-id"), b"")
+    raw = next((v for k, v in scope.get("headers") or () if k.lower() == _REQUEST_ID_HEADER), b"")
     with bind_request_id(raw.decode("latin1").strip() or None) as rid:
         scope.setdefault("state", {})["request_id"] = rid
         span = trace.get_current_span()
         if span is not None and span.is_recording():
             span.set_attribute("request_id", rid)
-        hdr = (b"x-request-id", rid.encode("latin1"))
+        hdr = (_REQUEST_ID_HEADER, rid.encode("latin1"))
 
         async def _send(msg: Any) -> None:
             if msg["type"] == "http.response.start":
-                headers = [p for p in msg.get("headers", ()) if p[0].lower() != b"x-request-id"]
+                headers = [p for p in msg.get("headers", ()) if p[0].lower() != _REQUEST_ID_HEADER]
                 msg = {**msg, "headers": [*headers, hdr]}
             await send(msg)
 
@@ -409,7 +413,7 @@ def init_service(
         raise ValueError("cache_seconds must be a finite number that is not negative")
 
     all_entries = _coerce_checks(checks)
-    sensitive, declared = _redaction_keys(manifest) if manifest is not None else ((), ())
+    sensitive, declared = _redaction_keys(manifest)
     start_process(
         name,
         sensitive_keys=sensitive,
@@ -529,7 +533,7 @@ def init_service(
     tags = ["Observability"]
 
     @app.get(
-        "/health",
+        HEALTH_PATH,
         tags=tags,
         response_model=_HealthResponse,
     )
@@ -537,11 +541,11 @@ def init_service(
         code, body = await report()
         return JSONResponse(body, status_code=code)
 
-    has_api_health = any(getattr(route, "path", None) == "/api/health" for route in app.routes)
+    has_api_health = any(getattr(route, "path", None) == API_HEALTH_PATH for route in app.routes)
     if not has_api_health:
 
         @app.get(
-            "/api/health",
+            API_HEALTH_PATH,
             tags=tags,
             response_model=_HealthResponse,
             include_in_schema=False,

@@ -7,7 +7,6 @@ import difflib
 import hashlib
 import json
 import os
-import re
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -17,6 +16,7 @@ from pydantic import BaseModel, SecretStr, field_validator, model_validator
 
 from infra2_sdk._core import (
     DEPLOYED_TIERS,
+    ENV_NAME_RE,
     ContractModel,
     EnvironmentTier,
     RuntimeEnvKey,
@@ -32,7 +32,6 @@ from infra2_sdk._core import (
 )
 
 _MANIFEST_CONTRACT_VERSION: Final[int] = 3
-_ENV_VAR_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 _RETIRED_ENV_NAMES: Final[frozenset[str]] = frozenset({"app_env", "image_tag", "service_name"})
 
 
@@ -47,7 +46,7 @@ def _check_shared_env(manifest: EnvironmentManifest) -> list[str]:
     for fld in manifest.fields:
         if fld.env.lower() in _RETIRED_ENV_NAMES:
             issues.append(f"{fld.env}: retired environment variable name")
-        if not _ENV_VAR_RE.fullmatch(fld.env):
+        if not ENV_NAME_RE.fullmatch(fld.env):
             issues.append(f"{fld.env}: must be uppercase POSIX identifier")
         matched = canonical_by_lower.get(fld.env.lower())
         if matched is not None:
@@ -302,8 +301,12 @@ _EnvironmentField.model_rebuild(_types_namespace=_CONFIG_NS)
 EnvironmentManifest.model_rebuild(_types_namespace=_CONFIG_NS)
 
 
-def _redaction_keys(manifest: EnvironmentManifest) -> tuple[frozenset[str], frozenset[str]]:
+def _redaction_keys(
+    manifest: EnvironmentManifest | None,
+) -> tuple[frozenset[str], frozenset[str]]:
     """The variables that a manifest hands to the redaction: the sensitive ones, and all."""
+    if manifest is None:
+        return frozenset(), frozenset()
     return (
         frozenset(f.env for f in manifest.fields if f.sensitive),
         frozenset(f.env for f in manifest.fields),
