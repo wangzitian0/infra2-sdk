@@ -771,6 +771,10 @@ _SECRET_ENV_NAMES = {
     "SIGNING_KEY_HEX": True,
     "SECRET_KEY_BASE_DEV": True,
     "API_TOKEN_B64URL": True,
+    "SECRET_FILE_CONTENT": True,  # a word after FILE says it is the content
+    "ADMIN_PASSWORD_DEFAULT": True,
+    "AUTH_DEBUG": False,
+    "COOKIE_SECURE": False,
     "DB_PASSWORD_FILE": False,
     "TOKEN_BASE_URL": False,
     "TOKEN_TTL": False,

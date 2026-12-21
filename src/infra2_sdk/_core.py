@@ -47,24 +47,32 @@ _SENSITIVE_WORD_STEMS = (
     r"secret[_-]?key|private[_-]?key|credential|authorization|auth|cookies?|"
     r"set[_-]?cookie|dsn|webhook|webhook[_-]?url|signature|sig|passphrase|bearer|jwt"
 )
-# A variable that has one of these words holds a secret (DB_PASSWORD, LLM_API_KEY,
-# VAULT_SECRET_ID, SECRET_KEY_BASE, GOOGLE_CREDENTIALS_JSON), unless a word after it says the
-# value is no secret (REDIS_KEY_PREFIX, KEY_ID, TOKEN_FILE, TOKEN_TTL). A missing secret is a
-# leak, an extra one is noise: a word after the secret word that is not in the list below keeps
-# the variable secret. ``PWD`` alone is the working directory of a shell, so only ``DB_PWD``
-# and the like are secret.
-_NOT_A_VALUE_WORDS = (
-    "PREFIX|SUFFIX|TTL|IDS?|FILE|PATH|DIR|NAME|LENGTH|LEN|SIZE|MIN|MAX|COUNT|EXPIRY|EXPIRES|"
-    "EXPIRATION|HEADER|HINT|HASH|URL|ENDPOINT|HOST|PORT|TIMEOUT|SECONDS|INTERVAL|ENABLED|"
-    "DISABLED|MODE|TYPE|KIND|ROLE|VERSION|FORMAT|ALGORITHM|ALG|PROVIDER|DOMAIN|REALM|SCOPE|"
-    "LINE|FIELD|LABEL|TITLE|COMMAND|CMD|FLAG|POLICY|LIFETIME|ROTATION|REQUIRED|DEFAULT"
-)
-_SECRET_ENV_RE = re.compile(
-    r"(?:^|_)(?:SECRET_ID|(?:SECRET|TOKEN|PASSWORD|PASSWD|PASS|PASSPHRASE|KEY|APIKEY|AUTH|"
-    r"CREDENTIALS?|COOKIE|WEBHOOK|DSN|BEARER|JWT)(?:_URL)?)"
-    rf"(?:_(?!(?:{_NOT_A_VALUE_WORDS})(?:_|$))[A-Z0-9]+)*$|_PWD$",
-    re.I,
-)
+# The words of a variable name (split at ``_``). A variable holds a secret when it has a secret
+# word and its last word does not say that the value is something else (REDIS_KEY_PREFIX,
+# KEY_ID, TOKEN_FILE, TOKEN_TTL, AUTH_PROVIDER). Anything else after the secret word keeps it
+# secret (DB_PASSWORD, SECRET_KEY_BASE, SECRET_FILE_CONTENT, GOOGLE_CREDENTIALS_JSON,
+# SIGNING_KEY_HEX): a missing secret is a leak, an extra one is noise. ``WEBHOOK_URL`` and
+# ``DSN_URL`` are secret: the word before ``URL`` is a secret word. ``PWD`` alone is the
+# working directory of a shell, so only ``DB_PWD`` and the like are secret.
+_SECRET_ENV_WORDS = frozenset(
+    {
+        "SECRET", "TOKEN", "PASSWORD", "PASSWD", "PASS", "PASSPHRASE", "KEY", "APIKEY",
+        "AUTH", "CREDENTIAL", "CREDENTIALS", "COOKIE", "WEBHOOK", "DSN", "BEARER", "JWT",
+    }
+)  # fmt: skip
+_NOT_A_VALUE_WORDS = frozenset(
+    {
+        "PREFIX", "SUFFIX", "TTL", "ID", "IDS", "FILE", "PATH", "DIR", "NAME", "LENGTH", "LEN",
+        "SIZE", "MIN", "MAX", "COUNT", "EXPIRY", "EXPIRES", "EXPIRATION", "HEADER", "HINT",
+        "HASH", "URL", "ENDPOINT", "HOST", "PORT", "TIMEOUT", "SECONDS", "MINUTES", "HOURS",
+        "DAYS", "RETRIES", "ATTEMPTS", "INTERVAL", "ENABLED", "DISABLED", "MODE", "TYPE", "KIND",
+        "ROLE", "VERSION", "FORMAT", "ALGORITHM", "ALG", "PROVIDER", "DOMAIN", "REALM", "SCOPE",
+        "LINE", "FIELD", "LABEL", "TITLE", "COMMAND", "CMD", "FLAG", "POLICY", "LIFETIME",
+        "ROTATION", "REQUIRED", "DEBUG", "LEVEL", "SECURE", "SAMESITE", "SOCK", "CACHE",
+        "BACKEND", "METHOD", "STRATEGY", "SERVER", "CLIENT", "ISSUER", "AUDIENCE", "USER",
+        "REGION", "JAR",
+    }
+)  # fmt: skip
 _PRIVATE_KEY_BLOCK_RE = re.compile(
     # A PEM private key, also with its newlines escaped; a block that is cut off goes to the end.
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
@@ -779,7 +787,17 @@ def _scrubbed_form(value: str) -> str | None:
 
 def is_secret_env_name(name: str) -> bool:
     """Whether the value of the environment variable ``name`` is a secret, by its name."""
-    return bool(_SECRET_ENV_RE.search(name))
+    words = name.upper().split("_")
+    if words[-1] == "PWD" and len(words) > 1:
+        return True
+    if "SECRET" in words and words[words.index("SECRET") + 1 :][:1] == ["ID"]:
+        return True
+    last = words[-1]
+    if last == "URL" and len(words) > 1 and words[-2] in _SECRET_ENV_WORDS:
+        return True
+    if last in _NOT_A_VALUE_WORDS:
+        return False
+    return any(word in _SECRET_ENV_WORDS for word in words)
 
 
 def _collect_redaction_values(
