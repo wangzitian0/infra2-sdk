@@ -611,6 +611,27 @@ def test_the_tag_is_created_with_the_ref_and_the_commit_and_a_refusal_is_a_step_
         art._api_create_tag("o/app", "tok")("v0.3.2", "a" * 40)
 
 
+def test_a_403_on_tag_creation_names_the_permission_the_commit_the_version_and_the_recovery(
+    monkeypatch,
+) -> None:
+    def refused(request, timeout):
+        raise _http_error(403)
+
+    monkeypatch.setattr(art.urllib.request, "urlopen", refused)
+    with pytest.raises(art.StepError) as caught:
+        art._api_create_tag("o/app", "tok")("v0.3.68", "1" * 40)
+    message = str(caught.value)
+    for part in (
+        "create tag v0.3.68 at " + "1" * 40,
+        "HTTP 403",
+        "`workflows` permission",
+        "git tag v0.3.68 " + "1" * 40,
+        "the next run continues from it",
+    ):
+        assert part in message
+    assert "\n" not in message
+
+
 def test_the_tag_lookup_reads_200_as_taken_404_as_free_and_any_other_answer_as_an_error(
     monkeypatch,
 ) -> None:
