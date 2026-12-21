@@ -48,11 +48,14 @@ _SENSITIVE_WORD_STEMS = (
     r"set[_-]?cookie|dsn|webhook|webhook[_-]?url|signature|sig|passphrase|bearer|jwt"
 )
 # A variable whose last word is one of these holds a secret: DB_PASSWORD, LLM_API_KEY,
-# VAULT_SECRET_ID, not REDIS_KEY_PREFIX or LLM_MAX_TOKENS. ``PWD`` alone is the working
+# VAULT_SECRET_ID, not REDIS_KEY_PREFIX or LLM_MAX_TOKENS. A word that only says how the value
+# is written follows it (SECRET_KEY_BASE, TOKEN_VALUE, API_KEY_1, SIGNING_KEY_B64): the runner
+# hid those before, and a missing secret is a leak. ``PWD`` alone is the working
 # directory of a shell, so only ``DB_PWD`` and the like are secret.
 _SECRET_ENV_RE = re.compile(
     r"(?:^|_)(?:SECRET_ID|(?:SECRET|TOKEN|PASSWORD|PASSWD|PASS|PASSPHRASE|KEY|APIKEY|AUTH|"
-    r"CREDENTIALS?|COOKIE|WEBHOOK|DSN|BEARER|JWT)(?:_URL)?)$|_PWD$",
+    r"CREDENTIALS?|COOKIE|WEBHOOK|DSN|BEARER|JWT)(?:_URL)?)"
+    r"(?:_(?:VALUE|BASE|DATA|CONTENT|STRING|TEXT|B64|BASE64|PEM|[0-9]+))*$|_PWD$",
     re.I,
 )
 _PRIVATE_KEY_BLOCK_RE = re.compile(

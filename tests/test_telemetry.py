@@ -761,6 +761,12 @@ _SECRET_ENV_NAMES = {
     "KEY_PASSPHRASE": True,
     "USER_JWT": True,
     "BEARER": True,
+    "SECRET_KEY_BASE": True,  # the runner hid these through "any word"
+    "PASSWORD_VALUE": True,
+    "TOKEN_VALUE": True,
+    "API_KEY_1": True,
+    "SIGNING_KEY_B64": True,
+    "KEY_PEM": True,
     "PWD": False,  # the working directory of a shell
     "OLDPWD": False,
     "REDIS_KEY_PREFIX": False,
