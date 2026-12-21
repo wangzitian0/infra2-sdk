@@ -230,6 +230,44 @@ def test_the_pool_and_the_probe_round_a_timeout_up_to_a_whole_number(
     ]
 
 
+_S3_ENV = {
+    "S3_ENDPOINT": "http://platform-s3:9000",
+    "S3_BUCKET": "b",
+    "S3_ACCESS_KEY": "a",
+    "S3_SECRET_KEY": "s",
+}
+
+
+@pytest.mark.parametrize(
+    ("raw", "path_style"),
+    [
+        (None, True),  # unset: the default
+        ("", True),  # blank is unset, as for every other variable
+        ("  ", True),
+        ("\n", True),
+        ("1", True),
+        ("yes", True),
+        ("TRUE", True),
+        (" true\n", True),
+        ("0", False),
+        ("no", False),
+        ("False", False),
+        (" FALSE ", False),
+    ],
+)
+def test_s3_path_style_is_a_boolean_and_a_blank_one_is_the_default(
+    raw: str | None, path_style: bool
+) -> None:
+    env = dict(_S3_ENV) if raw is None else {**_S3_ENV, "S3_USE_PATH_STYLE": raw}
+    assert S3.from_env(env).use_path_style is path_style
+
+
+@pytest.mark.parametrize("raw", ["maybe", "on", "off", "t", "2", "enabled", "\u200b"])
+def test_s3_path_style_refuses_a_word_that_is_no_boolean(raw: str) -> None:
+    with pytest.raises(ValueError, match="S3_USE_PATH_STYLE must be a boolean"):
+        S3.from_env({**_S3_ENV, "S3_USE_PATH_STYLE": raw})
+
+
 def test_redis_from_env_clients_and_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="REDIS_URL"):
         Redis.from_env({})

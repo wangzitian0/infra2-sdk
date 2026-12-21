@@ -27,6 +27,7 @@ from infra2_sdk._core import (
     checked_port,
     merge_postgres_options,
     normalize_postgres_dsn,
+    parse_bool_env,
     redact_value,
     require_optional,
     shared_env_group_names,
@@ -804,13 +805,7 @@ class S3(ContractModel):
         """Build ``S3`` from canonical ``shared_env.yaml`` S3 variables."""
         env = os.environ if environ is None else environ
         style_key = _storage_env_key("S3_USE_PATH_STYLE")
-        style_raw = env.get(style_key, "true").strip().lower()
-        if style_raw in {"1", "true", "yes"}:
-            use_path_style = True
-        elif style_raw in {"0", "false", "no"}:
-            use_path_style = False
-        else:
-            raise ValueError(f"{style_key} must be a boolean (true/false), got {style_raw!r}")
+        use_path_style = parse_bool_env(env.get(style_key), default=True, label=style_key)
         endpoint_key = _storage_env_key("S3_ENDPOINT")
         target_bucket_key = bucket_env or _storage_env_key("S3_BUCKET")
         access_key_name = _storage_env_key("S3_ACCESS_KEY")
