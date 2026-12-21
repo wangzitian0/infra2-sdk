@@ -19,9 +19,12 @@ The public API is read from source with `ast`, so no checkout is built or import
 An addition is compatible. A removal, a rename, a parameter that moved or became required, a new
 required parameter, field or workflow input, a `Literal` member that is gone: each is a break.
 
-What it cannot see: a narrower type, a stricter validator, a changed default, a message. Such a
-change is declared in the CHANGELOG section of the new version as a line that starts with
-`- **Incompatible**:` and says what an App must change.
+What it cannot see: a narrower type, a stricter validator, a changed default, a message, an enum
+value, a removed base class, a field that moved to a base class, an option removed from one
+sub-command that another still has, a new required secret, the arguments of a name that is
+defined under `if`/`try` or imported through a package. A `__all__` that is not a literal gives
+no answer (exit 2). Such a change is declared in the CHANGELOG section of the new version as a
+line that starts with `- **Incompatible**:` and says what an App must change.
 
     check_minor_bump.py --head v4.18.0            # base: the newest tag below the head version
     check_minor_bump.py --base v4.17.3 --head HEAD
@@ -64,6 +67,14 @@ def _public_modules(files: Files) -> list[str]:
 
 
 def _all_names(tree: ast.Module) -> list[str]:
+    """The names of a literal `__all__`; anything else cannot be read and gives no answer."""
+    found = _literal_all(tree)
+    if found is None:
+        raise NoAnswer("`__all__` is not a literal tuple or list of strings")
+    return found
+
+
+def _literal_all(tree: ast.Module) -> list[str] | None:
     for node in tree.body:
         targets: list[ast.expr] = []
         value: ast.expr | None = None
@@ -74,8 +85,10 @@ def _all_names(tree: ast.Module) -> list[str]:
         if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets) and isinstance(
             value, (ast.Tuple, ast.List)
         ):
-            return [e.value for e in value.elts if isinstance(e, ast.Constant)]
-    return []
+            if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts):
+                return [e.value for e in value.elts]
+            return None
+    return None
 
 
 def _signature(node: ast.FunctionDef | ast.AsyncFunctionDef, *, drop_self: bool) -> dict[str, Any]:
@@ -93,6 +106,7 @@ def _signature(node: ast.FunctionDef | ast.AsyncFunctionDef, *, drop_self: bool)
     for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
         params[arg.arg] = {"kind": "kwonly", "required": default is None}
     return {
+        "is_async": isinstance(node, ast.AsyncFunctionDef),
         "params": params,
         "order": order,
         "var_positional": args.vararg is not None,
@@ -168,11 +182,20 @@ def _class_snapshot(node: ast.ClassDef, aliases: Mapping[str, ast.expr]) -> dict
             decorators = {ast.unparse(d).split(".")[-1] for d in item.decorator_list}
             if decorators & {"validator", "field_validator", "model_validator", "computed_field"}:
                 continue
-            if "property" in decorators:
+            if decorators & {"property", "cached_property"}:
                 methods[item.name] = {"property": True}
                 continue
             drop_self = "staticmethod" not in decorators
-            methods[item.name] = _signature(item, drop_self=drop_self)
+            methods[item.name] = {
+                **_signature(item, drop_self=drop_self),
+                "binding": (
+                    "static"
+                    if "staticmethod" in decorators
+                    else "class"
+                    if "classmethod" in decorators
+                    else "instance"
+                ),
+            }
     return {"kind": "class", "fields": fields, "members": sorted(members), "methods": methods}
 
 
@@ -298,22 +321,21 @@ def snapshot(files: Files) -> dict[str, Any]:
 
 def _compare_signature(label: str, old: Mapping[str, Any], new: Mapping[str, Any]) -> list[str]:
     breaks: list[str] = []
+    if old["is_async"] != new["is_async"]:
+        breaks.append(f"{label}: changed between a coroutine function and a plain function")
+    if old.get("binding") != new.get("binding"):
+        breaks.append(
+            f"{label}: changed between {old.get('binding')} and {new.get('binding')} method"
+        )
     old_params, new_params = old["params"], new["params"]
     for name, spec in old_params.items():
         if name not in new_params:
             breaks.append(f"{label}: parameter `{name}` is removed or renamed")
             continue
-        if spec["kind"] != new_params[name]["kind"] and "kwonly" in (
-            spec["kind"],
-            new_params[name]["kind"],
-        ):
-            breaks.append(
-                f"{label}: parameter `{name}` changed between keyword-only and positional"
-            )
-        elif spec["kind"] != new_params[name]["kind"]:
-            breaks.append(
-                f"{label}: parameter `{name}` changed between positional-only and keyword"
-            )
+        was, now = spec["kind"], new_params[name]["kind"]
+        # A caller may pass it by position (`pos`, `posonly`) or by keyword (`pos`, `kwonly`).
+        if was != now and now != "pos":
+            breaks.append(f"{label}: parameter `{name}` is {now} now (was {was})")
         if not spec["required"] and new_params[name]["required"]:
             breaks.append(f"{label}: parameter `{name}` lost its default")
     for index, name in enumerate(old["order"]):
@@ -338,7 +360,9 @@ def _compare_class(label: str, old: Mapping[str, Any], new: Mapping[str, Any]) -
         now = new["fields"][name]
         if not spec["required"] and now["required"]:
             breaks.append(f"{label}: field `{name}` lost its default")
-        for member in sorted(set(spec["literals"]) - set(now["literals"])):
+        for member in sorted(
+            set(spec["literals"]) - set(now["literals"]) if now["literals"] else ()
+        ):
             breaks.append(f"{label}: field `{name}` no longer accepts `{member}`")
     for name, spec in new["fields"].items():
         if name not in old["fields"] and spec["required"]:

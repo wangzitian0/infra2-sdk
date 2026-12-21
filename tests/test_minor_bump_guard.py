@@ -154,11 +154,6 @@ _RUN = "def run(app, *, retries=3, strict=True):"
         (_RUN, "def run(app, *, retries=3, strict=True, mode):", "new required parameter `mode`"),
         (_RUN, "def run(retries, app, *, strict=True):", "positional parameter `app` moved"),
         (
-            _RUN,
-            "def run(app, retries=3, *, strict=True):",
-            "`retries` changed between keyword-only",
-        ),
-        (
             '_Kind = Literal["code", "real_llm"]',
             '_Kind = Literal["code"]',
             "no longer accepts `real_llm`",
@@ -177,6 +172,43 @@ _RUN = "def run(app, *, retries=3, strict=True):"
 def test_an_incompatible_change_is_a_break(old: str, new: str, expected: str) -> None:
     assert old in MODULE_V1
     assert expected in _joined(_tree(), _tree(MODULE_V1.replace(old, new)))
+
+
+def test_a_coroutine_or_a_binding_change_is_a_break() -> None:
+    coroutine = MODULE_V1.replace(_RUN, "async def run(app, *, retries=3, strict=True):")
+    assert "coroutine function" in _joined(_tree(), _tree(coroutine))
+    render = "    def render(self, width=80):"
+    static = MODULE_V1.replace(render, "    @staticmethod\n    def render(width=80):")
+    assert "changed between instance and static method" in _joined(_tree(), _tree(static))
+    klass = MODULE_V1.replace(render, "    @classmethod\n    def render(cls, width=80):")
+    assert "changed between instance and class method" in _joined(_tree(), _tree(klass))
+
+
+def test_a_widening_is_not_a_break() -> None:
+    wide = MODULE_V1.replace(
+        "def run(app, *, retries=3, strict=True):", "def run(app, retries=3, strict=True):"
+    )
+    assert _breaks(_tree(), _tree(wide)) == []
+    as_str = MODULE_V1.replace("needs: tuple[_Kind, ...] = ()", "needs: tuple[str, ...] = ()")
+    assert _breaks(_tree(), _tree(as_str)) == []
+    cached = MODULE_V1 + "\n    @property\n    def size(self):\n        return 1\n"
+    cached2 = cached.replace("@property", "@cached_property")
+    assert _breaks(_tree(cached), _tree(cached2)) == []
+
+
+def test_a_positional_parameter_that_becomes_keyword_only_is_a_break() -> None:
+    narrow = MODULE_V1.replace(
+        "def run(app, *, retries=3, strict=True):", "def run(*, app, retries=3, strict=True):"
+    )
+    assert "parameter `app` is kwonly now" in _joined(_tree(), _tree(narrow))
+
+
+@pytest.mark.parametrize(
+    "all_line", ['__all__ = ("a", *OTHER)', "__all__ = list(OTHER)", "__all__ += ['x']"]
+)
+def test_an_all_that_is_not_a_literal_gives_no_answer(all_line: str) -> None:
+    with pytest.raises(guard.NoAnswer):
+        guard.snapshot(_tree(f"OTHER = ()\n{all_line}\n"))
 
 
 def test_a_private_module_name_is_followed() -> None:

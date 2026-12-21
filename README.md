@@ -148,7 +148,9 @@ Each module has one document: its public names, how it behaves, and its commands
   It holds bug, security and compatible changes on the line of `main`, or on `release/X.Y` for an
   older line. Each change goes into the CHANGELOG.
 - A minor line is not started without such an incompatible change: `scripts/check_minor_bump.py`
-  refuses it in CI and in the release workflow, and names the patch version to use.
+  refuses it in CI and in the release workflow, and names the patch version to use. A change
+  that the check cannot see is declared in the CHANGELOG (`- **Incompatible**:`). A patch that
+  breaks is reported, not refused.
 - A pushed tag is never moved or reused. A bad release is replaced by the next patch, and its
   CHANGELOG section says not to adopt it (`4.17.0`).
 - A serialized contract carries an integer version (`EnvironmentManifest.contract_version` and
