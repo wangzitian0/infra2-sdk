@@ -790,13 +790,15 @@ def is_secret_env_name(name: str) -> bool:
     words = name.upper().split("_")
     if words[-1] == "PWD" and len(words) > 1:
         return True
-    if "SECRET" in words and words[words.index("SECRET") + 1 :][:1] == ["ID"]:
+    if words[-2:] == ["SECRET", "ID"] or words[-3:] == ["SECRET", "ID", "URL"]:
         return True
     last = words[-1]
     if last == "URL" and len(words) > 1 and words[-2] in _SECRET_ENV_WORDS:
         return True
     if last in _NOT_A_VALUE_WORDS:
         return False
+    if len(words) > 1 and "PWD" in words:
+        return True
     return any(word in _SECRET_ENV_WORDS for word in words)
 
 
