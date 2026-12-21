@@ -1,7 +1,7 @@
 # infra2-sdk
 
 The runtime library that each App of the infra2 platform uses. Python 3.11 or later.
-Release: `v4.17.3`. History: [CHANGELOG.md](CHANGELOG.md).
+Release: `v4.18.0`. History: [CHANGELOG.md](CHANGELOG.md).
 
 The SDK has no deploy logic: Vault, Traefik, Compose files and the release train are in
 infra2.
@@ -31,7 +31,7 @@ an App of the platform. Each rule names its proof.
 
 Pin the wheel of one GitHub release, and only the extras that the App calls:
 
-    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.17.3/infra2_sdk-4.17.3-py3-none-any.whl
+    infra2-sdk[fastapi,postgres] @ https://github.com/wangzitian0/infra2-sdk/releases/download/v4.18.0/infra2_sdk-4.18.0-py3-none-any.whl
 
 | Extra | Adds | For |
 |---|---|---|
@@ -140,9 +140,13 @@ Each module has one document: its public names, how it behaves, and its commands
   latest GitHub release.
 - An older line gets security fixes from its branch `release/X.Y`: the steps are in
   [CONTRIBUTING.md](CONTRIBUTING.md#maintenance-lines).
-- A release increments the patch number.
-- A compatible change or bug fix on the active line (`4.16`) goes into the next patch release and
-  into the CHANGELOG.
-- When downstream consumers lock immutable wheel URLs in `uv.lock`, zero-consumer dead symbols verified across all consumer repositories may be removed together in the target patch release once callers migrate, while keeping tolerant read fallbacks (`strict=False`) where needed for historical rollback compatibility.
+- A minor line `X.Y` is what an App pins and what infra2 runs one Canary for. A change that
+  removes, renames or narrows a public name, a parameter, a CLI option or a manifest key, or that
+  rejects an input the line accepted, starts the next minor line `X.Y+1.0`.
+- A patch release `X.Y.Z+1` adds, removes and changes no public name. It holds bug and security
+  fixes on the line of `main`, or on `release/X.Y` for an older line. Each change goes into the
+  CHANGELOG.
+- A pushed tag is never moved or reused. A bad release is replaced by the next patch, and its
+  CHANGELOG section says not to adopt it (`4.17.0`).
 - A serialized contract carries an integer version (`EnvironmentManifest.contract_version` and
   `RuntimeHooksManifest.schema_version` are 3); a receiver refuses another value.
