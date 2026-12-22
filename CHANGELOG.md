@@ -7,7 +7,7 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 ### Added
 
 - **`llm`**: `llm.LlmReplayServer` and `python -m infra2_sdk.llm replay`, a local stand-in for an OpenAI-compatible provider. It serves recorded answers, records the missing ones with `--upstream`, answers a request that has no recording with 400, and does not start in a deployed tier.
-- **`delivery`**: `CheckRow.report_only`. In a cell that blocks, such a check runs after the others and its failure is reported, not counted: the row, `report_failures` of `--json` and the line `(report only)` say so. A blocking cell whose checks are all report-only is red. A runner older than this release ignores the key with `strict=False` and counts the check, so upgrade the runner before a manifest sets it.
+- **`delivery`**: `CheckRow.report_only`, with a `reason` (and optional `issue`, `expires_at`) like `off`. In a cell that blocks, such a check runs after the others and its failure is reported, not counted: the row, `report_failures` of `--json` and the line `(report only)` say so. A check that lacks a required variable is not run and counts as such a failure. A blocking cell whose checks are all report-only is red, and `check-hooks --strict-train` reports it. Only `delivery run` honours the key: a platform runner that reads a manifest itself (infra2 does, with `strict=False`) counts the check until it is changed to honour it.
 
 ### Changed
 

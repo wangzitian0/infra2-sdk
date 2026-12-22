@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import http.client
 import json
 import os
 import pickle
@@ -663,7 +664,7 @@ def test_an_upstream_failure_passes_through_and_is_not_recorded(
     chat.plan = [503]
     with LlmReplayServer(tmp_path, upstream_url=chat.base_url) as recorder:
         status, _ = _post(recorder.base_url, {"model": "model-s"})
-        assert (status, recorder.recorded) == (503, 0)
+        assert (status, recorder.recorded, recorder.missed) == (503, 0, 1)
     assert list(tmp_path.glob("*.json")) == []
 
 
@@ -714,3 +715,98 @@ def test_the_replay_command_serves_and_reports_its_counts(
     )
     assert missing.returncode == 2
     assert "no recordings directory" in missing.stderr
+
+
+class _CutShort:
+    """An upstream that answers 200 and closes before the answer is whole."""
+
+    def __init__(self, content_type: str, part: bytes) -> None:
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.end_headers()
+                self.wfile.write(part)
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}/v1"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("content_type", "part"),
+    [
+        ("text/event-stream", b'data: {"choices": [{"delta": {"content": "partial "}}]}\n\n'),
+        ("application/json", b'{"choices": [{"message": {"content": "part'),
+    ],
+)
+def test_an_answer_that_ends_early_is_not_recorded(
+    content_type: str, part: bytes, tmp_path: Path
+) -> None:
+    upstream = _CutShort(content_type, part)
+    try:
+        with LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder:
+            status, said = _post(recorder.base_url, {"model": "model-s"})
+            assert status == 502 and "ended early" in said
+            assert (recorder.recorded, recorder.missed) == (0, 1)
+    finally:
+        upstream.close()
+    assert list(tmp_path.glob("*.json")) == []
+
+
+@pytest.mark.parametrize("damage", ["<<<<<<< ours", '{"format": 9}', '{"format": 1}', "[]"])
+def test_a_recording_that_cannot_be_read_is_a_counted_failure(
+    damage: str, chat: _ChatServer, tmp_path: Path
+) -> None:
+    _record(chat, tmp_path, "read this statement")
+    next(tmp_path.glob("*.json")).write_text(damage, "utf-8")
+    with LlmReplayServer(tmp_path) as replay:
+        with pytest.raises(ModelAPIError):
+            _ask(replay.base_url, "read this statement")
+        assert (replay.served, replay.missed) == (0, 1)
+
+
+def test_two_queries_are_two_recordings(chat: _ChatServer, tmp_path: Path) -> None:
+    body = {"model": "model-s"}
+    with LlmReplayServer(tmp_path, upstream_url=chat.base_url) as recorder:
+        for version in ("a", "b"):
+            url = f"{recorder.base_url}/chat/completions?api-version={version}"
+            request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
+            with urllib.request.urlopen(request, timeout=5) as response:
+                assert response.status == 200
+        assert recorder.recorded == 2
+
+
+def test_a_path_without_a_slash_does_not_reach_the_upstream(
+    chat: _ChatServer, tmp_path: Path
+) -> None:
+    with LlmReplayServer(
+        tmp_path, upstream_url=chat.base_url, upstream_api_key="sk-upstream-secret"
+    ) as recorder:
+        host, port = recorder.base_url.removeprefix("http://").removesuffix("/v1").split(":")
+        connection = http.client.HTTPConnection(host, int(port), timeout=5)
+        try:
+            # Joined to the upstream URL as it is, this would name another host.
+            connection.request("POST", "@other.invalid/v1", body=b"{}")
+            assert connection.getresponse().status == 404
+        finally:
+            connection.close()
+    assert chat.requests == []
+
+
+def test_close_stops_serve_forever_of_another_thread(tmp_path: Path) -> None:
+    server = LlmReplayServer(tmp_path)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    assert _post(server.base_url, {"model": "model-s"})[0] == 400
+    server.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()

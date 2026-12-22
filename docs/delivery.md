@@ -30,11 +30,21 @@ that another repository wrote with another SDK version.
 
 ## Report-only checks
 
-`report_only: true` is for a new check, or for one whose result a release should not depend on
-yet, for example a real model call. In a cell that blocks, `delivery run` runs it after the
-others, leaves it out of the verdict, and names it in `report_failures` of `--json`. A required
-variable that it lacks fails only that check. It cannot declare a `bootstrap`. A blocking cell
-whose checks are all report-only is red, and in a cell that only reports the key has no effect.
+`report_only` is for a new check, or for one whose result a release should not depend on yet,
+for example a real model call:
+
+```json
+"report_only": {"reason": "first week of the model check", "expires_at": "2027-01-15T00:00:00Z"}
+```
+
+`reason` is required, `issue` and `expires_at` are optional, and after `expires_at` the check
+blocks again. In a cell that blocks, `delivery run` runs it after the others, leaves it out of
+the verdict, and names it in `report_failures` of `--json`. A check that lacks a required
+variable is not run and is such a failure, never a pass. It cannot declare a `bootstrap`. A
+blocking cell whose checks are all report-only is red (`check-hooks --strict-train` reports a
+train cell like that), and in a cell that only reports the key has no effect.
+
+Only `delivery run` honours the key. A runner that reads a manifest by itself counts the check.
 
 ## Commands
 

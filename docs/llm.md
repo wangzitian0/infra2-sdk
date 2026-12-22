@@ -79,7 +79,9 @@ python -m infra2_sdk.llm replay --recordings tests/recordings --upstream https:/
   masks a regular expression in each string: name only what changes from run to run. A changed
   prompt is a miss until it is recorded again (`--rewrite` records existing ones again).
 - A miss answers 400 and says which recording is closest and where it differs first. An App can
-  catch a provider error and go on, so a test also asserts `missed == 0`
+  catch a provider error and go on, so a test also asserts `missed == 0`: it counts each request
+  that got no answer of the model, also an unreadable recording and a failed upstream
   (`GET /stats` gives `served`, `recorded`, `missed` and `unused`).
+- The query of a request is part of the match. An answer that ends early is not recorded.
 - It does not start when `ENVIRONMENT` is a deployed tier (`preview`, `staging`, `production`).
 - An upstream error passes through and is not recorded.

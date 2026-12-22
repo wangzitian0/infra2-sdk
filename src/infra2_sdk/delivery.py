@@ -301,7 +301,7 @@ class CheckRow(ContractModel):
     argv: tuple[str, ...]
     needs: tuple[_NeedKind, ...] = ("code",)
     writes: bool = False
-    report_only: bool = False
+    report_only: _OverrideReason | None = None
     accepts_scale: bool = False
     timeout_seconds: int = 60
     bootstrap: str = ""
@@ -575,8 +575,9 @@ class RuntimeHooksManifest(ContractModel):
                     cleaned_checks.append(item)
                     continue
                 row = {k: v for k, v in item.items() if k in row_allowed}
-                if "off" in row:
-                    row["off"] = cls._strip_unknown_override(row["off"])
+                for key in ("off", "report_only"):
+                    if key in row:
+                        row[key] = cls._strip_unknown_override(row[key])
                 if isinstance(cells := row.get("cells"), Mapping):
                     cleaned_cells = {k: v for k, v in cells.items() if k in ov_allowed}
                     for bucket in ("add", "remove"):
@@ -885,7 +886,15 @@ def _run_cell_cli(
         results.append(StepResult("checks", False, 1, 0.0, f"the manifest has no check for {cell}"))
     else:
         # A report-only check does not fail the cell, also not by a variable that it lacks.
-        reports = {r.id for r in rows if r.report_only and policy.enforcement == "blocks"}
+        # An expired `report_only` blocks again, like an expired `off`.
+        now = datetime.now(UTC)
+        reports = {
+            r.id
+            for r in rows
+            if policy.enforcement == "blocks"
+            and r.report_only is not None
+            and r.report_only.is_active(now)
+        }
         if len(reports) == len(rows):
             results.append(
                 StepResult(
@@ -900,6 +909,14 @@ def _run_cell_cli(
                 ]
             )
         )
+        # A check that lacks a variable does not run: it must not pass without its input.
+        given = {**environ, **({"APP_URL": app_url.strip()} if app_url else {})}
+        lacking = {
+            r.id: ", ".join(names)
+            for r in rows
+            if r.id in reports
+            and (names := [e for e in r.required_env if not given.get(e, "").strip()])
+        }
         optional = tuple(
             dict.fromkeys(
                 e
@@ -924,13 +941,16 @@ def _run_cell_cli(
         }
         try:
             # --app-url gives APP_URL, also to a check that requires it.
-            given = {**environ, **({"APP_URL": app_url.strip()} if app_url else {})}
             env = _runner.hook_env(given, required=required, optional=optional, extra=extra)
         except ValueError as exc:
             results.append(StepResult("env", False, 2, 0.0, str(exc)))
         else:
             results += run_checks(
-                [Step(r.id, r.argv, r.timeout_seconds, r.id in reports) for r in rows],
+                [
+                    Step(r.id, r.argv, r.timeout_seconds, r.id in reports)
+                    for r in rows
+                    if r.id not in lacking
+                ],
                 bootstrap=[r.bootstrap for r in rows],
                 bootstrap_cap_seconds=float(metadata["bootstrap_cap_seconds"]),
                 budget_seconds=budget,
@@ -938,6 +958,18 @@ def _run_cell_cli(
                 env=env,
                 cwd=cwd,
             )
+            results += [
+                StepResult(
+                    check_id,
+                    False,
+                    2,
+                    0.0,
+                    f"not run: missing required hook env: {names}",
+                    ran=False,
+                    report_only=True,
+                )
+                for check_id, names in lacking.items()
+            ]
     passed = all(r.passed for r in results if not r.report_only)
     report_failures = [r.id for r in results if r.report_only and not r.passed]
     seconds = time.monotonic() - started
@@ -1000,6 +1032,11 @@ def _train_slot_problems(manifest: RuntimeHooksManifest) -> list[str]:
     hint = f", or set {_INHERIT_HINT}" if manifest.inherit is None else ""
     for cell in train_cells:
         if by_cell[cell]:
+            now = datetime.now(UTC)
+            if _cell_policies()[cell].enforcement == "blocks" and all(
+                c.report_only is not None and c.report_only.is_active(now) for c in by_cell[cell]
+            ):
+                problems.append(f"cell {cell!r} has only report_only checks: none blocks")
             continue
         if cell.endswith(".operation"):
             problems.append(

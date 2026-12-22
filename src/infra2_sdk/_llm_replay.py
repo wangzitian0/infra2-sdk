@@ -8,6 +8,7 @@ made-up answer.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -34,6 +35,7 @@ _KEY_LENGTH = 32
 _IGNORED = "<ignored>"
 _UPSTREAM_TIMEOUT_SECONDS = 300.0
 _MIN_SECRET = 8
+_STREAM_END = "data: [DONE]"
 
 
 def _mask(value: Any, patterns: Sequence[re.Pattern[str]]) -> Any:
@@ -81,8 +83,10 @@ class LlmReplayServer:
     to run. Everything else must be equal, so a changed prompt is a miss until it is recorded
     again.
 
-    A miss answers 400 and counts in ``missed``. An App can catch that error and degrade, so a
-    test that uses the server asserts ``missed == 0`` (or reads ``GET /stats``).
+    A miss answers 400. Each request that gets no answer of the model (a miss, a recording
+    that cannot be read, a failed upstream) counts in ``missed``. An App can catch that error
+    and degrade, so a test that uses the server asserts ``missed == 0`` (or reads
+    ``GET /stats``).
     """
 
     def __init__(
@@ -122,6 +126,7 @@ class LlmReplayServer:
         self._served = 0
         self._recorded = 0
         self._missed = 0
+        self._serving = False
         self._thread: threading.Thread | None = None
         self._server = ThreadingHTTPServer((host, port), _handler(self))
         self._server.daemon_threads = True
@@ -145,7 +150,7 @@ class LlmReplayServer:
 
     @property
     def missed(self) -> int:
-        """The requests that had no recording and no upstream."""
+        """The requests that got no answer of the model."""
         return self._missed
 
     def unused(self) -> list[str]:
@@ -157,17 +162,22 @@ class LlmReplayServer:
     def start(self) -> LlmReplayServer:
         """Serve in a background thread."""
         if self._thread is None:
+            self._serving = True
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()
         return self
 
     def serve_forever(self) -> None:
         """Serve in this thread until ``close`` or an interrupt."""
+        self._serving = True
         self._server.serve_forever()
 
     def close(self) -> None:
-        if self._thread is not None:
+        """Stop serving, also a ``serve_forever`` of another thread, and free the port."""
+        if self._serving:
+            self._serving = False
             self._server.shutdown()
+        if self._thread is not None:
             self._thread.join(timeout=5)
             self._thread = None
         self._server.server_close()
@@ -209,6 +219,19 @@ class LlmReplayServer:
 
     def _answer(self, path: str, raw: bytes) -> tuple[int, str, bytes]:
         try:
+            status, content_type, body = self._respond(path, raw)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            # A recording with merge markers or a missing key: say it, and count it.
+            message = f"{type(error).__name__}: {error}"
+            print(f"llm replay failed: {message}", file=sys.stderr, flush=True)
+            status, content_type, body = _error(500, "replay_bad_recording", message)
+        if not 200 <= status < 300:
+            with self._lock:
+                self._missed += 1
+        return status, content_type, body
+
+    def _respond(self, path: str, raw: bytes) -> tuple[int, str, bytes]:
+        try:
             body = json.loads(raw.decode("utf-8"))
         except ValueError:
             return _error(400, "replay_bad_request", "the request body is not JSON")
@@ -220,13 +243,12 @@ class LlmReplayServer:
             if entry.get("format") != _FORMAT:
                 return _error(500, "replay_bad_recording", f"{file.name}: unknown format")
             response = entry["response"]
+            answer = response["body"].encode("utf-8")
             with self._lock:
                 self._served += 1
                 self._used.add(file.name)
-            return response["status"], response["content_type"], response["body"].encode("utf-8")
+            return response["status"], response["content_type"], answer
         if self._upstream is None:
-            with self._lock:
-                self._missed += 1
             why = self._nearest(path, body)
             message = (
                 f"no recording {file.name} for POST {path}: {why}. Record it with "
@@ -256,9 +278,16 @@ class LlmReplayServer:
                 error.headers.get("Content-Type", "application/json"),
                 error.read(),
             )
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
             return _error(502, "replay_upstream", f"the upstream did not answer: {error}")
-        text = answer.decode("utf-8")
+        text = answer.decode("utf-8", errors="replace")
+        # A connection that closes early leaves a part of an answer with status 200.
+        if content_type.startswith("text/event-stream"):
+            whole = _STREAM_END in text
+        else:
+            whole = _is_json(text)
+        if not whole:
+            return _error(502, "replay_upstream", "the upstream answer ended early")
         stored = json.dumps(
             {
                 "format": _FORMAT,
@@ -281,6 +310,14 @@ class LlmReplayServer:
             self._used.add(file.name)
             self._rewritten.add(file.name)
         return status, content_type, answer
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
 
 
 def _error(status: int, kind: str, message: str) -> tuple[int, str, bytes]:
@@ -321,7 +358,11 @@ def _handler(owner: LlmReplayServer) -> type[BaseHTTPRequestHandler]:
                 self._send(*_error(411, "replay_bad_request", "Content-Length is required"))
                 return
             raw = self.rfile.read(int(length))
-            path = self.path.split("?", 1)[0].removeprefix(_API_PREFIX)
+            path = self.path.removeprefix(_API_PREFIX)
+            # A path with no "/" would join the upstream URL as a part of its host name.
+            if not path.startswith("/"):
+                self._send(*_error(404, "replay_not_found", "the path does not start with /"))
+                return
             self._send(*owner._answer(path, raw))
 
     return _Handler
