@@ -220,6 +220,42 @@ jobs:
           path: ci-pre.json
           if-no-files-found: warn
 
+  # The Canary as a caller of the two reusable App image workflows (docs/app-images.md): build,
+  # start, journeys and report. No merge pushes a package: only a manual run publishes.
+  app-images:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/app-images-verify.yml
+    with:
+      images: '{"s3-init": "ghcr.io/wangzitian0/infra2-canary-todo-journey"}'
+      compose_file: canary/todo/compose.yaml
+      override_file: canary/todo/compose.images.yaml
+      start_command: >-
+        docker compose up -d --no-build todo &&
+        uv run --no-sync python -m infra2_sdk.delivery poll --url http://127.0.0.1:8000/api/health
+      journey_command: >-
+        uv run --no-sync pytest canary/todo/journeys -q -p no:cacheprovider
+        --junitxml="$JOURNEY_JUNIT"
+      publish: true
+
+  app-images-publish:
+    needs: [changes, test, package, extras-smoke, canary-todo, starter-copy, app-images]
+    if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/app-images-publish.yml
+    with:
+      images: '{"s3-init": "ghcr.io/wangzitian0/infra2-canary-todo-journey"}'
+      verdict: >-
+        ${{ github.event_name != 'workflow_dispatch' && 'not-a-manual-run'
+        || (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        || contains(needs.*.result, 'skipped')) && 'failure' || 'success' }}
+      verified: ${{ needs.app-images.outputs.verified }}
+
   # A team copies starter/ out of this repository. The job does that with the wheel of this run:
   # lock, build the image, start it with PostgreSQL, read both health routes, add a revision.
   starter-copy:

@@ -1,0 +1,102 @@
+name: App images publish
+
+# A reusable workflow that an App calls after the verdict job of its CI. It pushes exactly the
+# images that app-images-verify.yml (with `publish: true`) verified, only when that verdict
+# passed, never over a tag, and writes the report of the run (docs/app-images.md). It checks
+# out no file of the App and runs none of its code.
+#
+#   jobs:
+#     publish:
+#       needs: [images, verdict]
+#       if: ${{ !cancelled() }}  # a red run still gets its report
+#       permissions: {contents: read, packages: write}
+#       uses: wangzitian0/infra2-sdk/.github/workflows/app-images-publish.yml@<an SDK tag>
+#       with:
+#         images: '{"web": "ghcr.io/<owner>/<image>"}'
+#         verdict: ${{ needs.verdict.result }}
+#         verified: ${{ needs.images.outputs.verified }}
+
+"on":
+  workflow_call:
+    inputs:
+      images:
+        description: "The same JSON object that the verify call got"
+        type: string
+        required: true
+      verdict:
+        description: "The result of the verdict job of the App; only success publishes"
+        type: string
+        required: true
+      verified:
+        description: "The output `verified` of the verify call: only these image IDs are pushed"
+        type: string
+        required: true
+
+jobs:
+  publish:
+    name: publish the verified images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    # Two runs of one commit do not both find the tag absent.
+    concurrency:
+      group: app-images-publish-${{ github.repository }}-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      # Another job of the run can overwrite an artifact: the tarball is only a carrier, and
+      # the input `verified` says which images it must hold.
+      - name: Download the verified images
+        if: inputs.verdict == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: verified-images
+          path: ${{ runner.temp }}/verified-images
+      - name: Log in to GHCR
+        if: inputs.verdict == 'success'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the verified images
+        if: inputs.verdict == 'success'
+        env:
+          IMAGES: ${{ inputs.images }}
+          VERIFIED: ${{ inputs.verified }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          zstd -dc "$RUNNER_TEMP/verified-images/images.tar.zst" | docker load
+          python3 -I scripts/app_images.py publish --images "$IMAGES" --sha "$GITHUB_SHA" \
+            --verified "$VERIFIED" --out "$RUNNER_TEMP/image-report/publication.json"
+      - name: Report what was verified and published
+        if: always()
+        env:
+          VERDICT: ${{ inputs.verdict }}
+          VERIFIED: ${{ inputs.verified }}
+        run: |
+          set -euo pipefail
+          reason="the verdict of the App is '$VERDICT'"
+          if [ "$VERDICT" = "success" ]; then reason="the publication failed"; fi
+          python3 -I scripts/app_images.py report --sha "$GITHUB_SHA" \
+            --verified "$VERIFIED" \
+            --publication "$RUNNER_TEMP/image-report/publication.json" \
+            --unpublished-reason "$reason" \
+            --out "$RUNNER_TEMP/image-report/report.md"
+      - name: Upload the image report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-report
+          path: ${{ runner.temp }}/image-report/
+          overwrite: true
+          retention-days: 14

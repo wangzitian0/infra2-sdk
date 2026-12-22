@@ -1,0 +1,15 @@
+name: Set up the Canary Todo for its image journeys
+description: >-
+  The setup action that app-images-verify.yml runs before the build. The Canary image installs
+  the built wheel, and the journeys run with the dev group.
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v6
+      with:
+        python-version: "3.12"
+        enable-cache: true
+    - run: uv sync --frozen --group dev
+      shell: bash
+    - run: uv build --wheel --out-dir dist
+      shell: bash

@@ -1,0 +1,235 @@
+name: App images verify
+
+# A reusable workflow that an App calls in its CI. It builds the images of the compose file,
+# starts them, runs the journeys of the App against them and records the image IDs only when
+# the stack ran the built images and journeys passed (docs/app-images.md). The job that runs
+# the code of the App holds no registry write permission; app-images-publish.yml pushes after
+# the verdict of the App.
+#
+#   jobs:
+#     images:
+#       permissions: {contents: read, packages: write}  # packages: write is the cache job's
+#       uses: wangzitian0/infra2-sdk/.github/workflows/app-images-verify.yml@<an SDK tag>
+#       with:
+#         images: '{"web": "ghcr.io/<owner>/<image>"}'
+#         start_command: docker compose up -d --wait --no-build web
+#         journey_command: pytest tests/e2e --junitxml="$JOURNEY_JUNIT"
+
+"on":
+  workflow_call:
+    inputs:
+      images:
+        description: 'JSON object from a compose service with a build to its lowercase GHCR repository'
+        type: string
+        required: true
+      compose_file:
+        description: "The compose file that builds and runs the images"
+        type: string
+        default: docker-compose.yml
+      override_file:
+        description: "A second compose file for the run only, for example one that stubs the model"
+        type: string
+        default: ""
+      start_command:
+        description: "Shell command that starts the stack and returns only when it is healthy"
+        type: string
+        required: true
+      journey_command:
+        description: "Shell command that runs the journeys and writes a JUnit report to $JOURNEY_JUNIT"
+        type: string
+        required: true
+      publish:
+        description: "app-images-publish.yml follows: keep the verified images for it"
+        type: boolean
+        default: false
+      write_cache:
+        description: "Write the :buildcache image of each repository, for later builds"
+        type: boolean
+        default: false
+    outputs:
+      verified:
+        description: "JSON record of the verified image IDs, empty when nothing was verified"
+        value: ${{ jobs.journeys.outputs.verified }}
+
+jobs:
+  journeys:
+    name: journeys on the built images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The code of the App and its dependencies run on this runner: read access only.
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      verified: ${{ steps.record.outputs.verified }}
+    env:
+      IMAGES: ${{ inputs.images }}
+      COMPOSE_INPUT: ${{ inputs.compose_file }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The script and its registry helper come from the SDK commit of this workflow file.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .infra2-sdk
+          sparse-checkout: scripts
+          persist-credentials: false
+      # Out of the workspace, so that no build context holds it.
+      - name: Plan the images of this commit
+        env:
+          OVERRIDE_INPUT: ${{ inputs.override_file }}
+        run: |
+          set -euo pipefail
+          mv .infra2-sdk "$RUNNER_TEMP/infra2-sdk"
+          artifacts="$RUNNER_TEMP/journey-artifacts"
+          mkdir -p "$artifacts"
+          echo "JOURNEY_ARTIFACTS=$artifacts" >> "$GITHUB_ENV"
+          echo "JOURNEY_JUNIT=$artifacts/junit.xml" >> "$GITHUB_ENV"
+          python3 -I "$RUNNER_TEMP/infra2-sdk/scripts/app_images.py" plan \
+            --images "$IMAGES" --sha "$GITHUB_SHA" --compose-file "$COMPOSE_INPUT" \
+            --override-file "$OVERRIDE_INPUT" --dir "$RUNNER_TEMP/app-images"
+      # An App that needs a toolchain or a build input keeps a composite action at this path.
+      - name: Set up the toolchain of the App
+        if: hashFiles('.github/actions/app-images-setup/action.yml') != ''
+        uses: ./.github/actions/app-images-setup
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        # A fork pull request cannot read a private :buildcache.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build the images
+        id: build
+        env:
+          CACHE_READ: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          set -euo pipefail
+          args=(--images "$IMAGES" --sha "$GITHUB_SHA" --compose-file "$COMPOSE_INPUT")
+          if [ "$CACHE_READ" = "true" ]; then args+=(--cache-read); fi
+          python3 -I "$RUNNER_TEMP/infra2-sdk/scripts/app_images.py" build "${args[@]}"
+      # The stack and the journeys run code of the change: they get no registry token.
+      - name: Drop registry credentials
+        run: docker logout ghcr.io
+      - name: Start the stack
+        env:
+          START_COMMAND: ${{ inputs.start_command }}
+        run: bash -euo pipefail -c "$START_COMMAND"
+      - name: Run the journeys
+        env:
+          JOURNEY_COMMAND: ${{ inputs.journey_command }}
+        run: |
+          set -euo pipefail
+          rm -f "$JOURNEY_JUNIT"
+          bash -euo pipefail -c "$JOURNEY_COMMAND"
+      - name: Record what was verified
+        id: record
+        env:
+          BUILT_IMAGES: ${{ steps.build.outputs.images }}
+        run: |
+          python3 -I "$RUNNER_TEMP/infra2-sdk/scripts/app_images.py" verify \
+            --images "$IMAGES" --sha "$GITHUB_SHA" --junit "$JOURNEY_JUNIT" \
+            --built "$BUILT_IMAGES"
+      - name: Save the verified images
+        if: inputs.publish
+        run: |
+          set -euo pipefail
+          mapfile -t refs < <(jq -r --arg tag "${GITHUB_SHA:0:7}" '.[] + ":" + $tag' <<<"$IMAGES")
+          docker save "${refs[@]}" | zstd -T0 -q -o "$RUNNER_TEMP/images.tar.zst"
+      - name: Upload the verified images
+        if: inputs.publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-images
+          path: ${{ runner.temp }}/images.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - name: Stack logs
+        if: failure()
+        env:
+          COMPOSE_PROFILES: "*"
+        run: |
+          docker compose ps -a || true
+          docker compose logs --no-color --tail 200 || true
+      # A run that publishes reports from app-images-publish.yml, after the push.
+      - name: Report what was verified
+        if: always() && !inputs.publish
+        env:
+          VERIFIED: ${{ steps.record.outputs.verified }}
+        run: |
+          python3 -I "$RUNNER_TEMP/infra2-sdk/scripts/app_images.py" report --sha "$GITHUB_SHA" \
+            --verified "$VERIFIED" \
+            --publication "$RUNNER_TEMP/image-report/publication.json" \
+            --unpublished-reason "this run does not publish" \
+            --out "$RUNNER_TEMP/image-report/report.md"
+      - name: Upload the image report
+        if: always() && !inputs.publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-report
+          path: ${{ runner.temp }}/image-report/
+          overwrite: true
+          retention-days: 14
+      - name: Upload the journey artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: journey-artifacts
+          path: ${{ runner.temp }}/journey-artifacts/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
+
+  # Writes :buildcache apart from the journeys, so the job that runs the code of the App holds
+  # no write token. It runs nothing of the change outside `docker build`, and it is no check
+  # of the commit.
+  cache:
+    name: write the image build cache
+    if: ${{ inputs.write_cache }}
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGES: ${{ inputs.images }}
+      COMPOSE_INPUT: ${{ inputs.compose_file }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .infra2-sdk
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Plan the images of this commit
+        run: |
+          set -euo pipefail
+          mv .infra2-sdk "$RUNNER_TEMP/infra2-sdk"
+          python3 -I "$RUNNER_TEMP/infra2-sdk/scripts/app_images.py" plan \
+            --images "$IMAGES" --sha "$GITHUB_SHA" --compose-file "$COMPOSE_INPUT" \
+            --dir "$RUNNER_TEMP/app-images"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # A step that runs out of time fails the job, which continue-on-error covers. A job
+      # that runs out of time is cancelled, which may leave the run not green.
+      - name: Write the build cache
+        timeout-minutes: 15
+        run: |
+          python3 -I "$RUNNER_TEMP/infra2-sdk/scripts/app_images.py" build \
+            --images "$IMAGES" --sha "$GITHUB_SHA" --compose-file "$COMPOSE_INPUT" --cache-write
