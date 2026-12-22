@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.18.2] - 2026-12-22
+
+A patch of 4.18.1: it adds one public name and one optional manifest key, removes and renames nothing, and rejects no input that 4.18.1 accepted (README Versions: a patch).
+
 ### Added
 
 - **`llm`**: `llm.LlmReplayServer` and `python -m infra2_sdk.llm replay`, a local stand-in for an OpenAI-compatible provider. It serves recorded answers, records the missing ones with `--upstream`, answers a request that has no recording with 400, and does not start in a deployed tier.
