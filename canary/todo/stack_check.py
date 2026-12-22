@@ -30,6 +30,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -37,6 +38,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHooksManifest
+from infra2_sdk.llm import LlmReplayServer
 
 APP = "http://127.0.0.1:8000"
 LLM_STUB = "http://127.0.0.1:8081"
@@ -369,6 +371,35 @@ def check_app(compose: list[str]) -> None:
     print(f"stack: OTLP & OpenPanel export ok {_json_get(f'{OTLP_STUB}/stats')}")
 
 
+def _complete(base_url: str, prompt: str) -> tuple[int, bytes]:
+    body = {"model": "glm-4.5-air", "max_tokens": 512}
+    body["messages"] = [{"role": "user", "content": prompt}]
+    request = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+def check_llm_replay() -> None:
+    """Record one answer of the LLM stub, replay it with no upstream, and refuse a new one."""
+    with tempfile.TemporaryDirectory() as recordings:
+        with LlmReplayServer(recordings, upstream_url=f"{LLM_STUB}/v1") as recorder:
+            status, answer = _complete(recorder.base_url, "replay probe")
+            assert (status, recorder.recorded) == (200, 1), (status, answer)
+        with LlmReplayServer(recordings) as replay:
+            assert _complete(replay.base_url, "replay probe") == (200, answer)
+            assert _complete(replay.base_url, "another probe")[0] == 400
+            assert (replay.served, replay.missed, replay.unused()) == (1, 1, [])
+    print("llm replay: record, replay and miss hold")
+
+
 def check_smoke() -> None:
     """The `smoke` row as the platform runs it in each `*.operation` cell: its command line
     from the repository root, with `APP_URL` and the release that the stack serves
@@ -514,6 +545,7 @@ def main() -> int:
             subprocess.run(["uv", "build", "--wheel", "--out-dir", "dist"], check=True, timeout=300)
             subprocess.run([*compose, "up", "--build", "-d"], check=True, timeout=900)
         check_app(compose)
+        check_llm_replay()
         check_smoke()
         check_gates()
         check_faults(compose)

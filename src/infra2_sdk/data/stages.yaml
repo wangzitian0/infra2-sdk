@@ -57,7 +57,7 @@ cells:
     scale: small
     enforcement: blocks
     stop_on_fail: false
-    capabilities: [code, running_service]
+    capabilities: [code, running_service, real_llm]
   staging.pre:
     stage: staging
     phase: pre

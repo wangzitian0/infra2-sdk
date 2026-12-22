@@ -12,6 +12,7 @@ retries, and provider errors without provider text. Install the `llm` extra.
 | `LlmSettings` | `provider`, `api_key`, `base_url`, `large_model`, `small_model`, `multimodal_model`; `from_env()` reads `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_LARGE_MODEL`, `LLM_SMALL_MODEL`, `LLM_MULTIMODAL_MODEL` |
 | `DecodingSpec` | `decoding_version`, `thinking`, `temperature`, `top_p`, `seed`, `max_tokens`, `timeout` |
 | `create_llm_agent(call_site, *, role="small", settings=None, model=None, decoding=None, max_attempts=3, model_settings=None, capabilities=(), **agent_kwargs)` | A `pydantic_ai.Agent` |
+| `LlmReplayServer(recordings, *, upstream_url=None, upstream_api_key=None, rewrite=False, ignore_fields=(), ignore_patterns=(), host="127.0.0.1", port=0, environ=None)` | A local provider that replays recorded answers: `base_url`, `served`, `recorded`, `missed`, `unused()`, `start()`, `serve_forever()`, `close()` |
 | `stream_text(agent, prompt, *, usage_limits=None, usage_out=None, **run_kwargs)` | An async iterator of each text delta when it arrives |
 
 ## Settings
@@ -58,3 +59,27 @@ retries, and provider errors without provider text. Install the `llm` extra.
 `stream_text()` gives each delta when it arrives; one task owns the run, so another task can
 read or close the iterator. Pass it to `service.sse_response()`: a failure before the first
 delta is an HTTP 503 answer with no stream.
+
+## Replay recorded answers
+
+Set `LLM_BASE_URL` of the App to `LlmReplayServer.base_url`. The App runs unchanged, with its
+own HTTP client, request shaping and response parsing. The SDK gives the mechanism; the App
+chooses the recordings and what varies.
+
+```bash
+# Replay (CI, local, compose): no key, no network.
+python -m infra2_sdk.llm replay --recordings tests/recordings --port 8081
+# Record what is missing (LLM_API_KEY holds the provider key).
+python -m infra2_sdk.llm replay --recordings tests/recordings --upstream https://api.z.ai/api/paas/v4
+```
+
+- A recording is one JSON file, named by a digest of the request path and body. The request
+  headers are never stored, and the provider key is masked in a body.
+- The match is exact. `--ignore-field` drops a top-level key of the body and `--ignore-pattern`
+  masks a regular expression in each string: name only what changes from run to run. A changed
+  prompt is a miss until it is recorded again (`--rewrite` records existing ones again).
+- A miss answers 400 and says which recording is closest and where it differs first. An App can
+  catch a provider error and go on, so a test also asserts `missed == 0`
+  (`GET /stats` gives `served`, `recorded`, `missed` and `unused`).
+- It does not start when `ENVIRONMENT` is a deployed tier (`preview`, `staging`, `production`).
+- An upstream error passes through and is not recorded.

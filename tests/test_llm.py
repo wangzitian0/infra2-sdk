@@ -5,12 +5,17 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import os
 import pickle
+import subprocess
 import sys
 import threading
 import traceback
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
@@ -39,7 +44,13 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
-from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
+from infra2_sdk.llm import (
+    DecodingSpec,
+    LlmReplayServer,
+    LlmSettings,
+    create_llm_agent,
+    stream_text,
+)
 from infra2_sdk.telemetry import bind_log_context
 
 models.ALLOW_MODEL_REQUESTS = False
@@ -556,3 +567,150 @@ async def test_provider_error_preserves_hashed_body_fingerprint_and_type() -> No
     canonical = json.dumps(raw_body, ensure_ascii=False).encode("utf-8")
     assert err.response_byte_length == len(canonical)
     assert err.response_sha256 == hashlib.sha256(canonical).hexdigest()
+
+
+def _ask(base_url: str, prompt: str) -> str:
+    """One run of a real agent: its own HTTP client, request shaping and response parsing."""
+    settings = LlmSettings(
+        provider="openai-compatible", api_key="sk-local", base_url=base_url, small_model="model-s"
+    )
+    agent = create_llm_agent("tests.replay", settings=settings, max_attempts=1)
+    return agent.run_sync(prompt).output
+
+
+def _record(chat: _ChatServer, directory: Path, prompt: str, **options: Any) -> None:
+    with LlmReplayServer(
+        directory, upstream_url=chat.base_url, upstream_api_key="sk-upstream-secret", **options
+    ) as recorder:
+        assert _ask(recorder.base_url, prompt) == "wire-ok"
+        assert recorder.recorded == 1
+
+
+def test_a_recorded_answer_replays_through_a_real_agent_without_the_provider(
+    chat: _ChatServer, tmp_path: Path
+) -> None:
+    # The key can reach a body, for example in a prompt that quotes an error.
+    prompt = "read this statement, the key is sk-upstream-secret"
+    _record(chat, tmp_path, prompt)
+    assert chat.requests[0][0]["authorization"] == "Bearer sk-upstream-secret"
+    [recording] = list(tmp_path.glob("*.json"))
+    stored = recording.read_text("utf-8")
+    assert "read this statement, the key is [REDACTED]" in stored
+    assert "sk-upstream-secret" not in stored
+
+    with LlmReplayServer(tmp_path) as replay:
+        assert _ask(replay.base_url, prompt) == "wire-ok"
+        assert (replay.served, replay.missed, replay.unused()) == (1, 0, [])
+    assert len(chat.requests) == 1  # the replay called no provider
+
+
+def test_a_changed_prompt_is_a_miss_that_names_the_difference(
+    chat: _ChatServer, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _record(chat, tmp_path, "read this statement")
+    with LlmReplayServer(tmp_path) as replay:
+        with pytest.raises(ModelHTTPError) as raised:
+            _ask(replay.base_url, "read that statement")
+        assert raised.value.status_code == 400
+        assert (replay.served, replay.missed) == (0, 1)
+        assert replay.unused() == [next(tmp_path.glob("*.json")).name]
+    said = capsys.readouterr().err
+    assert "llm replay miss" in said
+    assert "differs first at $.messages[0].content" in said
+
+
+def test_the_app_names_the_values_that_change_from_run_to_run(
+    chat: _ChatServer, tmp_path: Path
+) -> None:
+    dates = [r"\d{4}-\d{2}-\d{2}"]
+    _record(chat, tmp_path, "today is 2026-01-31", ignore_patterns=dates)
+    with LlmReplayServer(tmp_path, ignore_patterns=dates) as replay:
+        assert _ask(replay.base_url, "today is 2026-12-22") == "wire-ok"
+    with LlmReplayServer(tmp_path) as strict, pytest.raises(ModelHTTPError):
+        _ask(strict.base_url, "today is 2026-12-22")
+
+
+def _post(base_url: str, body: dict[str, Any]) -> tuple[int, str]:
+    request = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode()
+
+
+def test_ignored_fields_are_not_part_of_the_match_and_a_type_change_is(
+    chat: _ChatServer, tmp_path: Path
+) -> None:
+    body = {"model": "model-s", "max_tokens": 20, "request_id": "a"}
+    with LlmReplayServer(
+        tmp_path, upstream_url=chat.base_url, ignore_fields=["request_id"]
+    ) as recorder:
+        recorded = _post(recorder.base_url, body)
+    with LlmReplayServer(tmp_path, ignore_fields=["request_id"]) as replay:
+        assert _post(replay.base_url, {**body, "request_id": "b"}) == recorded
+        assert _post(replay.base_url, {**body, "max_tokens": 20.0})[0] == 400
+
+
+def test_an_upstream_failure_passes_through_and_is_not_recorded(
+    chat: _ChatServer, tmp_path: Path
+) -> None:
+    chat.plan = [503]
+    with LlmReplayServer(tmp_path, upstream_url=chat.base_url) as recorder:
+        status, _ = _post(recorder.base_url, {"model": "model-s"})
+        assert (status, recorder.recorded) == (503, 0)
+    assert list(tmp_path.glob("*.json")) == []
+
+
+def test_rewrite_records_an_existing_answer_again(chat: _ChatServer, tmp_path: Path) -> None:
+    _record(chat, tmp_path, "read this statement")
+    _record(chat, tmp_path, "read this statement", rewrite=True)
+    assert len(chat.requests) == 2
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize("tier", ["preview", "staging", "production"])
+def test_a_substitute_does_not_start_in_a_deployed_tier(tier: str, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="does not run in a deployed tier"):
+        LlmReplayServer(tmp_path, environ={"ENVIRONMENT": tier})
+
+
+def test_replay_refuses_a_missing_directory_and_a_rewrite_without_an_upstream(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="no recordings directory"):
+        LlmReplayServer(tmp_path / "absent", environ={})
+    with pytest.raises(ValueError, match="give upstream_url"):
+        LlmReplayServer(tmp_path, rewrite=True, environ={})
+
+
+def test_the_replay_command_serves_and_reports_its_counts(
+    chat: _ChatServer, tmp_path: Path
+) -> None:
+    _record(chat, tmp_path, "read this statement")
+    command = [sys.executable, "-m", "infra2_sdk.llm", "replay", "--recordings", str(tmp_path)]
+    process = subprocess.Popen(
+        [*command, "--port", "0"], stdout=subprocess.PIPE, text=True, env={**os.environ}
+    )
+    try:
+        assert process.stdout is not None
+        banner = process.stdout.readline().strip()
+        assert banner.startswith("llm replay on http://127.0.0.1:")
+        base_url = banner.removeprefix("llm replay on ")
+        assert _ask(base_url, "read this statement") == "wire-ok"
+        with urllib.request.urlopen(base_url.removesuffix("/v1") + "/stats", timeout=5) as reply:
+            stats = json.load(reply)
+        assert stats == {"served": 1, "recorded": 0, "missed": 0, "unused": []}
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+    missing = subprocess.run(
+        [*command[:-1], str(tmp_path / "absent")], capture_output=True, text=True, timeout=30
+    )
+    assert missing.returncode == 2
+    assert "no recordings directory" in missing.stderr
