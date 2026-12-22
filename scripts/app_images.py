@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from pathlib import Path
@@ -211,6 +212,18 @@ def verify(args: argparse.Namespace) -> None:
     _output("verified", {"sha": args.sha, "tests": tests, "images": images})
 
 
+def _push(ref: str) -> None:
+    """`docker push`, three times at most: a push that did not finish leaves no tag, so it is
+    safe to send again. GHCR answers `unknown blob` to the first push of a new package."""
+    for wait in (2, 4, None):
+        if subprocess.run(["docker", "push", ref]).returncode == 0:
+            return
+        if wait is None:
+            raise ReleaseError(f"push of {ref} failed")
+        print(f"::warning::push of {ref} failed; pushing again in {wait} s", file=sys.stderr)
+        time.sleep(wait)
+
+
 def publish(args: argparse.Namespace) -> None:
     """Push the verified images. A `:<sha7>` tag is written once."""
     refs = list(_refs(args).values())
@@ -228,8 +241,7 @@ def publish(args: argparse.Namespace) -> None:
         if digest := _registry_digest(ref):
             images.append({"ref": ref, "state": "already-present", "digest": digest})
         else:
-            if subprocess.run(["docker", "push", ref]).returncode != 0:
-                raise ReleaseError(f"push of {ref} failed")
+            _push(ref)
             if not (digest := _registry_digest(ref)):
                 raise ReleaseError(f"{ref} has no digest after the push")
             images.append({"ref": ref, "state": "published", "digest": digest})

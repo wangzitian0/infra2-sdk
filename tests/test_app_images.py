@@ -55,6 +55,14 @@ elif args[0] == "inspect":
         service, index = name.split("/")
         print(*containers[service][int(index)])
 elif args[0] == "push":
+    failures = os.path.join(state, "push_failures")
+    if os.path.exists(failures):
+        with open(failures) as fh:
+            left = int(fh.read())
+        if left:
+            with open(failures, "w") as fh:
+                fh.write(str(left - 1))
+            sys.exit("unknown blob")
     repository, tag = args[1].split("/", 1)[1].rsplit(":", 1)
     url = f'{os.environ["REGISTRY_URL"]}/pushed/{repository}/{tag}'
     urllib.request.urlopen(urllib.request.Request(url, method="PUT"))
@@ -114,6 +122,9 @@ class App:
 
     def images(self, images: dict[str, str]) -> None:
         (self.state / "images.json").write_text(json.dumps(images), encoding="utf-8")
+
+    def fail_pushes(self, times: int) -> None:
+        (self.state / "push_failures").write_text(str(times), encoding="utf-8")
 
     def containers(self, containers: dict[str, list[tuple[str, str, int]]]) -> None:
         (self.state / "containers.json").write_text(json.dumps(containers), encoding="utf-8")
@@ -500,6 +511,28 @@ def test_a_tag_that_cannot_be_read_is_not_an_absent_tag(app: App) -> None:
     assert result.returncode == 1
     assert "HTTP 500" in result.stderr
     assert app.pushes() == []
+
+
+def test_publish_pushes_again_after_a_push_that_fails(app: App) -> None:
+    """GHCR answers `unknown blob` to the first push of a package that does not exist yet."""
+    app.verify()
+    app.fail_pushes(1)
+
+    result = app.publish()
+
+    assert result.returncode == 0, result.stderr
+    assert app.pushes() == [REFS["backend"], REFS["backend"], REFS["frontend"]]
+
+
+def test_publish_stops_after_three_failed_pushes(app: App) -> None:
+    app.verify()
+    app.fail_pushes(99)
+
+    result = app.publish()
+
+    assert result.returncode == 1
+    assert f"push of {REFS['backend']} failed" in result.stderr
+    assert app.pushes() == [REFS["backend"]] * 3
 
 
 def test_publish_checks_every_image_before_the_first_push(app: App) -> None:
