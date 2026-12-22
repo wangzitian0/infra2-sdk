@@ -56,6 +56,7 @@ The Canary runs the default pipeline of the SDK, from the repository root:
 |---|---|---|
 | Before a push (Git hook) | `python -m infra2_sdk.delivery run local.pre --manifest canary/todo/runtime-hooks.manifest.json` | `env_manifest`, `unit` |
 | By hand, the whole App | `python3 canary/todo/stack_check.py` | `stack` (and `preview.post`) |
+| CI (jobs `app-images`, `app-images-publish`) | the reusable workflows of [docs/app-images.md](../../docs/app-images.md), with `compose.images.yaml` | `journeys/`: a Todo journey against the image built in the job; only a manual run publishes it |
 | CI (job `canary-todo`) | `... run ci.pre --manifest canary/todo/runtime-hooks.manifest.json` | `env_manifest`, `unit`, `stack` |
 
 Run it with `uv run` (or an active virtual environment), so `python3` is the one with the SDK.
