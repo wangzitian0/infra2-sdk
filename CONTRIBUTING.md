@@ -13,9 +13,10 @@
 | Module | May import |
 |---|---|
 | `_core` | — |
-| `_runner`, `_schema_gate`, `_telemetry_runtime`, `analytics`, `config`, `storage` | `_core` |
+| `_llm_replay`, `_runner`, `_schema_gate`, `_telemetry_runtime`, `analytics`, `config`, `storage` | `_core` |
 | `telemetry` | `_core`, `_telemetry_runtime`, `config` |
-| `http`, `llm` | `_core`, `telemetry` |
+| `http` | `_core`, `telemetry` |
+| `llm` | `_core`, `_llm_replay`, `telemetry` |
 | `service` | `_core`, `_telemetry_runtime`, `analytics`, `config`, `telemetry` |
 | `delivery` | `_core`, `_runner`, `_schema_gate`, `config` |
 

@@ -287,10 +287,9 @@ def test_strict_train_names_each_empty_cell_of_the_slot_map(
             assert f"cell {cell!r} has no check" in text
 
 
-def test_each_need_kind_is_a_capability_and_only_staging_and_audit_cells_call_a_model() -> None:
-    """A need token that no cell lists is dead (infra2-sdk#409), and a real model call is a
-    capability of the Staging and audit cells only: not of `preview.post`, and not of `prod.post`
-    (infra2#2181: a production deploy makes no real model call)."""
+def test_each_need_kind_is_a_capability_and_production_cells_call_no_model() -> None:
+    """A need token that no cell lists is dead (infra2-sdk#409). Preview, Staging and the audit
+    may call a real model; a production deploy makes no real model call (infra2#2181)."""
     from typing import get_args
 
     needs_type = get_args(CheckRow.model_fields["needs"].annotation)[0]
@@ -300,7 +299,7 @@ def test_each_need_kind_is_a_capability_and_only_staging_and_audit_cells_call_a_
     model_cells = {
         cell for cell, policy in CELL_POLICIES.items() if "real_llm" in policy.capabilities
     }
-    assert model_cells == {"staging.post", "scheduled_audit"}
+    assert model_cells == {"preview.post", "staging.post", "scheduled_audit"}
 
 
 def test_cell_policies_are_the_stage_table() -> None:
@@ -3667,3 +3666,160 @@ def test_a_value_that_a_rule_hides_whole_gives_no_name_to_other_marks(
         env={"PATH": os.environ["PATH"], "API_TOKEN": "sk-abcdefghijklmnop"},
     )
     assert row.stdout_tail == "password=[REDACTED]\n"
+
+
+_FAILS = [sys.executable, "-c", "raise SystemExit(3)"]
+_PASSES = [sys.executable, "-c", "print('ran')"]
+_WHY = {"reason": "new check, first week"}
+
+
+def test_a_failing_report_only_check_is_reported_and_does_not_block(tmp_path: Path) -> None:
+    checks = [
+        {
+            "id": "probe",
+            "argv": _FAILS,
+            "needs": ["code"],
+            "cells": ["local.pre"],
+            "report_only": _WHY,
+        },
+        {"id": "unit", "argv": _PASSES, "needs": ["code"], "cells": ["local.pre"]},
+    ]
+    code, out, result = _delivery(tmp_path, checks, "run", "local.pre")
+    assert code == 0, out
+    assert result["passed"] is True
+    assert result["report_failures"] == ["probe"]
+    # `local.pre` stops at the first failure: a report-only check runs last, so it stops nothing.
+    assert [row["id"] for row in result["checks"]] == ["hooks", "unit", "probe"]
+    assert [row["passed"] for row in result["checks"]] == [True, True, False]
+    assert "FAIL probe" in out and "(report only)" in out
+
+
+def test_a_blocking_failure_still_fails_a_cell_with_a_report_only_check(tmp_path: Path) -> None:
+    checks = [
+        {"id": "unit", "argv": _FAILS, "needs": ["code"], "cells": ["local.pre"]},
+        {
+            "id": "probe",
+            "argv": _PASSES,
+            "needs": ["code"],
+            "cells": ["local.pre"],
+            "report_only": _WHY,
+        },
+    ]
+    code, out, result = _delivery(tmp_path, checks, "run", "local.pre")
+    assert code == 1, out
+    assert result["passed"] is False
+    assert result["report_failures"] == ["probe"]  # not run after the stop, and said so
+
+
+def test_a_cell_whose_checks_are_all_report_only_is_red(tmp_path: Path) -> None:
+    """Nothing would block: a pass would say that a check ran that could not fail the cell."""
+    checks = [
+        {
+            "id": "probe",
+            "argv": _PASSES,
+            "needs": ["code"],
+            "cells": ["local.pre"],
+            "report_only": _WHY,
+        }
+    ]
+    code, out, result = _delivery(tmp_path, checks, "run", "local.pre")
+    assert code == 1, out
+    assert "every check of local.pre is report_only" in out
+
+
+def test_report_only_is_ignored_in_a_cell_that_only_reports(tmp_path: Path) -> None:
+    """`scheduled_audit` blocks no release: hiding a failure there would leave nothing to read."""
+    checks = [
+        {
+            "id": "audit",
+            "argv": _FAILS,
+            "needs": ["code"],
+            "cells": {"add": {"scheduled_audit": {"reason": "test"}}},
+            "report_only": _WHY,
+        }
+    ]
+    code, out, result = _delivery(
+        tmp_path, checks, "run", "scheduled_audit", "--app-url", "http://127.0.0.1:9"
+    )
+    assert code == 1, out
+    assert result["passed"] is False
+    assert result["report_failures"] == []
+
+
+def test_a_report_only_check_without_its_variable_is_not_run_and_does_not_pass(
+    tmp_path: Path,
+) -> None:
+    """The program would exit 0 without the variable: a pass would have checked nothing."""
+    checks = [
+        {"id": "unit", "argv": _PASSES, "needs": ["code"], "cells": ["local.pre"]},
+        {
+            "id": "probe",
+            "argv": _PASSES,
+            "needs": ["code"],
+            "cells": ["local.pre"],
+            "report_only": _WHY,
+            "required_env": ["REPORT_ONLY_PROBE_VALUE"],
+        },
+    ]
+    code, out, result = _delivery(tmp_path, checks, "run", "local.pre")
+    assert code == 0, out
+    assert result["report_failures"] == ["probe"]
+    [row] = [row for row in result["checks"] if row["id"] == "probe"]
+    assert (row["passed"], row["ran"], row["report_only"]) == (False, False, True)
+    assert "missing required hook env: REPORT_ONLY_PROBE_VALUE" in row["detail"]
+
+    code, out, result = _delivery(
+        tmp_path, checks, "run", "local.pre", env={"REPORT_ONLY_PROBE_VALUE": "set"}
+    )
+    assert (code, result["report_failures"]) == (0, []), out
+
+
+def test_an_expired_report_only_blocks_again(tmp_path: Path) -> None:
+    expired = {"reason": "one week", "expires_at": "2026-01-01T00:00:00Z"}
+    checks = [
+        {"id": "unit", "argv": _PASSES, "needs": ["code"], "cells": ["local.pre"]},
+        {
+            "id": "probe",
+            "argv": _FAILS,
+            "needs": ["code"],
+            "cells": ["local.pre"],
+            "report_only": expired,
+        },
+    ]
+    code, out, result = _delivery(tmp_path, checks, "run", "local.pre")
+    assert code == 1, out
+    assert result["report_failures"] == []
+
+
+@pytest.mark.parametrize("value", [True, {}, {"reason": "  "}])
+def test_report_only_needs_a_reason_like_off(value: object) -> None:
+    with pytest.raises(ValueError):
+        CheckRow(id="probe", argv=("echo", "x"), report_only=value)
+
+
+def test_a_train_cell_with_only_report_only_checks_is_a_hook_problem(tmp_path: Path) -> None:
+    manifest = tmp_path / "runtime-hooks.manifest.json"
+    row = {"id": "smoke", "argv": ["true"], "needs": ["running_service"], "report_only": _WHY}
+    manifest.write_text(
+        json.dumps({"schema_version": 3, "service": "demo-app", "checks": [row]}), encoding="utf-8"
+    )
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "infra2_sdk.delivery",
+            "check-hooks",
+            str(manifest),
+            "--strict-train",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 1
+    assert "has only report_only checks" in done.stdout + done.stderr
+
+
+def test_a_report_only_check_cannot_declare_a_bootstrap() -> None:
+    with pytest.raises(ValueError, match="cannot declare a bootstrap"):
+        CheckRow(id="probe", argv=("echo", "x"), report_only=_WHY, bootstrap="true")

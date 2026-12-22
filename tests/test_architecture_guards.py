@@ -31,7 +31,7 @@ EXPECTED_MODULES = (
     "llm",
     "delivery",
 )
-EXPECTED_PRIVATE_MODULES = {"_core", "_runner", "_schema_gate", "_telemetry_runtime"}
+EXPECTED_PRIVATE_MODULES = {"_core", "_llm_replay", "_runner", "_schema_gate", "_telemetry_runtime"}
 
 
 def _load_expected_exports() -> dict[str, tuple[str, ...]]:
@@ -48,6 +48,7 @@ EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = _load_expected_exports()
 
 ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "_core": set(),
+    "_llm_replay": {"_core"},
     "_runner": {"_core"},
     "_schema_gate": {"_core"},
     "_telemetry_runtime": {"_core"},
@@ -57,7 +58,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "http": {"_core", "telemetry"},
     "service": {"_core", "_telemetry_runtime", "analytics", "config", "telemetry"},
     "storage": {"_core"},
-    "llm": {"_core", "telemetry"},
+    "llm": {"_core", "_llm_replay", "telemetry"},
     "delivery": {"_core", "_runner", "_schema_gate", "config"},
 }
 

@@ -2,6 +2,17 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Added
+
+- **`llm`**: `llm.LlmReplayServer` and `python -m infra2_sdk.llm replay`, a local stand-in for an OpenAI-compatible provider. It serves recorded answers, records the missing ones with `--upstream`, answers a request that has no recording with 400, and does not start in a deployed tier.
+- **`delivery`**: `CheckRow.report_only`, with a `reason` (and optional `issue`, `expires_at`) like `off`. In a cell that blocks, such a check runs after the others and its failure is reported, not counted: the row, `report_failures` of `--json` and the line `(report only)` say so. A check that lacks a required variable is not run and counts as such a failure. A blocking cell whose checks are all report-only is red, and `check-hooks --strict-train` reports it. Only `delivery run` honours the key: a platform runner that reads a manifest itself (infra2 does, with `strict=False`) counts the check until it is changed to honour it.
+
+### Changed
+
+- **`delivery`**: `real_llm` is a capability of `preview.post` again, for a small report on the running App (`#409` removed it while no App declared one). A check that needs `real_llm` and names no `cells` is placed in `preview.post` by default too.
+
 ## [4.18.1] - 2026-12-21
 
 A patch of 4.18.0: it changes no public name, parameter, option or manifest key, and rejects no input that 4.18.0 accepted (README Versions: a patch). The public-API check of the release (`scripts/check_minor_bump.py`) finds no incompatible change since `v4.18.0`.

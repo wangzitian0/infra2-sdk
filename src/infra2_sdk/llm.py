@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import functools
 import hashlib
@@ -28,6 +29,7 @@ from infra2_sdk._core import (
     validate_http_url,
     validate_positive_float,
 )
+from infra2_sdk._llm_replay import LlmReplayServer
 from infra2_sdk.telemetry import bind_log_context
 
 _PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
@@ -513,13 +515,61 @@ async def stream_text(
             await producer
 
 
+def _main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m infra2_sdk.llm")
+    commands = parser.add_subparsers(dest="command")
+    replay = commands.add_parser(
+        "replay", help="serve recorded model answers; record the missing ones with --upstream"
+    )
+    replay.add_argument("--recordings", required=True, help="directory of the recordings")
+    replay.add_argument("--host", default="127.0.0.1")
+    replay.add_argument("--port", type=int, default=8081)
+    replay.add_argument(
+        "--upstream", help="provider base URL to record from; the key is read from LLM_API_KEY"
+    )
+    replay.add_argument("--rewrite", action="store_true", help="record existing ones again")
+    replay.add_argument("--ignore-field", action="append", default=[], metavar="KEY")
+    replay.add_argument("--ignore-pattern", action="append", default=[], metavar="REGEX")
+    args = parser.parse_args(argv)
+    if args.command != "replay":
+        parser.print_help()
+        return 2
+    try:
+        server = LlmReplayServer(
+            args.recordings,
+            upstream_url=args.upstream,
+            upstream_api_key=os.environ.get("LLM_API_KEY"),
+            rewrite=args.rewrite,
+            ignore_fields=args.ignore_field,
+            ignore_patterns=args.ignore_pattern,
+            host=args.host,
+            port=args.port,
+        )
+    except (ValueError, OSError, re.error) as exc:
+        parser.error(str(exc))
+    mode = "record" if args.upstream else "replay"
+    print(f"llm {mode} on {server.base_url}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.close()
+    return 0
+
+
 def __dir__() -> list[str]:
     return sorted(__all__)
 
 
 __all__ = (
     "DecodingSpec",
+    "LlmReplayServer",
     "LlmSettings",
     "create_llm_agent",
     "stream_text",
 )
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

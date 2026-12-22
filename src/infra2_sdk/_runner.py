@@ -66,6 +66,7 @@ class Step:
     id: str
     argv: tuple[str, ...]
     timeout_seconds: int
+    report_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,7 @@ class StepResult:
     stderr_tail: str = ""
     timeout_kind: str = ""
     ran: bool = True
+    report_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "seconds": round(self.seconds, 3)}
@@ -434,7 +436,9 @@ def run_checks(
     the budget starts after them. When an entry ran, the first row is ``bootstrap`` with the
     seconds of all entries, and a failed entry ends the run with that one row. Each check gets
     ``min(its timeout, the rest of the budget)``. With ``stop_on_fail``, the first failure ends
-    the run, and each check after it has a row with ``ran`` false. A process that prints
+    the run, and each check after it has a row with ``ran`` false. A step with ``report_only``
+    runs after every other step, and its failure never stops the run; its row says so, and the
+    caller leaves it out of the verdict. A process that prints
     nothing for ``stall_seconds`` is stopped; 0 or less turns that off.
 
     The value of each variable of ``env`` with a secret name (the last word is ``PASSWORD``,
@@ -473,7 +477,7 @@ def run_checks(
 
     try:
         _run_all(
-            steps,
+            sorted(steps, key=lambda step: step.report_only),
             _bootstrap_argvs(bootstrap),
             bootstrap_cap_seconds,
             budget_seconds,
@@ -580,10 +584,22 @@ def _run_all(
                 _tail(out, marks),
                 _tail(err, marks),
                 kind,
+                report_only=step.report_only,
             )
         )
-        if code != 0 and (stop_on_fail or time.monotonic() >= end):
-            why = "an earlier check failed" if stop_on_fail else "the cell budget ended"
+        stops = stop_on_fail and not step.report_only
+        if code != 0 and (stops or time.monotonic() >= end):
+            why = "an earlier check failed" if stops else "the cell budget ended"
             for later in steps[index + 1 :]:
-                keep(StepResult(later.id, False, -1, 0.0, f"not run: {why}", ran=False))
+                keep(
+                    StepResult(
+                        later.id,
+                        False,
+                        -1,
+                        0.0,
+                        f"not run: {why}",
+                        ran=False,
+                        report_only=later.report_only,
+                    )
+                )
             break
