@@ -212,16 +212,22 @@ def verify(args: argparse.Namespace) -> None:
     _output("verified", {"sha": args.sha, "tests": tests, "images": images})
 
 
-def _push(ref: str) -> None:
-    """`docker push`, three times at most: a push that did not finish leaves no tag, so it is
-    safe to send again. GHCR answers `unknown blob` to the first push of a new package."""
+def _push(ref: str) -> str:
+    """`docker push`, three times at most. GHCR answers `unknown blob` to the first push of a
+    new package.
+
+    The tag is read again before each new push, so a tag that exists is never written over:
+    its digest is returned then, and an empty string when this call pushed.
+    """
     for wait in (2, 4, None):
         if subprocess.run(["docker", "push", ref]).returncode == 0:
-            return
+            return ""
         if wait is None:
             raise ReleaseError(f"push of {ref} failed")
-        print(f"::warning::push of {ref} failed; pushing again in {wait} s", file=sys.stderr)
+        print(f"::warning::push of {ref} failed; trying again in {wait} s", file=sys.stderr)
         time.sleep(wait)
+        if held := _registry_digest(ref):
+            return held
 
 
 def publish(args: argparse.Namespace) -> None:
@@ -238,10 +244,9 @@ def publish(args: argparse.Namespace) -> None:
             raise ReleaseError(f"{ref} is not the verified image")
     images: list[dict[str, str]] = []
     for ref in refs:
-        if digest := _registry_digest(ref):
-            images.append({"ref": ref, "state": "already-present", "digest": digest})
+        if held := _registry_digest(ref) or _push(ref):
+            images.append({"ref": ref, "state": "already-present", "digest": held})
         else:
-            _push(ref)
             if not (digest := _registry_digest(ref)):
                 raise ReleaseError(f"{ref} has no digest after the push")
             images.append({"ref": ref, "state": "published", "digest": digest})

@@ -62,6 +62,11 @@ elif args[0] == "push":
         if left:
             with open(failures, "w") as fh:
                 fh.write(str(left - 1))
+            if not os.path.exists(os.path.join(state, "tag_appears")):
+                sys.exit("unknown blob")
+            repository, tag = args[1].split("/", 1)[1].rsplit(":", 1)
+            url = f'{os.environ["REGISTRY_URL"]}/pushed/{repository}/{tag}'
+            urllib.request.urlopen(urllib.request.Request(url, method="PUT"))
             sys.exit("unknown blob")
     repository, tag = args[1].split("/", 1)[1].rsplit(":", 1)
     url = f'{os.environ["REGISTRY_URL"]}/pushed/{repository}/{tag}'
@@ -123,7 +128,9 @@ class App:
     def images(self, images: dict[str, str]) -> None:
         (self.state / "images.json").write_text(json.dumps(images), encoding="utf-8")
 
-    def fail_pushes(self, times: int) -> None:
+    def fail_pushes(self, times: int, *, tag_appears: bool = False) -> None:
+        if tag_appears:
+            (self.state / "tag_appears").touch()
         (self.state / "push_failures").write_text(str(times), encoding="utf-8")
 
     def containers(self, containers: dict[str, list[tuple[str, str, int]]]) -> None:
@@ -522,6 +529,19 @@ def test_publish_pushes_again_after_a_push_that_fails(app: App) -> None:
 
     assert result.returncode == 0, result.stderr
     assert app.pushes() == [REFS["backend"], REFS["backend"], REFS["frontend"]]
+
+
+def test_publish_does_not_push_again_over_a_tag_that_appeared(app: App) -> None:
+    """A tag is written once: whoever holds it after a failed push keeps it."""
+    app.verify()
+    app.fail_pushes(1, tag_appears=True)
+
+    result = app.publish()
+
+    assert result.returncode == 0, result.stderr
+    assert app.pushes() == [REFS["backend"], REFS["frontend"]]
+    record = json.loads((app.path / "report" / "publication.json").read_text("utf-8"))
+    assert [image["state"] for image in record["images"]] == ["already-present", "published"]
 
 
 def test_publish_stops_after_three_failed_pushes(app: App) -> None:
