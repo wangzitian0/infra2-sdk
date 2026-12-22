@@ -746,6 +746,8 @@ class _CutShort:
     [
         ("text/event-stream", b'data: {"choices": [{"delta": {"content": "partial "}}]}\n\n'),
         ("application/json", b'{"choices": [{"message": {"content": "part'),
+        # The end mark as words of the answer is not the end mark.
+        ("text/event-stream", b'data: {"choices": [{"delta": {"content": "data: [DONE]"}}]}\n\n'),
     ],
 )
 def test_an_answer_that_ends_early_is_not_recorded(
@@ -762,7 +764,16 @@ def test_an_answer_that_ends_early_is_not_recorded(
     assert list(tmp_path.glob("*.json")) == []
 
 
-@pytest.mark.parametrize("damage", ["<<<<<<< ours", '{"format": 9}', '{"format": 1}', "[]"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "<<<<<<< ours",
+        '{"format": 9}',
+        '{"format": 1}',
+        "[]",
+        '{"format": 1, "response": {"status": "200", "content_type": "a/b", "body": ""}}',
+    ],
+)
 def test_a_recording_that_cannot_be_read_is_a_counted_failure(
     damage: str, chat: _ChatServer, tmp_path: Path
 ) -> None:
@@ -774,15 +785,40 @@ def test_a_recording_that_cannot_be_read_is_a_counted_failure(
         assert (replay.served, replay.missed) == (0, 1)
 
 
-def test_two_queries_are_two_recordings(chat: _ChatServer, tmp_path: Path) -> None:
+def test_two_queries_are_two_recordings_and_neither_is_stored(
+    chat: _ChatServer, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     body = {"model": "model-s"}
     with LlmReplayServer(tmp_path, upstream_url=chat.base_url) as recorder:
         for version in ("a", "b"):
-            url = f"{recorder.base_url}/chat/completions?api-version={version}"
+            url = f"{recorder.base_url}/chat/completions?key=app-secret-{version}"
             request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
             with urllib.request.urlopen(request, timeout=5) as response:
                 assert response.status == 200
         assert recorder.recorded == 2
+    stored = [file.read_text("utf-8") for file in tmp_path.glob("*.json")]
+    assert len(stored) == 2 and not any("app-secret" in text for text in stored)
+    with LlmReplayServer(tmp_path) as replay:
+        request = urllib.request.Request(
+            f"{replay.base_url}/chat/completions?key=app-secret-c",
+            data=json.dumps(body).encode(),
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(request, timeout=5)
+    said = capsys.readouterr().err
+    assert "differs only in the query" in said and "app-secret" not in said
+
+
+def test_a_stream_end_mark_needs_no_space(tmp_path: Path) -> None:
+    part = b'data: {"choices": []}\n\ndata:[DONE]\n\n'
+    upstream = _CutShort("text/event-stream", part)
+    try:
+        with LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder:
+            assert _post(recorder.base_url, {"model": "model-s"})[0] == 200
+            assert recorder.recorded == 1
+    finally:
+        upstream.close()
 
 
 def test_a_path_without_a_slash_does_not_reach_the_upstream(

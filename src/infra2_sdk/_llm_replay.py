@@ -35,7 +35,7 @@ _KEY_LENGTH = 32
 _IGNORED = "<ignored>"
 _UPSTREAM_TIMEOUT_SECONDS = 300.0
 _MIN_SECRET = 8
-_STREAM_END = "data: [DONE]"
+_STREAM_END = "[DONE]"
 
 
 def _mask(value: Any, patterns: Sequence[re.Pattern[str]]) -> Any:
@@ -194,6 +194,7 @@ class LlmReplayServer:
         return _mask(body, self._patterns)
 
     def _file_of(self, path: str, body: Any) -> Path:
+        """The recording of a request. ``path`` keeps its query: it is matched, never stored."""
         digest = hashlib.sha256(
             _canonical({"path": path, "body": self._match_form(body)}).encode("utf-8")
         ).hexdigest()
@@ -209,7 +210,9 @@ class LlmReplayServer:
                 continue
             if entry.get("path") != path:
                 continue
-            where = _first_difference(self._match_form(entry.get("request")), sent) or "$"
+            where = _first_difference(self._match_form(entry.get("request")), sent)
+            if where is None:
+                return f"the recording {file.name} differs only in the query or an ignore rule"
             depth = where.count(".") + where.count("[")
             if best is None or depth > best[0]:
                 best = (depth, where, file.name)
@@ -220,15 +223,25 @@ class LlmReplayServer:
     def _answer(self, path: str, raw: bytes) -> tuple[int, str, bytes]:
         try:
             status, content_type, body = self._respond(path, raw)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        except (
+            http.client.HTTPException,
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ) as error:
             # A recording with merge markers or a missing key: say it, and count it.
             message = f"{type(error).__name__}: {error}"
             print(f"llm replay failed: {message}", file=sys.stderr, flush=True)
             status, content_type, body = _error(500, "replay_bad_recording", message)
         if not 200 <= status < 300:
-            with self._lock:
-                self._missed += 1
+            self._count_missed()
         return status, content_type, body
+
+    def _count_missed(self) -> None:
+        with self._lock:
+            self._missed += 1
 
     def _respond(self, path: str, raw: bytes) -> tuple[int, str, bytes]:
         try:
@@ -244,14 +257,18 @@ class LlmReplayServer:
                 return _error(500, "replay_bad_recording", f"{file.name}: unknown format")
             response = entry["response"]
             answer = response["body"].encode("utf-8")
+            if not isinstance(response["status"], int):
+                raise TypeError(f"{file.name}: the status is not a number")
+            content_type = str(response["content_type"])
             with self._lock:
                 self._served += 1
                 self._used.add(file.name)
-            return response["status"], response["content_type"], answer
+            return response["status"], content_type, answer
         if self._upstream is None:
-            why = self._nearest(path, body)
+            shown = _without_query(path)
+            why = self._nearest(shown, body)
             message = (
-                f"no recording {file.name} for POST {path}: {why}. Record it with "
+                f"no recording {file.name} for POST {shown}: {why}. Record it with "
                 f"`LLM_API_KEY=... python -m infra2_sdk.llm replay --recordings {self._dir} "
                 "--upstream <provider base URL>`."
             )
@@ -283,7 +300,7 @@ class LlmReplayServer:
         text = answer.decode("utf-8", errors="replace")
         # A connection that closes early leaves a part of an answer with status 200.
         if content_type.startswith("text/event-stream"):
-            whole = _STREAM_END in text
+            whole = _stream_ended(text)
         else:
             whole = _is_json(text)
         if not whole:
@@ -291,7 +308,7 @@ class LlmReplayServer:
         stored = json.dumps(
             {
                 "format": _FORMAT,
-                "path": path,
+                "path": _without_query(path),
                 "request": body,
                 "response": {"status": status, "content_type": content_type, "body": text},
             },
@@ -310,6 +327,17 @@ class LlmReplayServer:
             self._used.add(file.name)
             self._rewritten.add(file.name)
         return status, content_type, answer
+
+
+def _without_query(path: str) -> str:
+    return path.split("?", 1)[0]
+
+
+def _stream_ended(text: str) -> bool:
+    """Whether a ``data:`` line holds the end mark: the same words inside an answer do not."""
+    return any(
+        line.startswith("data:") and line[5:].strip() == _STREAM_END for line in text.splitlines()
+    )
 
 
 def _is_json(text: str) -> bool:
@@ -354,6 +382,7 @@ def _handler(owner: LlmReplayServer) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             length = self.headers.get("Content-Length")
             if length is None or not length.isdigit():
+                owner._count_missed()
                 self.close_connection = True
                 self._send(*_error(411, "replay_bad_request", "Content-Length is required"))
                 return
@@ -361,6 +390,7 @@ def _handler(owner: LlmReplayServer) -> type[BaseHTTPRequestHandler]:
             path = self.path.removeprefix(_API_PREFIX)
             # A path with no "/" would join the upstream URL as a part of its host name.
             if not path.startswith("/"):
+                owner._count_missed()
                 self._send(*_error(404, "replay_not_found", "the path does not start with /"))
                 return
             self._send(*owner._answer(path, raw))
