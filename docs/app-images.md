@@ -109,8 +109,10 @@ It checks out no file of the App. It pushes only `<repository>:<sha7>` of `image
 before the first push. The IDs travel as a job output, because another job of the run can
 overwrite an artifact: the tarball only carries the images. A tag that the registry holds is not pushed again and
 is reported as such; a registry read that fails is an error, not an absent tag
-(`scripts/registry_tag_digest.sh`). The run fails when the verdict passed and nothing was
-verified.
+(`scripts/registry_tag_digest.sh`). A push that fails is sent again, three times at most,
+because GHCR can answer `unknown blob` to the first push of a new package; the tag is read
+again before each, so a tag that exists is never written over. The run fails when
+the verdict passed and nothing was verified.
 
 ## The report
 
