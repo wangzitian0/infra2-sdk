@@ -30,7 +30,11 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      - run: echo "the App decides here"
+      # `always()` runs the job after a red one, so the job itself must fail then.
+      - if: >-
+          contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+          || contains(needs.*.result, 'skipped')
+        run: exit 1
 
   publish:
     needs: [images, verdict]
@@ -42,6 +46,7 @@ jobs:
     with:
       images: '{"web": "ghcr.io/<owner>/<app>-web"}'
       verdict: ${{ needs.verdict.result }}
+      verified: ${{ needs.images.outputs.verified }}
 ```
 
 ## `app-images-verify.yml`
@@ -56,6 +61,9 @@ jobs:
 | `publish` | `false` | Keeps the verified images for `app-images-publish.yml`. Without it this workflow writes the report |
 | `write_cache` | `false` | Writes `<repository>:buildcache` for later builds |
 
+Output `verified`: a JSON record of the commit, the test counts and the ID of each image, empty
+when nothing was verified.
+
 The steps of the journey job are: the setup action of the App, login, build, logout, start,
 journeys, record.
 
@@ -68,9 +76,18 @@ journeys, record.
   the compose file when the image needs it. A service of the override that reuses an image
   names it with these variables. Use `--no-build`, so the journeys meet the images that were
   built.
-- **Verification.** The image IDs are recorded only when the journey command exits 0 and its
-  JUnit report has at least one passed test and no failure or error. No tests, or only skipped
-  tests, verify nothing.
+- **Verification.** The build step records the ID of each image. The output `verified` is set
+  only when the journey command exits 0; its JUnit report has at least one passed test and no
+  failure or error (no tests, or only skipped tests, verify nothing); each tag still has the
+  ID of the build; and, for each service of `images`, a container of that service runs that ID,
+  or ran it and exited 0. So the journeys leave the containers in place, and the compose files
+  load with the variables of the job, not only with those of `start_command`
+  (`docker compose ps` reads them).
+- **An image that only a job uses** (a migration, a worker batch) needs a container too: give
+  it a service that `start_command` runs to exit 0, with `docker compose up <service>` or
+  `docker compose run` without `--rm`. That proves that the image starts, not what the job
+  does: the journeys or the App's own checks prove that. An image that no service of the
+  stack runs cannot be verified: leave it out of `images`.
 - **Evidence.** What the journeys put in `$JOURNEY_ARTIFACTS` (screenshots, traces; the JUnit
   report is there too) is the artifact `journey-artifacts`. A failed job prints
   `docker compose ps` and the logs.
@@ -85,10 +102,12 @@ journeys, record.
 |---|---|
 | `images` | The same JSON object as in the verify call |
 | `verdict` | The result of the verdict job of the App. Only `success` publishes |
+| `verified` | `needs.<verify call>.outputs.verified` |
 
 It checks out no file of the App. It pushes only `<repository>:<sha7>` of `images`, only when
-the record of the verify job is of this commit and each loaded image has the recorded ID, and
-checks each image before the first push. A tag that the registry holds is not pushed again and
+`verified` is of this commit and each loaded image has the ID in it, and checks each image
+before the first push. The IDs travel as a job output, because another job of the run can
+overwrite an artifact: the tarball only carries the images. A tag that the registry holds is not pushed again and
 is reported as such; a registry read that fails is an error, not an absent tag
 (`scripts/registry_tag_digest.sh`). The run fails when the verdict passed and nothing was
 verified.
@@ -97,7 +116,8 @@ verified.
 
 The job summary and the artifact `image-report` (`report.md`, `verification.json`,
 `publication.json`) say what was verified, how many journeys passed and were skipped, and what
-was published with which digest, or why nothing was.
+was published with which digest, or why nothing was. After a partial push it names each image
+that was not published or not confirmed.
 
 ## Limits
 

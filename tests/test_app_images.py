@@ -26,8 +26,10 @@ SHA = "abcdef1234567890abcdef1234567890abcdef12"
 IMAGES = {"backend": "ghcr.io/owner/app-backend", "frontend": "ghcr.io/owner/app-frontend"}
 REFS = {service: f"{repo}:abcdef1" for service, repo in IMAGES.items()}
 DIGEST = "sha256:" + "a" * 64
+BUILT = {ref: f"sha256:{service}" for service, ref in REFS.items()}
 
-# `docker` as the script calls it: `buildx bake`, `image inspect` and `push`.
+# `docker` as the script calls it: `buildx bake`, `image inspect`, `compose ps`, `inspect`
+# and `push`.
 FAKE_DOCKER = """#!/usr/bin/env python3
 import json, os, sys, urllib.request
 args = sys.argv[1:]
@@ -40,6 +42,18 @@ if args[:2] == ["image", "inspect"]:
     if args[-1] not in images:
         sys.exit(1)
     print(images[args[-1]])
+elif args[:3] == ["compose", "ps", "-a"]:
+    if os.environ.get("COMPOSE_PROFILES") != "*":
+        sys.exit("a service of a profile is not seen")
+    with open(os.path.join(state, "containers.json")) as fh:
+        for index in range(len(json.load(fh).get(args[-1], []))):
+            print(f"{args[-1]}/{index}")
+elif args[0] == "inspect":
+    with open(os.path.join(state, "containers.json")) as fh:
+        containers = json.load(fh)
+    for name in args[3:]:
+        service, index = name.split("/")
+        print(*containers[service][int(index)])
 elif args[0] == "push":
     repository, tag = args[1].split("/", 1)[1].rsplit(":", 1)
     url = f'{os.environ["REGISTRY_URL"]}/pushed/{repository}/{tag}'
@@ -93,12 +107,21 @@ class App:
         fake = path / "bin" / "docker"
         fake.write_text(FAKE_DOCKER, encoding="utf-8")
         fake.chmod(0o755)
-        self.images({ref: f"sha256:{service}" for service, ref in REFS.items()})
+        self.images(dict(BUILT))
+        self.containers({service: [(BUILT[ref], "running", 0)] for service, ref in REFS.items()})
         (path / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
         (path / "override.yml").write_text("services: {}\n", encoding="utf-8")
 
     def images(self, images: dict[str, str]) -> None:
         (self.state / "images.json").write_text(json.dumps(images), encoding="utf-8")
+
+    def containers(self, containers: dict[str, list[tuple[str, str, int]]]) -> None:
+        (self.state / "containers.json").write_text(json.dumps(containers), encoding="utf-8")
+
+    def outputs(self) -> dict[str, str]:
+        path = self.path / "github_output"
+        lines = path.read_text("utf-8").splitlines() if path.is_file() else []
+        return dict(line.split("=", 1) for line in lines)
 
     def env(self) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "REGISTRY_"))}
@@ -108,6 +131,7 @@ class App:
             "FAKE_DOCKER": str(self.state),
             "REGISTRY_URL": self.url,
             "GITHUB_ENV": str(self.path / "github_env"),
+            "GITHUB_OUTPUT": str(self.path / "github_output"),
             "GITHUB_STEP_SUMMARY": str(self.path / "summary.md"),
         }
 
@@ -135,28 +159,31 @@ class App:
         path.write_text(f"<testsuites><testsuite>{cases}</testsuite></testsuites>", "utf-8")
         return path
 
-    def verify(self, cases: str = '<testcase name="a"/>', sha: str = SHA) -> Any:
+    def verify(self, cases: str = '<testcase name="a"/>', built: Any = None) -> Any:
         return self.run(
             "verify",
             "--images",
             json.dumps(IMAGES),
             "--sha",
-            sha,
+            SHA,
             "--junit",
             str(self.junit(cases)),
-            "--out",
-            "report/verification.json",
+            "--built",
+            json.dumps(BUILT if built is None else built),
         )
 
-    def publish(self, images: dict[str, str] = IMAGES) -> subprocess.CompletedProcess[str]:
+    def verified(self) -> str:
+        return self.outputs().get("verified", "")
+
+    def publish(self, verified: str | None = None) -> subprocess.CompletedProcess[str]:
         return self.run(
             "publish",
             "--images",
-            json.dumps(images),
+            json.dumps(IMAGES),
             "--sha",
             SHA,
-            "--verification",
-            "report/verification.json",
+            "--verified",
+            self.verified() if verified is None else verified,
             "--out",
             "report/publication.json",
         )
@@ -166,8 +193,8 @@ class App:
             "report",
             "--sha",
             SHA,
-            "--verification",
-            "report/verification.json",
+            "--verified",
+            self.verified(),
             "--publication",
             "report/publication.json",
             "--unpublished-reason",
@@ -260,7 +287,8 @@ def _build(app: App, *extra: str) -> dict[str, Any]:
         *extra,
     )
     assert result.returncode == 0, result.stderr
-    return app.calls()[-1]
+    (bake,) = [c for c in app.calls() if c["args"][:2] == ["buildx", "bake"]]
+    return bake
 
 
 def _sets(args: list[str]) -> list[str]:
@@ -279,6 +307,24 @@ def test_build_loads_the_tagged_images_and_writes_no_cache(app: App) -> None:
     assert args[-2:] == ["backend", "frontend"]
     assert _sets(args) == [f"{service}.tags={ref}" for service, ref in REFS.items()]
     assert {"--load", "--provenance=false", "--sbom=false"} <= set(args)
+
+
+def test_build_records_the_id_of_each_image_it_built(app: App) -> None:
+    _build(app)
+
+    assert json.loads(app.outputs()["images"]) == BUILT
+
+
+def test_a_build_that_left_no_image_fails_and_one_for_the_cache_records_none(app: App) -> None:
+    app.images({})
+    _build(app, "--cache-write")
+    assert app.outputs() == {}
+
+    args = ["--images", json.dumps(IMAGES), "--sha", SHA]
+    result = app.run("build", *args, "--compose-file", "docker-compose.yml")
+
+    assert result.returncode == 1
+    assert f"no local image {REFS['backend']}" in result.stderr
 
 
 def test_build_reads_the_cache_only_when_asked(app: App) -> None:
@@ -309,10 +355,10 @@ def test_verify_records_the_ids_of_the_images_the_journeys_passed_against(app: A
     result = app.verify('<testcase name="a"/><testcase name="b"><skipped/></testcase>')
 
     assert result.returncode == 0, result.stderr
-    assert json.loads((app.path / "report" / "verification.json").read_text()) == {
+    assert json.loads(app.verified()) == {
         "sha": SHA,
         "tests": {"passed": 1, "failed": 0, "skipped": 1},
-        "images": {ref: f"sha256:{service}" for service, ref in REFS.items()},
+        "images": BUILT,
     }
 
 
@@ -331,18 +377,19 @@ def test_journeys_that_did_not_run_and_pass_verify_nothing(app: App, cases: str)
 
     assert result.returncode == 1
     assert "not verified" in result.stderr
-    assert not (app.path / "report" / "verification.json").exists()
+    assert app.verified() == ""
 
 
 def test_a_junit_report_that_is_absent_or_broken_verifies_nothing(app: App) -> None:
-    base = ["verify", "--images", json.dumps(IMAGES), "--sha", SHA, "--out", "v.json", "--junit"]
+    base = ["verify", "--images", json.dumps(IMAGES), "--sha", SHA]
+    base += ["--built", json.dumps(BUILT), "--junit"]
     absent = app.run(*base, "gone.xml")
     (app.path / "broken.xml").write_text("<testsuites>", "utf-8")
     broken = app.run(*base, "broken.xml")
 
     assert (absent.returncode, broken.returncode) == (1, 1)
     assert "no JUnit report" in absent.stderr
-    assert not (app.path / "v.json").exists()
+    assert app.verified() == ""
 
 
 def test_an_image_that_is_not_local_verifies_nothing(app: App) -> None:
@@ -352,6 +399,69 @@ def test_an_image_that_is_not_local_verifies_nothing(app: App) -> None:
 
     assert result.returncode == 1
     assert f"no local image {REFS['frontend']}" in result.stderr
+
+
+def test_a_tag_that_moved_after_the_build_verifies_nothing(app: App) -> None:
+    app.images({**BUILT, REFS["backend"]: "sha256:rebuilt"})
+
+    result = app.verify()
+
+    assert result.returncode == 1
+    assert f"{REFS['backend']} is not the image that was built" in result.stderr
+    assert app.verified() == ""
+
+
+@pytest.mark.parametrize("built", ["", "{}", '{"ghcr.io/owner/other:abcdef1": "sha256:x"}'])
+def test_verify_needs_the_ids_of_the_build(app: App, built: str) -> None:
+    base = ["verify", "--images", json.dumps(IMAGES), "--sha", SHA, "--built", built]
+
+    result = app.run(*base, "--junit", str(app.junit('<testcase name="a"/>')))
+
+    assert result.returncode == 1
+    assert "the build recorded no image" in result.stderr
+    assert app.verified() == ""
+
+
+@pytest.mark.parametrize(
+    "frontend",
+    [
+        [],
+        [("sha256:frontend", "created", 0)],
+        [("sha256:frontend", "exited", 1)],
+        [("sha256:older", "running", 0)],
+    ],
+    ids=["no container", "never started", "failed", "another image"],
+)
+def test_an_image_that_no_container_of_its_service_ran_verifies_nothing(
+    app: App, frontend: list[tuple[str, str, int]]
+) -> None:
+    # Another service that runs the same image does not stand in for it.
+    app.containers(
+        {
+            "backend": [(BUILT[REFS["backend"]], "running", 0)],
+            "frontend": frontend,
+            "stub": [(BUILT[REFS["frontend"]], "running", 0)],
+        }
+    )
+
+    result = app.verify()
+
+    assert result.returncode == 1
+    assert "no container of the service frontend ran" in result.stderr
+    assert app.verified() == ""
+
+
+def test_a_job_that_exited_0_ran_its_image(app: App) -> None:
+    app.containers(
+        {
+            "backend": [("sha256:backend", "exited", 0)],
+            "frontend": [("sha256:older", "exited", 1), ("sha256:frontend", "running", 0)],
+        }
+    )
+
+    result = app.verify()
+
+    assert result.returncode == 0, result.stderr
 
 
 # --- publish -----------------------------------------------------------------------------------
@@ -411,24 +521,39 @@ def test_publish_refuses_a_run_without_a_verification(app: App) -> None:
     assert app.pushes() == []
 
 
+def test_publish_reads_no_record_from_the_disk_of_the_run(app: App) -> None:
+    """An artifact of the run can hold anything: only the output of the verify job counts."""
+    app.verify()
+    record = app.verified()
+    forged = json.loads(record)
+    forged["images"] = {ref: "sha256:forged" for ref in REFS.values()}
+    (app.path / "report").mkdir()
+    (app.path / "report" / "verification.json").write_text(json.dumps(forged))
+    app.images(forged["images"])  # the images tarball was overwritten too
+
+    result = app.publish(record)
+
+    assert result.returncode == 1
+    assert "is not the verified image" in result.stderr
+    assert app.pushes() == []
+
+
 @pytest.mark.parametrize("change", ["sha", "extra image", "other image"])
 def test_publish_pushes_only_the_images_the_caller_names_for_this_commit(
     app: App, change: str
 ) -> None:
     """The record comes from the job that ran the code of the App."""
     app.verify()
-    path = app.path / "report" / "verification.json"
-    record = json.loads(path.read_text())
+    record = json.loads(app.verified())
     if change == "sha":
         record["sha"] = "1" * 40
     elif change == "extra image":
         record["images"]["ghcr.io/owner/other:latest"] = "sha256:backend"
     else:
         record["images"] = {"ghcr.io/owner/other:abcdef1": "sha256:backend"}
-    path.write_text(json.dumps(record))
     app.images({**record["images"]})
 
-    result = app.publish()
+    result = app.publish(json.dumps(record))
 
     assert result.returncode == 1
     assert app.pushes() == []
@@ -454,6 +579,21 @@ def test_the_report_names_the_verified_and_the_published_images(app: App) -> Non
     assert "Verified: 1 journeys passed, 0 skipped" in text
     assert f"`{REFS['backend']}` = `sha256:backend`" in text
     assert f"- `{REFS['frontend']}` `{DIGEST}`\n" in text
+    assert "Not published" not in text
+    assert json.loads((app.path / "report" / "verification.json").read_text())["images"] == BUILT
+
+
+def test_the_report_names_the_image_that_a_partial_push_left_out(app: App) -> None:
+    app.verify()
+    app.tags["owner/app-frontend:abcdef1"] = "broken"
+    assert app.publish().returncode == 1
+
+    text = app.report()
+
+    assert f"- `{REFS['backend']}` `{DIGEST}`" in text
+    assert (
+        f"Not published, or not confirmed: `{REFS['frontend']}` (the verdict is 'failure')." in text
+    )
 
 
 # --- the reusable workflows --------------------------------------------------------------------
@@ -489,7 +629,31 @@ def test_the_inputs_of_the_two_workflows() -> None:
     assert _required(verify) == {"images", "start_command", "journey_command"}
     assert verify["publish"]["default"] is False and verify["write_cache"]["default"] is False
     # A caller cannot publish without saying what its verdict was.
-    assert set(publish) == _required(publish) == {"images", "verdict"}
+    assert set(publish) == _required(publish) == {"images", "verdict", "verified"}
+
+
+def test_the_verified_ids_travel_as_an_output_and_not_as_an_artifact() -> None:
+    verify = _workflow("app-images-verify.yml")
+    assert verify["on"]["workflow_call"]["outputs"]["verified"]["value"] == (
+        "${{ jobs.journeys.outputs.verified }}"
+    )
+    journeys = verify["jobs"]["journeys"]
+    assert journeys["outputs"] == {"verified": "${{ steps.record.outputs.verified }}"}
+    # The IDs that verify compares are those of the build step: no later step can change them.
+    assert _step("Build the images")["id"] == "build"
+    record = _step("Record what was verified")
+    assert record["id"] == "record"
+    assert record["env"]["BUILT_IMAGES"] == "${{ steps.build.outputs.images }}"
+    for name in ("app-images-verify.yml", "app-images-publish.yml"):
+        assert "image-verification" not in (WORKFLOWS / name).read_text()
+    (job,) = _workflow("app-images-publish.yml")["jobs"].values()
+    (push,) = [s for s in job["steps"] if " publish " in s.get("run", "")]
+    assert push["env"]["VERIFIED"] == "${{ inputs.verified }}"
+    # An artifact cannot put a file beside what the job itself writes.
+    (download,) = [
+        s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact@")
+    ]
+    assert download["with"]["path"] == "${{ runner.temp }}/verified-images"
 
 
 def test_no_input_reaches_the_text_of_a_shell_command() -> None:
@@ -609,3 +773,27 @@ def test_the_canary_calls_both_workflows() -> None:
     # No merge pushes a package: the SDK publishes the journey image on a manual run only.
     assert "workflow_dispatch" in publish["with"]["verdict"]
     assert (ROOT / ".github" / "actions" / "app-images-setup" / "action.yml").is_file()
+    assert publish["with"]["verified"] == "${{ needs.app-images.outputs.verified }}"
+
+
+def test_the_canary_publishes_only_when_each_test_job_passed() -> None:
+    jobs = _workflow("ci.yml")["jobs"]
+    (publish,) = [j for j in jobs.values() if j.get("uses", "").endswith("app-images-publish.yml")]
+    tests = {"test", "package", "extras-smoke", "canary-todo", "starter-copy", "app-images"}
+    assert tests <= set(publish["needs"])
+    verdict = publish["with"]["verdict"]
+    for result in ("failure", "cancelled", "skipped"):
+        assert f"contains(needs.*.result, '{result}')" in verdict
+
+
+def test_the_verdict_of_the_documented_caller_fails_with_a_needed_job() -> None:
+    text = (ROOT / "docs" / "app-images.md").read_text(encoding="utf-8")
+    caller = yaml.safe_load(text.split("```yaml\n", 1)[1].split("```", 1)[0])["jobs"]
+    verdict = caller["verdict"]
+    assert verdict["if"] == "${{ always() }}"
+    (step,) = verdict["steps"]
+    assert step["run"] == "exit 1"
+    for result in ("failure", "cancelled", "skipped"):
+        assert f"contains(needs.*.result, '{result}')" in step["if"]
+    assert caller["publish"]["with"]["verified"] == "${{ needs.images.outputs.verified }}"
+    assert "images" in caller["publish"]["needs"]

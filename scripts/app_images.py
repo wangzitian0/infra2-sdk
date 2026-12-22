@@ -80,6 +80,56 @@ def _write(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
+def _refs(args: argparse.Namespace) -> dict[str, str]:
+    """The image of this commit of each service."""
+    return {s: f"{repo}:{args.sha[:7]}" for s, repo in _images(args.images).items()}
+
+
+def _local_ids(refs: Sequence[str]) -> dict[str, str]:
+    ids = {}
+    for ref in refs:
+        if not (image_id := _image_id(ref)):
+            raise ReleaseError(f"no local image {ref}")
+        ids[ref] = image_id
+    return ids
+
+
+def _docker(*argv: str) -> str:
+    # COMPOSE_PROFILES: a service of a profile is part of the stack too.
+    env = {**os.environ, "COMPOSE_PROFILES": "*"}
+    result = subprocess.run(["docker", *argv], env=env, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise ReleaseError(f"docker {argv[0]} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def _ran(service: str, image_id: str) -> bool:
+    """Whether a container of `service` runs the image, or ran it and exited 0."""
+    containers = _docker("compose", "ps", "-a", "-q", service).split()
+    if not containers:
+        return False
+    form = "{{.Image}} {{.State.Status}} {{.State.ExitCode}}"
+    for line in _docker("inspect", "--format", form, *containers).splitlines():
+        image, status, code = line.split()
+        if image == image_id and (status == "running" or (status, code) == ("exited", "0")):
+            return True
+    return False
+
+
+def _output(name: str, payload: dict) -> None:
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+        fh.write(f"{name}={json.dumps(payload, separators=(',', ':'))}\n")
+
+
+def _json_object(text: str) -> dict:
+    """A JSON object that a step or a job output carried; `{}` when it carried none."""
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def plan(args: argparse.Namespace) -> None:
     """Make each later `docker compose` of the job use the images of this commit."""
     images = _images(args.images)
@@ -124,6 +174,9 @@ def build(args: argparse.Namespace) -> None:
     # bake resolves a relative build context against the working directory.
     if subprocess.run([*command, *images], cwd=compose.parent).returncode != 0:
         raise ReleaseError("the image build failed")
+    if not args.cache_write:
+        # The IDs of this step: what the stack runs and publish pushes is compared with them.
+        _output("images", _local_ids([_ref(repo, args.sha) for repo in images.values()]))
 
 
 def _count_tests(junit: Path) -> dict[str, int]:
@@ -141,26 +194,29 @@ def _count_tests(junit: Path) -> dict[str, int]:
 
 
 def verify(args: argparse.Namespace) -> None:
-    """Record the images, only when journeys ran and none failed."""
-    refs = [_ref(repo, args.sha) for repo in _images(args.images).values()]
+    """Record the images, only when the stack ran what was built and journeys passed."""
+    refs = _refs(args)
+    built = _json_object(args.built)
+    if sorted(built) != sorted(refs.values()):
+        raise ReleaseError(f"the build recorded no image for each of {sorted(refs.values())}")
     tests = _count_tests(args.junit)
     if tests["failed"] or not tests["passed"]:
         raise ReleaseError(f"not verified: {tests['passed']} passed, {tests['failed']} failed")
-    images = {}
-    for ref in refs:
-        if not (image_id := _image_id(ref)):
-            raise ReleaseError(f"no local image {ref}")
-        images[ref] = image_id
-    _write(args.out, {"sha": args.sha, "tests": tests, "images": images})
+    images = _local_ids(list(refs.values()))
+    for service, ref in refs.items():
+        if images[ref] != built[ref]:
+            raise ReleaseError(f"{ref} is not the image that was built")
+        if not _ran(service, built[ref]):
+            raise ReleaseError(f"no container of the service {service} ran {ref}")
+    _output("verified", {"sha": args.sha, "tests": tests, "images": images})
 
 
 def publish(args: argparse.Namespace) -> None:
     """Push the verified images. A `:<sha7>` tag is written once."""
-    refs = [_ref(repo, args.sha) for repo in _images(args.images).values()]
-    record = _read(args.verification)
-    if record is None or not record.get("tests", {}).get("passed"):
-        raise ReleaseError(f"no verification at {args.verification}")
-    # The job that ran the code of the App wrote the record: it names no other image.
+    refs = list(_refs(args).values())
+    record = _json_object(args.verified)
+    if not record.get("tests", {}).get("passed"):
+        raise ReleaseError("no verification: the verify job gave no record of passed journeys")
     if record.get("sha") != args.sha or sorted(record.get("images", {})) != sorted(refs):
         raise ReleaseError(f"the verification is not of {refs} at {args.sha}")
     # Every image is checked before the first push.
@@ -182,9 +238,9 @@ def publish(args: argparse.Namespace) -> None:
 
 def report(args: argparse.Namespace) -> None:
     """Write the one summary of the run."""
-    verification, publication = _read(args.verification), _read(args.publication)
+    verification, publication = _json_object(args.verified), _read(args.publication)
     lines = [f"## Image report `{args.sha[:7]}`", ""]
-    if verification is None:
+    if not verification:
         lines.append("Not verified: the images of this run have no passing journey record.")
     else:
         tests = verification["tests"]
@@ -205,9 +261,17 @@ def report(args: argparse.Namespace) -> None:
                 else " (tag already present, not overwritten; this run did not push it)"
             )
             lines.append(f"- `{image['ref']}` `{image['digest']}`{note}")
+        done = {image["ref"] for image in publication["images"]}
+        lines.extend(
+            f"Not published, or not confirmed: `{ref}` ({args.unpublished_reason})."
+            for ref in verification.get("images", {})
+            if ref not in done
+        )
     text = "\n".join(lines) + "\n"
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text, encoding="utf-8")
+    if verification:
+        _write(args.out.with_name("verification.json"), verification)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as fh:
             fh.write(text)
@@ -239,12 +303,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             sub.add_argument("--cache-write", action="store_true")
         if name == "verify":
             sub.add_argument("--junit", type=Path, required=True)
+            sub.add_argument("--built", required=True)
         if name in ("publish", "report"):
-            sub.add_argument("--verification", type=Path, required=True)
+            sub.add_argument("--verified", required=True)
         if name == "report":
             sub.add_argument("--publication", type=Path, required=True)
             sub.add_argument("--unpublished-reason", required=True)
-        if name in ("verify", "publish", "report"):
+        if name in ("publish", "report"):
             sub.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     try:

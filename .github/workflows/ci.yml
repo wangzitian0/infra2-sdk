@@ -242,7 +242,7 @@ jobs:
       publish: true
 
   app-images-publish:
-    needs: [changes, app-images]
+    needs: [changes, test, package, extras-smoke, canary-todo, starter-copy, app-images]
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
     permissions:
       contents: read
@@ -250,7 +250,11 @@ jobs:
     uses: ./.github/workflows/app-images-publish.yml
     with:
       images: '{"s3-init": "ghcr.io/wangzitian0/infra2-canary-todo-journey"}'
-      verdict: ${{ github.event_name == 'workflow_dispatch' && needs.app-images.result || 'not-a-manual-run' }}
+      verdict: >-
+        ${{ github.event_name != 'workflow_dispatch' && 'not-a-manual-run'
+        || (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        || contains(needs.*.result, 'skipped')) && 'failure' || 'success' }}
+      verified: ${{ needs.app-images.outputs.verified }}
 
   # A team copies starter/ out of this repository. The job does that with the wheel of this run:
   # lock, build the image, start it with PostgreSQL, read both health routes, add a revision.

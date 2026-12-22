@@ -2,8 +2,9 @@ name: App images verify
 
 # A reusable workflow that an App calls in its CI. It builds the images of the compose file,
 # starts them, runs the journeys of the App against them and records the image IDs only when
-# journeys ran and passed (docs/app-images.md). The job that runs the code of the App holds
-# no registry write permission; app-images-publish.yml pushes after the verdict of the App.
+# the stack ran the built images and journeys passed (docs/app-images.md). The job that runs
+# the code of the App holds no registry write permission; app-images-publish.yml pushes after
+# the verdict of the App.
 #
 #   jobs:
 #     images:
@@ -45,6 +46,10 @@ name: App images verify
         description: "Write the :buildcache image of each repository, for later builds"
         type: boolean
         default: false
+    outputs:
+      verified:
+        description: "JSON record of the verified image IDs, empty when nothing was verified"
+        value: ${{ jobs.journeys.outputs.verified }}
 
 jobs:
   journeys:
@@ -55,6 +60,8 @@ jobs:
     permissions:
       contents: read
       packages: read
+    outputs:
+      verified: ${{ steps.record.outputs.verified }}
     env:
       IMAGES: ${{ inputs.images }}
       COMPOSE_INPUT: ${{ inputs.compose_file }}
@@ -98,6 +105,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Build the images
+        id: build
         env:
           CACHE_READ: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
@@ -120,10 +128,13 @@ jobs:
           rm -f "$JOURNEY_JUNIT"
           bash -euo pipefail -c "$JOURNEY_COMMAND"
       - name: Record what was verified
+        id: record
+        env:
+          BUILT_IMAGES: ${{ steps.build.outputs.images }}
         run: |
           python3 -I "$RUNNER_TEMP/infra2-sdk/scripts/app_images.py" verify \
             --images "$IMAGES" --sha "$GITHUB_SHA" --junit "$JOURNEY_JUNIT" \
-            --out "$RUNNER_TEMP/image-report/verification.json"
+            --built "$BUILT_IMAGES"
       - name: Save the verified images
         if: inputs.publish
         run: |
@@ -140,15 +151,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 3
-      - name: Upload the verification record
-        if: inputs.publish
-        uses: actions/upload-artifact@v4
-        with:
-          name: image-verification
-          path: ${{ runner.temp }}/image-report/verification.json
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 14
       - name: Stack logs
         if: failure()
         env:
@@ -159,9 +161,11 @@ jobs:
       # A run that publishes reports from app-images-publish.yml, after the push.
       - name: Report what was verified
         if: always() && !inputs.publish
+        env:
+          VERIFIED: ${{ steps.record.outputs.verified }}
         run: |
           python3 -I "$RUNNER_TEMP/infra2-sdk/scripts/app_images.py" report --sha "$GITHUB_SHA" \
-            --verification "$RUNNER_TEMP/image-report/verification.json" \
+            --verified "$VERIFIED" \
             --publication "$RUNNER_TEMP/image-report/publication.json" \
             --unpublished-reason "this run does not publish" \
             --out "$RUNNER_TEMP/image-report/report.md"

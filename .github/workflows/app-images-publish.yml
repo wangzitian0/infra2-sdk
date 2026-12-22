@@ -14,6 +14,7 @@ name: App images publish
 #       with:
 #         images: '{"web": "ghcr.io/<owner>/<image>"}'
 #         verdict: ${{ needs.verdict.result }}
+#         verified: ${{ needs.images.outputs.verified }}
 
 "on":
   workflow_call:
@@ -24,6 +25,10 @@ name: App images publish
         required: true
       verdict:
         description: "The result of the verdict job of the App; only success publishes"
+        type: string
+        required: true
+      verified:
+        description: "The output `verified` of the verify call: only these image IDs are pushed"
         type: string
         required: true
 
@@ -46,19 +51,14 @@ jobs:
           ref: ${{ job.workflow_sha }}
           sparse-checkout: scripts
           persist-credentials: false
-      # Absent when the journeys did not pass; the report then says "Not verified".
-      - name: Download the verification record
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: image-verification
-          path: ${{ runner.temp }}/image-report
+      # Another job of the run can overwrite an artifact: the tarball is only a carrier, and
+      # the input `verified` says which images it must hold.
       - name: Download the verified images
         if: inputs.verdict == 'success'
         uses: actions/download-artifact@v4
         with:
           name: verified-images
-          path: ${{ runner.temp }}
+          path: ${{ runner.temp }}/verified-images
       - name: Log in to GHCR
         if: inputs.verdict == 'success'
         uses: docker/login-action@v3
@@ -70,24 +70,25 @@ jobs:
         if: inputs.verdict == 'success'
         env:
           IMAGES: ${{ inputs.images }}
+          VERIFIED: ${{ inputs.verified }}
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          zstd -dc "$RUNNER_TEMP/images.tar.zst" | docker load
+          zstd -dc "$RUNNER_TEMP/verified-images/images.tar.zst" | docker load
           python3 -I scripts/app_images.py publish --images "$IMAGES" --sha "$GITHUB_SHA" \
-            --verification "$RUNNER_TEMP/image-report/verification.json" \
-            --out "$RUNNER_TEMP/image-report/publication.json"
+            --verified "$VERIFIED" --out "$RUNNER_TEMP/image-report/publication.json"
       - name: Report what was verified and published
         if: always()
         env:
           VERDICT: ${{ inputs.verdict }}
+          VERIFIED: ${{ inputs.verified }}
         run: |
           set -euo pipefail
           reason="the verdict of the App is '$VERDICT'"
           if [ "$VERDICT" = "success" ]; then reason="the publication failed"; fi
           python3 -I scripts/app_images.py report --sha "$GITHUB_SHA" \
-            --verification "$RUNNER_TEMP/image-report/verification.json" \
+            --verified "$VERIFIED" \
             --publication "$RUNNER_TEMP/image-report/publication.json" \
             --unpublished-reason "$reason" \
             --out "$RUNNER_TEMP/image-report/report.md"
