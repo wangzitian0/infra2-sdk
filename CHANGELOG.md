@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Changed
+
+- **`delivery`**: the budget of `staging.post` is 1050 s, not 600 s, so that an App can gate Staging with its browser journeys and a real-model flow check, one after the other.
+
 ### Added
 
 - **CI**: the reusable workflows `.github/workflows/app-images-verify.yml` and `app-images-publish.yml` and `scripts/app_images.py`. An App builds the images of its compose file, runs its journey command against them, and publishes `<repository>:<sha7>` only for the verified images, only after its own verdict job passed, never over a tag; the job that runs the App's code holds no registry write permission. They add no public Python name. See `docs/app-images.md`.

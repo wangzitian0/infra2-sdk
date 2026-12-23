@@ -3823,3 +3823,31 @@ def test_a_train_cell_with_only_report_only_checks_is_a_hook_problem(tmp_path: P
 def test_a_report_only_check_cannot_declare_a_bootstrap() -> None:
     with pytest.raises(ValueError, match="cannot declare a bootstrap"):
         CheckRow(id="probe", argv=("echo", "x"), report_only=_WHY, bootstrap="true")
+
+
+def test_staging_post_holds_a_browser_journey_and_a_real_model_flow_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An App gates Staging with both: health, a worker check, its browser journeys and one
+    # document of each type through the real model, each with the time that it was measured at.
+    rows = {"health": 30, "worker": 120, "browser_journeys": 450, "model_flows": 450}
+    manifest = {
+        "schema_version": 3,
+        "service": "demo/app",
+        "checks": [
+            {
+                "id": check_id,
+                "argv": ["true"],
+                "needs": ["code", "running_service"],
+                "timeout_seconds": seconds,
+                "cells": ["staging.post"],
+            }
+            for check_id, seconds in rows.items()
+        ],
+    }
+    (tmp_path / "runtime-hooks.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    _run_delivery_cli(monkeypatch, ["doctor", "--cwd", str(tmp_path), "--json"])
+    report = json.loads(capsys.readouterr().out)
+    budgets = next(c for c in report["checks"] if c["id"] == "hooks_budgets")
+    assert budgets["ok"], budgets["detail"]
