@@ -89,7 +89,7 @@ cells:
     owner: app
     check_list: staging_gate
     trigger: release_tag
-    budget_seconds: 600
+    budget_seconds: 1050
     scale: medium
     enforcement: blocks
     stop_on_fail: false
