@@ -507,3 +507,24 @@ def test_ci_write_once_short_sha_matrix() -> None:
     assert "scripts/registry_tag_digest.sh" in push_step["run"]
     assert push_step["env"]["REGISTRY_USER"] == "${{ github.actor }}"
     assert push_step["env"]["REGISTRY_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+
+
+def test_auto_release_workflow_promotes_after_green_push_ci() -> None:
+    wf = yaml.safe_load((WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8"))
+    trigger = wf[True]["workflow_run"]
+    assert trigger["workflows"] == ["CI"]
+    assert trigger["types"] == ["completed"]
+    assert trigger["branches"] == ["main", "release/**"]
+    job = wf["jobs"]["release"]
+    assert job["if"] == (
+        "github.event.workflow_run.event == 'push' && "
+        "github.event.workflow_run.conclusion == 'success'"
+    )
+    assert wf["permissions"] == {"contents": "write", "packages": "write", "actions": "read"}
+    runs = "\n".join(str(s.get("run", "")) for s in job["steps"])
+    assert "scripts/check_release_branch.sh" in runs
+    assert "scripts/check_minor_bump.py" in runs
+    assert "scripts/registry_tag_digest.sh" in runs
+    assert "imagetools create --prefer-index=false" in runs
+    assert "gh release create" in runs
+    assert "X-Accepted-Github-Permissions" in runs

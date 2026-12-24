@@ -727,6 +727,8 @@ def test_a_dry_run_from_the_command_line_prints_the_choice_and_exits_zero(
     )
     code = art.main(
         [
+            "--evidence",
+            "ledger",
             "--app",
             APP,
             "--image",
@@ -747,13 +749,25 @@ def test_exit_codes_tell_the_evidence_a_failed_step_and_a_wrong_argument_apart(
 ) -> None:
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
-    base = ["--app", APP, "--image", IMAGES[0], "--checkout", str(app["path"])]
+    base = [
+        "--evidence",
+        "ledger",
+        "--app",
+        APP,
+        "--image",
+        IMAGES[0],
+        "--checkout",
+        str(app["path"]),
+    ]
     none = (tmp_path / "none").as_uri()
     assert art.main([*base, "--ledger-url", none, "--dry-run"]) == art.EXIT_EVIDENCE == 3
     assert art.main(base) == art.EXIT_STEP == 1  # no token outside a dry run
     with pytest.raises(SystemExit) as wrong:
         art.main(["--app", APP, "--image", "docker.io/x/y", "--dry-run"])
     assert wrong.value.code == 2
+    with pytest.raises(SystemExit) as missing_app:
+        art.main(["--evidence", "ledger", "--image", IMAGES[0], "--dry-run"])
+    assert missing_app.value.code == 2
 
 
 def test_a_timeout_of_a_command_is_a_failed_step_and_not_a_traceback(app, monkeypatch) -> None:
@@ -799,9 +813,165 @@ def test_a_dry_run_exports_the_action_and_no_tag_to_the_workflow_output(
     )
     output = tmp_path / "out"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    argv = ["--app", APP, "--image", IMAGES[0], "--checkout", str(app["path"])]
+    argv = [
+        "--evidence",
+        "ledger",
+        "--app",
+        APP,
+        "--image",
+        IMAGES[0],
+        "--checkout",
+        str(app["path"]),
+    ]
     assert art.main([*argv, "--ledger-url", url, "--dry-run"]) == 0
     assert output.read_text() == "action=dry-run\ntag=\ncommit=\n"
+
+
+# --- CI evidence mode --------------------------------------------------------------------------
+
+
+def _ci_run(
+    sha: str,
+    *,
+    workflow_id: int = 1,
+    run_id: int = 10,
+    name: str = "CI",
+    path: str = ".github/workflows/ci.yml",
+    branch: str = "main",
+    status: str = "completed",
+    conclusion: str | None = "success",
+    updated_at: str = "2026-12-24T12:00:00Z",
+) -> dict[str, Any]:
+    return {
+        "id": run_id,
+        "workflow_id": workflow_id,
+        "name": name,
+        "path": path,
+        "head_sha": sha,
+        "head_branch": branch,
+        "status": status,
+        "conclusion": conclusion,
+        "updated_at": updated_at,
+    }
+
+
+def _mock_runs_api(monkeypatch, pages: dict[str, dict[str, Any]]) -> None:
+    class _JsonResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self.status = 200
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _JsonResp:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+    def fake_open(request, timeout=30):
+        url = request.full_url
+        if "head_sha=" in url:
+            sha = url.split("head_sha=", 1)[1].split("&", 1)[0]
+            return _JsonResp(pages[sha])
+        return _JsonResp(pages["default"])
+
+    monkeypatch.setattr(art.urllib.request, "urlopen", fake_open)
+
+
+def test_ci_evidence_picks_newest_green_commit_and_ignores_self_workflow(app, monkeypatch) -> None:
+    _mock_runs_api(
+        monkeypatch,
+        {
+            "default": {
+                "workflow_runs": [
+                    _ci_run(app["c2"], workflow_id=1, run_id=1, conclusion="success"),
+                    # Release-tag workflow failure must not poison the commit verdict.
+                    _ci_run(
+                        app["c2"],
+                        workflow_id=99,
+                        run_id=2,
+                        name="Release tag",
+                        path=".github/workflows/release-tag.yml",
+                        conclusion="failure",
+                    ),
+                    # c3 is still running -> omitted until completed.
+                    _ci_run(
+                        app["c3"], workflow_id=1, run_id=3, status="in_progress", conclusion=None
+                    ),
+                    # c4 has a failing CI run.
+                    _ci_run(app["c4"], workflow_id=1, run_id=4, conclusion="failure"),
+                ]
+            }
+        },
+    )
+    verdict_of = art.read_ci_verdicts_from_api(
+        "o/app",
+        "main",
+        "tok",
+        [app["c4"], app["c3"], app["c2"]],
+        self_workflow=".github/workflows/release-tag.yml",
+    )
+    assert verdict_of[app["c2"]][1] == "pass"
+    assert app["c3"] not in verdict_of
+    assert verdict_of[app["c4"]][1] == "fail"
+
+    world = World(sources(app["c2"], prefix=""))
+    result = art.run(
+        checkout=app["path"],
+        branch="main",
+        images=IMAGES,
+        source_prefix="",
+        bump="patch",
+        dry_run=False,
+        now=NOW,
+        evidence="ci",
+        read_verdicts=lambda commits: verdict_of,
+        digest_of=world.digest_of,
+        retag=world.retag,
+        create_tag=world.create_tag,
+        tag_exists_remote=world.remote_exists,
+    )
+    assert (result["action"], result["tag"], result["commit"]) == ("tagged", "v0.3.2", app["c2"])
+
+
+def test_ci_evidence_fails_closed_on_http_or_malformed_payload(monkeypatch) -> None:
+    def http_500(request, timeout=30):
+        raise _http_error(500)
+
+    monkeypatch.setattr(art.urllib.request, "urlopen", http_500)
+    with pytest.raises(art.EvidenceError, match="HTTP 500"):
+        art.read_ci_verdicts_from_api("o/app", "main", "tok", ["a" * 40])
+
+    _mock_runs_api(monkeypatch, {"default": {"not_runs": []}})
+    with pytest.raises(art.EvidenceError, match="workflow_runs"):
+        art.read_ci_verdicts_from_api("o/app", "main", "tok", ["a" * 40])
+
+
+def test_ci_evidence_filters_by_ci_workflow_and_uses_head_sha_fallback(app, monkeypatch) -> None:
+    _mock_runs_api(
+        monkeypatch,
+        {
+            "default": {"workflow_runs": []},
+            app["c2"]: {
+                "workflow_runs": [
+                    _ci_run(app["c2"], workflow_id=1, name="CI", path=".github/workflows/ci.yml"),
+                    _ci_run(
+                        app["c2"],
+                        workflow_id=2,
+                        name="Docs",
+                        path=".github/workflows/docs.yml",
+                        conclusion="failure",
+                    ),
+                ]
+            },
+        },
+    )
+    verdict_of = art.read_ci_verdicts_from_api(
+        "o/app", "main", "tok", [app["c2"]], ci_workflow="ci.yml"
+    )
+    assert verdict_of[app["c2"]][1] == "pass"
 
 
 # --- the reusable workflow ---------------------------------------------------------------------
@@ -811,16 +981,24 @@ def test_the_reusable_workflow_runs_the_script_of_the_version_that_the_caller_pi
     doc = yaml.safe_load((ROOT / ".github" / "workflows" / "app-release-tag.yml").read_text())
     assert set(doc["on"]) == {"workflow_call"}
     inputs = doc["on"]["workflow_call"]["inputs"]
-    assert set(inputs) == {"app", "images", "source_tag_prefix", "bump", "dry_run"}
-    assert inputs["app"]["required"] and inputs["images"]["required"]
+    assert set(inputs) == {
+        "app",
+        "images",
+        "source_tag_prefix",
+        "evidence",
+        "ci_workflow",
+        "bump",
+        "dry_run",
+    }
+    assert not inputs["app"]["required"] and inputs["app"]["default"] == ""
+    assert inputs["images"]["required"]
+    assert inputs["evidence"]["default"] == "ci"
+    assert inputs["ci_workflow"]["default"] == ""
     job = doc["jobs"]["tag"]
-    assert job["permissions"] == {"contents": "write", "packages": "write"}
-    # Only a schedule or a manual dispatch of the caller on main: the caller decides the event,
-    # and a workflow_run or issue_comment caller also runs with the ref of main.
-    assert job["if"] == (
-        "${{ github.ref == 'refs/heads/main' && "
-        'contains(fromJSON(\'["schedule","workflow_dispatch"]\'), github.event_name) }}'
-    )
+    assert job["permissions"] == {"contents": "write", "packages": "write", "actions": "read"}
+    assert "workflow_run" in job["if"]
+    assert "workflow_dispatch" in job["if"]
+    assert "schedule" in job["if"]
     assert set(doc["on"]["workflow_call"]["outputs"]) == {"action", "tag", "commit"}
     assert job["concurrency"] == {
         "group": "app-release-tag-${{ github.repository }}",

@@ -50,15 +50,15 @@ services:
     build:
       context: ../..
       dockerfile: canary/todo/Dockerfile
-    image: infra2-canary-todo:local
-    pull_policy: never
+    image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
+    pull_policy: ${CANARY_PULL_POLICY:-missing}
     depends_on:
       s3:
         condition: service_healthy
     restart: "no"
     environment: &s3
       S3_ENDPOINT: http://s3:9000
-      S3_BUCKET: canary
+      S3_BUCKET: ${S3_BUCKET:-canary-todo}
       S3_ACCESS_KEY: local-test-s3
       S3_SECRET_KEY: local-test-s3-secret
     command:
@@ -209,8 +209,8 @@ services:
         http.server.ThreadingHTTPServer(("0.0.0.0", 8081), H).serve_forever()
 
   todo:
-    image: infra2-canary-todo:local
-    pull_policy: never
+    image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
+    pull_policy: ${CANARY_PULL_POLICY:-missing}
     depends_on:
       postgres:
         condition: service_healthy
@@ -224,25 +224,25 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *s3
-      ENVIRONMENT: staging
-      # The service key, as infra2 sets it in each App container. Defaults to todo/app for
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      # The service key, as infra2/infra3 sets it in each App container. Defaults to todo/app for
       # copy-paste local runs; stack_check.py sets it from runtime-hooks.manifest.json.
       INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:-todo/app}"
-      SERVICE_VERSION: local-standalone
+      SERVICE_VERSION: ${SERVICE_VERSION:-local-standalone}
       DATABASE_URL: postgresql://todo:local-test-postgres@postgres:5432/todo
       REDIS_URL: redis://:local-test-redis@redis:6379/0
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp-stub:4318
       OTEL_SERVICE_NAME: platform-todo
-      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=staging,infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=local-standalone,infra.iac.ref=0000000000000000000000000000000000000000
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
       OTEL_METRIC_EXPORT_INTERVAL: "1000"
       OPENPANEL_CLIENT_ID: local-canary-client
       OPENPANEL_API_URL: http://otlp-stub:4318/openpanel
       OPENPANEL_HEALTH_URL: http://otlp-stub:4318/openpanel/healthcheck
       OPENPANEL_SCRIPT_URL: http://otlp-stub:4318/openpanel/op1.js
-      OPENPANEL_ENVIRONMENT: staging
+      OPENPANEL_ENVIRONMENT: ${ENVIRONMENT:-staging}
       NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp-stub:4318
-      NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT: staging
-      NEXT_PUBLIC_GIT_SHA: local-standalone
+      NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT: ${ENVIRONMENT:-staging}
+      NEXT_PUBLIC_GIT_SHA: ${SERVICE_VERSION:-local-standalone}
       LLM_PROVIDER: zai
       LLM_BASE_URL: http://llm-stub:8081/v1
       LLM_SMALL_MODEL: glm-4.5-air
@@ -260,16 +260,16 @@ services:
       retries: 20
 
   worker:
-    image: infra2-canary-todo:local
-    pull_policy: never
+    image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
+    pull_policy: ${CANARY_PULL_POLICY:-missing}
     depends_on:
       todo:
         condition: service_healthy
     environment:
-      ENVIRONMENT: staging
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
       INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:-todo/app}"
-      SERVICE_VERSION: local-standalone
+      SERVICE_VERSION: ${SERVICE_VERSION:-local-standalone}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp-stub:4318
       OTEL_SERVICE_NAME: platform-todo-worker
-      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=staging,infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=local-standalone,infra.iac.ref=0000000000000000000000000000000000000000
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
     command: ["python", "/app/worker.py", "--interval", "30", "--health-url", "http://todo:8000/health"]

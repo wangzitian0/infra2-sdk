@@ -1212,23 +1212,50 @@ def fastapi_presign_attachment(key: str) -> Response:
     )
 
 
+def _extract_auth_identity(headers: Mapping[str, str]) -> dict[str, Any]:
+    """Extract SSO identity from Authentik forward-auth or Cloudflare Access headers."""
+    ak_username = headers.get("X-authentik-username", "").strip()
+    if ak_username:
+        groups = [g.strip() for g in headers.get("X-authentik-groups", "").split(",") if g.strip()]
+        return {
+            "authenticated": True,
+            "username": ak_username,
+            "name": headers.get("X-authentik-name", "").strip() or None,
+            "email": headers.get("X-authentik-email", "").strip() or None,
+            "groups": groups,
+        }
+    cf_email = headers.get("Cf-Access-Authenticated-User-Email", "").strip()
+    if cf_email:
+        return {
+            "authenticated": True,
+            "username": cf_email,
+            "name": None,
+            "email": cf_email,
+            "groups": [],
+        }
+    cf_client_id = headers.get("Cf-Access-Client-Id", "").strip()
+    cf_jwt = headers.get("Cf-Access-Jwt-Assertion", "").strip()
+    if cf_client_id or cf_jwt:
+        return {
+            "authenticated": True,
+            "username": cf_client_id or "cf-access-service-token",
+            "name": None,
+            "email": None,
+            "groups": [],
+        }
+    return {
+        "authenticated": False,
+        "username": None,
+        "name": None,
+        "email": None,
+        "groups": [],
+    }
+
+
 @fastapi_app.get("/api/auth/me", tags=["Auth"], response_model=AuthMeResponse)
 @fastapi_app.head("/api/auth/me", include_in_schema=False)
 def fastapi_auth_me(request: Request) -> Response:
-    username = request.headers.get("X-authentik-username", "")
-    groups = [
-        g.strip() for g in request.headers.get("X-authentik-groups", "").split(",") if g.strip()
-    ]
-    return JSONResponse(
-        status_code=200,
-        content={
-            "authenticated": bool(username),
-            "username": username or None,
-            "name": request.headers.get("X-authentik-name") or None,
-            "email": request.headers.get("X-authentik-email") or None,
-            "groups": groups,
-        },
-    )
+    return JSONResponse(status_code=200, content=_extract_auth_identity(request.headers))
 
 
 def _openpanel_init_script(cfg: CanarySettings) -> str:
@@ -1258,9 +1285,9 @@ def _browser_otel_init_script(cfg: CanarySettings, resolved_sha: str) -> str:
 @fastapi_app.head("/index.html", include_in_schema=False)
 def fastapi_ui_index(request: Request) -> HTMLResponse:
     cfg = _settings()
-    username = request.headers.get("X-authentik-username", "")
-    user_display = request.headers.get("X-authentik-name", "") or username
-    badge = f"SSO: {html.escape(user_display)}" if username else "Direct mode"
+    identity = _extract_auth_identity(request.headers)
+    user_display = identity["name"] or identity["username"]
+    badge = f"SSO: {html.escape(user_display)}" if identity["authenticated"] else "Direct mode"
     resolved_sha = getattr(fastapi_app.state, "service_release", {}).get("git_sha", "unknown")
     sha = resolved_sha[:7] if resolved_sha != "unknown" else "unknown"
     return HTMLResponse(

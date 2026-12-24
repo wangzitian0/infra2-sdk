@@ -4,6 +4,20 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.18.4] - 2026-12-24
+
+A patch of 4.18.3: it adds optional workflow inputs, relaxes `app` in `app-release-tag.yml` to optional (default `""`), and keeps all public Python names, parameters, options, and manifest keys unchanged.
+
+### Added
+
+- **CI**: `.github/workflows/auto-release.yml` automatically promotes the verified `infra2-canary-todo:<sha7>` image to `vX.Y.Z`, tags `pyproject.toml`'s version on `main`/`release/**`, and publishes the GitHub Release after post-merge `CI` succeeds (`#462`).
+- **CI**: `scripts/app_release_tag.py` and `.github/workflows/app-release-tag.yml` default to `--evidence ci` (green post-merge `push` workflow runs on `main` via GitHub Actions API, with optional `--ci-workflow`), decoupling autonomous App `vX.Y.Z` tagging from `wangzitian0/infra2`'s `delivery-ledger` while keeping `--evidence ledger` backward-compatible (`#462`).
+- **Canary Todo**: `/api/auth/me` and `/` recognize Cloudflare Access headers (`Cf-Access-Authenticated-User-Email`, `Cf-Access-Client-Id`, `Cf-Access-Jwt-Assertion`) alongside `X-authentik-*` (`#462`).
+
+### Changed
+
+- **Canary Todo**: `canary/todo/compose.yaml` parameterizes `CANARY_TODO_IMAGE`, `CANARY_PULL_POLICY`, `S3_BUCKET` (default `canary-todo`), `ENVIRONMENT` (default `staging`), and `SERVICE_VERSION` (default `local-standalone`) so one compose file runs local builds, CI stacks, and published GHCR release tags (`#462`).
+
 ## [4.18.3] - 2026-12-24
 
 A patch of 4.18.2: it changes no public name, parameter, option or manifest key, and rejects no input that 4.18.2 accepted (README Versions: a patch).

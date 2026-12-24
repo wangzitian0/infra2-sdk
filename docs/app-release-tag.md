@@ -1,8 +1,9 @@
 # App release tag
 
-An App cuts its own release tag `vX.Y.Z` from the green Preview verdict of `wangzitian0/infra2`
-(`#423`). The reusable workflow `.github/workflows/app-release-tag.yml` runs
-`scripts/app_release_tag.py` in the checkout of the App. It adds no Python name to the SDK.
+An App cuts its own release tag `vX.Y.Z` from green post-merge `push` CI runs on `main`
+(`#462`), or from the legacy `wangzitian0/infra2` `delivery-ledger` Preview verdict (`#423`).
+The reusable workflow `.github/workflows/app-release-tag.yml` runs `scripts/app_release_tag.py`
+in the checkout of the App. It adds no Python name to the SDK.
 
 ## What it does
 
@@ -10,12 +11,17 @@ An App cuts its own release tag `vX.Y.Z` from the green Preview verdict of `wang
    `main` after it. A merge commit counts, the commits of its branch do not, and the order is the
    order of the line, not the date of a commit. The next version is the highest version of any
    release tag in the repository plus one (the rule of `infra2`), so a tag off `main` never collides.
-2. Reads the ledger of `infra2` (the branch `delivery-ledger`, folder `runs/deploy`, this month
-   and the month before; a depth-1 `git clone`, no token) and keeps, for each commit, the newest
-   Preview record of a run on `main`.
-3. Picks the newest commit that has no tag and whose newest record of its own has `verdict`
-   `pass`. A record of a later commit never covers an earlier one. No such commit: it exits 0 and
-   writes nothing.
+2. Evaluates verdicts for untagged candidate commits:
+   - **`evidence: ci` (default):** queries the GitHub Actions API
+     (`GET /repos/{repo}/actions/runs?event=push&branch=main`) and requires every completed push
+     workflow run on `main` (excluding the release-tag workflow itself, or filtered strictly to
+     `ci_workflow` when set) to finish with `success` or `skipped` (with at least one `success`).
+     Commits with in-progress runs are skipped until completed.
+   - **`evidence: ledger` (legacy):** reads the ledger of `infra2` (the branch `delivery-ledger`,
+     folder `runs/deploy`, this month and the month before; a depth-1 `git clone`, no token) and
+     keeps, for each commit, the newest Preview record of a run on `main`.
+3. Picks the newest commit that has no tag and whose own verdict is `pass`. A record of a later
+   commit never covers an earlier one. No such commit: it exits 0 and writes nothing.
 4. If an image already carries the next version, a stopped run left it: the run finishes the
    newest commit for which every image that carries the version equals the source image of that
    commit (even when a newer commit has passed since). When no waiting commit matches, it stops. Then it looks the tag up again through the API and
@@ -57,26 +63,30 @@ hold yet cannot be seen: a Preview recheck after a pass needs the ledger to be f
 ```yaml
 name: Release tag
 on:
-  schedule:
-    - cron: "*/15 * * * *"
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       bump: {type: choice, options: [patch, minor, major], default: patch}
       dry_run: {type: boolean, default: false}
 jobs:
   tag:
-    permissions: {contents: write, packages: write}
+    permissions: {contents: write, packages: write, actions: read}
     uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@<an SDK tag that holds this file>
     with:
-      app: truealpha                       # the unit name in the Preview record
       images: '["ghcr.io/<owner>/<image>"]'
       source_tag_prefix: "sha-"            # "" when CI tags the image with the 7-hex only
+      evidence: ci                         # or "ledger" with app: <app-name>
+      ci_workflow: ci.yml                  # optional workflow file or name filter
       bump: ${{ inputs.bump || 'patch' }}
       dry_run: ${{ inputs.dry_run || false }}
 ```
 
 Pin the workflow to an SDK tag: the script is read from the same commit (`job.workflow_sha`).
-The job runs only for a `schedule` or `workflow_dispatch` event of the caller on `main`.
+The job runs for `schedule`, `workflow_dispatch`, or `push` on `main`, or for a successful
+`workflow_run` on `main`.
 `app_release_tag.py` exits 0 (done, a dry run, or nothing to tag), 1 (a step failed), 2 (a wrong
 argument, for example an image outside `ghcr.io`) or 3 (the evidence cannot be read). A new Preview verdict reaches the ledger
 within minutes only after `wangzitian0/infra2#2550`; before that, the harvest of the ledger runs

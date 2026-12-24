@@ -86,6 +86,21 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
   the GitHub release, and pushes the image of a tag one time: a second run of the tag keeps
   the image that the registry holds.
 
+- **Image and standalone runs.** `compose.yaml` defaults to `CANARY_TODO_IMAGE=infra2-canary-todo:local`
+  (`CANARY_PULL_POLICY=missing`), `S3_BUCKET=canary-todo`, `ENVIRONMENT=staging`, and
+  `SERVICE_VERSION=local-standalone`. Pass a published release image directly to run the same
+  compose file without building:
+
+  ```bash
+  CANARY_TODO_IMAGE=ghcr.io/wangzitian0/infra2-canary-todo:vX.Y.Z \
+    SERVICE_VERSION=vX.Y.Z INFRA_SERVICE_ID=canary/app \
+    docker compose -f canary/todo/compose.yaml up -d
+  ```
+
+- **SSO headers.** `/api/auth/me` and `/` recognize both Authentik forward-auth
+  (`X-authentik-*`) and Cloudflare Access (`Cf-Access-Authenticated-User-Email`,
+  `Cf-Access-Client-Id`, `Cf-Access-Jwt-Assertion`).
+
 ## Not covered here
 
 - `STAGE_METADATA` of `delivery`: the infra2 runner reads it; an App does not.

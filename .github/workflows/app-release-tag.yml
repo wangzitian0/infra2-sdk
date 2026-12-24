@@ -1,9 +1,9 @@
 name: App release tag
 
-# A reusable workflow that an App calls on a schedule. It cuts the release tag `vX.Y.Z` of the
-# App on the newest commit of `main` whose own Preview check passed, and gives the images of
-# that commit the tag in the same run (`scripts/app_release_tag.py`, #423). The verdict is read
-# from the ledger branch of wangzitian0/infra2; nothing is written outside the App repository.
+# A reusable workflow that an App calls after post-merge CI (or on a schedule/dispatch). It
+# cuts the release tag `vX.Y.Z` of the App on the newest commit of `main` whose own push CI
+# passed (or, with `evidence: ledger`, whose legacy infra2 Preview check passed), and gives the
+# images of that commit the tag in the same run (`scripts/app_release_tag.py`, #423, #462).
 #
 # A tag that a workflow pushes with its own token starts no workflow that runs on a tag push,
 # so the images are renamed here and not by the tag-push workflow of the App.
@@ -12,10 +12,9 @@ name: App release tag
 #
 #   jobs:
 #     tag:
-#       permissions: {contents: write, packages: write}
-#       uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@<an SDK tag that holds this file>
+#       permissions: {contents: write, packages: write, actions: read}
+#       uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@<an SDK tag>
 #       with:
-#         app: truealpha
 #         images: '["ghcr.io/<owner>/<image>"]'
 #         source_tag_prefix: "sha-"
 
@@ -23,15 +22,24 @@ name: App release tag
   workflow_call:
     inputs:
       app:
-        description: "The unit name in the Preview record, app:<app>@<commit>"
+        description: "The unit name in the Preview record, app:<app>@<commit> (legacy evidence: ledger only)"
         type: string
-        required: true
+        required: false
+        default: ""
       images:
         description: 'JSON list of lowercase GHCR repositories, for example ["ghcr.io/owner/app"]'
         type: string
         required: true
       source_tag_prefix:
         description: "Prefix of the 7-hex tag that CI gives the image of a main commit, for example sha-"
+        type: string
+        default: ""
+      evidence:
+        description: "ci (green push runs on main) or ledger (legacy infra2 delivery-ledger)"
+        type: string
+        default: ci
+      ci_workflow:
+        description: "Optional CI workflow file or name required on push to main (evidence: ci)"
         type: string
         default: ""
       bump:
@@ -55,16 +63,16 @@ name: App release tag
 
 jobs:
   tag:
-    name: tag (newest commit with a passing Preview check)
-    # A schedule or a manual dispatch of the caller on main. Another ref never cuts a tag, and
-    # neither does another event of the caller (a workflow_run or issue_comment caller also
-    # runs with the ref of main).
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","workflow_dispatch"]'), github.event_name) }}
+    name: tag (newest commit with passing CI)
+    if: >-
+      (github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","workflow_dispatch","push"]'), github.event_name))
+      || (github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
       packages: write
+      actions: read
     # One run at a time for each App repository: a second run reads the tag of the first.
     concurrency:
       group: app-release-tag-${{ github.repository }}
@@ -104,6 +112,8 @@ jobs:
           INPUT_APP: ${{ inputs.app }}
           INPUT_IMAGES: ${{ inputs.images }}
           INPUT_SOURCE_TAG_PREFIX: ${{ inputs.source_tag_prefix }}
+          INPUT_EVIDENCE: ${{ inputs.evidence }}
+          INPUT_CI_WORKFLOW: ${{ inputs.ci_workflow }}
           INPUT_BUMP: ${{ inputs.bump }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
@@ -113,7 +123,9 @@ jobs:
             echo "::error::the input images is an empty list" >&2
             exit 1
           fi
-          args=(--app "$INPUT_APP" --source-prefix "$INPUT_SOURCE_TAG_PREFIX" --bump "$INPUT_BUMP" --checkout "$GITHUB_WORKSPACE")
+          args=(--evidence "$INPUT_EVIDENCE" --source-prefix "$INPUT_SOURCE_TAG_PREFIX" --bump "$INPUT_BUMP" --checkout "$GITHUB_WORKSPACE")
+          if [ -n "$INPUT_APP" ]; then args+=(--app "$INPUT_APP"); fi
+          if [ -n "$INPUT_CI_WORKFLOW" ]; then args+=(--ci-workflow "$INPUT_CI_WORKFLOW"); fi
           for image in "${images[@]}"; do args+=(--image "$image"); done
           if [ "$INPUT_DRY_RUN" = "true" ]; then args+=(--dry-run); fi
           python3 .infra2-sdk/scripts/app_release_tag.py "${args[@]}"
