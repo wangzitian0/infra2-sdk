@@ -82,6 +82,12 @@ python -m infra2_sdk.llm replay --recordings tests/recordings --upstream https:/
   catch a provider error and go on, so a test also asserts `missed == 0`: it counts each request
   that got no answer of the model, also an unreadable recording and a failed upstream
   (`GET /stats` gives `served`, `recorded`, `missed` and `unused`).
-- The query of a request is part of the match. An answer that ends early is not recorded.
+- While it records, an event stream (`text/event-stream`) reaches the client part by part, as
+  the upstream sends it, so the per-part timeout of a client does not end a long answer. The
+  end mark is sent when the recording is written. A client that leaves does not stop the
+  recording: the upstream is still read to its end.
+- The query of a request is part of the match. An answer that ends early is not recorded. A
+  JSON answer is then a 502; a stream that has started is a closed connection with no end of
+  body, and the reason is on the standard error of the server.
 - It does not start when `ENVIRONMENT` is a deployed tier (`preview`, `staging`, `production`).
 - An upstream error passes through and is not recorded.
