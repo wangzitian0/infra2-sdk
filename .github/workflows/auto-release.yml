@@ -42,11 +42,16 @@ jobs:
           tag="v${version}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "tag ${tag} already exists; skipping auto-release" | tee -a "$GITHUB_STEP_SUMMARY"
-          else
+          elif [ "$rc" -eq 2 ]; then
             echo "exists=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::git ls-remote failed with exit code $rc while checking ${tag}" >&2
+            exit "$rc"
           fi
       - name: Verify commit branch and minor bump rule
         id: branch
@@ -81,22 +86,26 @@ jobs:
         run: |
           set -euo pipefail
           repo_lc="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
-          existing="$(scripts/registry_tag_digest.sh "$repo_lc" "$TAG")"
-          if [ -n "$existing" ]; then
-            echo "canary image: ${repo_lc}@${existing} (tag ${TAG} already present)" | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           short_sha="$(printf '%s' "$TARGET_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
           short_digest="$(scripts/registry_tag_digest.sh "$repo_lc" "$short_sha")"
           if [ -z "$short_digest" ]; then
             echo "::error::missing source short-SHA image ${repo_lc}:${short_sha}; CI must push it before auto-release" >&2
             exit 1
           fi
+          existing="$(scripts/registry_tag_digest.sh "$repo_lc" "$TAG")"
+          if [ -n "$existing" ]; then
+            if [ "$existing" != "$short_digest" ]; then
+              echo "::error::tag ${repo_lc}:${TAG} already exists with digest ${existing}, expected ${short_digest}" >&2
+              exit 1
+            fi
+            echo "canary image: ${repo_lc}@${existing} (tag ${TAG} already matches ${short_sha})" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
           docker buildx imagetools create --prefer-index=false -t "${repo_lc}:${TAG}" "${repo_lc}@${short_digest}"
           promoted_digest="$(scripts/registry_tag_digest.sh "$repo_lc" "$TAG")"
-          if [ -z "$promoted_digest" ]; then
-            echo "::error::promoted tag ${repo_lc}:${TAG} not found in registry after imagetools create" >&2
+          if [ "$promoted_digest" != "$short_digest" ]; then
+            echo "::error::promoted tag ${repo_lc}:${TAG} reads '${promoted_digest}', expected '${short_digest}'" >&2
             exit 1
           fi
           echo "canary image: ${repo_lc}@${promoted_digest} (promoted from ${short_sha})" | tee -a "$GITHUB_STEP_SUMMARY"

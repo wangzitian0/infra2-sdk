@@ -541,20 +541,20 @@ def read_ci_verdicts_from_api(
     wanted = set(commits)
     base_url = f"https://api.github.com/repos/{repo}/actions/runs"
     branch_q = urllib.parse.quote(branch, safe="")
-    all_runs = _fetch_workflow_runs(
-        f"{base_url}?event=push&branch={branch_q}&per_page=100",
-        token,
-    )
-    seen_shas = {str(r["head_sha"]) for r in all_runs}
+    all_runs: list[Mapping[str, Any]] = []
     for sha in commits:
-        if sha not in seen_shas:
-            all_runs.extend(
-                _fetch_workflow_runs(
-                    f"{base_url}?event=push&branch={branch_q}&head_sha={sha}&per_page=100",
-                    token,
-                )
+        for page in range(1, 11):
+            page_runs = _fetch_workflow_runs(
+                f"{base_url}?event=push&branch={branch_q}&head_sha={sha}&per_page=100&page={page}",
+                token,
             )
-            seen_shas.add(sha)
+            all_runs.extend(page_runs)
+            if len(page_runs) < 100:
+                break
+        else:
+            raise EvidenceError(
+                f"more than 1000 push workflow runs for {sha}; cannot prove verdict"
+            )
 
     grouped: dict[str, dict[str, Mapping[str, Any]]] = {}
     for item in all_runs:

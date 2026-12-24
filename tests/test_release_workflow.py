@@ -525,6 +525,9 @@ def test_auto_release_workflow_promotes_after_green_push_ci() -> None:
     assert "scripts/check_release_branch.sh" in runs
     assert "scripts/check_minor_bump.py" in runs
     assert "scripts/registry_tag_digest.sh" in runs
+    assert 'if [ "$existing" != "$short_digest" ]; then' in runs
+    assert 'if [ "$promoted_digest" != "$short_digest" ]; then' in runs
+    assert 'elif [ "$rc" -eq 2 ]; then' in runs
     assert "imagetools create --prefer-index=false" in runs
     assert "gh release create" in runs
     assert "X-Accepted-Github-Permissions" in runs
