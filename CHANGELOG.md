@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.18.3] - 2026-12-24
+
+A patch of 4.18.2: it changes no public name, parameter, option or manifest key, and rejects no input that 4.18.2 accepted (README Versions: a patch).
+
 ### Changed
 
 - **`delivery`**: the budget of `staging.post` is 1050 s, not 600 s, so that an App can gate Staging with its browser journeys and a real-model flow check, one after the other.
