@@ -1022,6 +1022,23 @@ def test_a_stream_that_ends_early_is_not_recorded_and_does_not_look_whole(
     assert "llm replay failed: the upstream answer ended early" in capsys.readouterr().err
 
 
+def test_a_cut_stream_closes_the_connection_of_a_client_that_keeps_it(tmp_path: Path) -> None:
+    upstream = _CutShort("text/event-stream", _PART)
+    try:
+        with LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder:
+            host, port = recorder.base_url.removeprefix("http://").removesuffix("/v1").split(":")
+            connection = http.client.HTTPConnection(host, int(port), timeout=5)
+            try:
+                connection.request("POST", "/v1/chat/completions", body=b'{"model": "m"}')
+                # With the connection left open, the client waits for the rest until it times out.
+                with pytest.raises(http.client.IncompleteRead):
+                    connection.getresponse().read()
+            finally:
+                connection.close()
+    finally:
+        upstream.close()
+
+
 @pytest.mark.parametrize(
     "damage",
     [

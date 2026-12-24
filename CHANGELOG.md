@@ -18,7 +18,7 @@ A patch of 4.18.2: it changes no public name, parameter, option or manifest key,
 
 ### Fixed
 
-- **`llm`**: `LlmReplayServer` with an upstream relays an event stream to the client part by part. It read the whole answer before it sent the first byte, so a client with a per-part timeout gave up on a long answer that a direct call completed, and a client that did not send the request again left no recording. The recording is written when the answer is whole, before the client gets the end mark, and also when the client has left. A stream that ends early is now a closed connection with no end of body, not a 502 (the 200 is sent already); `missed` counts it and the reason is on standard error. A JSON answer, replay and the recording format are unchanged.
+- **`llm`**: `LlmReplayServer` with an upstream relays an event stream to the client part by part. It read the whole answer before it sent the first byte, so a client with a per-part timeout gave up on a long answer that a direct call completed. The answer was still recorded when the recorder stayed up until the upstream ended; a run that stopped the recorder before that left no recording. The recording is written when the answer is whole, before the client gets the end mark, and also when the client has left. A stream that ends early is now a closed connection with no end of body, not a 502 (the 200 is sent already); `missed` counts it and the reason is on standard error. A JSON answer, replay and the recording format are unchanged.
 
 ## [4.18.2] - 2026-12-22
 

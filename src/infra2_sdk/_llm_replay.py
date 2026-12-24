@@ -78,7 +78,9 @@ def _first_difference(recorded: Any, sent: Any, path: str = "$") -> str | None:
 class _Relay:
     """An answer that its client gets part by part, while the upstream gives it.
 
-    The connection closes unless ``end`` is reached, so a part of an answer never looks whole.
+    The connection closes unless ``end`` is reached. An HTTP/1.1 client then lacks the last
+    chunk, so it sees that the answer is cut. The body of an HTTP/1.0 client ends with the
+    connection, so a cut one looks complete to HTTP, and only the missing end mark shows it.
     A client that leaves stops only the sending: the upstream is still read and recorded.
     """
 
