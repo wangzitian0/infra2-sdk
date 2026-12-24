@@ -8,9 +8,11 @@ import http.client
 import json
 import os
 import pickle
+import socket
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import urllib.error
 import urllib.request
@@ -717,16 +719,245 @@ def test_the_replay_command_serves_and_reports_its_counts(
     assert "no recordings directory" in missing.stderr
 
 
+def _delta(model: str, content: str) -> bytes:
+    chunk = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": model,
+        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}],
+    }
+    return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+_WORDS = ("one ", "two ", "three ", "four ", "five ", "six")
+_ANSWER = [_delta("model-s", word) for word in _WORDS] + [b"data: [DONE]\n\n"]
+
+
+class _SlowStream:
+    """An upstream that sends a chunked event stream one part at a time.
+
+    ``parts`` are the chunks. ``pause`` passes before each part after the first. ``gate`` holds
+    back the second part until it is set, ``tail`` the end of the body after the last part.
+    """
+
+    def __init__(
+        self,
+        *,
+        parts: list[bytes] = _ANSWER,
+        pause: float = 0.0,
+        tail: float = 0.0,
+        gate: Any = None,
+    ) -> None:
+        self.finished = threading.Event()
+        slow = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:  # noqa: N802
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for index, part in enumerate(parts):
+                    if index == 1 and gate is not None:
+                        gate.wait(10)
+                    if index:
+                        time.sleep(pause)
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                time.sleep(tail)
+                slow.finished.set()
+                self.wfile.write(b"0\r\n\r\n")
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}/v1"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _open(base_url: str, timeout: float = 5.0) -> http.client.HTTPResponse:
+    request = urllib.request.Request(
+        f"{base_url}/chat/completions", data=b'{"model": "model-s"}', method="POST"
+    )
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+async def _stream(base_url: str, timeout: float) -> str:
+    settings = LlmSettings(
+        provider="openai-compatible", api_key="sk-local", base_url=base_url, small_model="model-s"
+    )
+    agent = create_llm_agent(
+        "tests.replay", settings=settings, max_attempts=1, decoding=DecodingSpec(timeout=timeout)
+    )
+    return "".join([delta async for delta in stream_text(agent, "think for a long time")])
+
+
+async def test_a_long_streamed_answer_is_recorded_through_a_client_with_a_timeout(
+    tmp_path: Path,
+) -> None:
+    # Six pauses: the whole answer takes longer than the timeout, no single part does.
+    upstream = _SlowStream(pause=0.3)
+    try:
+        with (
+            models.override_allow_model_requests(True),
+            LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder,
+        ):
+            assert await _stream(recorder.base_url, 1.2) == "".join(_WORDS)
+            assert (recorder.recorded, recorder.missed) == (1, 0)
+    finally:
+        upstream.close()
+    with models.override_allow_model_requests(True), LlmReplayServer(tmp_path) as replay:
+        assert await _stream(replay.base_url, 1.2) == "".join(_WORDS)
+        assert (replay.served, replay.missed) == (1, 0)
+
+
+def test_each_part_reaches_the_client_before_the_upstream_sends_the_next(tmp_path: Path) -> None:
+    gate = threading.Event()
+    upstream = _SlowStream(gate=gate)
+    try:
+        with (
+            LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder,
+            _open(recorder.base_url) as response,
+        ):
+            assert response.read(len(_ANSWER[0])) == _ANSWER[0]
+            assert not upstream.finished.is_set() and recorder.recorded == 0
+            assert list(tmp_path.glob("*.json")) == []
+            gate.set()
+            assert response.read() == b"".join(_ANSWER[1:])
+    finally:
+        gate.set()
+        upstream.close()
+    [recording] = list(tmp_path.glob("*.json"))
+    stored = json.loads(recording.read_text("utf-8"))["response"]
+    assert stored == {
+        "status": 200,
+        "content_type": "text/event-stream",
+        "body": b"".join(_ANSWER).decode(),
+    }
+
+
+def test_a_relayed_stream_leaves_the_connection_for_the_next_request(tmp_path: Path) -> None:
+    upstream = _SlowStream()
+    try:
+        with LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder:
+            host, port = recorder.base_url.removeprefix("http://").removesuffix("/v1").split(":")
+            connection = http.client.HTTPConnection(host, int(port), timeout=5)
+            try:
+                used = []
+                for _ in range(2):
+                    connection.request("POST", "/v1/chat/completions", body=b'{"model": "m"}')
+                    used.append(connection.sock)
+                    assert connection.getresponse().read() == b"".join(_ANSWER)
+                assert used[0] is used[1]
+            finally:
+                connection.close()
+            assert (recorder.recorded, recorder.served) == (1, 1)
+    finally:
+        upstream.close()
+
+
+def test_an_http_1_0_client_gets_the_stream_without_chunks(tmp_path: Path) -> None:
+    upstream = _SlowStream()
+    try:
+        with LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder:
+            port = int(recorder.base_url.removesuffix("/v1").rsplit(":", 1)[1])
+            body = b'{"model": "model-s"}'
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                client.sendall(
+                    b"POST /v1/chat/completions HTTP/1.0\r\n"
+                    + b"Content-Length: %d\r\n\r\n%s" % (len(body), body)
+                )
+                received = b""
+                while part := client.recv(65536):
+                    received += part
+    finally:
+        upstream.close()
+    headers, _, answer = received.partition(b"\r\n\r\n")
+    assert b"Transfer-Encoding" not in headers
+    assert answer == b"".join(_ANSWER)
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [_ANSWER, [*_ANSWER[:-1], b"data: [DO", b"NE]\n\n"]],
+    ids=["one-part", "two-parts"],
+)
+def test_the_end_mark_reaches_the_client_only_when_the_answer_is_recorded(
+    parts: list[bytes], tmp_path: Path
+) -> None:
+    # A client can stop at the end mark, while the upstream still holds the connection.
+    upstream = _SlowStream(parts=parts, pause=0.02, tail=0.5)
+    try:
+        with (
+            LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder,
+            _open(recorder.base_url) as response,
+        ):
+            while response.readline().strip() != b"data: [DONE]":
+                pass
+            assert recorder.recorded == 1
+            assert len(list(tmp_path.glob("*.json"))) == 1
+    finally:
+        upstream.close()
+
+
+def test_a_client_that_leaves_does_not_stop_the_recording(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gate = threading.Event()
+    upstream = _SlowStream(pause=0.05, gate=gate)
+    try:
+        with LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder:
+            port = int(recorder.base_url.removesuffix("/v1").rsplit(":", 1)[1])
+            body = b'{"model": "model-s"}'
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                client.sendall(
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: replay\r\n"
+                    + b"Content-Length: %d\r\n\r\n%s" % (len(body), body)
+                )
+                received = b""
+                while b'"one "' not in received:
+                    part = client.recv(65536)
+                    assert part, received
+                    received += part
+            gate.set()
+            assert upstream.finished.wait(10)
+            deadline = time.monotonic() + 5
+            while recorder.recorded == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert (recorder.recorded, recorder.missed) == (1, 0)
+    finally:
+        gate.set()
+        upstream.close()
+    with LlmReplayServer(tmp_path) as replay, _open(replay.base_url) as response:
+        assert response.read() == b"".join(_ANSWER)
+    assert "Traceback" not in capsys.readouterr().err
+
+
 class _CutShort:
     """An upstream that answers 200 and closes before the answer is whole."""
 
-    def __init__(self, content_type: str, part: bytes) -> None:
+    def __init__(
+        self, content_type: str, part: bytes, headers: tuple[tuple[str, str], ...] = ()
+    ) -> None:
         class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1" if headers else "HTTP/1.0"
+
             def do_POST(self) -> None:  # noqa: N802
                 self.rfile.read(int(self.headers["Content-Length"]))
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
+                for name, value in headers:
+                    self.send_header(name, value)
                 self.end_headers()
+                self.close_connection = True
                 self.wfile.write(part)
 
             def log_message(self, *_a: object) -> None:
@@ -741,19 +972,9 @@ class _CutShort:
         self.server.server_close()
 
 
-@pytest.mark.parametrize(
-    ("content_type", "part"),
-    [
-        ("text/event-stream", b'data: {"choices": [{"delta": {"content": "partial "}}]}\n\n'),
-        ("application/json", b'{"choices": [{"message": {"content": "part'),
-        # The end mark as words of the answer is not the end mark.
-        ("text/event-stream", b'data: {"choices": [{"delta": {"content": "data: [DONE]"}}]}\n\n'),
-    ],
-)
-def test_an_answer_that_ends_early_is_not_recorded(
-    content_type: str, part: bytes, tmp_path: Path
-) -> None:
-    upstream = _CutShort(content_type, part)
+def test_a_json_answer_that_ends_early_is_not_recorded(tmp_path: Path) -> None:
+    part = b'{"choices": [{"message": {"content": "part'
+    upstream = _CutShort("application/json", part)
     try:
         with LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder:
             status, said = _post(recorder.base_url, {"model": "model-s"})
@@ -762,6 +983,60 @@ def test_an_answer_that_ends_early_is_not_recorded(
     finally:
         upstream.close()
     assert list(tmp_path.glob("*.json")) == []
+
+
+_PART = b'data: {"choices": [{"delta": {"content": "partial "}}]}\n\n'
+
+
+@pytest.mark.parametrize(
+    ("part", "headers"),
+    [
+        # A body that ends when the connection closes.
+        (_PART, ()),
+        # The end mark as words of the answer is not the end mark.
+        (b'data: {"choices": [{"delta": {"content": "data: [DONE]"}}]}\n\n', ()),
+        # A chunked body without its last chunk.
+        (b"%x\r\n%s\r\n" % (len(_PART), _PART), (("Transfer-Encoding", "chunked"),)),
+        # Fewer bytes than announced, with the end mark in them.
+        (_PART + b"data: [DONE]\n\n", (("Content-Length", "9999"),)),
+    ],
+)
+def test_a_stream_that_ends_early_is_not_recorded_and_does_not_look_whole(
+    part: bytes,
+    headers: tuple[tuple[str, str], ...],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    upstream = _CutShort("text/event-stream", part, headers)
+    try:
+        with LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder:
+            with _open(recorder.base_url) as response:
+                assert response.status == 200
+                with pytest.raises(http.client.IncompleteRead) as raised:
+                    response.read()
+            assert b"data: [DONE]" not in raised.value.partial.splitlines()
+            assert (recorder.recorded, recorder.missed) == (0, 1)
+    finally:
+        upstream.close()
+    assert list(tmp_path.glob("*.json")) == []
+    assert "llm replay failed: the upstream answer ended early" in capsys.readouterr().err
+
+
+def test_a_cut_stream_closes_the_connection_of_a_client_that_keeps_it(tmp_path: Path) -> None:
+    upstream = _CutShort("text/event-stream", _PART)
+    try:
+        with LlmReplayServer(tmp_path, upstream_url=upstream.base_url) as recorder:
+            host, port = recorder.base_url.removeprefix("http://").removesuffix("/v1").split(":")
+            connection = http.client.HTTPConnection(host, int(port), timeout=5)
+            try:
+                connection.request("POST", "/v1/chat/completions", body=b'{"model": "m"}')
+                # With the connection left open, the client waits for the rest until it times out.
+                with pytest.raises(http.client.IncompleteRead):
+                    connection.getresponse().read()
+            finally:
+                connection.close()
+    finally:
+        upstream.close()
 
 
 @pytest.mark.parametrize(

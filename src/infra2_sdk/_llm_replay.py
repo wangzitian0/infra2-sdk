@@ -36,6 +36,7 @@ _IGNORED = "<ignored>"
 _UPSTREAM_TIMEOUT_SECONDS = 300.0
 _MIN_SECRET = 8
 _STREAM_END = "[DONE]"
+_READ_SIZE = 65536
 
 
 def _mask(value: Any, patterns: Sequence[re.Pattern[str]]) -> Any:
@@ -74,8 +75,62 @@ def _first_difference(recorded: Any, sent: Any, path: str = "$") -> str | None:
     return None if _canonical(recorded) == _canonical(sent) else path
 
 
+class _Relay:
+    """An answer that its client gets part by part, while the upstream gives it.
+
+    The connection closes unless ``end`` is reached. An HTTP/1.1 client then lacks the last
+    chunk, so it sees that the answer is cut. The body of an HTTP/1.0 client ends with the
+    connection, so a cut one looks complete to HTTP, and only the missing end mark shows it.
+    A client that leaves stops only the sending: the upstream is still read and recorded.
+    """
+
+    def __init__(self, handler: BaseHTTPRequestHandler) -> None:
+        self._handler = handler
+        self._chunked = False
+        self._keep_alive = False
+        self._gone = False
+        self.started = False
+
+    def start(self, status: int, content_type: str) -> None:
+        handler = self._handler
+        self.started = True
+        self._chunked = handler.request_version >= "HTTP/1.1"
+        self._keep_alive = self._chunked and not handler.close_connection
+        handler.close_connection = True
+        try:
+            handler.send_response(status)
+            handler.send_header("Content-Type", content_type)
+            if self._chunked:
+                handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+        except OSError:
+            self._gone = True
+
+    def write(self, part: bytes) -> None:
+        # An empty chunk would end the body.
+        if part:
+            self._put(b"%x\r\n%s\r\n" % (len(part), part) if self._chunked else part)
+
+    def end(self) -> None:
+        if self._chunked:
+            self._put(b"0\r\n\r\n")
+        if not self._gone:
+            self._handler.close_connection = not self._keep_alive
+
+    def _put(self, data: bytes) -> None:
+        if self._gone:
+            return
+        try:
+            self._handler.wfile.write(data)
+        except OSError:
+            self._gone = True
+
+
 class LlmReplayServer:
     """Serve recorded model answers on ``base_url``; with ``upstream_url``, record them first.
+
+    While it records, an event stream reaches the client part by part, as the upstream sends
+    it, and the recording is written when the answer is whole.
 
     A recording is one JSON file in ``recordings``, named by a digest of the request path and
     body. ``ignore_fields`` (top-level keys of the body) and ``ignore_patterns`` (regular
@@ -220,9 +275,10 @@ class LlmReplayServer:
             return f"no recording exists for {path}"
         return f"the closest recording {best[2]} differs first at {best[1]}"
 
-    def _answer(self, path: str, raw: bytes) -> tuple[int, str, bytes]:
+    def _answer(self, path: str, raw: bytes, relay: _Relay) -> tuple[int, str, bytes]:
+        """The answer to a request. A started ``relay`` has sent it, as far as there is one."""
         try:
-            status, content_type, body = self._respond(path, raw)
+            status, content_type, body = self._respond(path, raw, relay)
         except (
             http.client.HTTPException,
             OSError,
@@ -243,7 +299,7 @@ class LlmReplayServer:
         with self._lock:
             self._missed += 1
 
-    def _respond(self, path: str, raw: bytes) -> tuple[int, str, bytes]:
+    def _respond(self, path: str, raw: bytes, relay: _Relay) -> tuple[int, str, bytes]:
         try:
             body = json.loads(raw.decode("utf-8"))
         except ValueError:
@@ -274,20 +330,28 @@ class LlmReplayServer:
             )
             print(f"llm replay miss: {message}", file=sys.stderr, flush=True)
             return _error(400, "replay_miss", message)
-        return self._record(path, raw, body, file)
+        return self._record(path, raw, body, file, relay)
 
-    def _record(self, path: str, raw: bytes, body: Any, file: Path) -> tuple[int, str, bytes]:
+    def _record(
+        self, path: str, raw: bytes, body: Any, file: Path, relay: _Relay
+    ) -> tuple[int, str, bytes]:
         headers = {"Content-Type": "application/json"}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
         request = urllib.request.Request(
             f"{self._upstream}{path}", data=raw, headers=headers, method="POST"
         )
+        held = b""
         try:
             with urllib.request.urlopen(request, timeout=_UPSTREAM_TIMEOUT_SECONDS) as response:
                 status = response.status
                 content_type = response.headers.get("Content-Type", "application/json")
-                answer = response.read()
+                stream = content_type.startswith("text/event-stream")
+                if stream:
+                    relay.start(status, content_type)
+                    answer, held = _relay_stream(response, relay)
+                else:
+                    answer = response.read()
         except urllib.error.HTTPError as error:
             # Passed through, never recorded: a recording is an answer, not a failure.
             return (
@@ -296,15 +360,12 @@ class LlmReplayServer:
                 error.read(),
             )
         except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
-            return _error(502, "replay_upstream", f"the upstream did not answer: {error}")
+            why = "answer ended early" if relay.started else "did not answer"
+            return _upstream_failed(f"the upstream {why}: {error}")
         text = answer.decode("utf-8", errors="replace")
         # A connection that closes early leaves a part of an answer with status 200.
-        if content_type.startswith("text/event-stream"):
-            whole = _stream_ended(text)
-        else:
-            whole = _is_json(text)
-        if not whole:
-            return _error(502, "replay_upstream", "the upstream answer ended early")
+        if not (_stream_ended(text) if stream else _is_json(text)):
+            return _upstream_failed("the upstream answer ended early")
         stored = json.dumps(
             {
                 "format": _FORMAT,
@@ -326,7 +387,34 @@ class LlmReplayServer:
             self._recorded += 1
             self._used.add(file.name)
             self._rewritten.add(file.name)
+        if relay.started:
+            # Only now: a client that has the end mark finds the recording and the count.
+            relay.write(held)
+            relay.end()
         return status, content_type, answer
+
+
+def _relay_stream(response: http.client.HTTPResponse, relay: _Relay) -> tuple[bytes, bytes]:
+    """Read an event stream to its end and relay each part when it arrives.
+
+    Returns the whole body, and the parts from the end mark on, which are not sent yet.
+    """
+    parts: list[bytes] = []
+    held: list[bytes] = []
+    line = b""
+    while part := response.read1(_READ_SIZE):
+        parts.append(part)
+        line += part
+        if held or _stream_ended(line.decode("utf-8", errors="replace")):
+            held.append(part)
+        else:
+            relay.write(part)
+        # Keep the line that is not ended yet: the end mark can come in two parts.
+        line = line[max(line.rfind(b"\n"), line.rfind(b"\r")) + 1 :]
+    # ``read`` raises for a body that is shorter than its Content-Length, ``read1`` does not.
+    if response.length:
+        raise http.client.IncompleteRead(b"".join(parts), response.length)
+    return b"".join(parts), b"".join(held)
 
 
 def _without_query(path: str) -> str:
@@ -346,6 +434,12 @@ def _is_json(text: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _upstream_failed(message: str) -> tuple[int, str, bytes]:
+    # A client that already has a part of a stream sees only a cut connection.
+    print(f"llm replay failed: {message}", file=sys.stderr, flush=True)
+    return _error(502, "replay_upstream", message)
 
 
 def _error(status: int, kind: str, message: str) -> tuple[int, str, bytes]:
@@ -393,6 +487,9 @@ def _handler(owner: LlmReplayServer) -> type[BaseHTTPRequestHandler]:
                 owner._count_missed()
                 self._send(*_error(404, "replay_not_found", "the path does not start with /"))
                 return
-            self._send(*owner._answer(path, raw))
+            relay = _Relay(self)
+            answer = owner._answer(path, raw, relay)
+            if not relay.started:
+                self._send(*answer)
 
     return _Handler

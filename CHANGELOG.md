@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.18.3] - 2026-12-24
+
+A patch of 4.18.2: it changes no public name, parameter, option or manifest key, and rejects no input that 4.18.2 accepted (README Versions: a patch).
+
 ### Changed
 
 - **`delivery`**: the budget of `staging.post` is 1050 s, not 600 s, so that an App can gate Staging with its browser journeys and a real-model flow check, one after the other.
@@ -11,6 +15,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 ### Added
 
 - **CI**: the reusable workflows `.github/workflows/app-images-verify.yml` and `app-images-publish.yml` and `scripts/app_images.py`. An App builds the images of its compose file, runs its journey command against them, and publishes `<repository>:<sha7>` only for the verified images, only after its own verdict job passed, never over a tag; the job that runs the App's code holds no registry write permission. They add no public Python name. See `docs/app-images.md`.
+
+### Fixed
+
+- **`llm`**: `LlmReplayServer` with an upstream relays an event stream to the client part by part. It read the whole answer before it sent the first byte, so a client with a per-part timeout gave up on a long answer that a direct call completed. The answer was still recorded when the recorder stayed up until the upstream ended; a run that stopped the recorder before that left no recording. The recording is written when the answer is whole, before the client gets the end mark, and also when the client has left. A stream that ends early is now a closed connection with no end of body, not a 502 (the 200 is sent already); `missed` counts it and the reason is on standard error. A JSON answer, replay and the recording format are unchanged.
 
 ## [4.18.2] - 2026-12-22
 
