@@ -143,6 +143,36 @@ def test_canary_endpoints_and_probes(monkeypatch) -> None:
     }
     ui = client.get("/", headers={"X-authentik-username": "alice", "X-authentik-name": "<Alice>"})
     assert ui.status_code == 200 and "localhost" in ui.text and "&lt;Alice&gt;" in ui.text
+
+    cf_me = client.get(
+        "/api/auth/me", headers={"Cf-Access-Authenticated-User-Email": "cf-user@example.invalid"}
+    )
+    assert cf_me.status_code == 200 and cf_me.json() == {
+        "authenticated": True,
+        "username": "cf-user@example.invalid",
+        "name": None,
+        "email": "cf-user@example.invalid",
+        "groups": [],
+    }
+    cf_ui = client.get("/", headers={"Cf-Access-Authenticated-User-Email": "<cf@example.invalid>"})
+    assert cf_ui.status_code == 200 and "SSO: &lt;cf@example.invalid&gt;" in cf_ui.text
+
+    cf_svc = client.get("/api/auth/me", headers={"Cf-Access-Client-Id": "svc-token-id"})
+    assert cf_svc.status_code == 200 and cf_svc.json() == {
+        "authenticated": True,
+        "username": "svc-token-id",
+        "name": None,
+        "email": None,
+        "groups": [],
+    }
+    cf_jwt_only = client.get("/api/auth/me", headers={"Cf-Access-Jwt-Assertion": "eyJ.jwt.sig"})
+    assert cf_jwt_only.status_code == 200 and cf_jwt_only.json() == {
+        "authenticated": True,
+        "username": "cf-access-service-token",
+        "name": None,
+        "email": None,
+        "groups": [],
+    }
     assert "cid-1" in ui.text and "https://openpanel.zitian.party/op1.js" in ui.text
     assert "window.op('setGlobalProperties'" in ui.text
     assert '"globalProperties"' not in ui.text

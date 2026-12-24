@@ -1,0 +1,166 @@
+name: Auto release
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main, "release/**"]
+
+concurrency:
+  group: auto-release-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+  actions: read
+
+jobs:
+  release:
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/infra2-canary-todo
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+          enable-cache: true
+      - name: Check whether pyproject version already has a tag
+        id: meta
+        run: |
+          set -euo pipefail
+          version="$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          tag="v${version}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "tag ${tag} already exists; skipping auto-release" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ "$rc" -eq 2 ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::git ls-remote failed with exit code $rc while checking ${tag}" >&2
+            exit "$rc"
+          fi
+      - name: Verify commit branch and minor bump rule
+        id: branch
+        if: steps.meta.outputs.exists == 'false'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          branch="$(scripts/check_release_branch.sh "$TAG" "$TARGET_SHA")"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          uv run --no-project --with pyyaml python scripts/check_minor_bump.py --head "$TARGET_SHA"
+      - name: Download verified CI package artifacts
+        if: steps.meta.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          gh run download "$RUN_ID" --name python-package --dir dist
+          test -f "dist/infra2_sdk-${VERSION}-py3-none-any.whl"
+          test -f "dist/infra2_sdk-${VERSION}.tar.gz"
+          sha256sum dist/* | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: docker/setup-buildx-action@v3
+        if: steps.meta.outputs.exists == 'false'
+      - name: Promote short SHA Canary Todo image to release tag
+        if: steps.meta.outputs.exists == 'false'
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          repo_lc="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          short_sha="$(printf '%s' "$TARGET_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
+          short_digest="$(scripts/registry_tag_digest.sh "$repo_lc" "$short_sha")"
+          if [ -z "$short_digest" ]; then
+            echo "::error::missing source short-SHA image ${repo_lc}:${short_sha}; CI must push it before auto-release" >&2
+            exit 1
+          fi
+          existing="$(scripts/registry_tag_digest.sh "$repo_lc" "$TAG")"
+          if [ -n "$existing" ]; then
+            if [ "$existing" != "$short_digest" ]; then
+              echo "::error::tag ${repo_lc}:${TAG} already exists with digest ${existing}, expected ${short_digest}" >&2
+              exit 1
+            fi
+            echo "canary image: ${repo_lc}@${existing} (tag ${TAG} already matches ${short_sha})" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          docker buildx imagetools create --prefer-index=false -t "${repo_lc}:${TAG}" "${repo_lc}@${short_digest}"
+          promoted_digest="$(scripts/registry_tag_digest.sh "$repo_lc" "$TAG")"
+          if [ "$promoted_digest" != "$short_digest" ]; then
+            echo "::error::promoted tag ${repo_lc}:${TAG} reads '${promoted_digest}', expected '${short_digest}'" >&2
+            exit 1
+          fi
+          echo "canary image: ${repo_lc}@${promoted_digest} (promoted from ${short_sha})" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Create release tag and publish GitHub release
+        if: steps.meta.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          LATEST: ${{ steps.branch.outputs.branch == 'main' }}
+        run: |
+          set -euo pipefail
+          if ! python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.request
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          tag = os.environ["TAG"]
+          sha = os.environ["TARGET_SHA"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/git/refs",
+              data=json.dumps({"ref": f"refs/tags/{tag}", "sha": sha}).encode(),
+              method="POST",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "infra2-sdk-auto-release",
+              },
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  if resp.status != 201:
+                      print(f"::error::create tag {tag}: HTTP {resp.status}", file=sys.stderr)
+                      sys.exit(1)
+          except urllib.error.HTTPError as exc:
+              accepted = str(exc.headers.get("X-Accepted-Github-Permissions", "") if exc.headers else "")
+              body = exc.read()[:200]
+              if exc.code == 403 and "workflows" in accepted:
+                  print(
+                      f"::warning::tag {tag} requires workflows permission (#445); "
+                      f"canary image is already promoted. Run: git tag {tag} {sha} && git push origin {tag}",
+                      file=sys.stderr,
+                  )
+                  summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                  if summary:
+                      with open(summary, "a", encoding="utf-8") as fh:
+                          fh.write(
+                              f"\nManual tag needed (#445): canary image for `{tag}` is already promoted.\n"
+                              f"```bash\ngit tag {tag} {sha} && git push origin {tag}\n```\n"
+                          )
+                  sys.exit(1)
+              print(f"::error::create tag {tag}: HTTP {exc.code} {body!r}", file=sys.stderr)
+              sys.exit(1)
+          PY
+          then
+            exit 1
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" dist/* --generate-notes --verify-tag "--latest=${LATEST}"

@@ -189,6 +189,17 @@ def check_app(compose: list[str]) -> None:
         headers={"X-authentik-username": "canary", "X-authentik-groups": "ops"},
     )
     assert code == 200 and me["authenticated"] is True and me["username"] == "canary", (code, me)  # type: ignore[index]
+    code, cf_me = _call(
+        "GET",
+        "/api/auth/me",
+        headers={"Cf-Access-Authenticated-User-Email": "canary@example.invalid"},
+    )
+    assert (
+        code == 200
+        and cf_me["authenticated"] is True  # type: ignore[index]
+        and cf_me["username"] == "canary@example.invalid"  # type: ignore[index]
+        and cf_me["email"] == "canary@example.invalid"  # type: ignore[index]
+    ), (code, cf_me)
     print(f"stack: CRUD, LLM summary, SSE and auth ok (deleted id={tid})")
 
     worker = subprocess.run(
