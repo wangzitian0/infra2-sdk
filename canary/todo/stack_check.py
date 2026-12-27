@@ -227,7 +227,8 @@ def check_app(compose: list[str]) -> None:
         timeout=60,
     )
     records = [json.loads(line) for line in worker.stdout.splitlines() if line.strip()]
-    result = records[-1]
+    # The exporter may log after the result: take the line that is the result.
+    result = next(r for r in records if "health_url" in r)
     assert result.get("ok") is True and result.get("status_code") == 200, result
     assert result.get("service") == "platform-todo" and result.get("health_url", "").endswith(
         "/health"
@@ -235,8 +236,8 @@ def check_app(compose: list[str]) -> None:
     assert any(
         r.get("logger") == "platform-todo-worker"
         and r.get("service.name") == "platform-todo-worker"
-        for r in records[:-1]
-    ), records[:-1]
+        for r in records
+    ), records
     print("stack: worker ok")
 
     # Resident worker loop handles SIGTERM cleanly inside the container and exits 0.
