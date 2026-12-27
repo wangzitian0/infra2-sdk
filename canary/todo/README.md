@@ -16,6 +16,7 @@ Staging, with a real LLM call, before an App moves to the release.
 | `runtime-hooks.manifest.json` | The one hooks manifest: `env_manifest`, `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and, for the stages after a deploy, `"inherit": "sdk"` (the default checks `smoke` and `health` of the SDK, [docs/delivery.md](../../docs/delivery.md)), the three gates and `scheduled_audit`. Its `schema_check` names the schema for `delivery check-schema` and for the infra2 schema gate before a deploy |
 | `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The check `health` of the SDK, which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
+| `compose.yaml`, `testkit.env` | The App on the stand-ins of [the testkit](../../docs/testkit.md), and the client id, key and model answer that the Canary asks of it |
 | `ui.py` | The page at `/` |
 
 For a minimal new FastAPI App template with zero Canary probes or file renames, see [starter/README.md](../../starter/README.md).
@@ -72,10 +73,13 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
 - `unit`: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
   are stubbed by an in-process HTTP stub.
 - `stack`: `stack_check.py` sets `INFRA_SERVICE_ID` to the manifest `service` (`todo/app`) and
-  starts `compose.yaml` with `docker compose` or `podman compose`:
-  PostgreSQL 16, Redis 7, an S3 store (RustFS), an OTLP stub and an LLM stub. It checks the
+  starts `compose.yaml` with `docker compose` or `podman compose` (which runs Compose, not
+  `podman-compose`):
+  the stand-ins of [the testkit](../../docs/testkit.md) (PostgreSQL, Redis, S3, an
+  OpenTelemetry Collector, OpenPanel and the model). It checks the
   migrations (`alembic check`), `delivery check-schema --manifest` (class A, no pending migration), the
-  health routes, Todo CRUD, the LLM summary and its SSE stream, the worker and the OTLP export.
+  health routes, Todo CRUD, the LLM summary and its SSE stream, the worker, and what the
+  stand-ins received: OTLP signals by service name, OpenPanel events and model calls.
   Then it runs the gates of the App against the stack as in a preview
   (`delivery run preview.post --app-url http://127.0.0.1:8000`), and stops Redis, S3 and PostgreSQL in turn (the probe of each turns red, `/api/health` says
   `degraded`, `/api/canary/status` gives 503 and the gate fails; then each starts again). It needs a container runtime and about two minutes (105 s with the image built, 145 s with the build), so it is not in `local.pre`.

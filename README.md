@@ -3,8 +3,8 @@
 The runtime library that each App of the infra2 platform uses. Python 3.11 or later.
 Release: `v4.18.4`. History: [CHANGELOG.md](CHANGELOG.md).
 
-The SDK has no deploy logic: Vault, Traefik, Compose files and the release train are in
-infra2.
+The SDK has no deploy logic: Vault, Traefik, deploy Compose files and the release train are in
+infra2. The only Compose file here is the one of the test stand-ins ([docs/testkit.md](docs/testkit.md)).
 
 ## Rules
 
@@ -24,7 +24,7 @@ an App of the platform. Each rule names its proof.
 5. **A failure names its cause.** `/health` gives 200 with `status: "degraded"` and sanitized check
    states in `checks`. `assert_env` stops the start and names each missing variable.
 6. **Each release runs in an App first.** The Canary image of a release runs that SDK version.
-   CI runs it with PostgreSQL, Redis, S3, an OTLP stub and an LLM stub; infra2 Staging runs it
+   CI runs it with the stand-ins of `testkit`; infra2 Staging runs it
    with a real LLM call.
 
 ## Install
@@ -35,7 +35,7 @@ Pin the wheel of one GitHub release, and only the extras that the App calls:
 
 | Extra | Adds | For |
 |---|---|---|
-| none | `pydantic`, `pyyaml`, `opentelemetry-api` | `config`, `analytics`, `delivery` without a database, JSON logs |
+| none | `pydantic`, `pyyaml`, `opentelemetry-api` | `config`, `analytics`, `delivery` without a database, `testkit`, JSON logs |
 | `telemetry` | OpenTelemetry SDK, OTLP HTTP exporter, logging instrumentation | OTLP export |
 | `http` | `httpx` | `http` |
 | `fastapi` | `fastapi`, `uvicorn[standard]`, `httpx`, the `telemetry` packages | `service` |
@@ -117,6 +117,7 @@ Each module has one document: its public names, how it behaves, and its commands
 | Data stores | `storage` | connect to PostgreSQL, Redis and S3, and check them | `postgres`, `redis`, `s3` | [docs/storage.md](docs/storage.md) |
 | LLM calls | `llm` | call an LLM through `pydantic_ai`, with safe errors and retries | `llm` | [docs/llm.md](docs/llm.md) |
 | Checks before and after a deploy | `delivery` | run the checks of each stage with one command, and check its database schema before a deploy | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
+| Stand-ins for tests | `testkit` | start PostgreSQL, Redis, S3, OTLP, OpenPanel, model and Prefect stand-ins for its tests | none, and Docker | [docs/testkit.md](docs/testkit.md) |
 
 ## More
 

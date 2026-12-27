@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import tomllib
@@ -84,6 +85,15 @@ def _check_core() -> None:
     assert "wheel-secret-1" not in redact("leaked: wheel-secret-1")
     assert "staging.operation" in CELL_POLICIES
     assert STAGE_METADATA["policy_version"] == 1
+    # The wheel ships the testkit: its compose file and the two files that the file mounts.
+    command = [sys.executable, "-m", "infra2_sdk.testkit", "compose-file"]
+    compose = Path(subprocess.check_output(command, text=True).strip())
+    mounted = (
+        compose,
+        compose.with_name("testkit_otelcol.yaml"),
+        compose.parents[1] / "testkit.py",
+    )
+    assert all(file.is_file() for file in mounted), mounted
     assert CheckRow(id="smoke", argv=("echo", "ok"), needs=("running_service",)).resolve_cells()
 
 

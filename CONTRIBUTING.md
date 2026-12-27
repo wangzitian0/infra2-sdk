@@ -4,10 +4,11 @@
 
 ## Layout
 
-- Eight public modules, one file each: `config`, `telemetry`, `analytics`, `http`, `service`,
-  `storage`, `llm`, `delivery`. Four private modules: `_core`, `_runner`, `_schema_gate`, `_telemetry_runtime`.
-- The SDK has no deploy logic: Vault, Traefik, Compose files and the release train stay in
-  infra2.
+- Nine public modules, one file each: `config`, `telemetry`, `analytics`, `http`, `service`,
+  `storage`, `llm`, `delivery`, `testkit`. Four private modules: `_core`, `_runner`, `_schema_gate`, `_telemetry_runtime`.
+- The SDK has no deploy logic: Vault, Traefik, deploy Compose files and the release train stay
+  in infra2. Test stand-ins are the same for each App, so they are here: `testkit` and its
+  compose file `data/testkit.yaml`, which no deploy reads.
 - A module imports only these modules of the SDK (`tests/test_architecture_guards.py`):
 
 | Module | May import |
@@ -19,6 +20,7 @@
 | `llm` | `_core`, `_llm_replay`, `telemetry` |
 | `service` | `_core`, `_telemetry_runtime`, `analytics`, `config`, `telemetry` |
 | `delivery` | `_core`, `_runner`, `_schema_gate`, `config` |
+| `testkit` | — (its compose file runs it in a plain Python image) |
 
 - The core needs `pydantic`, `pyyaml` and `opentelemetry-api` only. A module imports an optional
   package (`httpx`, `fastapi`, `psycopg`, `redis`, `boto3`, `pydantic_ai`, the OpenTelemetry
@@ -42,7 +44,7 @@
 - Before a pull request, run lint and the tests of the change in one process:
   `uv run --no-sync ruff check . && uv run --no-sync ruff format --check . && uv run --no-sync pytest tests/test_<module>.py -x`.
   CI runs the full matrix (Python 3.11–3.13), `extras-smoke`, the README examples, the
-  `canary-todo` stack and `starter-copy` (`starter/` copied out, locked, built and started;
+  `canary-todo` stack, `testkit` (each stand-in started from the wheel) and `starter-copy` (`starter/` copied out, locked, built and started;
   `uv build --wheel -o dist && scripts/starter_copy_check.sh dist/infra2_sdk-*.whl` replays it).
 - A change of behavior shows mutation evidence in its pull request: one edit at a time, and the
   test that fails for it.

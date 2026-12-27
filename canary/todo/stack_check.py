@@ -6,13 +6,14 @@ From the repository root:
 
 1. Set `INFRA_SERVICE_ID` to the `service` of the hooks manifest, as infra2 sets the service
    key in each App container and hook environment. The App and the gates read it.
-   Start `canary/todo/compose.yaml` with `docker compose` or `podman compose`: PostgreSQL,
-   Redis, an S3 store, an OTLP stub, an LLM stub and the App (its start command runs the
-   migrations). With `SKIP_COMPOSE_BUILD=1` and a built `infra2-canary-todo:local` image, it
-   does not build; else it builds the wheel (`uv build --wheel`) and the image from it.
+   Start `canary/todo/compose.yaml` with `docker compose` or `podman compose`: the stand-ins
+   of the testkit (PostgreSQL, Redis, S3, an OpenTelemetry Collector, OpenPanel, the model)
+   and the App (its start command runs the migrations). With `SKIP_COMPOSE_BUILD=1` and a
+   built `infra2-canary-todo:local` image, it does not build; else it builds the wheel
+   (`uv build --wheel`) and the image from it.
 2. Check the App: the status verdict and the health routes with the service key, Todo CRUD,
    the LLM summary and its SSE stream, the worker, `alembic check`, `delivery check-schema`,
-   the OTLP export.
+   and what the stand-ins received: OTLP signals by service name, OpenPanel events, model calls.
 3. Run the checks after a deploy against the stack, as in a preview: the command line of
    `smoke`, a default check of the SDK (the platform runs it; `delivery run` refuses an
    operation cell), and `delivery run preview.post --app-url ...` (the default check `health`,
@@ -41,13 +42,15 @@ from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHook
 from infra2_sdk.llm import LlmReplayServer
 
 APP = "http://127.0.0.1:8000"
-LLM_STUB = "http://127.0.0.1:8081"
-OTLP_STUB = "http://127.0.0.1:4318"
+# The default host ports of the testkit.
+LLM = "http://127.0.0.1:28081"
+OPENPANEL = "http://127.0.0.1:24400"
+OTLP_SIGNALS = "http://127.0.0.1:24319"
 IMAGE = "infra2-canary-todo:local"
 MANIFEST = "canary/todo/runtime-hooks.manifest.json"
 # The release that the stack serves: `SERVICE_VERSION` of the App in `compose.yaml`.
 STACK_RELEASE = "local-standalone"
-DB_URL = "postgresql://todo:local-test-postgres@postgres:5432/todo"
+DB_URL = "postgresql://testkit:testkit-postgres@postgres:5432/testkit"
 GATE = "canary/todo/gate.py"
 # The gating dependencies: the name of each check of `init_service` is the compose service.
 GATING = {"redis": True, "s3": True, "postgres": True}
@@ -121,7 +124,8 @@ def check_app(compose: list[str]) -> None:
     except SystemExit:
         subprocess.run([*compose, "ps"], check=False)
         subprocess.run(
-            [*compose, "logs", "--tail", "40", "todo", "s3-init", "otlp-stub"], check=False
+            [*compose, "logs", "--tail", "40", "todo", "s3-init", "s3", "otlp", "openpanel"],
+            check=False,
         )
         raise
     checks = {name: c["status"] for name, c in status["checks"].items()}
@@ -147,11 +151,11 @@ def check_app(compose: list[str]) -> None:
     assert (
         ui_code == 200
         and "local-canary-client" in str(ui_html)
-        and "/openpanel/op1.js" in str(ui_html)
+        and "http://openpanel:4400/op1.js" in str(ui_html)
         and "setGlobalProperties" in str(ui_html)
         and '"globalProperties"' not in str(ui_html)
         and "browser.page_load" in str(ui_html)
-        and "http://otlp-stub:4318/v1/traces" in str(ui_html)
+        and "http://otlp:4318/v1/traces" in str(ui_html)
     ), (
         ui_code,
         str(ui_html)[:300],
@@ -181,8 +185,6 @@ def check_app(compose: list[str]) -> None:
     assert (summary.get("summary") or {}).get("headline") == "Stub summary ok", summary  # type: ignore[union-attr]
     code, sse = _call("POST", "/api/todos/summary", {"limit": 5, "stream": True})
     assert code == 200 and all(f"event: {e}" in str(sse) for e in ("meta", "delta", "done")), sse
-    stats = _json_get(f"{LLM_STUB}/stats")
-    assert stats.get("chat", 0) >= 1 and stats.get("stream", 0) >= 1, stats
     code, me = _call(
         "GET",
         "/api/auth/me",
@@ -221,7 +223,8 @@ def check_app(compose: list[str]) -> None:
         timeout=60,
     )
     records = [json.loads(line) for line in worker.stdout.splitlines() if line.strip()]
-    result = records[-1]
+    # The exporter may log after the result: take the last line that is a result.
+    result = [r for r in records if "health_url" in r][-1]
     assert result.get("ok") is True and result.get("status_code") == 200, result
     assert result.get("service") == "platform-todo" and result.get("health_url", "").endswith(
         "/health"
@@ -229,8 +232,8 @@ def check_app(compose: list[str]) -> None:
     assert any(
         r.get("logger") == "platform-todo-worker"
         and r.get("service.name") == "platform-todo-worker"
-        for r in records[:-1]
-    ), records[:-1]
+        for r in records
+    ), records
     print("stack: worker ok")
 
     # Resident worker loop handles SIGTERM cleanly inside the container and exits 0.
@@ -359,27 +362,33 @@ def check_app(compose: list[str]) -> None:
     ), changes
     print("stack: delivery check-schema --against names a lost view, column and type (class C)")
 
-    def otlp_ready() -> bool:
+    seen: dict = {}
+
+    def received() -> bool:
         try:
-            s = _json_get(f"{OTLP_STUB}/stats")
+            seen["otlp"] = _json_get(f"{OTLP_SIGNALS}/signals")
+            seen["openpanel"] = _json_get(f"{OPENPANEL}/received")
         except OSError:
             return False
+        events = [
+            e["body"]["payload"].get("name")
+            for e in seen["openpanel"]["accepted"]
+            if e["body"]["type"] == "track"
+        ]
         return (
-            s.get("traces", 0) > 0
-            and s.get("metrics", 0) > 0
-            and s.get("logs", 0) > 0
-            and s.get("openpanel_events", 0) >= 1
-            and "canary_todo_created" in (s.get("openpanel_names") or [])
-            and "canary_probe_completed" not in (s.get("openpanel_names") or [])
+            seen["otlp"].get("platform-todo") == ["logs", "metrics", "traces"]
+            and {"logs", "traces"} <= set(seen["otlp"].get("platform-todo-worker", []))
+            and "canary_todo_created" in events
+            and "canary_probe_completed" not in events
+            and not seen["openpanel"]["refused"]
         )
 
-    _wait(
-        "the OTLP/OpenPanel stub did not receive traces, metrics, logs and OpenPanel events",
-        otlp_ready,
-        60,
-        0.5,
-    )
-    print(f"stack: OTLP & OpenPanel export ok {_json_get(f'{OTLP_STUB}/stats')}")
+    try:
+        _wait("the stand-ins did not receive what the App sends", received, 60, 0.5)
+    except SystemExit:
+        print(f"stack: received {seen}")
+        raise
+    print(f"stack: OTLP signals {seen['otlp']} and OpenPanel events ok")
 
 
 def _complete(base_url: str, prompt: str) -> tuple[int, bytes]:
@@ -388,7 +397,7 @@ def _complete(base_url: str, prompt: str) -> tuple[int, bytes]:
     request = urllib.request.Request(
         f"{base_url}/chat/completions",
         data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "Authorization": "Bearer local-test-llm-key"},
         method="POST",
     )
     try:
@@ -399,9 +408,10 @@ def _complete(base_url: str, prompt: str) -> tuple[int, bytes]:
 
 
 def check_llm_replay() -> None:
-    """Record one answer of the LLM stub, replay it with no upstream, and refuse a new one."""
+    """Record one answer of the model stand-in, replay it with no upstream, refuse a new one."""
     with tempfile.TemporaryDirectory() as recordings:
-        with LlmReplayServer(recordings, upstream_url=f"{LLM_STUB}/v1") as recorder:
+        upstream = {"upstream_url": f"{LLM}/v1", "upstream_api_key": "local-test-llm-key"}
+        with LlmReplayServer(recordings, **upstream) as recorder:
             status, answer = _complete(recorder.base_url, "replay probe")
             assert (status, recorder.recorded) == (200, 1), (status, answer)
         with LlmReplayServer(recordings) as replay:
@@ -409,6 +419,16 @@ def check_llm_replay() -> None:
             assert _complete(replay.base_url, "another probe")[0] == 400
             assert (replay.served, replay.missed, replay.unused()) == (1, 1, [])
     print("llm replay: record, replay and miss hold")
+
+
+def check_model_calls() -> None:
+    """Each call that the model stand-in received, from the App and from the replay check."""
+    model = _json_get(f"{LLM}/received")
+    asked = [request["body"] for request in model["accepted"]]
+    assert not model["refused"] and {bool(b.get("stream")) for b in asked} == {False, True}, model
+    # The decoding of the App reaches the provider: `TODO_SUMMARY_DECODING.max_tokens`.
+    assert all(b.get("max_tokens") == 512 for b in asked), asked
+    print(f"stack: {len(asked)} model calls ok")
 
 
 def check_smoke() -> None:
@@ -560,6 +580,7 @@ def main() -> int:
         check_smoke()
         check_gates()
         check_faults(compose)
+        check_model_calls()
     finally:
         subprocess.run(
             [*compose, "down", "--volumes"], capture_output=True, check=False, timeout=300
