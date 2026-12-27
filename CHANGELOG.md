@@ -10,7 +10,7 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Changed
 
-- **Canary Todo**: `canary/todo/compose.yaml` includes the testkit, with no inline stub script; `stack_check.py` asserts on what the stand-ins received. The passwords of the local stack are those of the testkit, the database is `testkit`, and the OTLP service is `otlp` (before: `otlp-stub`; the model stand-in was `llm-stub`).
+- **Canary Todo**: `canary/todo/compose.yaml` includes the testkit, with no inline stub script; its S3 store is the Versity gateway (before: RustFS); `stack_check.py` asserts on what the stand-ins received. The passwords of the local stack are those of the testkit, the database is `testkit`, and the OTLP service is `otlp` (before: `otlp-stub`; the model stand-in was `llm-stub`).
 
 ## [4.18.4] - 2026-12-24
 

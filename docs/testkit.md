@@ -27,7 +27,7 @@ Each password is public: use them for tests only.
 |---|---|---|
 | `postgres` | PostgreSQL 16 | `DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:5432/testkit` |
 | `redis` | Redis 7 | `REDIS_URL=redis://:testkit-redis@127.0.0.1:6379/0` |
-| `s3` | [Versity S3 Gateway](https://github.com/versity/versitygw) on a directory | `S3_ENDPOINT=http://127.0.0.1:9000`, `S3_ACCESS_KEY=testkit-s3`, `S3_SECRET_KEY=testkit-s3-secret`; make the bucket with `S3.ensure_bucket()` |
+| `s3` | [Versity S3 Gateway](https://github.com/versity/versitygw) on a directory | `S3_ENDPOINT=http://127.0.0.1:9000`, `S3_ACCESS_KEY=testkit-s3`, `S3_SECRET_KEY=testkit-s3-secret`; make the bucket with `S3.ensure_bucket()`; a bucket cannot be named `health` |
 | `otlp` | OpenTelemetry Collector that writes to a file, and a reader of that file | `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (gRPC: 4317) |
 | `openpanel` | a receiver of `/track` | `OPENPANEL_API_URL=http://127.0.0.1:4400` and any `OPENPANEL_CLIENT_ID` |
 | `llm` | a receiver of `chat/completions` with one fixed answer | `LLM_BASE_URL=http://127.0.0.1:8081/v1` and any `LLM_API_KEY` |
