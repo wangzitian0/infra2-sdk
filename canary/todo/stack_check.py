@@ -150,7 +150,7 @@ def check_app(compose: list[str]) -> None:
     assert (
         ui_code == 200
         and "local-canary-client" in str(ui_html)
-        and "/openpanel/op1.js" in str(ui_html)
+        and "http://openpanel:4400/op1.js" in str(ui_html)
         and "setGlobalProperties" in str(ui_html)
         and '"globalProperties"' not in str(ui_html)
         and "browser.page_load" in str(ui_html)
