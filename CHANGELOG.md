@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+## [4.18.5] - 2026-12-27
+
+A patch of 4.18.4: it adds the `testkit` stand-ins and moves the Canary Todo onto them. It removes, renames and narrows no public Python name, parameter, option or manifest key.
+
 ### Added
 
 - **`testkit`**: stand-ins for the services that an App talks to, so that an App does not write its own. `python -m infra2_sdk.testkit up postgres redis s3 otlp openpanel llm prefect` starts the named ones, `down` removes them, and `compose-file` prints the file that an App includes in its compose file. PostgreSQL and Redis are their own images; S3 is the Versity gateway; OTLP is an OpenTelemetry Collector that writes to a file, read back by service name and signal type; the OpenPanel and model receivers refuse a wrong or missing credential and a malformed body; Prefect is a server on SQLite, started only when named. The host ports are not the standard ones (PostgreSQL 25432, Redis 26379). No public Python name. See `docs/testkit.md`.
