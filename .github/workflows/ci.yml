@@ -168,6 +168,13 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - run: uv sync --frozen --extra all --group dev
+      - name: Take the stand-ins from the installed wheel, as an App does
+        run: |
+          set -euo pipefail
+          uv venv "$RUNNER_TEMP/testkit"
+          uv pip install --python "$RUNNER_TEMP/testkit/bin/python" "$(find dist -name '*.whl' -print -quit)"
+          compose="$("$RUNNER_TEMP/testkit/bin/python" -m infra2_sdk.testkit compose-file)"
+          echo "TESTKIT_COMPOSE=$compose" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
       - name: Build the Canary Todo image
         uses: docker/build-push-action@v6
@@ -220,6 +227,47 @@ jobs:
           path: ci-pre.json
           if-no-files-found: warn
 
+  # The testkit as an App uses it: from the installed wheel, outside this repository.
+  testkit:
+    needs: [changes, package]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: The wheel of the package job
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package
+          path: dist
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Start each stand-in, then include them in the compose file of an App
+        run: |
+          set -euo pipefail
+          wheel="$(find "$PWD/dist" -name '*.whl' -print -quit)"
+          cd "$RUNNER_TEMP"
+          uv venv venv
+          uv pip install --python venv/bin/python "$wheel"
+          venv/bin/python -m infra2_sdk.testkit up postgres redis s3 otlp openpanel llm prefect
+          curl -fsS http://127.0.0.1:4200/api/health
+          venv/bin/python -m infra2_sdk.testkit down
+          mkdir app
+          cd app
+          cat > compose.yaml <<'YAML'
+          include:
+            - ${TESTKIT_COMPOSE:?}
+          services:
+            client:
+              image: redis:7-alpine
+              command: ["redis-cli", "-h", "redis", "-a", "testkit-redis", "ping"]
+              depends_on:
+                redis: {condition: service_healthy}
+          YAML
+          export TESTKIT_COMPOSE="$("$RUNNER_TEMP/venv/bin/python" -m infra2_sdk.testkit compose-file)"
+          docker compose run --rm client | grep -x PONG
+          docker compose down --volumes
+
   # The Canary as a caller of the two reusable App image workflows (docs/app-images.md): build,
   # start, journeys and report. No merge pushes a package: only a manual run publishes.
   app-images:
@@ -242,7 +290,7 @@ jobs:
       publish: true
 
   app-images-publish:
-    needs: [changes, test, package, extras-smoke, canary-todo, starter-copy, app-images]
+    needs: [changes, test, package, extras-smoke, canary-todo, testkit, starter-copy, app-images]
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
     permissions:
       contents: read

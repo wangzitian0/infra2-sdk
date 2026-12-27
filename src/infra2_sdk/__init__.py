@@ -1,4 +1,4 @@
-"""Clean MECE config, telemetry, analytics, HTTP, service, storage, LLM, and delivery contracts."""
+"""Clean MECE config, telemetry, analytics, HTTP, service, storage, LLM, delivery and testkit."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ if _TYPE_CHECKING:
         service,
         storage,
         telemetry,
+        testkit,
     )
 
     __version__: str
@@ -30,6 +31,7 @@ __all__ = (
     "storage",
     "llm",
     "delivery",
+    "testkit",
 )
 
 _SUBMODULES = frozenset(__all__)

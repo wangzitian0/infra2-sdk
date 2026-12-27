@@ -1,4 +1,4 @@
-"""Architecture and public-API contract guards for `infra2_sdk` (8 MECE modules)."""
+"""Architecture and public-API contract guards for `infra2_sdk` (9 MECE modules)."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ EXPECTED_MODULES = (
     "storage",
     "llm",
     "delivery",
+    "testkit",
 )
 EXPECTED_PRIVATE_MODULES = {"_core", "_llm_replay", "_runner", "_schema_gate", "_telemetry_runtime"}
 
@@ -60,6 +61,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "storage": {"_core"},
     "llm": {"_core", "_llm_replay", "telemetry"},
     "delivery": {"_core", "_runner", "_schema_gate", "config"},
+    "testkit": set(),
 }
 
 EXPECTED_EXTRAS = frozenset(

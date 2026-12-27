@@ -1,5 +1,5 @@
 # On top of compose.yaml, in the job `app-images` of CI: the App runs the image that the job
-# built and tagged with the commit (docs/app-images.md). compose.yaml already stubs the model.
+# built and tagged with the commit (docs/app-images.md). compose.yaml already stands in for the model.
 services:
   todo:
     image: ghcr.io/wangzitian0/infra2-canary-todo-journey:${SERVICE_VERSION:?}

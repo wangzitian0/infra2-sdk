@@ -1,4 +1,4 @@
-# Canary Todo without a platform: the app, Postgres, Redis and an S3 store on one network.
+# Canary Todo without a platform: the app on the stand-ins of the testkit (docs/testkit.md).
 # Every setting is declared once on CanarySettings (`canary_settings.py`).
 #
 #   rm -rf dist && uv build --wheel --out-dir dist   (the image installs this wheel)
@@ -6,45 +6,12 @@
 #   curl -f http://127.0.0.1:8000/api/canary/status
 # One project name, so a `down` of the Canary never touches another local project.
 name: infra2-canary-todo
+include:
+  # The stand-ins of this tree. An App outside this repository takes the path of its installed
+  # SDK: `TESTKIT_COMPOSE=$(python -m infra2_sdk.testkit compose-file)`, which CI also does here.
+  - path: ${TESTKIT_COMPOSE:-../../src/infra2_sdk/data/testkit.yaml}
+    env_file: testkit.env
 services:
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: todo
-      POSTGRES_PASSWORD: local-test-postgres
-      POSTGRES_DB: todo
-    # A volume, not a tmpfs: the stack check stops PostgreSQL and starts it again.
-    volumes:
-      - /var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U todo -d todo"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
-
-  redis:
-    image: redis:7-alpine
-    command: ["redis-server", "--requirepass", "local-test-redis"]
-    healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a local-test-redis --no-auth-warning ping | grep -q PONG"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
-
-  s3:
-    image: rustfs/rustfs:1.0.0
-    command: ["--address", ":9000", "/data"]
-    environment:
-      RUSTFS_CONSOLE_ENABLE: "false"
-      RUSTFS_HEALTH_ENDPOINT_ENABLE: "true"
-      RUSTFS_ACCESS_KEY: local-test-s3
-      RUSTFS_SECRET_KEY: local-test-s3-secret
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:9000/minio/health/live"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
-
   s3-init:
     # One shot: create the bucket with the SDK helper in the app image, then exit.
     build:
@@ -59,154 +26,14 @@ services:
     environment: &s3
       S3_ENDPOINT: http://s3:9000
       S3_BUCKET: ${S3_BUCKET:-canary-todo}
-      S3_ACCESS_KEY: local-test-s3
-      S3_SECRET_KEY: local-test-s3-secret
+      S3_ACCESS_KEY: testkit-s3
+      S3_SECRET_KEY: testkit-s3-secret
     command:
       - python
       - -c
       - |
         from infra2_sdk.storage import S3
         S3.from_env().ensure_bucket()
-
-  otlp-stub:
-    image: python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
-    restart: "no"
-    ports:
-      - "127.0.0.1:4318:4318"
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4318/stats', timeout=2)"
-      interval: 2s
-      timeout: 2s
-      retries: 20
-    command:
-      - python
-      - -c
-      - |
-        import http.server, json
-        counts = {"traces": 0, "metrics": 0, "logs": 0, "openpanel_events": 0, "openpanel_names": []}
-        class H(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *a): return
-            def do_GET(self):
-                if self.path == "/stats":
-                    body = json.dumps(counts).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                elif self.path == "/openpanel/healthcheck":
-                    body = b'{"ok":true}'
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                elif self.path == "/openpanel/op1.js":
-                    body = b"/* openpanel stub */"
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/javascript")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                else:
-                    self.send_response(404); self.end_headers()
-            def do_POST(self):
-                n = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(n) if n else b""
-                if self.path == "/openpanel/track":
-                    if not (self.headers.get("openpanel-client-id") or "").strip():
-                        self.send_response(401); self.end_headers(); return
-                    data = json.loads(raw.decode() or "{}")
-                    name = (data.get("payload") or {}).get("name")
-                    if data.get("type") == "track" and name:
-                        counts["openpanel_events"] += 1
-                        counts["openpanel_names"].append(name)
-                for k, p in (("traces", "/v1/traces"), ("metrics", "/v1/metrics"), ("logs", "/v1/logs")):
-                    if self.path.startswith(p): counts[k] += 1
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", "2")
-                self.end_headers()
-                self.wfile.write(b"{}")
-        http.server.ThreadingHTTPServer(("0.0.0.0", 4318), H).serve_forever()
-
-  llm-stub:
-    image: python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
-    restart: "no"
-    ports:
-      - "127.0.0.1:8081:8081"
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/stats', timeout=2)"
-      interval: 2s
-      timeout: 2s
-      retries: 20
-    command:
-      - python
-      - -c
-      - |
-        import http.server, json
-        counts = {"chat": 0, "stream": 0}
-        class H(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *a): return
-            def do_GET(self):
-                if self.path == "/stats":
-                    body = json.dumps(counts).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                else:
-                    self.send_response(404); self.end_headers()
-            def do_POST(self):
-                n = int(self.headers.get("Content-Length") or 0)
-                req = json.loads(self.rfile.read(n).decode() or "{}")
-                if req.get("max_tokens") != 512:
-                    err = json.dumps({"error": "missing zai max_tokens=512"}).encode()
-                    self.send_response(400)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err)))
-                    self.end_headers()
-                    self.wfile.write(err)
-                    return
-                if req.get("stream"):
-                    counts["stream"] += 1
-                    sse = (
-                        "data: " + json.dumps({"id": "1", "object": "chat.completion.chunk", "created": 1, "model": "glm-4.5-air", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "All "}, "finish_reason": None}]}) + "\n\n"
-                        + "data: " + json.dumps({"id": "1", "object": "chat.completion.chunk", "created": 1, "model": "glm-4.5-air", "choices": [{"index": 0, "delta": {"content": "green."}, "finish_reason": None}]}) + "\n\n"
-                        + "data: " + json.dumps({"id": "1", "object": "chat.completion.chunk", "created": 1, "model": "glm-4.5-air", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}}) + "\n\n"
-                        + "data: [DONE]\n\n"
-                    ).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Content-Length", str(len(sse)))
-                    self.end_headers()
-                    self.wfile.write(sse)
-                    return
-                counts["chat"] += 1
-                tools = req.get("tools") or []
-                summary = {"headline": "Stub summary ok", "open_count": 0, "completed_count": 0, "focus": "All todos green"}
-                if tools:
-                    msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": tools[0]["function"]["name"], "arguments": json.dumps(summary)}}]}
-                    finish = "tool_calls"
-                else:
-                    msg = {"role": "assistant", "content": json.dumps(summary)}
-                    finish = "stop"
-                out = json.dumps({"id": "1", "object": "chat.completion", "created": 1, "model": "glm-4.5-air", "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-        http.server.ThreadingHTTPServer(("0.0.0.0", 8081), H).serve_forever()
 
   todo:
     image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
@@ -216,9 +43,11 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      otlp-stub:
+      otlp-signals:
         condition: service_healthy
-      llm-stub:
+      openpanel:
+        condition: service_healthy
+      llm:
         condition: service_healthy
       s3-init:
         condition: service_completed_successfully
@@ -229,22 +58,22 @@ services:
       # copy-paste local runs; stack_check.py sets it from runtime-hooks.manifest.json.
       INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:-todo/app}"
       SERVICE_VERSION: ${SERVICE_VERSION:-local-standalone}
-      DATABASE_URL: postgresql://todo:local-test-postgres@postgres:5432/todo
-      REDIS_URL: redis://:local-test-redis@redis:6379/0
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp-stub:4318
+      DATABASE_URL: postgresql://testkit:testkit-postgres@postgres:5432/testkit
+      REDIS_URL: redis://:testkit-redis@redis:6379/0
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
       OTEL_SERVICE_NAME: platform-todo
       OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
       OTEL_METRIC_EXPORT_INTERVAL: "1000"
       OPENPANEL_CLIENT_ID: local-canary-client
-      OPENPANEL_API_URL: http://otlp-stub:4318/openpanel
-      OPENPANEL_HEALTH_URL: http://otlp-stub:4318/openpanel/healthcheck
-      OPENPANEL_SCRIPT_URL: http://otlp-stub:4318/openpanel/op1.js
+      OPENPANEL_API_URL: http://openpanel:4400
+      OPENPANEL_HEALTH_URL: http://openpanel:4400/healthcheck
+      OPENPANEL_SCRIPT_URL: http://openpanel:4400/op1.js
       OPENPANEL_ENVIRONMENT: ${ENVIRONMENT:-staging}
-      NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp-stub:4318
+      NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
       NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT: ${ENVIRONMENT:-staging}
       NEXT_PUBLIC_GIT_SHA: ${SERVICE_VERSION:-local-standalone}
       LLM_PROVIDER: zai
-      LLM_BASE_URL: http://llm-stub:8081/v1
+      LLM_BASE_URL: http://llm:8081/v1
       LLM_SMALL_MODEL: glm-4.5-air
       LLM_API_KEY: local-test-llm-key
     ports:
@@ -269,7 +98,7 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-staging}
       INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:-todo/app}"
       SERVICE_VERSION: ${SERVICE_VERSION:-local-standalone}
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp-stub:4318
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
       OTEL_SERVICE_NAME: platform-todo-worker
       OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
     command: ["python", "/app/worker.py", "--interval", "30", "--health-url", "http://todo:8000/health"]

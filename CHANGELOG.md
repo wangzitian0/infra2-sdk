@@ -4,6 +4,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **`testkit`**: stand-ins for the services that an App talks to, so that an App does not write its own. `python -m infra2_sdk.testkit up postgres redis s3 otlp openpanel llm prefect` starts the named ones, `down` removes them, and `compose-file` prints the file that an App includes in its compose file. PostgreSQL and Redis are their own images; S3 is the Versity gateway; OTLP is an OpenTelemetry Collector that writes to a file, read back by service name and signal type; the OpenPanel and model receivers refuse a missing credential and a malformed body; Prefect is a server on SQLite, started only when named. No public Python name. See `docs/testkit.md`.
+
+### Changed
+
+- **Canary Todo**: `canary/todo/compose.yaml` includes the testkit, with no inline stub script; `stack_check.py` asserts on what the stand-ins received. The passwords of the local stack are those of the testkit, the database is `testkit`, and the OTLP service is `otlp` (before: `otlp-stub`; the model stand-in was `llm-stub`).
+
 ## [4.18.4] - 2026-12-24
 
 A patch of 4.18.3: it adds optional workflow inputs, relaxes `app` in `app-release-tag.yml` to optional (default `""`), and keeps all public Python names, parameters, options, and manifest keys unchanged.

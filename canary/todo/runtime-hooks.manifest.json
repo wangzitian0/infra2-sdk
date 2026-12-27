@@ -67,6 +67,7 @@
       "timeout_seconds": 180,
       "optional_env": [
         "SKIP_COMPOSE_BUILD",
+        "TESTKIT_COMPOSE",
         "DOCKER_HOST",
         "DOCKER_CONFIG",
         "CONTAINER_HOST",
