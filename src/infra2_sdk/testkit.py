@@ -10,8 +10,10 @@ file runs this file in a plain Python image, so it imports the standard library 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,11 +49,13 @@ def _object(raw: bytes) -> dict[str, Any]:
     return body
 
 
-def _openpanel(path: str, headers: Any, raw: bytes) -> tuple[dict[str, Any], str, bytes]:
+def _openpanel(
+    client_id: str, path: str, headers: Any, raw: bytes
+) -> tuple[dict[str, Any], str, bytes]:
     if path != "/track":
         raise _Refused(404, "events go to /track")
-    if not (headers.get("openpanel-client-id") or "").strip():
-        raise _Refused(401, "no openpanel-client-id")
+    if headers.get("openpanel-client-id") != client_id:
+        raise _Refused(401, "wrong openpanel-client-id")
     body = _object(raw)
     kind, payload = body.get("type"), body.get("payload")
     if not isinstance(kind, str) or not isinstance(payload, dict):
@@ -61,12 +65,14 @@ def _openpanel(path: str, headers: Any, raw: bytes) -> tuple[dict[str, Any], str
     return body, "application/json", b"{}"
 
 
-def _llm(answer: str, path: str, headers: Any, raw: bytes) -> tuple[dict[str, Any], str, bytes]:
+def _llm(
+    answer: str, api_key: str, path: str, headers: Any, raw: bytes
+) -> tuple[dict[str, Any], str, bytes]:
     if not path.endswith("/chat/completions"):
         raise _Refused(404, "only chat/completions")
     scheme, _, key = (headers.get("Authorization") or "").partition(" ")
-    if scheme.lower() != "bearer" or not key.strip():
-        raise _Refused(401, "no API key")
+    if scheme.lower() != "bearer" or key != api_key:
+        raise _Refused(401, "wrong API key")
     body = _object(raw)
     messages = body.get("messages")
     if not body.get("model") or not isinstance(messages, list) or not messages:
@@ -127,8 +133,12 @@ def _signals(file: Path) -> dict[str, list[str]]:
 def _serve(kind: str, host: str, port: int, signals_file: Path) -> None:
     accepted: list[dict[str, Any]] = []
     refused: list[dict[str, str]] = []
+    client_id = os.environ.get("TESTKIT_OPENPANEL_CLIENT_ID", "testkit-client")
     answer = os.environ.get("TESTKIT_LLM_ANSWER", "ok")
-    post = {"openpanel": _openpanel, "llm": partial(_llm, answer)}.get(kind)
+    api_key = os.environ.get("TESTKIT_LLM_API_KEY", "testkit-llm-key")
+    post = {"openpanel": partial(_openpanel, client_id), "llm": partial(_llm, answer, api_key)}.get(
+        kind
+    )
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args: object) -> None:
@@ -179,7 +189,11 @@ def _compose_file() -> Path:
 
 def _compose(*args: str) -> int:
     runtime = "docker" if shutil.which("docker") else "podman"
-    project = ["--project-name", "infra2-testkit", "--file", str(_compose_file())]
+    # One project for each directory: `down` in one repository keeps the stand-ins of another.
+    here = Path.cwd().resolve()
+    directory = re.sub(r"[^a-z0-9_-]", "-", here.name.lower())
+    name = f"infra2-testkit-{directory}-{hashlib.sha256(bytes(here)).hexdigest()[:8]}"
+    project = ["--project-name", name, "--file", str(_compose_file())]
     return subprocess.run([runtime, "compose", *project, *args], check=False).returncode
 
 
@@ -210,8 +224,12 @@ def _main(argv: Sequence[str] | None = None) -> int:
         return _compose("--profile", "prefect", "down", "--volumes")
     else:
         # `otlp-signals` depends on the collector: its health is the health of both.
-        services = ["otlp-signals" if name == "otlp" else name for name in args.names]
-        return _compose("up", "--detach", "--wait", *services)
+        services: list[str] = []
+        for name in args.names:
+            services += ["otlp", "otlp-signals"] if name == "otlp" else [name]
+        # New containers: the receivers start empty and the collector truncates its file, so
+        # no check passes on what an earlier run sent. PostgreSQL, Redis and S3 keep their data.
+        return _compose("up", "--detach", "--wait", "--force-recreate", *services)
     return 0
 
 

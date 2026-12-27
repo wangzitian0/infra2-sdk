@@ -16,7 +16,7 @@ Staging, with a real LLM call, before an App moves to the release.
 | `runtime-hooks.manifest.json` | The one hooks manifest: `env_manifest`, `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and, for the stages after a deploy, `"inherit": "sdk"` (the default checks `smoke` and `health` of the SDK, [docs/delivery.md](../../docs/delivery.md)), the three gates and `scheduled_audit`. Its `schema_check` names the schema for `delivery check-schema` and for the infra2 schema gate before a deploy |
 | `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The check `health` of the SDK, which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
-| `compose.yaml`, `testkit.env` | The App on the stand-ins of [the testkit](../../docs/testkit.md), and the model answer that the Canary asks of it |
+| `compose.yaml`, `testkit.env` | The App on the stand-ins of [the testkit](../../docs/testkit.md), and the client id, key and model answer that the Canary asks of it |
 | `ui.py` | The page at `/` |
 
 For a minimal new FastAPI App template with zero Canary probes or file renames, see [starter/README.md](../../starter/README.md).
@@ -73,7 +73,8 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
 - `unit`: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
   are stubbed by an in-process HTTP stub.
 - `stack`: `stack_check.py` sets `INFRA_SERVICE_ID` to the manifest `service` (`todo/app`) and
-  starts `compose.yaml` with `docker compose` or `podman compose`:
+  starts `compose.yaml` with `docker compose` or `podman compose` (which runs Compose, not
+  `podman-compose`):
   the stand-ins of [the testkit](../../docs/testkit.md) (PostgreSQL, Redis, S3, an
   OpenTelemetry Collector, OpenPanel and the model). It checks the
   migrations (`alembic check`), `delivery check-schema --manifest` (class A, no pending migration), the

@@ -56,15 +56,17 @@ def get(url: str) -> object:
 def test_openpanel_takes_the_event_of_the_sdk_and_refuses_a_broken_one() -> None:
     event = json.dumps({"type": "track", "payload": {"name": "made"}}).encode()
     client = {"openpanel-client-id": "c1"}
-    with receiver("openpanel") as url:
+    with receiver("openpanel", TESTKIT_OPENPANEL_CLIENT_ID="c1") as url:
         assert track_event("made", client_id="c1", api_url=url, background=False) is True
         assert post(f"{url}/track", event, {}) == 401
+        assert post(f"{url}/track", event, {"openpanel-client-id": "c2"}) == 401
         assert post(f"{url}/events", event, client) == 404
         assert post(f"{url}/track", b"name=made", client) == 400
         assert post(f"{url}/track", b'{"type": "track", "payload": {}}', client) == 400
         seen = get(f"{url}/received")
         assert [e["body"]["payload"]["name"] for e in seen["accepted"]] == ["made"]
-        assert [e["path"] for e in seen["refused"]] == ["/track", "/events", "/track", "/track"]
+        paths = [e["path"] for e in seen["refused"]]
+        assert paths == ["/track", "/track", "/events", "/track", "/track"]
         assert get(f"{url}/healthcheck") == {"ok": True}
 
 
@@ -76,7 +78,7 @@ async def test_the_model_answers_a_real_client_with_the_given_text(monkeypatch) 
     # Another test module turns real requests off for the whole run.
     monkeypatch.setattr(models, "ALLOW_MODEL_REQUESTS", True)
     answer = '{"headline": "from the stand-in"}'
-    with receiver("llm", TESTKIT_LLM_ANSWER=answer) as url:
+    with receiver("llm", TESTKIT_LLM_ANSWER=answer, TESTKIT_LLM_API_KEY="k") as url:
         settings = LlmSettings(provider="zai", api_key="k", small_model="m", base_url=f"{url}/v1")
 
         def agent(**kwargs: object):
@@ -89,15 +91,19 @@ async def test_the_model_answers_a_real_client_with_the_given_text(monkeypatch) 
         assert [bool(a["body"].get("stream")) for a in asked] == [False, True]
 
 
+# The key that the receiver takes when its environment names none.
+KEY = {"Authorization": "Bearer testkit-llm-key"}
+
+
 @pytest.mark.parametrize(
     ("headers", "body", "status"),
     [
         ({}, {"model": "m", "messages": [{"role": "user"}]}, 401),
-        ({"Authorization": "Bearer "}, {"model": "m", "messages": [{"role": "user"}]}, 401),
-        ({"Authorization": "Bearer k"}, {"messages": [{"role": "user"}]}, 400),
-        ({"Authorization": "Bearer k"}, {"model": "m", "messages": []}, 400),
-        ({"Authorization": "Bearer k"}, {"model": "m", "messages": [{}]}, 400),
-        ({"Authorization": "Bearer k"}, [], 400),
+        ({"Authorization": "Bearer other"}, {"model": "m", "messages": [{"role": "user"}]}, 401),
+        (KEY, {"messages": [{"role": "user"}]}, 400),
+        (KEY, {"model": "m", "messages": []}, 400),
+        (KEY, {"model": "m", "messages": [{}]}, 400),
+        (KEY, [], 400),
     ],
 )
 def test_the_model_refuses_what_a_provider_refuses(
@@ -128,15 +134,22 @@ def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> 
     docker.chmod(0o755)
     env = os.environ | {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
 
-    def run(*args: str) -> str:
+    def run(*args: str, cwd: Path = tmp_path) -> str:
         return subprocess.run(
-            [*CLI, *args], capture_output=True, text=True, check=True, env=env
+            [*CLI, *args], capture_output=True, text=True, check=True, env=env, cwd=cwd
         ).stdout.strip()
 
     compose_file = run("compose-file")
     assert Path(compose_file).is_file()
-    prefix = f"compose --project-name infra2-testkit --file {compose_file}"
-    assert run("up", "otlp", "s3") == f"{prefix} up --detach --wait otlp-signals s3"
+    up = run("up", "otlp", "s3")
+    project = up.split()[2]
+    assert re.fullmatch(r"infra2-testkit-[a-z0-9_-]+-[0-9a-f]{8}", project), project
+    prefix = f"compose --project-name {project} --file {compose_file}"
+    assert up == f"{prefix} up --detach --wait --force-recreate otlp otlp-signals s3"
     assert run("down") == f"{prefix} --profile prefect down --volumes"
+    # Another directory is another project, also under the same name.
+    other = tmp_path / "other" / tmp_path.name
+    other.mkdir(parents=True)
+    assert run("down", cwd=other).split()[2] not in (project, "infra2-testkit")
     refused = subprocess.run([*CLI, "up", "mysql"], capture_output=True, text=True, check=False)
     assert refused.returncode == 2 and "mysql" in refused.stderr

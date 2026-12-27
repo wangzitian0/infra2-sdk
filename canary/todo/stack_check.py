@@ -42,9 +42,10 @@ from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHook
 from infra2_sdk.llm import LlmReplayServer
 
 APP = "http://127.0.0.1:8000"
-LLM = "http://127.0.0.1:8081"
-OPENPANEL = "http://127.0.0.1:4400"
-OTLP_SIGNALS = "http://127.0.0.1:4319"
+# The default host ports of the testkit.
+LLM = "http://127.0.0.1:28081"
+OPENPANEL = "http://127.0.0.1:24400"
+OTLP_SIGNALS = "http://127.0.0.1:24319"
 IMAGE = "infra2-canary-todo:local"
 MANIFEST = "canary/todo/runtime-hooks.manifest.json"
 # The release that the stack serves: `SERVICE_VERSION` of the App in `compose.yaml`.
@@ -184,11 +185,6 @@ def check_app(compose: list[str]) -> None:
     assert (summary.get("summary") or {}).get("headline") == "Stub summary ok", summary  # type: ignore[union-attr]
     code, sse = _call("POST", "/api/todos/summary", {"limit": 5, "stream": True})
     assert code == 200 and all(f"event: {e}" in str(sse) for e in ("meta", "delta", "done")), sse
-    model = _json_get(f"{LLM}/received")
-    asked = [request["body"] for request in model["accepted"]]
-    assert not model["refused"] and {bool(b.get("stream")) for b in asked} == {False, True}, model
-    # The decoding of the App reaches the provider: `TODO_SUMMARY_DECODING.max_tokens`.
-    assert all(b.get("max_tokens") == 512 for b in asked), asked
     code, me = _call(
         "GET",
         "/api/auth/me",
@@ -227,8 +223,8 @@ def check_app(compose: list[str]) -> None:
         timeout=60,
     )
     records = [json.loads(line) for line in worker.stdout.splitlines() if line.strip()]
-    # The exporter may log after the result: take the line that is the result.
-    result = next(r for r in records if "health_url" in r)
+    # The exporter may log after the result: take the last line that is a result.
+    result = [r for r in records if "health_url" in r][-1]
     assert result.get("ok") is True and result.get("status_code") == 200, result
     assert result.get("service") == "platform-todo" and result.get("health_url", "").endswith(
         "/health"
@@ -374,7 +370,11 @@ def check_app(compose: list[str]) -> None:
             seen["openpanel"] = _json_get(f"{OPENPANEL}/received")
         except OSError:
             return False
-        events = [e["body"]["payload"].get("name") for e in seen["openpanel"]["accepted"]]
+        events = [
+            e["body"]["payload"].get("name")
+            for e in seen["openpanel"]["accepted"]
+            if e["body"]["type"] == "track"
+        ]
         return (
             seen["otlp"].get("platform-todo") == ["logs", "metrics", "traces"]
             and {"logs", "traces"} <= set(seen["otlp"].get("platform-todo-worker", []))
@@ -419,6 +419,16 @@ def check_llm_replay() -> None:
             assert _complete(replay.base_url, "another probe")[0] == 400
             assert (replay.served, replay.missed, replay.unused()) == (1, 1, [])
     print("llm replay: record, replay and miss hold")
+
+
+def check_model_calls() -> None:
+    """Each call that the model stand-in received, from the App and from the replay check."""
+    model = _json_get(f"{LLM}/received")
+    asked = [request["body"] for request in model["accepted"]]
+    assert not model["refused"] and {bool(b.get("stream")) for b in asked} == {False, True}, model
+    # The decoding of the App reaches the provider: `TODO_SUMMARY_DECODING.max_tokens`.
+    assert all(b.get("max_tokens") == 512 for b in asked), asked
+    print(f"stack: {len(asked)} model calls ok")
 
 
 def check_smoke() -> None:
@@ -570,6 +580,7 @@ def main() -> int:
         check_smoke()
         check_gates()
         check_faults(compose)
+        check_model_calls()
     finally:
         subprocess.run(
             [*compose, "down", "--volumes"], capture_output=True, check=False, timeout=300

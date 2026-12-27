@@ -15,8 +15,11 @@ python -m infra2_sdk.testkit down                                       # remove
 python -m infra2_sdk.testkit compose-file                               # path of the compose file
 ```
 
-`up` starts only the named stand-ins, in the Compose project `infra2-testkit`.
-The module has no Python names to import.
+`up` starts only the named stand-ins. The Compose project is named after the current
+directory (`infra2-testkit-<directory>-<hash of the path>`), so run `down` from the directory of
+`up`: a `down` elsewhere does not touch these stand-ins. Each `up` makes the named containers
+new, so `/signals` and `/received` start empty; PostgreSQL, Redis and S3 keep their data until
+`down`. The module has no Python names to import.
 
 ## The stand-ins
 
@@ -25,16 +28,18 @@ Each password is public: use them for tests only.
 
 | Name | What runs | Settings for the App |
 |---|---|---|
-| `postgres` | PostgreSQL 16 | `DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:5432/testkit` |
-| `redis` | Redis 7 | `REDIS_URL=redis://:testkit-redis@127.0.0.1:6379/0` |
-| `s3` | [Versity S3 Gateway](https://github.com/versity/versitygw) on a directory | `S3_ENDPOINT=http://127.0.0.1:9000`, `S3_ACCESS_KEY=testkit-s3`, `S3_SECRET_KEY=testkit-s3-secret`; make the bucket with `S3.ensure_bucket()`; a bucket cannot be named `health` |
-| `otlp` | OpenTelemetry Collector that writes to a file, and a reader of that file | `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (gRPC: 4317) |
-| `openpanel` | a receiver of `/track` | `OPENPANEL_API_URL=http://127.0.0.1:4400` and any `OPENPANEL_CLIENT_ID` |
-| `llm` | a receiver of `chat/completions` with one fixed answer | `LLM_BASE_URL=http://127.0.0.1:8081/v1` and any `LLM_API_KEY` |
-| `prefect` | Prefect server on SQLite | `PREFECT_API_URL=http://127.0.0.1:4200/api`; the worker is the image of the App |
+| `postgres` | PostgreSQL 16 | `DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit` |
+| `redis` | Redis 7 | `REDIS_URL=redis://:testkit-redis@127.0.0.1:26379/0` |
+| `s3` | [Versity S3 Gateway](https://github.com/versity/versitygw) on a directory | `S3_ENDPOINT=http://127.0.0.1:29000`, `S3_ACCESS_KEY=testkit-s3`, `S3_SECRET_KEY=testkit-s3-secret`; make the bucket with `S3.ensure_bucket()`; a bucket cannot be named `health` |
+| `otlp` | OpenTelemetry Collector that writes to a file, and a reader of that file | `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:24318` (gRPC: 24317) |
+| `openpanel` | a receiver of `/track` | `OPENPANEL_API_URL=http://127.0.0.1:24400`, `OPENPANEL_CLIENT_ID=testkit-client` |
+| `llm` | a receiver of `chat/completions` with one fixed answer | `LLM_BASE_URL=http://127.0.0.1:28081/v1`, `LLM_API_KEY=testkit-llm-key` |
+| `prefect` | Prefect server on SQLite | `PREFECT_API_URL=http://127.0.0.1:24200/api`; the worker is the image of the App |
 
-A port that is in use moves with `TESTKIT_<NAME>_PORT`, for example
-`TESTKIT_POSTGRES_PORT=55432`; the others are `REDIS`, `S3`, `OTLP`, `OTLP_GRPC`,
+Under a service name the port is the standard one (`postgres:5432`, `otlp:4318`). On the host
+it is not, so a PostgreSQL or a Redis of the machine does not stop a stand-in. A port moves with
+`TESTKIT_<NAME>_PORT`, for example `TESTKIT_POSTGRES_PORT=55432`, as two directories that run
+stand-ins at one time need; the others are `REDIS`, `S3`, `OTLP`, `OTLP_GRPC`,
 `OTLP_SIGNALS`, `OPENPANEL`, `LLM` and `PREFECT`. `TESTKIT_PREFECT_IMAGE` gives another Prefect
 image, so that the server matches the client of the App.
 
@@ -42,15 +47,20 @@ image, so that the server matches the client of the App.
 
 | Request | Answer |
 |---|---|
-| `GET http://127.0.0.1:4319/signals` | `{"<service.name>": ["logs", "metrics", "traces"]}`: the signal types that the collector wrote for each service |
-| `GET http://127.0.0.1:4400/received` | `{"accepted": [{"path", "body"}], "refused": [{"path", "why"}]}` of OpenPanel |
-| `GET http://127.0.0.1:8081/received` | the same for the model |
+| `GET http://127.0.0.1:24319/signals` | `{"<service.name>": ["logs", "metrics", "traces"]}`: the signal types that the collector wrote for each service |
+| `GET http://127.0.0.1:24400/received` | `{"accepted": [{"path", "body"}], "refused": [{"path", "why"}]}` of OpenPanel |
+| `GET http://127.0.0.1:28081/received` | the same for the model |
 
 A check asserts on `accepted`, and that `refused` is empty: a client often hides the error.
-OpenPanel refuses a path other than `/track` (404), a request with no `openpanel-client-id`
+OpenPanel refuses a path other than `/track` (404), a wrong or missing `openpanel-client-id`
 (401), and a body with no `type` and `payload` or a `track` event with no name (400). The model
-refuses another path (404), a request with no bearer key (401), and a body with no `model` or no
-`messages` with a `role` (400). Neither compares the key or the client id with a value.
+refuses another path (404), a wrong or missing bearer key (401), and a body with no `model` or no
+`messages` with a `role` (400). `TESTKIT_OPENPANEL_CLIENT_ID` and `TESTKIT_LLM_API_KEY` set the
+values that they take.
+
+The receivers keep what they received as long as their containers run. When an App starts them
+through its own compose file, it removes them before a run (`docker compose down --volumes`) or
+makes them new (`up --force-recreate`): a check must not pass on an earlier run's receipts.
 
 `TESTKIT_LLM_ANSWER` is the text of each model answer, `ok` when it is not set. For a request
 with a tool, the text is the arguments of a call of the first tool, so an App with a structured
@@ -83,11 +93,16 @@ has no shell, so that service carries its health. Values such as `TESTKIT_LLM_AN
 the shell, or from the `env_file` of the `include`
 ([canary/todo/compose.yaml](../canary/todo/compose.yaml) does this).
 
+**`include` needs Compose.** With Podman, `podman compose` must run Compose, not
+`podman-compose`: `podman-compose` (1.6.0) ignores the `env_file` of an `include`, and it reads
+the mounts of the included file from the folder of the App, where the files are not. `up` and
+`down` above work with both.
+
 ## In CI
 
 ```yaml
 - run: python -m infra2_sdk.testkit up postgres s3
 - run: pytest
   env:
-    DATABASE_URL: postgresql://testkit:testkit-postgres@127.0.0.1:5432/testkit
+    DATABASE_URL: postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit
 ```

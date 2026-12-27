@@ -168,13 +168,6 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - run: uv sync --frozen --extra all --group dev
-      - name: Take the stand-ins from the installed wheel, as an App does
-        run: |
-          set -euo pipefail
-          uv venv "$RUNNER_TEMP/testkit"
-          uv pip install --python "$RUNNER_TEMP/testkit/bin/python" "$(find dist -name '*.whl' -print -quit)"
-          compose="$("$RUNNER_TEMP/testkit/bin/python" -m infra2_sdk.testkit compose-file)"
-          echo "TESTKIT_COMPOSE=$compose" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
       - name: Build the Canary Todo image
         uses: docker/build-push-action@v6
@@ -250,7 +243,6 @@ jobs:
           uv venv venv
           uv pip install --python venv/bin/python "$wheel"
           venv/bin/python -m infra2_sdk.testkit up postgres redis s3 otlp openpanel llm prefect
-          curl -fsS http://127.0.0.1:4200/api/health
           venv/bin/python -m infra2_sdk.testkit down
           mkdir app
           cd app

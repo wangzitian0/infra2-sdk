@@ -1,5 +1,6 @@
 # Stand-ins for the services that an App talks to (docs/testkit.md). For tests only: each
-# password is here, and each port is open on 127.0.0.1 only.
+# password is here, and each port is open on 127.0.0.1 only. The host ports are not the standard
+# ones, so a PostgreSQL or a Redis of the machine does not stop them.
 #
 #   python -m infra2_sdk.testkit up postgres redis s3 otlp openpanel llm
 #
@@ -27,7 +28,7 @@ services:
     volumes:
       - /var/lib/postgresql/data
     ports:
-      - "127.0.0.1:${TESTKIT_POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${TESTKIT_POSTGRES_PORT:-25432}:5432"
     healthcheck:
       <<: *check
       # Over TCP: the first start serves the unix socket only, before the real server is up.
@@ -37,7 +38,7 @@ services:
     image: redis:7-alpine
     command: ["redis-server", "--requirepass", "testkit-redis"]
     ports:
-      - "127.0.0.1:${TESTKIT_REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${TESTKIT_REDIS_PORT:-26379}:6379"
     healthcheck:
       <<: *check
       test: ["CMD-SHELL", "redis-cli -a testkit-redis --no-auth-warning ping | grep -q PONG"]
@@ -51,7 +52,7 @@ services:
     volumes:
       - /data
     ports:
-      - "127.0.0.1:${TESTKIT_S3_PORT:-9000}:9000"
+      - "127.0.0.1:${TESTKIT_S3_PORT:-29000}:9000"
     healthcheck:
       <<: *check
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/health"]
@@ -65,8 +66,8 @@ services:
       - ./testkit_otelcol.yaml:/etc/otelcol/config.yaml:ro
       - otlp-data:/data
     ports:
-      - "127.0.0.1:${TESTKIT_OTLP_GRPC_PORT:-4317}:4317"
-      - "127.0.0.1:${TESTKIT_OTLP_PORT:-4318}:4318"
+      - "127.0.0.1:${TESTKIT_OTLP_GRPC_PORT:-24317}:4317"
+      - "127.0.0.1:${TESTKIT_OTLP_PORT:-24318}:4318"
 
   # Reads the file of the collector. The collector image has no shell, so the health of this
   # service is also the health of the collector.
@@ -79,7 +80,7 @@ services:
     depends_on:
       - otlp
     ports:
-      - "127.0.0.1:${TESTKIT_OTLP_SIGNALS_PORT:-4319}:4319"
+      - "127.0.0.1:${TESTKIT_OTLP_SIGNALS_PORT:-24319}:4319"
     healthcheck:
       <<: *check
       test:
@@ -91,10 +92,12 @@ services:
   openpanel:
     <<: *receiver
     command: ["python", "/testkit.py", "serve", "openpanel", "--host", "0.0.0.0", "--port", "4400"]
+    environment:
+      TESTKIT_OPENPANEL_CLIENT_ID: ${TESTKIT_OPENPANEL_CLIENT_ID:-testkit-client}
     volumes:
       - ../testkit.py:/testkit.py:ro
     ports:
-      - "127.0.0.1:${TESTKIT_OPENPANEL_PORT:-4400}:4400"
+      - "127.0.0.1:${TESTKIT_OPENPANEL_PORT:-24400}:4400"
     healthcheck:
       <<: *check
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:4400/received', timeout=2)"]
@@ -105,10 +108,11 @@ services:
     environment:
       # The text of each answer; for a request with a tool, the arguments of the tool call.
       TESTKIT_LLM_ANSWER: ${TESTKIT_LLM_ANSWER:-ok}
+      TESTKIT_LLM_API_KEY: ${TESTKIT_LLM_API_KEY:-testkit-llm-key}
     volumes:
       - ../testkit.py:/testkit.py:ro
     ports:
-      - "127.0.0.1:${TESTKIT_LLM_PORT:-8081}:8081"
+      - "127.0.0.1:${TESTKIT_LLM_PORT:-28081}:8081"
     healthcheck:
       <<: *check
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8081/received', timeout=2)"]
@@ -121,7 +125,7 @@ services:
     environment:
       PREFECT_SERVER_ANALYTICS_ENABLED: "false"
     ports:
-      - "127.0.0.1:${TESTKIT_PREFECT_PORT:-4200}:4200"
+      - "127.0.0.1:${TESTKIT_PREFECT_PORT:-24200}:4200"
     healthcheck:
       <<: *check
       retries: 120

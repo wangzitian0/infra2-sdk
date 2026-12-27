@@ -2,14 +2,14 @@
 # Every setting is declared once on CanarySettings (`canary_settings.py`).
 #
 #   rm -rf dist && uv build --wheel --out-dir dist   (the image installs this wheel)
-#   docker compose -f canary/todo/compose.yaml up --build --wait   (or `podman compose`)
+#   docker compose -f canary/todo/compose.yaml up --build --wait   (or `podman compose` that runs Compose)
 #   curl -f http://127.0.0.1:8000/api/canary/status
 # One project name, so a `down` of the Canary never touches another local project.
 name: infra2-canary-todo
 include:
-  # The stand-ins of this tree. An App outside this repository takes the path of its installed
-  # SDK: `TESTKIT_COMPOSE=$(python -m infra2_sdk.testkit compose-file)`, which CI also does here.
-  - path: ${TESTKIT_COMPOSE:-../../src/infra2_sdk/data/testkit.yaml}
+  # The stand-ins of this tree. An App outside this repository includes the path that
+  # `python -m infra2_sdk.testkit compose-file` prints for its installed SDK (docs/testkit.md).
+  - path: ../../src/infra2_sdk/data/testkit.yaml
     env_file: testkit.env
 services:
   s3-init:
