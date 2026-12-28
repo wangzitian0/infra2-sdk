@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import sys
 import threading
@@ -92,6 +93,10 @@ TODO_SUMMARY_DECODING = DecodingSpec(
     timeout=20.0,
 )
 SUMMARY_RATE_LIMIT = RateLimitWindow(max_requests=30, window_seconds=60.0)
+# Uploads live under `<s3_key_prefix>uploads/`; the delete route reaches nothing else.
+UPLOAD_PREFIX = "uploads/"
+UPLOAD_MAX_BYTES = 64 * 1024
+UPLOAD_MAX_NAME = 128
 
 _METER_LOCK = threading.Lock()
 _METER_INSTRUMENTS: tuple[Any, Any, Any] | None = None
@@ -1181,28 +1186,42 @@ async def _stream_todos_summary_sse(
     )
 
 
-@fastapi_app.get("/api/attachments/presign", tags=["Storage"])
-def fastapi_presign_attachment(key: str) -> Response:
-    """Issue a short-lived S3 presigned download URL for a safe relative object key."""
-    import re
-
-    clean = key.strip()
+def _safe_key(raw: str) -> str | None:
+    """A safe relative object key, or None."""
+    clean = raw.strip()
     if (
         not clean
         or clean.startswith("/")
         or ".." in clean.split("/")
         or not re.fullmatch(r"[A-Za-z0-9._/-]+", clean)
     ):
-        return JSONResponse(
-            status_code=400,
-            content={"error": "Invalid attachment key", "detail": "invalid_key"},
-        )
+        return None
+    return clean
+
+
+def _invalid_key_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=400, content={"error": "Invalid attachment key", "detail": "invalid_key"}
+    )
+
+
+def _s3_unconfigured_response(cfg: CanarySettings) -> JSONResponse | None:
+    if cfg.s3_endpoint and cfg.s3_bucket and cfg.s3_access_key and cfg.s3_secret_key:
+        return None
+    return JSONResponse(
+        status_code=503, content={"error": "S3 is not configured", "detail": "s3_unconfigured"}
+    )
+
+
+@fastapi_app.get("/api/attachments/presign", tags=["Storage"])
+def fastapi_presign_attachment(key: str) -> Response:
+    """Issue a short-lived S3 presigned download URL for a safe relative object key."""
+    clean = _safe_key(key)
+    if clean is None:
+        return _invalid_key_response()
     cfg = _settings()
-    if not (cfg.s3_endpoint and cfg.s3_bucket and cfg.s3_access_key and cfg.s3_secret_key):
-        return JSONResponse(
-            status_code=503,
-            content={"error": "S3 is not configured", "detail": "s3_unconfigured"},
-        )
+    if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
+        return unconfigured
     full_key = f"{cfg.s3_key_prefix}{clean}"
     with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
         url = s3.presign_get(full_key, expires_in=300, public=bool(cfg.s3_public_endpoint))
@@ -1210,6 +1229,59 @@ def fastapi_presign_attachment(key: str) -> Response:
         status_code=200,
         content={"key": full_key, "url": url, "expires_in": 300},
     )
+
+
+@fastapi_app.put("/api/attachments/{name}", tags=["Storage"], status_code=201)
+async def fastapi_upload_attachment(name: str, request: Request) -> Response:
+    """Store the raw `text/plain` body as a new object under `uploads/`.
+
+    The answered `key` is relative to the slot prefix, as presign and delete take it.
+    """
+    clean = _safe_key(name)
+    if clean is None or len(clean) > UPLOAD_MAX_NAME:
+        return _invalid_key_response()
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "text/plain":
+        return JSONResponse(
+            status_code=415,
+            content={"error": "Only text/plain uploads", "detail": "unsupported_media_type"},
+        )
+    body = bytearray()
+    async for chunk in request.stream():  # stop at the limit, whatever Content-Length says
+        body += chunk
+        if len(body) > UPLOAD_MAX_BYTES:
+            return JSONResponse(
+                status_code=413, content={"error": "Upload is too large", "detail": "too_large"}
+            )
+    cfg = _settings()
+    if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
+        return unconfigured
+    key = f"{UPLOAD_PREFIX}{secrets.token_hex(8)}-{clean}"
+
+    def _put() -> None:
+        with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
+            s3.client().put_object(
+                Bucket=s3.bucket,
+                Key=f"{cfg.s3_key_prefix}{key}",
+                Body=bytes(body),
+                ContentType="text/plain",
+            )
+
+    await asyncio.to_thread(_put)
+    return JSONResponse(status_code=201, content={"key": key})
+
+
+@fastapi_app.delete("/api/attachments", tags=["Storage"])
+def fastapi_delete_attachment(key: str) -> Response:
+    """Delete one upload. A key outside `uploads/` is refused."""
+    clean = _safe_key(key)
+    if clean is None or not clean.startswith(UPLOAD_PREFIX):
+        return _invalid_key_response()
+    cfg = _settings()
+    if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
+        return unconfigured
+    with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
+        s3.client().delete_object(Bucket=s3.bucket, Key=f"{cfg.s3_key_prefix}{clean}")
+    return JSONResponse(status_code=200, content={"key": clean})
 
 
 def _extract_auth_identity(headers: Mapping[str, str]) -> dict[str, Any]:

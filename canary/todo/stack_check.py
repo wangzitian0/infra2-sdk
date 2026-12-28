@@ -12,8 +12,9 @@ From the repository root:
    built `infra2-canary-todo:local` image, it does not build; else it builds the wheel
    (`uv build --wheel`) and the image from it.
 2. Check the App: the status verdict and the health routes with the service key, Todo CRUD,
-   the LLM summary and its SSE stream, the worker, `alembic check`, `delivery check-schema`,
-   and what the stand-ins received: OTLP signals by service name, OpenPanel events, model calls.
+   the LLM summary and its SSE stream, `journey.py --read-only` in the image, the worker,
+   `alembic check`, `delivery check-schema`, and what the stand-ins received: OTLP signals by
+   service name, OpenPanel events, model calls.
 3. Run the checks after a deploy against the stack, as in a preview: the command line of
    `smoke`, a default check of the SDK (the platform runs it; `delivery run` refuses an
    operation cell), and `delivery run preview.post --app-url ...` (the default check `health`,
@@ -203,6 +204,12 @@ def check_app(compose: list[str]) -> None:
         and cf_me["email"] == "canary@example.invalid"  # type: ignore[index]
     ), (code, cf_me)
     print(f"stack: CRUD, LLM summary, SSE and auth ok (deleted id={tid})")
+
+    # The journey ships in the image. Read-only here: a presigned URL of this stack names a port
+    # of the host; the job `app-images` runs the whole journey from the host (`journeys/`).
+    journey = [*compose, "exec", "-T", "todo", "python", "/app/journey.py"]
+    subprocess.run([*journey, "http://127.0.0.1:8000", "--read-only"], check=True, timeout=60)
+    print("stack: journey.py --read-only in the image ok")
 
     worker = subprocess.run(
         [
