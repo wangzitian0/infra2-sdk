@@ -285,7 +285,19 @@ jobs:
         run: |
           set -euo pipefail
           base="$("$RUNNER_TEMP/venv/bin/python" -m infra2_sdk.testkit compose-file)"
-          docker run --detach --name registry --publish 127.0.0.1:5000:5000 registry:2
+          # Compose publishes by HTTPS only, to localhost too, so this registry has a certificate
+          # that the job trusts.
+          certs="$RUNNER_TEMP/certs"
+          mkdir "$certs"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext 'subjectAltName=DNS:localhost' -keyout "$certs/key.pem" -out "$certs/cert.pem"
+          sudo cp "$certs/cert.pem" /usr/local/share/ca-certificates/testkit-registry.crt
+          sudo update-ca-certificates
+          docker run --detach --name registry --publish 127.0.0.1:5000:5000 \
+            --volume "$certs:/certs:ro" \
+            --env REGISTRY_HTTP_TLS_CERTIFICATE=/certs/cert.pem \
+            --env REGISTRY_HTTP_TLS_KEY=/certs/key.pem registry:2
+          curl --fail --silent --retry 10 --retry-connrefused --retry-delay 1 https://localhost:5000/v2/
           scripts/testkit_template.sh "$base" infra2-testkit:local > "$RUNNER_TEMP/template.yaml"
           docker compose --project-name testkit-template --file "$RUNNER_TEMP/template.yaml" \
             publish --yes --with-env localhost:5000/infra2-testkit-app:ci
