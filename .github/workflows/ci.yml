@@ -231,7 +231,11 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
     steps:
+      - uses: actions/checkout@v4
       - name: The wheel of the package job
         uses: actions/download-artifact@v4
         with:
@@ -264,6 +268,70 @@ jobs:
           export TESTKIT_COMPOSE="$("$RUNNER_TEMP/venv/bin/python" -m infra2_sdk.testkit compose-file)"
           docker compose run --rm client | grep -x PONG
           docker compose down --volumes
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the testkit image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: testkit.Dockerfile
+          load: true
+          tags: infra2-testkit:local
+          cache-from: type=gha,scope=testkit
+          cache-to: type=gha,scope=testkit,mode=max
+      # A new App: a Dockerfile and three lines of compose.yaml. The template comes from the
+      # installed wheel and is published to a registry of this job.
+      - name: Publish the App template and bring an App up with it
+        run: |
+          set -euo pipefail
+          base="$("$RUNNER_TEMP/venv/bin/python" -m infra2_sdk.testkit compose-file)"
+          docker run --detach --name registry --publish 127.0.0.1:5000:5000 registry:2
+          scripts/testkit_template.sh "$base" infra2-testkit:local > "$RUNNER_TEMP/template.yaml"
+          docker compose --project-name testkit-template --file "$RUNNER_TEMP/template.yaml" \
+            publish --yes --with-env localhost:5000/infra2-testkit-app:ci
+          mkdir "$RUNNER_TEMP/new-app"
+          cd "$RUNNER_TEMP/new-app"
+          cat > Dockerfile <<'DOCKERFILE'
+          FROM python:3.12-slim
+          RUN mkdir /srv/app && echo ok > /srv/app/health
+          CMD ["python", "-m", "http.server", "8000", "--directory", "/srv/app"]
+          DOCKERFILE
+          cat > compose.yaml <<'YAML'
+          include:
+            - path: oci://localhost:5000/infra2-testkit-app:ci
+              project_directory: .
+          YAML
+          code=0
+          docker compose up --build --wait || code=$?
+          docker compose logs --no-log-prefix check
+          test "$code" -eq 0
+          curl --fail --silent http://127.0.0.1:8000/health
+          docker compose down --volumes
+      - name: Log in to GHCR
+        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push short SHA testkit image
+        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/infra2-testkit
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo_lc="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          short_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
+          existing_digest="$(scripts/registry_tag_digest.sh "$repo_lc" "$short_sha")"
+          if [ -n "$existing_digest" ]; then
+            echo "testkit sha image: ${repo_lc}@${existing_digest} (the registry holds ${short_sha}; no push)" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            docker buildx build --platform linux/amd64,linux/arm64 --file testkit.Dockerfile \
+              --tag "${repo_lc}:${short_sha}" --push .
+            echo "testkit sha image: ${repo_lc}:${short_sha}" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # The Canary as a caller of the two reusable App image workflows (docs/app-images.md): build,
   # start, journeys and report. No merge pushes a package: only a manual run publishes.

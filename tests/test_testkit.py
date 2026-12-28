@@ -125,7 +125,57 @@ def test_the_collector_file_reads_as_service_and_signal(tmp_path: Path) -> None:
         lines += [batch("resourceMetrics", "worker"), '{"resourceSpans": [']
         file.write_text("\n".join(lines), encoding="utf-8")
         assert get(f"{url}/signals") == {"web": ["logs", "traces"], "worker": ["metrics"]}
+        # What the check of the App template sent is not among the signals of the App.
+        with file.open("a", encoding="utf-8") as more:
+            more.write("\n" + batch("resourceSpans", "testkit-check-1a2b"))
+        assert set(get(f"{url}/signals")) == {"web", "worker"}
+        assert get(f"{url}/checks") == {"testkit-check-1a2b": ["traces"]}
         assert post(f"{url}/v1/traces", b"{}", {}) == 404
+
+
+def test_the_check_names_what_is_broken_and_an_app_test_does_not_see_its_requests() -> None:
+    """The check of the App template against real receivers, with the other stand-ins absent."""
+    nowhere = "127.0.0.1:1"
+    with receiver("llm") as llm, receiver("openpanel") as openpanel:
+        env = os.environ | {
+            "DATABASE_URL": f"postgresql://u:p@{nowhere}/d",
+            "REDIS_URL": f"redis://{nowhere}/0",
+            "S3_ENDPOINT": f"http://{nowhere}",
+            "S3_BUCKET": "testkit",
+            "S3_ACCESS_KEY": "k",
+            "S3_SECRET_KEY": "s",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://{nowhere}",
+            "TESTKIT_OTLP_SIGNALS_URL": f"http://{nowhere}",
+            "OPENPANEL_API_URL": openpanel,
+            "OPENPANEL_CLIENT_ID": "testkit-client",
+            "LLM_PROVIDER": "openai-compatible",
+            "LLM_BASE_URL": f"{llm}/v1",
+            "LLM_API_KEY": "testkit-llm-key",
+            "PREFECT_API_URL": f"http://{nowhere}/api",
+            "NO_PROXY": "*",
+        }
+        run = subprocess.run(
+            [sys.executable, "-m", "infra2_sdk._testkit_check"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+        lines = [line.split()[:2] for line in run.stdout.splitlines()]
+        assert run.returncode == 1, run.stderr
+        assert lines[:7] == [
+            ["FAIL", "postgres"],
+            ["FAIL", "redis"],
+            ["FAIL", "s3"],
+            ["FAIL", "otlp"],
+            ["ok", "openpanel"],
+            ["ok", "llm"],
+            ["FAIL", "prefect"],
+        ], run.stdout
+        assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout
+        for url in (llm, openpanel):
+            assert get(f"{url}/received") == {"accepted": [], "refused": []}
+            assert len(get(f"{url}/checks")) == 1
 
 
 def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> None:

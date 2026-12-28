@@ -4,7 +4,8 @@
 them, and ``compose-file`` prints the file that an App includes in its own compose file.
 
 ``serve`` is the receiver of OpenPanel, of the model, and of the collector's file. The compose
-file runs this file in a plain Python image, so it imports the standard library only.
+file runs this file in a plain Python image, so it imports the standard library only. The
+receivers keep what the check of the App template sends apart (``GET /checks``).
 """
 
 from __future__ import annotations
@@ -29,6 +30,15 @@ _OPENPANEL_FILES = {
     "/healthcheck": ("application/json", b'{"ok":true}'),
     "/op1.js": ("application/javascript", b"/* testkit openpanel */"),
 }
+# The check of the App template (_testkit_check.py) gives this name to what it sends: the model,
+# the event name and the start of the service name. An App test does not see those requests.
+_CHECK = "testkit-check"
+
+
+def _from_check(body: dict[str, Any]) -> bool:
+    payload = body.get("payload")
+    name = payload.get("name") if isinstance(payload, dict) else None
+    return _CHECK in (body.get("model"), name)
 
 
 class _Refused(Exception):
@@ -132,6 +142,7 @@ def _signals(file: Path) -> dict[str, list[str]]:
 
 def _serve(kind: str, host: str, port: int, signals_file: Path) -> None:
     accepted: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
     refused: list[dict[str, str]] = []
     client_id = os.environ.get("TESTKIT_OPENPANEL_CLIENT_ID", "testkit-client")
     answer = os.environ.get("TESTKIT_LLM_ANSWER", "ok")
@@ -155,10 +166,14 @@ def _serve(kind: str, host: str, port: int, signals_file: Path) -> None:
             self._send(status, "application/json", json.dumps(value).encode())
 
         def do_GET(self) -> None:
-            if kind == "otlp" and self.path == "/signals":
-                self._json(200, _signals(signals_file))
+            if kind == "otlp" and self.path in ("/signals", "/checks"):
+                found = _signals(signals_file).items()
+                mine = self.path == "/checks"
+                self._json(200, {n: s for n, s in found if n.startswith(_CHECK) == mine})
             elif kind != "otlp" and self.path == "/received":
                 self._json(200, {"accepted": accepted, "refused": refused})
+            elif kind != "otlp" and self.path == "/checks":
+                self._json(200, checks)
             elif kind == "openpanel" and self.path in _OPENPANEL_FILES:
                 self._send(200, *_OPENPANEL_FILES[self.path])
             else:
@@ -175,7 +190,7 @@ def _serve(kind: str, host: str, port: int, signals_file: Path) -> None:
                 print(f"testkit {kind}: refused POST {self.path}: {error}", file=sys.stderr)
                 self._json(error.status, {"error": {"message": str(error)}})
                 return
-            accepted.append({"path": self.path, "body": body})
+            (checks if _from_check(body) else accepted).append({"path": self.path, "body": body})
             self._send(200, content_type, reply)
 
     server = ThreadingHTTPServer((host, port), Handler)

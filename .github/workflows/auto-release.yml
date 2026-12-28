@@ -109,6 +109,13 @@ jobs:
             exit 1
           fi
           echo "canary image: ${repo_lc}@${promoted_digest} (promoted from ${short_sha})" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Promote the testkit image and publish the App template
+        if: steps.meta.outputs.exists == 'false'
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: scripts/release_testkit.sh "$TAG" "$TARGET_SHA"
       - name: Create release tag and publish GitHub release
         if: steps.meta.outputs.exists == 'false'
         env:
