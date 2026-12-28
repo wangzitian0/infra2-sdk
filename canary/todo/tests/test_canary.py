@@ -943,6 +943,35 @@ def test_the_stack_check_cuts_each_gating_dependency_of_the_app() -> None:
     assert set(stack_check.GATING) == set(todo_mod.GATING_CHECKS) == {"postgres", "redis", "s3"}
 
 
+def test_the_stack_check_leaves_a_half_written_record_for_the_next_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The collector appends to its file while `stack_check.py` reads it (#471)."""
+    import importlib.util
+    import subprocess
+
+    spec = importlib.util.spec_from_file_location(
+        "todo_stack_check_tail", TODO_DIR / "stack_check.py"
+    )
+    assert spec is not None and spec.loader is not None
+    stack_check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stack_check)
+
+    def read(written: str) -> list[dict]:
+        monkeypatch.setattr(
+            stack_check.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=written, stderr=""),
+        )
+        return stack_check._records(["docker", "compose"])
+
+    assert read('{"a": 1}\n{"b": 2}\n{"c": "unterm') == [{"a": 1}, {"b": 2}]
+    assert read('{"a": 1}\n') == [{"a": 1}]
+    assert read("") == []
+    with pytest.raises(json.JSONDecodeError):
+        read('{"a": "broken\n{"b": 2}\n')
+
+
 def test_canary_app_module_import_skips_pydantic_ai_eager_load() -> None:
     """#380: importing canary/todo/app.py must not eagerly load pydantic_ai at boot."""
     import subprocess
