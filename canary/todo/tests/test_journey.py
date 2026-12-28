@@ -8,36 +8,49 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import threading
 import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import journey
 import pytest
+import reminders
 import uvicorn
-from conftest import load_todo_module, wire_fake_todo_pg
+import yaml
+from conftest import FakeRedis, load_todo_module, wire_fake_todo_pg
+from demo_data import TASKS
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from operations import EVERY_OPERATION, OPERATIONS, REMINDER_DELIVERED
 from starlette.testclient import TestClient
 
 S3_ENV = ("S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY")
 FULL_JOURNEY = [
     "health",
+    "session_start",
+    "session_view",
     "create",
     "list",
+    "move",
     "update",
+    "remind",
     "upload",
+    "attach",
     "presign",
     "download",
     "delete_file",
+    "reminder",
     "delete_todo",
     "file_gone",
     "todo_gone",
+    "session_end",
 ]
 
 
@@ -45,8 +58,12 @@ FULL_JOURNEY = [
 def stack(monkeypatch) -> Iterator[SimpleNamespace]:
     todo_mod = load_todo_module("todo_app_journey")
     state = SimpleNamespace(
+        module=todo_mod,
         app=todo_mod.fastapi_app,
         todos=wire_fake_todo_pg(monkeypatch),
+        redis=FakeRedis(),
+        events=[],  # (name, properties) of each product event
+        scheduled=[],  # (todo id, traceparent) of each reminder run that the App asked for
         objects={},
         downloads=[],  # the traceparent of each GET of a presigned URL
         corrupt=False,
@@ -66,7 +83,10 @@ def stack(monkeypatch) -> Iterator[SimpleNamespace]:
             self.wfile.write(body)
 
     files = ThreadingHTTPServer(("127.0.0.1", 0), Files)
-    threading.Thread(target=files.serve_forever, daemon=True).start()
+    # A short poll: `shutdown` of each test waits for one.
+    threading.Thread(
+        target=files.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
 
     class FakeS3:
         bucket = "canary"
@@ -95,6 +115,20 @@ def stack(monkeypatch) -> Iterator[SimpleNamespace]:
             return f"http://127.0.0.1:{files.server_address[1]}/{key}?X-Amz-Signature=secret"
 
     monkeypatch.setattr(todo_mod, "S3", FakeS3)
+    monkeypatch.setattr(todo_mod, "_get_redis", lambda _url: state.redis)
+    monkeypatch.setattr(
+        todo_mod, "track_event", lambda name, props=None: state.events.append((name, props))
+    )
+
+    # Prefect is stood in for: the run that the App asks for happens at once, and does what
+    # the flow does to the database (`reminders.mark_delivered`).
+    def schedule(todo_id: int, _at: Any, _service: str) -> None:
+        state.scheduled.append(todo_id)
+        assert reminders.mark_delivered(todo_id, os.environ["DATABASE_URL"])
+
+    monkeypatch.setattr(todo_mod, "_schedule_reminder", schedule)
+    monkeypatch.setattr(todo_mod.SUMMARY_RATE_LIMIT, "acquire", lambda cost=1: (True, 0.0))
+    monkeypatch.setenv("PREFECT_API_URL", "http://prefect:4200/api")
     for name in S3_ENV:
         monkeypatch.setenv(name, "http://s3:9000")
     passing = {"status": "pass", "latency_ms": 1.0, "detail": "ok"}
@@ -153,7 +187,8 @@ def test_the_journey_passes_and_the_server_spans_carry_its_trace_id(
     assert code == 0 and report["ok"] is True, report
     assert list(report) == ["trace_id", "started_at", "finished_at", "ok", "steps"]
     assert [step["name"] for step in report["steps"]] == FULL_JOURNEY
-    assert stack.objects == {} and stack.todos.rows == []
+    assert stack.objects == {} and stack.todos.rows == [] and stack.redis.values == {}
+    assert len(stack.scheduled) == 1
     trace_id = report["trace_id"]
     parents = [parent for _, _, parent in seen] + stack.downloads
     assert len(stack.downloads) == 2  # the download, and the check that the file is gone
@@ -190,6 +225,7 @@ def test_without_s3_the_file_steps_fail_and_the_todo_is_still_deleted(
     assert code == 1 and "HTTP 503" in steps["upload"]["detail"], report
     assert {name for name, step in steps.items() if not step["ok"]} == {
         "upload",
+        "attach",
         "presign",
         "download",
         "delete_file",
@@ -250,3 +286,112 @@ def test_upload_and_delete_stay_inside_the_uploads_prefix(stack, monkeypatch) ->
     assert put("a.txt").json()["detail"] == "s3_unconfigured"
     gone = client.delete("/api/attachments", params={"key": key})
     assert gone.status_code == 503 and gone.json()["detail"] == "s3_unconfigured"
+
+
+def test_a_reminder_that_nothing_delivers_fails_the_run(stack, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(stack.module, "_schedule_reminder", lambda *_a: None)
+    monkeypatch.setattr(journey, "REMINDER_TIMEOUT_SECONDS", 0.0)
+    with _served(stack.app, []) as url:
+        code, report = _run(capsys, url)
+
+    failed = [step for step in report["steps"] if not step["ok"]]
+    assert code == 1 and [step["name"] for step in failed] == ["reminder"], report
+    assert "is reminders.py running?" in failed[0]["detail"]
+
+
+def test_without_prefect_the_reminder_steps_fail_and_nothing_waits(
+    stack, monkeypatch, capsys
+) -> None:
+    monkeypatch.delenv("PREFECT_API_URL")
+    with _served(stack.app, []) as url:
+        code, report = _run(capsys, url)
+
+    steps = {step["name"]: step for step in report["steps"]}
+    failed = {name for name, step in steps.items() if not step["ok"]}
+    assert code == 1 and failed == {"remind", "reminder"}, report
+    assert "prefect_unconfigured" in steps["remind"]["detail"]
+    assert stack.todos.rows == []
+
+
+def test_each_component_of_the_testkit_has_a_step_of_the_journey() -> None:
+    """A new stand-in of the testkit needs a step here, or this fails."""
+    testkit = Path(journey.__file__).parents[2] / "src/infra2_sdk/data/testkit.yaml"
+    services = set(yaml.safe_load(testkit.read_text(encoding="utf-8"))["services"])
+    observers = {"otlp", "otlp-signals", "openpanel"}  # they watch every step
+    assert set(journey.COMPONENT_STEPS) == services - observers
+    names = set(FULL_JOURNEY) | {"seed", "summary"}
+    for component, steps in journey.COMPONENT_STEPS.items():
+        assert steps and set(steps) <= names, component
+
+
+def test_the_journey_takes_every_action_of_a_user(stack, monkeypatch, capsys) -> None:
+    """Each row of `OPERATIONS` runs, and records its event with the trace of the journey."""
+    provider = TracerProvider()
+    monkeypatch.setattr(otel_trace, "get_tracer_provider", lambda: provider)
+    seen: list[tuple[str, str, str]] = []
+    monkeypatch.setenv("LLM_API_KEY", "k")
+
+    async def report(**_kwargs: Any) -> Any:
+        return stack.module.TodoSummaryResponse(
+            status="pass",
+            summary=stack.module.TodoSummaryOutput(
+                headline="ok", open_count=0, completed_count=0, focus="ok"
+            ),
+            todo_count=1,
+            model="m",
+            decoding_version="v",
+            prompt_sha256="p",
+            detail="ok",
+        )
+
+    monkeypatch.setattr(stack.module, "summarize_recent_todos", report)
+    with _served(stack.app, seen) as url:
+        code, journey_report = _run(capsys, url, "--summary")
+
+    assert code == 0, journey_report
+    names = {name for name, _ in stack.events}
+    assert names == set(OPERATIONS.values()) == EVERY_OPERATION - {REMINDER_DELIVERED}
+    assert {props["trace_id"] for _, props in stack.events} == {journey_report["trace_id"]}
+
+
+def test_the_demo_is_made_once_and_its_report_is_the_same_on_a_later_day(stack, capsys) -> None:
+    with _served(stack.app, []) as url:
+        first_code, first = _run(capsys, url, "--seed")
+        second_code, second = _run(capsys, url, "--seed")
+
+    assert first_code == second_code == 0, (first, second)
+    assert [step["name"] for step in first["steps"]] == ["health", "seed"]
+    assert first["steps"][1]["detail"] == f"{len(TASKS)} demo task(s) made"
+    assert second["steps"][1]["detail"].startswith(f"{len(TASKS)} demo task(s), as of ")
+    assert len(stack.todos.rows) == len(TASKS)
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"), [(200, "ok"), (202, "ok"), (404, "rejected"), (502, "failed")]
+)
+def test_an_action_of_a_user_is_ok_rejected_or_failed(status, outcome) -> None:
+    assert load_todo_module("todo_app_outcome")._operation_outcome(status) == outcome
+
+
+def test_a_wrong_request_is_rejected_and_sends_no_product_event(stack, caplog) -> None:
+    client = TestClient(stack.app)
+    with caplog.at_level("INFO"):
+        assert client.put("/api/session", json={}).status_code == 400
+        assert client.put("/api/session", json={"view": "all"}).status_code == 404
+
+    assert caplog.text.count("todo operation canary_session_changed outcome=rejected") == 2
+    assert stack.events == []
+
+
+def test_each_route_that_does_something_has_a_name_in_the_table(stack) -> None:
+    """A new route is added to `OPERATIONS`, or this fails: its metric, log line and event."""
+    # To read the list, the status, the login and the health is no action of a user.
+    reads = {"/api/todos", "/api/canary/status", "/api/auth/me", "/api/health"}
+    routes = {
+        (method, route.path)
+        for route in stack.app.routes
+        if getattr(route, "path", "").startswith("/api/")
+        for method in getattr(route, "methods", ()) or ()
+        if method != "HEAD" and not (method == "GET" and route.path in reads)
+    }
+    assert routes == set(OPERATIONS)

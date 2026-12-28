@@ -42,6 +42,9 @@ from pathlib import Path
 from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHooksManifest
 from infra2_sdk.llm import LlmReplayServer
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from operations import EVERY_OPERATION, OPERATION_METRIC  # noqa: E402
+
 APP = "http://127.0.0.1:8000"
 # The default host ports of the testkit.
 LLM = "http://127.0.0.1:28081"
@@ -125,7 +128,19 @@ def check_app(compose: list[str]) -> None:
     except SystemExit:
         subprocess.run([*compose, "ps"], check=False)
         subprocess.run(
-            [*compose, "logs", "--tail", "40", "todo", "s3-init", "s3", "otlp", "openpanel"],
+            [
+                *compose,
+                "logs",
+                "--tail",
+                "40",
+                "todo",
+                "s3-init",
+                "s3",
+                "otlp",
+                "openpanel",
+                "prefect",
+                "reminders",
+            ],
             check=False,
         )
         raise
@@ -182,7 +197,7 @@ def check_app(compose: list[str]) -> None:
     assert code == 200 and deleted["deleted_id"] == tid, (code, deleted)  # type: ignore[index]
     code, summary = _call("POST", "/api/todos/summary", {"limit": 5, "stream": False})
     assert code == 200 and summary["status"] == "pass", (code, summary)  # type: ignore[index]
-    assert summary["decoding_version"] == "todo.summary.v1", summary  # type: ignore[index]
+    assert summary["decoding_version"] == "todo.summary.v2", summary  # type: ignore[index]
     assert (summary.get("summary") or {}).get("headline") == "Stub summary ok", summary  # type: ignore[union-attr]
     code, sse = _call("POST", "/api/todos/summary", {"limit": 5, "stream": True})
     assert code == 200 and all(f"event: {e}" in str(sse) for e in ("meta", "delta", "done")), sse
@@ -398,6 +413,100 @@ def check_app(compose: list[str]) -> None:
     print(f"stack: OTLP signals {seen['otlp']} and OpenPanel events ok")
 
 
+def _records(compose: list[str]) -> list[dict]:
+    """Each OTLP record of the collector's file."""
+    code = "print(open('/data/signals.jsonl', encoding='utf-8').read())"
+    shown = subprocess.run(
+        [*compose, "exec", "-T", "otlp-signals", "python", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return [json.loads(line) for line in shown.stdout.splitlines() if line.startswith("{")]
+
+
+def _seen_operations(compose: list[str], trace_id: str) -> dict[str, set[str]]:
+    """The actions of `OPERATIONS` in each of the three signals, for the trace of one journey.
+    A metric has no trace: it names the action only."""
+    events = {
+        e["body"]["payload"]["name"]
+        for e in _json_get(f"{OPENPANEL}/received")["accepted"]
+        if e["body"]["type"] == "track"
+        and e["body"]["payload"].get("properties", {}).get("trace_id") == trace_id
+    }
+    logs: set[str] = set()
+    metrics: set[str] = set()
+    delivery: set[str] = set()
+    for record in _records(compose):
+        for resource in record.get("resourceLogs", []):
+            for scope in resource["scopeLogs"]:
+                for entry in scope["logRecords"]:
+                    words = str(entry.get("body", {}).get("stringValue", "")).split()
+                    ours = entry.get("traceId") == trace_id and words[:2] == ["todo", "operation"]
+                    if ours and words[-1] == "outcome=ok":
+                        logs.add(words[2])
+        for resource in record.get("resourceMetrics", []):
+            for scope in resource["scopeMetrics"]:
+                for metric in scope["metrics"]:
+                    if metric["name"] != OPERATION_METRIC:
+                        continue
+                    for point in metric["sum"]["dataPoints"]:
+                        labels = {
+                            a["key"]: a["value"].get("stringValue") for a in point["attributes"]
+                        }
+                        if labels.get("outcome") == "ok":
+                            metrics.add(labels["operation"])
+        for resource in record.get("resourceSpans", []):
+            for scope in resource["scopeSpans"]:
+                delivery |= {
+                    span["name"] for span in scope["spans"] if span.get("traceId") == trace_id
+                }
+    return {"events": events, "logs": logs, "metrics": metrics, "spans": delivery}
+
+
+def check_journey(compose: list[str]) -> None:
+    """The whole journey from the host, then each action of it in the stand-ins: the product
+    event, the log line and the metric. The reminder runs in the `reminders` service."""
+    registered = [*compose, "exec", "-T", "reminders", "python", "/app/reminders.py"]
+    _wait(
+        "the reminder deployment is not registered",
+        lambda: subprocess.run([*registered, "--registered"], check=False).returncode == 0,
+        30,
+        1.0,
+    )
+    done = subprocess.run(
+        [sys.executable, "canary/todo/journey.py", APP, "--summary"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=150,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    report = json.loads(done.stdout)
+    missing: dict[str, list[str]] = {}
+
+    def complete() -> bool:
+        seen = _seen_operations(compose, report["trace_id"])
+        missing.clear()
+        for signal in ("events", "logs", "metrics"):
+            if lost := EVERY_OPERATION - seen[signal]:
+                missing[signal] = sorted(lost)
+        if "canary.reminder.deliver" not in seen["spans"]:
+            missing["spans"] = ["canary.reminder.deliver"]
+        return not missing
+
+    try:
+        _wait("actions of the journey are not in the stand-ins", complete, 30, 1.0)
+    except SystemExit:
+        print(f"stack: missing {missing}")
+        raise
+    print(
+        f"stack: journey ok; {len(EVERY_OPERATION)} actions in events, logs and metrics "
+        f"(trace {report['trace_id']})"
+    )
+
+
 def _complete(base_url: str, prompt: str) -> tuple[int, bytes]:
     body = {"model": "glm-4.5-air", "max_tokens": 512}
     body["messages"] = [{"role": "user", "content": prompt}]
@@ -583,6 +692,7 @@ def main() -> int:
             subprocess.run(["uv", "build", "--wheel", "--out-dir", "dist"], check=True, timeout=300)
             subprocess.run([*compose, "up", "--build", "-d"], check=True, timeout=900)
         check_app(compose)
+        check_journey(compose)
         check_llm_replay()
         check_smoke()
         check_gates()

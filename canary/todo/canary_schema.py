@@ -49,6 +49,12 @@ def _build() -> dict[str, Any]:
         Column("completed", Boolean, nullable=False, server_default=text("false")),
         Column("capability", capability, nullable=False, server_default="general"),
         Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+        Column("project", Text, nullable=True),
+        Column("due_at", DateTime(timezone=True), nullable=True),
+        Column("completed_at", DateTime(timezone=True), nullable=True),
+        Column("attachment_key", Text, nullable=True),
+        Column("remind_at", DateTime(timezone=True), nullable=True),
+        Column("reminded_at", DateTime(timezone=True), nullable=True),
     )
     Index("ix_todos_completed_created_at", todos.c.completed, todos.c.created_at)
     return {"METADATA": metadata, "TODOS": todos, "CAPABILITY": capability}

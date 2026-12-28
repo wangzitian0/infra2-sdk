@@ -9,8 +9,9 @@ import os
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC
+from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -22,6 +23,7 @@ from conftest import (
     load_todo_module,
     wire_fake_todo_pg,
 )
+from demo_data import demo_tasks
 from opentelemetry.sdk._logs.export import (
     InMemoryLogRecordExporter,
     SimpleLogRecordProcessor,
@@ -36,8 +38,10 @@ from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, UsageLim
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from report import build_prompt
 from starlette.testclient import TestClient
 
+from infra2_sdk.llm import LlmReplayServer
 from infra2_sdk.telemetry import Telemetry, redact
 
 models.ALLOW_MODEL_REQUESTS = False
@@ -56,6 +60,8 @@ SAMPLE_TODOS: list[dict[str, Any]] = [
         "completed": True,
         "capability": "redis",
         "created_at": "2026-11-20T05:01:00Z",
+        # Done yesterday, whatever day the test runs: the weekly report holds it.
+        "completed_at": (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
     },
 ]
 
@@ -97,8 +103,6 @@ def _sample_summary_json() -> str:
 
 
 def _seed_store(store: FakeTodoPgStore) -> None:
-    from datetime import datetime
-
     store.table_created = True
     for row in SAMPLE_TODOS:
         store.next_id += 1
@@ -109,6 +113,7 @@ def _seed_store(store: FakeTodoPgStore) -> None:
                 "completed": row["completed"],
                 "capability": row["capability"],
                 "created_at": datetime(2026, 11, 20, 5, 0, tzinfo=UTC),
+                "completed_at": row.get("completed_at"),
             }
         )
 
@@ -239,7 +244,7 @@ def test_summary_unconfigured_without_api_key_and_status_excludes_llm(
     assert body["status"] == "unconfigured"
     assert body["summary"] is None
     assert body["detail"] == "Missing LLM_API_KEY"
-    assert body["decoding_version"] == "todo.summary.v1"
+    assert body["decoding_version"] == "todo.summary.v2"
 
 
 @pytest.mark.parametrize("missing", ["LLM_PROVIDER", "LLM_SMALL_MODEL"])
@@ -315,7 +320,7 @@ async def test_summary_otel_spans_metrics_logs_and_redaction(
 
     assert res.status == "pass"
     assert res.todo_count == 2
-    assert res.decoding_version == "todo.summary.v1"
+    assert res.decoding_version == "todo.summary.v2"
     assert res.summary is not None
     assert res.summary.open_count == 1
     assert res.summary.completed_count == 1
@@ -331,14 +336,14 @@ async def test_summary_otel_spans_metrics_logs_and_redaction(
     # Dotted OTel attributes must align across spans, metrics, JSON logs, and OTLP LogRecords.
     chat_attrs = dict(chat_spans[0].attributes or {})
     assert chat_attrs["infra.llm.call_site"] == "todo.summary"
-    assert chat_attrs["infra.llm.decoding_version"] == "todo.summary.v1"
+    assert chat_attrs["infra.llm.decoding_version"] == "todo.summary.v2"
     assert chat_attrs["infra.llm.prompt_sha256"] == res.prompt_sha256
 
     # Privacy/redaction: include_content=False & include_model_request_parameters=False.
     serialized_spans = json.dumps([dict(s.attributes or {}) for s in spans], default=str)
     assert "SECRET_TODO_ALPHA_991" not in serialized_spans
     assert "One open Postgres check" not in serialized_spans
-    assert "Summarize recent infrastructure todo items" not in serialized_spans
+    assert "Write a weekly review of a to-do list" not in serialized_spans
     assert "model_request_parameters" not in serialized_spans
     assert "gen_ai.system_instructions" not in serialized_spans
     assert "final_result" not in chat_attrs
@@ -353,7 +358,7 @@ async def test_summary_otel_spans_metrics_logs_and_redaction(
     assert len(dur_attrs) >= 1
     assert any(
         a.get("infra.llm.call_site") == "todo.summary"
-        and a.get("infra.llm.decoding_version") == "todo.summary.v1"
+        and a.get("infra.llm.decoding_version") == "todo.summary.v2"
         for a in dur_attrs
     )
 
@@ -641,3 +646,43 @@ async def test_todo_summary_zai_stub_stream(monkeypatch: pytest.MonkeyPatch) -> 
     assert res.summary is not None
     assert res.summary.headline.strip()
     assert res.summary.focus.strip()
+
+
+def _demo_rows(today: date) -> list[dict[str, Any]]:
+    return [row | {"id": at} for at, row in enumerate(demo_tasks(today), start=1)]
+
+
+def test_the_weekly_report_names_last_week_overdue_and_next_week() -> None:
+    prompt, count = build_prompt(_demo_rows(date(2026, 12, 29)), as_of=date(2026, 12, 29), limit=50)
+    done, late, soon = prompt.split("Overdue:")[0], prompt.split("Overdue:")[1], prompt
+    assert "Fit the new windows (6 days ago)" in done and "Measure every room" not in prompt
+    assert "Choose the lamps (4 days late)" in late
+    assert "Paint the walls (in 5 days)" in soon and "Install the cabinets" not in prompt
+    assert count == prompt.count("\n- ") - prompt.count("- (none)")
+    assert build_prompt(_demo_rows(date(2026, 12, 29)), as_of=date(2026, 12, 29), limit=3)[1] == 3
+
+
+async def test_a_recorded_weekly_report_replays_on_a_later_day(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Record the model once; the same list, weeks later, is the same prompt and replays."""
+    _configure_llm(monkeypatch, "test-zai-stub-key")
+    todo_mod = _load_todo_app()
+
+    async def report(today: date, base_url: str) -> Any:
+        monkeypatch.setenv("LLM_BASE_URL", base_url)
+        with models.override_allow_model_requests(True):
+            return await todo_mod.summarize_recent_todos(
+                limit=50, as_of=today, todos_loader=lambda _n: _demo_rows(today)
+            )
+
+    with _zai_llm_stub() as (upstream, seen):
+        with LlmReplayServer(tmp_path, upstream_url=upstream) as recording:
+            first = await report(date(2026, 12, 29), recording.base_url)
+        with LlmReplayServer(tmp_path) as replaying:
+            later = await report(date(2027, 3, 1), replaying.base_url)
+            assert (replaying.served, replaying.missed) == (1, 0)
+    assert len(seen) == 1, "the replay asked the model"
+    assert first.status == later.status == "pass", (first, later)
+    assert first.summary == later.summary and first.prompt_sha256 == later.prompt_sha256
+    assert first.todo_count == later.todo_count > 10

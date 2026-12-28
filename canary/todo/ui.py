@@ -130,7 +130,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .row { display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: .4rem 0; }
     .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #334155; }
     .pass { background: #064e3b; color: #34d399; } .fail { background: #7f1d1d; color: #fca5a5; } .unconfigured { background: #78350f; color: #fcd34d; }
-    input, button { padding: .45rem .7rem; border-radius: 6px; border: 1px solid #374151; background: #0f172a; color: #f8fafc; cursor: pointer; }
+    input, button, select, .button { padding: .45rem .7rem; border-radius: 6px; border: 1px solid #374151; background: #0f172a; color: #f8fafc; cursor: pointer; font-size: 13px; }
+    .meta { color: #94a3b8; font-size: 12px; }
+    #notices div { background: #064e3b; color: #a7f3d0; border-radius: 8px; padding: .5rem .8rem; margin-bottom: .5rem; }
   </style>
 </head>
 <body>
@@ -142,31 +144,109 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <button id="probeBtn" onclick="runInfraProbe()">Run Probes</button>
     <div id="radarGrid"></div>
   </div>
+  <div id="notices" role="status"></div>
   <div class="card">
     <div class="row">
       <strong>Todos</strong>
-      <button id="summaryBtn" onclick="summarizeTodos()">Summarize (LLM)</button>
+      <select id="viewSelect" onchange="chooseView(this.value)">
+        <option value="all">All</option>
+        <option value="last_week">Done last week</option>
+        <option value="next_week">Due next week</option>
+      </select>
+      <button id="summaryBtn" onclick="weeklyReport()">Weekly report</button>
     </div>
-    <div id="todoSummaryBox" style="display:none;font-size:13px;margin:.5rem 0;"></div>
+    <div id="todoSummaryBox" style="display:none;font-size:13px;margin:.5rem 0;white-space:pre-line;"></div>
     <form onsubmit="addTodo(event)" class="row">
       <input id="todoInput" placeholder="New todo..." required style="flex:1">
+      <input id="dueInput" type="date" aria-label="Due date">
       <button type="submit">Add</button>
     </form>
     <div id="todoList"></div>
+    <div class="row"><span class="meta">The chosen view is kept in your session.</span><button onclick="endSession()">End session</button></div>
   </div>
   <div style="font-size:12px;color:#64748b">infra2 canary • ${GIT_COMMIT_SHA} • https://${CANARY_DOMAIN}</div>
   <script>
     const esc = (s) => s.replace(/[&<>"']/g, (m) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[m]));
-    async function loadTodos() {
-      const res = await fetch('/api/todos'); if (!res.ok) return;
-      const items = await res.json();
-      document.getElementById('todoList').innerHTML = items.map((t) =>
-        `<div class="row"><label><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTodo(${t.id},${!t.completed})"> ${esc(t.title)} [${esc(t.capability)}]</label><button onclick="deleteTodo(${t.id})">Delete</button></div>`
-      ).join('');
+    const WEEK = 7 * 86400000;
+    let view = 'all';
+    let poll = null;
+    const waiting = new Map();
+    const api = (path, method = 'GET', body) => fetch(path, {method, headers: body === undefined ? {} : {'Content-Type':'application/json'}, body: body === undefined ? undefined : JSON.stringify(body)});
+    function notify(text) { const n = document.createElement('div'); n.textContent = text; document.getElementById('notices').appendChild(n); setTimeout(() => n.remove(), 30000); }
+    function inView(t) {
+      const now = Date.now();
+      if (view === 'last_week') return Boolean(t.completed_at) && now - Date.parse(t.completed_at) <= WEEK;
+      if (view === 'next_week') return !t.completed && Boolean(t.due_at) && Date.parse(t.due_at) - now <= WEEK;
+      return true;
     }
-    async function addTodo(e) { e.preventDefault(); const i = document.getElementById('todoInput'); const res = await fetch('/api/todos', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:i.value,capability:'postgres'})}); if (res.ok) window.op?.('track', 'canary_todo_created_ui', { capability: 'postgres' }); i.value=''; loadTodos(); }
-    async function toggleTodo(id, completed) { await fetch('/api/todos/'+id, {method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({completed})}); loadTodos(); }
-    async function deleteTodo(id) { await fetch('/api/todos/'+id, {method:'DELETE'}); loadTodos(); }
+    function watchReminders(items) {
+      const ids = new Set(items.map((t) => t.id));
+      for (const t of items) {
+        if (t.remind_at && !t.reminded_at) waiting.set(t.id, t.title);
+        else if (t.reminded_at && waiting.delete(t.id)) notify(`Reminder: ${t.title}`);
+      }
+      for (const id of waiting.keys()) if (!ids.has(id)) waiting.delete(id);
+      clearTimeout(poll);
+      if (waiting.size) poll = setTimeout(loadTodos, 2000);
+    }
+    function row(t) {
+      const due = t.due_at ? ` · due ${esc(t.due_at.slice(0, 10))}` : '';
+      const file = t.attachment_key
+        ? `<button data-act="download" data-key="${esc(t.attachment_key)}">Quote</button>`
+        : '<label class="button">Attach quote<input type="file" accept="text/plain,.txt" data-act="attach" hidden></label>';
+      return `<div class="row" data-id="${t.id}" data-key="${esc(t.attachment_key || '')}"><label style="flex:1"><input type="checkbox" data-act="toggle" ${t.completed?'checked':''}> ${esc(t.title)} <span class="meta">[${esc(t.capability)}]${due}</span></label>${file}<button data-act="remind">Remind in 10s</button><button data-act="delete">Delete</button></div>`;
+    }
+    async function loadTodos() {
+      const res = await api('/api/todos'); if (!res.ok) return;
+      const items = await res.json();
+      watchReminders(items);
+      document.getElementById('todoList').innerHTML = items.filter(inView).map(row).join('');
+    }
+    async function addTodo(e) {
+      e.preventDefault();
+      const title = document.getElementById('todoInput'); const due = document.getElementById('dueInput');
+      const body = {title: title.value, capability: 'postgres'};
+      if (due.value) body.due_at = `${due.value}T12:00:00Z`;
+      const res = await api('/api/todos', 'POST', body);
+      if (res.ok) window.op?.('track', 'canary_todo_created_ui', { capability: 'postgres' });
+      title.value = ''; due.value = ''; loadTodos();
+    }
+    async function attach(id, file) {
+      const name = file.name.replace(/[^A-Za-z0-9._-]/g, '_').slice(-100) || 'quote.txt';
+      const res = await fetch('/api/attachments/' + name, {method:'PUT', headers:{'Content-Type':'text/plain'}, body: file});
+      if (!res.ok) return notify('Upload failed: text files up to 64 KiB only');
+      await api('/api/todos/' + id, 'PATCH', {attachment_key: (await res.json()).key});
+    }
+    document.getElementById('todoList').addEventListener('change', async (e) => {
+      const line = e.target.closest('[data-id]'); const act = e.target.dataset.act;
+      if (act === 'toggle') await api('/api/todos/' + line.dataset.id, 'PATCH', {completed: e.target.checked});
+      else if (act === 'attach' && e.target.files[0]) await attach(line.dataset.id, e.target.files[0]);
+      else return;
+      loadTodos();
+    });
+    document.getElementById('todoList').addEventListener('click', async (e) => {
+      const line = e.target.closest('[data-id]'); const act = e.target.dataset.act;
+      if (act === 'download') {
+        const res = await api('/api/attachments/presign?key=' + encodeURIComponent(e.target.dataset.key));
+        if (res.ok) window.open((await res.json()).url, '_blank', 'noopener');
+        return;
+      }
+      if (act === 'remind') {
+        const res = await api(`/api/todos/${line.dataset.id}/remind`, 'POST', {seconds: 10});
+        if (!res.ok) notify('Reminder not scheduled: ' + ((await res.json()).error || res.status));
+      } else if (act === 'delete') {
+        if (line.dataset.key) await api('/api/attachments?key=' + encodeURIComponent(line.dataset.key), 'DELETE');
+        await api('/api/todos/' + line.dataset.id, 'DELETE');
+      } else return;
+      loadTodos();
+    });
+    async function loadSession() {
+      const res = await api('/api/session'); if (!res.ok) return;
+      view = (await res.json()).view;
+      document.getElementById('viewSelect').value = view;
+    }
+    async function chooseView(value) { view = value; await api('/api/session', 'PUT', {view: value}); loadTodos(); }
+    async function endSession() { await api('/api/session', 'DELETE'); await loadSession(); loadTodos(); }
     async function runInfraProbe() {
       const res = await fetch('/api/canary/status'); const data = await res.json();
       window.op?.('track', 'canary_probe_clicked');
@@ -174,13 +254,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         `<div class="row"><span>${esc(k)}</span><span class="badge ${esc(v.status)}">${esc(v.status.toUpperCase())} (${v.latency_ms ?? 0}ms)</span></div>`
       ).join('');
     }
-    async function summarizeTodos() {
-      const box = document.getElementById('todoSummaryBox'); box.style.display='block';
-      const res = await fetch('/api/todos/summary', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({limit:20,stream:false})});
-      const d = await res.json();
-      box.textContent = d.summary ? `${d.summary.headline} — ${d.summary.focus}` : (d.detail || d.error || d.status);
+    async function weeklyReport() {
+      const box = document.getElementById('todoSummaryBox'); box.style.display = 'block'; box.textContent = 'Writing…';
+      const res = await api('/api/todos/summary', 'POST', {limit: 50, stream: false});
+      const d = await res.json(); const r = d.summary;
+      box.textContent = r
+        ? [r.headline, r.done_last_week, r.overdue, r.next_week, r.focus].filter(Boolean).join('\\n')
+        : (d.detail || d.error || d.status);
     }
-    loadTodos(); runInfraProbe();
+    loadSession().finally(loadTodos); runInfraProbe();
   </script>
 </body>
 </html>

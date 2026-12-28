@@ -1,11 +1,15 @@
 """One user journey against a running Canary Todo, under one trace id. Standard library only.
 
-    python journey.py <base_url> [--read-only] [--summary]
+    python journey.py <base_url> [--read-only | --summary | --seed]
 
-Steps: health; create a todo, list it, complete it; upload a text file, presign it, download it
-and compare the bytes; delete the file and the todo; check that both are gone. A failed step
-does not stop the later ones, so the cleanup runs. `--read-only` sends GETs only (health and
-list). `--summary` adds the LLM summary, which calls a model and, behind a login wall, fails.
+Steps, as one user renovating a flat would take them: health; open a session and keep a view;
+create a task, list it, move its due date, complete it; ask for a reminder in ten seconds; upload
+a quote, attach it to the task, presign it, download it and compare the bytes; delete the file;
+wait for the reminder; delete the task; check that both are gone; end the session. A failed step
+does not stop the later ones, so the cleanup runs. `COMPONENT_STEPS` names the steps of each
+component. `--read-only` sends GETs only (health and list). `--summary` adds the demo data
+(`demo_data.py`) and the weekly report, which calls a model and, behind a login wall, fails.
+`--seed` only makes the demo data.
 
 Each request carries a W3C `traceparent` with the trace id of the run, sampled, so that the
 server spans of the run can be found in the monitoring. The health route makes no span.
@@ -17,17 +21,40 @@ Prints one JSON line, `{"trace_id", "started_at", "finished_at", "ok",
 from __future__ import annotations
 
 import argparse
+import http.cookiejar
 import json
 import re
 import secrets
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+try:
+    from demo_data import PROJECT, TASKS, demo_tasks
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from demo_data import PROJECT, TASKS, demo_tasks
+
+# The steps that exercise each stand-in of the testkit. The two observers, `otlp` and
+# `openpanel`, watch every step; `stack_check.py` asks them.
+COMPONENT_STEPS = {
+    "postgres": ("create", "list", "move", "update", "delete_todo", "todo_gone"),
+    "redis": ("session_start", "session_view", "session_end"),
+    "s3": ("upload", "attach", "presign", "download", "delete_file", "file_gone"),
+    "llm": ("summary",),
+    "prefect": ("remind", "reminder"),
+}
+REMINDER_SECONDS = 10
+REMINDER_TIMEOUT_SECONDS = 90.0
+# The demo data is made again when it ends less than a week from today.
+DEMO_LAST_DAY = max(due for _, due, _ in TASKS)
+DEMO_FRESH_DAYS = 7
 TIMEOUT_SECONDS = 30.0
 SUMMARY_TIMEOUT_SECONDS = 90.0
 USER_AGENT = "canary-todo-journey/1.0"
@@ -54,7 +81,9 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def run(base_url: str, *, read_only: bool = False, summary: bool = False) -> dict[str, Any]:
+def run(
+    base_url: str, *, read_only: bool = False, summary: bool = False, seed_only: bool = False
+) -> dict[str, Any]:
     """Run the journey and return its report."""
     base = base_url.rstrip("/")
     trace_id = secrets.token_hex(16)
@@ -63,6 +92,8 @@ def run(base_url: str, *, read_only: bool = False, summary: bool = False) -> dic
     content = f"canary journey {trace_id}\n".encode()
     made: dict[str, Any] = {}
     steps: list[dict[str, Any]] = []
+    jar = http.cookiejar.CookieJar()
+    app_opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
 
     def send(
         method: str,
@@ -70,16 +101,20 @@ def run(base_url: str, *, read_only: bool = False, summary: bool = False) -> dic
         data: bytes | None = None,
         content_type: str = "",
         timeout: float = TIMEOUT_SECONDS,
+        extra: Mapping[str, str] | None = None,
     ) -> tuple[int, bytes]:
         headers = {
             "User-Agent": USER_AGENT,
             "traceparent": f"00-{trace_id}-{secrets.token_hex(8)}-01",
+            **(extra or {}),
         }
         if content_type:
             headers["Content-Type"] = content_type
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        # The session cookie goes to the App only, not to the object store of a presigned URL.
+        opener = app_opener if url.startswith(base) else _OPENER
         try:
-            with _OPENER.open(request, timeout=timeout) as response:
+            with opener.open(request, timeout=timeout) as response:
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
             with error:
@@ -110,9 +145,51 @@ def run(base_url: str, *, read_only: bool = False, summary: bool = False) -> dic
         _check(state == "healthy", f"status={state!r} reasons={body.get('reasons')!r}")
         return "status=healthy"
 
+    def session_start() -> str:
+        body = call("GET", "/api/session")
+        _check(body["new"] is True, "the App gave an old session to a new client")
+        made["session"] = next((c.value for c in jar if c.name == "todo_session"), "")
+        _check(bool(made["session"]), "no session cookie")
+        return f"view={body['view']}"
+
+    def session_view() -> str:
+        need("session")
+        call("PUT", "/api/session", json_body={"view": "next_week"})
+        body = call("GET", "/api/session")
+        _check(body["view"] == "next_week" and body["new"] is False, f"read back {body}")
+        return "view=next_week"
+
+    def session_end() -> str:
+        cookie = {"Cookie": f"todo_session={need('session')}"}
+        call("DELETE", "/api/session")
+        got, _ = send(
+            "PUT",
+            base + "/api/session",
+            data=b'{"view": "all"}',
+            content_type="application/json",
+            extra=cookie,
+        )
+        _check(got == 404, f"HTTP {got}: the ended session still answers")
+        return "ended"
+
+    def due(days: int) -> str:
+        day = datetime.now(UTC) + timedelta(days=days)
+        return day.strftime("%Y-%m-%dT12:00:00Z")
+
     def create_todo() -> str:
-        made["todo"] = call("POST", "/api/todos", status=201, json_body={"title": title})["id"]
+        made["todo"] = call(
+            "POST",
+            "/api/todos",
+            status=201,
+            json_body={"title": title, "project": "journey", "due_at": due(1)},
+        )["id"]
         return f"id={made['todo']}"
+
+    def move_todo() -> str:
+        wanted = due(3)
+        body = call("PATCH", f"/api/todos/{need('todo')}", json_body={"due_at": wanted})
+        _check(body["due_at"] == wanted, f"due_at={body['due_at']}, not {wanted}")
+        return f"due_at={wanted}"
 
     def list_todos() -> str:
         ids = todo_ids()
@@ -123,13 +200,52 @@ def run(base_url: str, *, read_only: bool = False, summary: bool = False) -> dic
     def update_todo() -> str:
         body = call("PATCH", f"/api/todos/{need('todo')}", json_body={"completed": True})
         _check(body["completed"] is True, "the todo is not completed")
+        _check(bool(body["completed_at"]), "the completed todo has no completed_at")
         return "completed=true"
+
+    def remind() -> str:
+        body = call(
+            "POST",
+            f"/api/todos/{need('todo')}/remind",
+            status=202,
+            json_body={"seconds": REMINDER_SECONDS},
+        )
+        made["reminder"] = body["remind_at"]
+        return f"remind_at={body['remind_at']}"
+
+    def reminder() -> str:
+        need("reminder")
+        deadline = time.monotonic() + REMINDER_TIMEOUT_SECONDS
+        while True:
+            rows = {row["id"]: row for row in call("GET", "/api/todos")}
+            if delivered := rows[made["todo"]]["reminded_at"]:
+                return f"delivered at {delivered}"
+            _check(
+                time.monotonic() < deadline,
+                f"no reminder after {REMINDER_TIMEOUT_SECONDS:.0f}s: is reminders.py running?",
+            )
+            time.sleep(1.0)
+
+    def seed() -> str:
+        today = datetime.now(UTC).date()
+        demo = [row for row in call("GET", "/api/todos") if row.get("project") == PROJECT]
+        days = [date.fromisoformat(row["due_at"][:10]) for row in demo if row.get("due_at")]
+        if days and max(days) >= today + timedelta(days=DEMO_FRESH_DAYS):
+            # The report as of the day the demo was made gives the same prompt on every run.
+            made["as_of"] = (max(days) - timedelta(days=DEMO_LAST_DAY)).isoformat()
+            return f"{len(demo)} demo task(s), as of {made['as_of']}"
+        for row in demo:
+            call("DELETE", f"/api/todos/{row['id']}")
+        for body in demo_tasks(today):
+            call("POST", "/api/todos", status=201, json_body=body)
+        made["as_of"] = today.isoformat()
+        return f"{len(TASKS)} demo task(s) made"
 
     def summarise() -> str:
         body = call(
             "POST",
             "/api/todos/summary",
-            json_body={"limit": 5, "stream": False},
+            json_body={"limit": 50, "stream": False, "project": PROJECT, "as_of": need("as_of")},
             timeout=SUMMARY_TIMEOUT_SECONDS,
         )
         _check(body["status"] == "pass", f"status={body['status']}: {body.get('detail')}")
@@ -145,6 +261,13 @@ def run(base_url: str, *, read_only: bool = False, summary: bool = False) -> dic
         )
         made["file"] = answer["key"]
         return f"key={made['file']}"
+
+    def attach() -> str:
+        body = call(
+            "PATCH", f"/api/todos/{need('todo')}", json_body={"attachment_key": need("file")}
+        )
+        _check(body["attachment_key"] == made["file"], "the task does not name the file")
+        return "attached"
 
     def presign() -> str:
         made["URL"] = presigned_url()
@@ -187,19 +310,29 @@ def run(base_url: str, *, read_only: bool = False, summary: bool = False) -> dic
     step("health", health)
     if read_only:
         step("list", list_todos)
+    elif seed_only:
+        step("seed", seed)
     else:
+        step("session_start", session_start)
+        step("session_view", session_view)
         step("create", create_todo)
         step("list", list_todos)
+        step("move", move_todo)
         step("update", update_todo)
+        step("remind", remind)
         if summary:
+            step("seed", seed)
             step("summary", summarise)
         step("upload", upload)
+        step("attach", attach)
         step("presign", presign)
         step("download", download)
         step("delete_file", delete_file)
+        step("reminder", reminder)
         step("delete_todo", delete_todo)
         step("file_gone", file_gone)
         step("todo_gone", todo_gone)
+        step("session_end", session_end)
 
     return {
         "trace_id": trace_id,
@@ -215,9 +348,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("base_url")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--read-only", action="store_true", help="send GETs only: health and list")
-    mode.add_argument("--summary", action="store_true", help="also run the LLM summary")
+    mode.add_argument("--summary", action="store_true", help="also run the weekly report")
+    mode.add_argument("--seed", action="store_true", help="only make the demo data")
     args = parser.parse_args(argv)
-    report = run(args.base_url, read_only=args.read_only, summary=args.summary)
+    report = run(args.base_url, read_only=args.read_only, summary=args.summary, seed_only=args.seed)
     print(json.dumps(report, separators=(",", ":")))
     return 0 if report["ok"] else 1
 
