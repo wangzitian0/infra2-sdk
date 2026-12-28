@@ -2,6 +2,20 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## [4.18.8] - 2026-12-28
+
+A patch of 4.18.7: the Canary Todo can be checked through a public link behind an access gate. It
+removes, renames and narrows no public Python name or parameter.
+
+### Changed
+
+- **Canary Todo** returns an upload itself (`GET /api/attachments/download`), and its page
+  downloads through that route: a presigned URL points at the object store, which a user outside
+  the network cannot reach.
+- **The journey** (`journey.py`) sends the headers of `JOURNEY_HEADERS` to the App for an access
+  gate, downloads through the App, opens the signed URL in the `presign` step, and has
+  `--no-presigned-fetch` for a place that cannot reach the store.
+
 ## [4.18.7] - 2026-12-28
 
 A patch of 4.18.6: the Canary Todo uses each component of the SDK and shows it in monitoring. It removes, renames and narrows no public Python name, parameter, option or manifest key.
