@@ -1,4 +1,4 @@
-"""Invariant 3 (4.16.Z contract freeze guard) and Invariant 5 boundary tests."""
+"""Invariant 3 (the public contract equals the baseline) and Invariant 5 boundary tests."""
 
 from __future__ import annotations
 

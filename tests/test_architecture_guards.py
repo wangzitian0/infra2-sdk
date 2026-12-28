@@ -215,7 +215,7 @@ def test_optional_extras_dev_and_ci_smoke_parity() -> None:
 
 
 def test_readme_and_module_documents_match_the_code() -> None:
-    """README: the version, the extras, and a link to each module document.
+    """README: the extras and a link to each module document; the starter pins this version.
     Each module document: each public name of its module."""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

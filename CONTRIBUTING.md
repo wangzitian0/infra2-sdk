@@ -60,7 +60,8 @@ trains.
 
 1. **Version** — `scripts/bump_version.sh patch|minor|major`. `pyproject.toml` holds the
    version; the script writes `uv.lock`, the wheel URL of `starter/pyproject.toml` and the
-   heading of the `## Unreleased` section. No other file holds it. *Auto*: the guard test.
+   heading of the `## Unreleased` section. No other file holds it. *Auto*: the guard test (the
+   starter URL), the Canary image build (`uv export --locked`).
 2. **Changes** — the section in `CHANGELOG.md` names each incompatible change
    and what replaces it. For each removed name or parameter, a search of infra2,
    finance_report and truealpha. *Manual*.
@@ -100,7 +101,8 @@ trains.
 An older minor line `X.Y` gets a patch release from its branch `release/X.Y` (#350), and only
 from it. The branch takes security fixes and the files that the Canary App of the line needs,
 nothing more. The ruleset `release lines` protects each `release/X.Y` as `main`: a pull
-request and the CI checks are required, and no force push or deletion is permitted.
+request and the CI checks are required, and no force push or deletion is permitted. A line cut
+from v4.18.7 or older has no `scripts/bump_version.sh`: follow the checklist of its own branch.
 
 1. **Fix on `main` first** — merge the fix to `main` through a pull request, as for each change.
 2. **Branch** — when `release/X.Y` does not exist, make it from the newest tag `vX.Y.Z` of
