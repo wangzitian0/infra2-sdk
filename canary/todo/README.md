@@ -127,7 +127,7 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
 - `env_manifest`: `python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo`
   (in `canary/todo`) fails when `env.manifest.json` is not the manifest of `CanarySettings`. To
   update it, run the same command with `export`.
-- `unit`: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
+- `unit`: `pytest canary/todo/tests`, four workers. PostgreSQL is a fake that refuses DDL; the LLM answers
   are stubbed by an in-process HTTP stub.
 - `stack`: `stack_check.py` sets `INFRA_SERVICE_ID` to the manifest `service` (`todo/app`) and
   starts `compose.yaml` with `docker compose` or `podman compose` (which runs Compose, not

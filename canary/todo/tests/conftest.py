@@ -143,7 +143,7 @@ class FakeTodoPgConnection:
             if "LIMIT %s" in normalized:
                 rows = rows[: values.pop(0)]
             return FakeTodoCursor([_tuple(r) for r in rows])
-        if normalized == "SELECT remind_at, reminded_at FROM todos WHERE id = %s":
+        if normalized == "SELECT remind_at, reminded_at FROM todos WHERE id = %s FOR UPDATE":
             rows = [r for r in self._store.rows if r["id"] == params[0]]
             return FakeTodoCursor([(r["remind_at"], r["reminded_at"]) for r in rows])
         if normalized.startswith("INSERT INTO todos"):

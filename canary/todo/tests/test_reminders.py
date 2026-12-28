@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import runpy
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
+import cloudpickle
 import pytest
 import reminders
 from conftest import load_todo_module, wire_fake_todo_pg
@@ -109,6 +115,29 @@ def test_the_latest_request_says_when_the_reminder_comes(app, monkeypatch) -> No
     assert client.post(f"/api/todos/{todo_id}/remind").status_code == 502
     assert store.rows[0]["remind_at"] == asked[1]  # the earlier reminder still stands
     assert reminders.mark_delivered(todo_id, asked[1], database) is True
+
+
+def test_the_flow_takes_its_parameters_where_the_runner_runs_it() -> None:
+    """The runner pickles the served flow out of the script and validates its parameters in a
+    child process. No unit call of `deliver` sees what fails there."""
+    script = Path(reminders.__file__)
+    served = runpy.run_path(str(script), run_name="served_script")["remind"]
+    runner = (
+        "import sys, cloudpickle\n"
+        "flow = cloudpickle.loads(sys.stdin.buffer.read())\n"
+        "asked = {'todo_id': 7, 'remind_at': '2026-01-01T00:00:00.000001+00:00'}\n"
+        "print(flow.validate_parameters(asked)['todo_id'])\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", runner],
+        input=cloudpickle.dumps(served),
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": str(script.parent)},
+        timeout=60,
+        check=False,
+    )
+
+    assert done.returncode == 0 and done.stdout.split()[-1] == b"7", done.stderr[-2000:]
 
 
 def test_the_server_refuses_to_serve_without_a_prefect_url(monkeypatch, capsys) -> None:

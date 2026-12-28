@@ -92,8 +92,10 @@ def deliver(todo_id: int, remind_at: datetime, traceparent: str = "") -> bool:
 
 
 @flow(name=REMINDER_FLOW, log_prints=False)
-def remind(todo_id: int, remind_at: datetime, traceparent: str = "") -> bool:
-    return deliver(todo_id, remind_at, traceparent)
+def remind(todo_id: int, remind_at: str, traceparent: str = "") -> bool:
+    # Built-in types only: the runner validates them in a child process, where an annotation that
+    # names an import of this script does not resolve, and every run fails.
+    return deliver(todo_id, datetime.fromisoformat(remind_at), traceparent)
 
 
 def registered(service: str) -> bool:

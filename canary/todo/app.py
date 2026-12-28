@@ -1181,7 +1181,7 @@ def fastapi_remind_todo(
 
     def _ask(conn: Any) -> tuple[dict[str, Any], tuple[Any, ...]] | None:
         before = conn.execute(
-            "SELECT remind_at, reminded_at FROM todos WHERE id = %s", (todo_id,)
+            "SELECT remind_at, reminded_at FROM todos WHERE id = %s FOR UPDATE", (todo_id,)
         ).fetchone()
         row = conn.execute(
             "UPDATE todos SET remind_at = %s, reminded_at = NULL WHERE id = %s "
