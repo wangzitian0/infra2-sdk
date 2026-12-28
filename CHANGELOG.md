@@ -9,7 +9,8 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   stand-ins, one check of each, and the App built from `.`. Each release publishes the template
   and its image `ghcr.io/wangzitian0/infra2-testkit` (`docs/testkit.md`).
 - **`testkit`**: `up`, `up`, `down` leaves no volume. The data of PostgreSQL, Redis and S3 is in
-  named volumes; the first `up` after this release starts them empty.
+  named volumes; the first `up` after this release starts them empty. A `docker compose down`
+  without `--volumes` now keeps that data for the next `up`.
 
 ## [4.18.8] - 2026-12-28
 
