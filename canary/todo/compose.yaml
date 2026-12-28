@@ -1,31 +1,64 @@
-# Canary Todo without a platform: the app on the stand-ins of the testkit (docs/testkit.md).
-# Every setting is declared once on CanarySettings (`canary_settings.py`).
+# Canary Todo without a platform: the App template of the testkit (docs/testkit.md), from the
+# files of this tree, plus what the Canary adds. Every setting is declared once on CanarySettings
+# (`canary_settings.py`).
 #
-#   rm -rf dist && uv build --wheel --out-dir dist   (the image installs this wheel)
+#   rm -rf dist && uv build --wheel --out-dir dist   (both images install this wheel)
 #   docker compose -f canary/todo/compose.yaml up --build --wait   (or `podman compose` that runs Compose)
 #   curl -f http://127.0.0.1:8000/api/canary/status
 # One project name, so a `down` of the Canary never touches another local project.
 name: infra2-canary-todo
 include:
-  # The stand-ins of this tree. An App outside this repository includes the path that
-  # `python -m infra2_sdk.testkit compose-file` prints for its installed SDK (docs/testkit.md).
+  # An App outside this repository includes the published template (starter/compose.yaml).
   - path:
       - ../../src/infra2_sdk/data/testkit.yaml
-      - testkit.override.yaml
+      - ../../src/infra2_sdk/data/testkit_app.yaml
+    project_directory: .
     env_file: testkit.env
 services:
-  s3-init:
-    # One shot: create the bucket with the SDK helper in the app image, then exit.
+  # The SDK image of the template, built from this tree.
+  check:
+    build:
+      context: ../..
+      dockerfile: testkit.Dockerfile
+
+  app:
     build:
       context: ../..
       dockerfile: canary/todo/Dockerfile
     image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
     pull_policy: ${CANARY_PULL_POLICY:-missing}
     depends_on:
+      s3-init:
+        condition: service_completed_successfully
+    # On top of the settings of the template.
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      # The service key, as infra2/infra3 sets it in each App container. Defaults to todo/app for
+      # copy-paste local runs; stack_check.py sets it from runtime-hooks.manifest.json.
+      INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:-todo/app}"
+      SERVICE_VERSION: ${SERVICE_VERSION:-local-standalone}
+      S3_BUCKET: ${S3_BUCKET:-canary-todo}
+      OTEL_SERVICE_NAME: platform-todo
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
+      OTEL_METRIC_EXPORT_INTERVAL: "1000"
+      OPENPANEL_HEALTH_URL: http://openpanel:4400/healthcheck
+      OPENPANEL_SCRIPT_URL: http://openpanel:4400/op1.js
+      OPENPANEL_ENVIRONMENT: ${ENVIRONMENT:-staging}
+      NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
+      NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT: ${ENVIRONMENT:-staging}
+      NEXT_PUBLIC_GIT_SHA: ${SERVICE_VERSION:-local-standalone}
+      LLM_PROVIDER: zai
+      LLM_SMALL_MODEL: glm-4.5-air
+
+  s3-init:
+    # One shot: create the bucket with the SDK helper in the app image, then exit.
+    image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
+    pull_policy: ${CANARY_PULL_POLICY:-missing}
+    depends_on:
       s3:
         condition: service_healthy
     restart: "no"
-    environment: &s3
+    environment:
       S3_ENDPOINT: http://s3:9000
       S3_BUCKET: ${S3_BUCKET:-canary-todo}
       S3_ACCESS_KEY: testkit-s3
@@ -37,67 +70,11 @@ services:
         from infra2_sdk.storage import S3
         S3.from_env().ensure_bucket()
 
-  todo:
-    image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
-    pull_policy: ${CANARY_PULL_POLICY:-missing}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      otlp-signals:
-        condition: service_healthy
-      openpanel:
-        condition: service_healthy
-      llm:
-        condition: service_healthy
-      s3-init:
-        condition: service_completed_successfully
-    environment:
-      <<: *s3
-      # A presigned URL names the S3 port of the host, where the journey runs.
-      S3_PUBLIC_ENDPOINT: http://127.0.0.1:${TESTKIT_S3_PORT:-29000}
-      ENVIRONMENT: ${ENVIRONMENT:-staging}
-      # The service key, as infra2/infra3 sets it in each App container. Defaults to todo/app for
-      # copy-paste local runs; stack_check.py sets it from runtime-hooks.manifest.json.
-      INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:-todo/app}"
-      SERVICE_VERSION: ${SERVICE_VERSION:-local-standalone}
-      DATABASE_URL: postgresql://testkit:testkit-postgres@postgres:5432/testkit
-      REDIS_URL: redis://:testkit-redis@redis:6379/0
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
-      OTEL_SERVICE_NAME: platform-todo
-      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
-      OTEL_METRIC_EXPORT_INTERVAL: "1000"
-      OPENPANEL_CLIENT_ID: local-canary-client
-      OPENPANEL_API_URL: http://openpanel:4400
-      OPENPANEL_HEALTH_URL: http://openpanel:4400/healthcheck
-      OPENPANEL_SCRIPT_URL: http://openpanel:4400/op1.js
-      OPENPANEL_ENVIRONMENT: ${ENVIRONMENT:-staging}
-      NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
-      NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT: ${ENVIRONMENT:-staging}
-      NEXT_PUBLIC_GIT_SHA: ${SERVICE_VERSION:-local-standalone}
-      LLM_PROVIDER: zai
-      LLM_BASE_URL: http://llm:8081/v1
-      LLM_SMALL_MODEL: glm-4.5-air
-      LLM_API_KEY: local-test-llm-key
-      PREFECT_API_URL: http://prefect:4200/api
-    ports:
-      - "127.0.0.1:8000:8000"
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
-      interval: 3s
-      timeout: 5s
-      retries: 20
-
   worker:
     image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
     pull_policy: ${CANARY_PULL_POLICY:-missing}
     depends_on:
-      todo:
+      app:
         condition: service_healthy
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-staging}
@@ -106,7 +83,7 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
       OTEL_SERVICE_NAME: platform-todo-worker
       OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
-    command: ["python", "/app/worker.py", "--interval", "30", "--health-url", "http://todo:8000/health"]
+    command: ["python", "/app/worker.py", "--interval", "30", "--health-url", "http://app:8000/health"]
 
   # Serves the reminder flow. A run is one task of this process, at the time the App asked for.
   reminders:
@@ -115,7 +92,7 @@ services:
     depends_on:
       prefect:
         condition: service_healthy
-      todo:
+      app:
         condition: service_healthy
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-staging}

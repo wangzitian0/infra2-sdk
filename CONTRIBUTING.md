@@ -48,7 +48,7 @@
 - Before a pull request, run lint and the tests of the change in one process:
   `uv run --no-sync ruff check . && uv run --no-sync ruff format --check . && uv run --no-sync pytest tests/test_<module>.py -x`.
   CI runs the full matrix (Python 3.11–3.13), `extras-smoke`, the README examples, the
-  `canary-todo` stack, `testkit` (each stand-in started from the wheel) and `starter-copy` (`starter/` copied out, locked, built and started;
+  `canary-todo` stack, `testkit` (each stand-in started from the wheel) and `starter-copy` (`starter/` copied out, locked and brought up with the App template of this tree;
   `uv build --wheel -o dist && scripts/starter_copy_check.sh dist/infra2_sdk-*.whl` replays it).
 - A change of behavior shows mutation evidence in its pull request: one edit at a time, and the
   test that fails for it.
@@ -63,9 +63,10 @@ Each release is a new Canary image and an infra2 pin PR, so fewer releases mean 
 trains.
 
 1. **Version** — `scripts/bump_version.sh patch|minor|major`. `pyproject.toml` holds the
-   version; the script writes `uv.lock`, the wheel URL of `starter/pyproject.toml` and the
-   heading of the `## Unreleased` section. No other file holds it. *Auto*: the guard test (the
-   starter URL), the Canary image build (`uv export --locked`).
+   version; the script writes `uv.lock`, the wheel URL of `starter/pyproject.toml`, the template
+   tag of `starter/compose.yaml` and the heading of the `## Unreleased` section. No other file
+   holds it. *Auto*: the guard test (the starter URL and tag), the Canary image build
+   (`uv export --locked`).
 2. **Changes** — the section in `CHANGELOG.md` names each incompatible change
    and what replaces it. For each removed name or parameter, a search of infra2,
    finance_report and truealpha. *Manual*.

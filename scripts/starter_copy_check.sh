@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Copy starter/ out of the repository as a team does, then show that the copy works (#413 slice S6):
-# lock it against the wheel of this run, build its image, start it with PostgreSQL, read both
-# health routes, and make a second Alembic revision. Any failed step fails the script.
+# lock it against the wheel of this run, bring it up with its compose.yaml (with the App template
+# of this tree in place of the published one), read both health routes, and make a second Alembic
+# revision. Any failed step fails the script.
 # Usage: scripts/starter_copy_check.sh <wheel of this run>
 set -euo pipefail
 
@@ -22,17 +23,17 @@ fi
 
 name="starter-copy-$$"
 work="$(mktemp -d)"
+app="$work/new-app"
+compose() { (cd "$app" && "$runtime" compose --project-name "$name" "$@"); }
 cleanup() {
-  "$runtime" rm -f "$name-app" "$name-db" >/dev/null 2>&1 || true
-  "$runtime" network rm "$name" >/dev/null 2>&1 || true
-  "$runtime" rmi -f "$name:img" >/dev/null 2>&1 || true
+  [ ! -f "$work/template.yaml" ] || compose down --volumes >/dev/null 2>&1 || true
+  "$runtime" rmi -f "$name-app" "$name-sdk" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
 case "$work" in
   "$repo"/*) echo "::error::the copy must live outside the repository"; exit 1 ;;
 esac
-app="$work/new-app"
 
 echo "::group::copy starter/ and point its SDK dependency at $(basename "$wheel")"
 mkdir -p "$app/vendor"
@@ -58,49 +59,48 @@ text = dockerfile.read_text(encoding="utf-8")
 anchor = "COPY pyproject.toml uv.lock ./"
 assert text.count(anchor) == 1, "starter/Dockerfile: one COPY of pyproject.toml and uv.lock"
 dockerfile.write_text(text.replace(anchor, "COPY vendor ./vendor\n" + anchor), encoding="utf-8")
+compose = app / "compose.yaml"
+pattern = r"oci://ghcr\.io/wangzitian0/infra2-testkit-app:v[0-9.]+"
+text, found = re.subn(pattern, "../template.yaml", compose.read_text(encoding="utf-8"))
+assert found == 1, "starter/compose.yaml: one include of the published App template"
+compose.write_text(text, encoding="utf-8")
 PY
 echo "::endgroup::"
 
-echo "::group::uv lock and build the image"
+echo "::group::uv lock"
 (cd "$app" && uv lock)
-"$runtime" build -t "$name:img" "$app"
 echo "::endgroup::"
 
-echo "::group::start the image with PostgreSQL"
-"$runtime" network create "$name" >/dev/null
-"$runtime" run -d --name "$name-db" --network "$name" --network-alias db \
-  -e POSTGRES_USER=app -e POSTGRES_PASSWORD=starter-copy-check -e POSTGRES_DB=app \
-  docker.io/library/postgres:16-alpine >/dev/null
-# The image starts a temporary server on its unix socket only, then the real one. Ask over TCP:
-# it opens only when the real server is up.
-ready=""
-for _ in $(seq 1 60); do
-  if "$runtime" exec "$name-db" pg_isready -h 127.0.0.1 -U app -d app >/dev/null 2>&1; then
-    ready=yes
-    break
-  fi
-  sleep 1
-done
-[ -n "$ready" ] || { echo "::error::PostgreSQL did not accept connections in 60 s"; exit 1; }
-"$runtime" run -d --name "$name-app" --network "$name" -p 127.0.0.1::8000 \
-  -e ENVIRONMENT=local_dev \
-  -e DATABASE_URL=postgresql://app:starter-copy-check@db:5432/app \
-  "$name:img" >/dev/null
-port="$("$runtime" port "$name-app" 8000/tcp | head -n 1)"
-port="${port##*:}"
-[ -n "$port" ] || { echo "::error::no host port for the App container"; exit 1; }
+echo "::group::the SDK image and the App template of this tree"
+mkdir -p "$work/sdk/dist"
+cp "$repo/pyproject.toml" "$repo/uv.lock" "$work/sdk/"
+cp "$wheel" "$work/sdk/dist/"
+"$runtime" build -t "$name-sdk" -f "$repo/testkit.Dockerfile" "$work/sdk"
+"$repo/scripts/testkit_template.sh" "$repo/src/infra2_sdk/data/testkit.yaml" "$name-sdk" \
+  >"$work/template.yaml"
 echo "::endgroup::"
 
 fail() {
   echo "::error::$1"
-  "$runtime" logs "$name-app" 2>&1 | tail -n 40 || true
+  compose logs --tail 40 check app || true
   exit 1
 }
 
-for _ in $(seq 1 90); do
-  [ "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/health" || true)" = 200 ] && break
-  sleep 1
+echo "::group::up --build --wait"
+# Free host ports: a stack of this machine does not stop the check. The S3 port is also part of
+# S3_PUBLIC_ENDPOINT, where 0 is no port, so it gets a number.
+for port in POSTGRES REDIS OTLP OTLP_GRPC OTLP_SIGNALS OPENPANEL LLM PREFECT APP; do
+  export "TESTKIT_${port}_PORT=0"
 done
+TESTKIT_S3_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+export TESTKIT_S3_PORT
+compose up --build --wait || fail "up --build --wait failed"
+compose logs --no-log-prefix check
+port="$(compose port app 8000)"
+port="${port##*:}"
+[ -n "$port" ] || fail "no host port for the App container"
+echo "::endgroup::"
+
 for route in /health /api/health; do
   code="$(curl -sS --max-time 10 -o "$work/body.json" -w '%{http_code}' "http://127.0.0.1:${port}${route}" || true)"
   [ "$code" = 200 ] || fail "GET $route gave HTTP $code, not 200"

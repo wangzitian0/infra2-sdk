@@ -6,11 +6,12 @@ From the repository root:
 
 1. Set `INFRA_SERVICE_ID` to the `service` of the hooks manifest, as infra2 sets the service
    key in each App container and hook environment. The App and the gates read it.
-   Start `canary/todo/compose.yaml` with `docker compose` or `podman compose`: the stand-ins
-   of the testkit (PostgreSQL, Redis, S3, an OpenTelemetry Collector, OpenPanel, the model)
-   and the App (its start command runs the migrations). With `SKIP_COMPOSE_BUILD=1` and a
-   built `infra2-canary-todo:local` image, it does not build; else it builds the wheel
-   (`uv build --wheel`) and the image from it.
+   Start `canary/todo/compose.yaml` with `docker compose` or `podman compose`: the App
+   template of the testkit (the stand-ins PostgreSQL, Redis, S3, an OpenTelemetry Collector,
+   OpenPanel, the model and Prefect, then the SDK's check of them) and the App (its start
+   command runs the migrations). With `SKIP_COMPOSE_BUILD=1` and both images built
+   (`infra2-canary-todo:local`, `infra2-testkit:local`), it does not build; else it builds the
+   wheel (`uv build --wheel`) and both images from it.
 2. Check the App: the status verdict and the health routes with the service key, Todo CRUD,
    the LLM summary and its SSE stream, `journey.py --read-only` in the image, the worker,
    `alembic check`, `delivery check-schema`, and what the stand-ins received: OTLP signals by
@@ -47,7 +48,8 @@ APP = "http://127.0.0.1:8000"
 LLM = "http://127.0.0.1:28081"
 OPENPANEL = "http://127.0.0.1:24400"
 OTLP_SIGNALS = "http://127.0.0.1:24319"
-IMAGE = "infra2-canary-todo:local"
+# The App and the SDK image of the template.
+IMAGES = ("infra2-canary-todo:local", "infra2-testkit:local")
 MANIFEST = "canary/todo/runtime-hooks.manifest.json"
 # The release that the stack serves: `SERVICE_VERSION` of the App in `compose.yaml`.
 STACK_RELEASE = "local-standalone"
@@ -122,7 +124,7 @@ def check_app(compose: list[str]) -> None:
                 "logs",
                 "--tail",
                 "40",
-                "todo",
+                "app",
                 "s3-init",
                 "s3",
                 "otlp",
@@ -211,7 +213,7 @@ def check_app(compose: list[str]) -> None:
 
     # The journey ships in the image. Read-only here: a presigned URL of this stack names a port
     # of the host; the job `app-images` runs the whole journey from the host (`journeys/`).
-    journey = [*compose, "exec", "-T", "todo", "python", "/app/journey.py"]
+    journey = [*compose, "exec", "-T", "app", "python", "/app/journey.py"]
     subprocess.run([*journey, "http://127.0.0.1:8000", "--read-only"], check=True, timeout=60)
     print("stack: journey.py --read-only in the image ok")
 
@@ -222,7 +224,7 @@ def check_app(compose: list[str]) -> None:
             "-T",
             "-e",
             "OTEL_SERVICE_NAME=platform-todo-worker",
-            "todo",
+            "app",
             "python",
             "/app/worker.py",
             "--once",
@@ -255,7 +257,7 @@ def check_app(compose: list[str]) -> None:
             "-T",
             "-e",
             "OTEL_SERVICE_NAME=platform-todo-worker",
-            "todo",
+            "app",
             "sh",
             "-c",
             'python /app/worker.py --interval 1 & pid=$!; sleep 2; kill -TERM "$pid"; wait "$pid"',
@@ -271,7 +273,7 @@ def check_app(compose: list[str]) -> None:
 
     # The migrations make what METADATA declares, and the database is at head: class A.
     subprocess.run(
-        [*compose, "exec", "-T", "todo", "alembic", "-c", "/app/alembic.ini", "check"],
+        [*compose, "exec", "-T", "app", "alembic", "-c", "/app/alembic.ini", "check"],
         check=True,
         timeout=60,
     )
@@ -280,7 +282,7 @@ def check_app(compose: list[str]) -> None:
             *compose,
             "exec",
             "-T",
-            "todo",
+            "app",
             "python",
             "-m",
             "infra2_sdk.delivery",
@@ -311,7 +313,7 @@ def check_app(compose: list[str]) -> None:
             *compose,
             "exec",
             "-T",
-            "todo",
+            "app",
             "python",
             "-m",
             "infra2_sdk.delivery",
@@ -328,7 +330,7 @@ def check_app(compose: list[str]) -> None:
             "    conn.execute(sys.argv[2])"
         )
         subprocess.run(
-            [*compose, "exec", "-T", "todo", "python", "-c", code, DB_URL, statement],
+            [*compose, "exec", "-T", "app", "python", "-c", code, DB_URL, statement],
             check=True,
             timeout=30,
         )
@@ -594,15 +596,18 @@ def main() -> int:
     subprocess.run([*compose, "down", "--volumes"], capture_output=True, check=False, timeout=300)
     try:
         built = subprocess.run(
-            [runtime, "image", "inspect", IMAGE], capture_output=True, check=False
+            [runtime, "image", "inspect", *IMAGES], capture_output=True, check=False
         )
         if os.environ.get("SKIP_COMPOSE_BUILD") == "1" and built.returncode == 0:
-            subprocess.run([*compose, "up", "--no-build", "-d"], check=True, timeout=300)
+            up = subprocess.run([*compose, "up", "--no-build", "-d"], check=False, timeout=300)
         else:
-            # The image installs the wheel in dist/: build it from this tree first.
+            # The images install the wheel in dist/: build it from this tree first.
             shutil.rmtree("dist", ignore_errors=True)
             subprocess.run(["uv", "build", "--wheel", "--out-dir", "dist"], check=True, timeout=300)
-            subprocess.run([*compose, "up", "--build", "-d"], check=True, timeout=900)
+            up = subprocess.run([*compose, "up", "--build", "-d"], check=False, timeout=900)
+        # One line for each component of the SDK's check; a broken one stops the App.
+        subprocess.run([*compose, "logs", "--no-log-prefix", "check"], check=False)
+        up.check_returncode()
         check_app(compose)
         check_journey(compose)
         check_llm_replay()

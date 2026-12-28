@@ -21,7 +21,7 @@ Staging, with a real LLM call, before an App moves to the release.
 | `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The check `health` of the SDK, which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
 | `journey.py` | One user journey against a running slot, under one trace id (below); it is in the image |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
-| `compose.yaml`, `testkit.env`, `testkit.override.yaml` | The App on the stand-ins of [the testkit](../../docs/testkit.md), the client id, key and model answer that the Canary asks of it, and Prefect without its profile |
+| `compose.yaml`, `testkit.env` | The App template of [the testkit](../../docs/testkit.md) from the files of this tree, with the settings of the Canary and `s3-init`, `worker` and `reminders` on top; the client id, key and model answer that the Canary asks of the stand-ins |
 | `ui.py` | The page at `/` |
 
 For a minimal new FastAPI App template with zero Canary probes or file renames, see [starter/README.md](../../starter/README.md).
@@ -140,7 +140,8 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
   starts `compose.yaml` with `docker compose` or `podman compose` (which runs Compose, not
   `podman-compose`):
   the stand-ins of [the testkit](../../docs/testkit.md) (PostgreSQL, Redis, S3, an
-  OpenTelemetry Collector, OpenPanel, the model and Prefect). It runs the whole journey and finds
+  OpenTelemetry Collector, OpenPanel, the model and Prefect), the SDK's check of them
+  (`check`), and the App. It runs the whole journey and finds
   each of its actions in the stand-ins, and it checks the
   migrations (`alembic check`), `delivery check-schema --manifest` (class A, no pending migration), the
   health routes, Todo CRUD, the LLM summary and its SSE stream, the worker, and what the
@@ -155,12 +156,14 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
   the image that the registry holds.
 
 - **Image and standalone runs.** `compose.yaml` defaults to `CANARY_TODO_IMAGE=infra2-canary-todo:local`
-  (`CANARY_PULL_POLICY=missing`), `S3_BUCKET=canary-todo`, `ENVIRONMENT=staging`, and
-  `SERVICE_VERSION=local-standalone`. Pass a published release image directly to run the same
+  (`CANARY_PULL_POLICY=missing`), `TESTKIT_IMAGE=infra2-testkit:local` (the SDK image of the
+  template, built by `testkit.Dockerfile`), `S3_BUCKET=canary-todo`, `ENVIRONMENT=staging`, and
+  `SERVICE_VERSION=local-standalone`. Pass the two published images of a release to run the same
   compose file without building:
 
   ```bash
   CANARY_TODO_IMAGE=ghcr.io/wangzitian0/infra2-canary-todo:vX.Y.Z \
+    TESTKIT_IMAGE=ghcr.io/wangzitian0/infra2-testkit:vX.Y.Z \
     SERVICE_VERSION=vX.Y.Z INFRA_SERVICE_ID=canary/app \
     docker compose -f canary/todo/compose.yaml up -d
   ```

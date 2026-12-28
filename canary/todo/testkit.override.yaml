@@ -1,5 +1,0 @@
-# The Canary uses every stand-in, the Prefect server too. In the testkit that one has the profile
-# `prefect`, which leaves it out of a plain `up`.
-services:
-  prefect:
-    profiles: !reset []
