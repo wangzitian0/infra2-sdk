@@ -416,7 +416,10 @@ def check_app(compose: list[str]) -> None:
 def _records(compose: list[str]) -> list[dict]:
     """Each whole OTLP record of the collector's file. The collector appends while this reads: a
     tail without its newline is a record that the next read gets."""
-    code = "import sys; sys.stdout.write(open('/data/signals.jsonl', encoding='utf-8').read())"
+    code = (
+        "import sys; sys.stdout.write("
+        "open('/data/signals.jsonl', encoding='utf-8', errors='replace').read())"
+    )
     shown = subprocess.run(
         [*compose, "exec", "-T", "otlp-signals", "python", "-c", code],
         capture_output=True,
