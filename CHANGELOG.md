@@ -2,9 +2,9 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.18.7] - 2026-12-28
 
-No public Python name of the SDK changes.
+A patch of 4.18.6: the Canary Todo uses each component of the SDK and shows it in monitoring. It removes, renames and narrows no public Python name, parameter, option or manifest key.
 
 ### Added
 
