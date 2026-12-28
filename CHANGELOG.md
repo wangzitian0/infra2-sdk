@@ -2,7 +2,7 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.18.9] - 2026-12-28
 
 - **`testkit` App template**: a new App gets its whole local environment from three lines of
   `compose.yaml` that include `oci://ghcr.io/wangzitian0/infra2-testkit-app:vX.Y.Z`: the seven
