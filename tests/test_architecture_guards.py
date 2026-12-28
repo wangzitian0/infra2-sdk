@@ -220,9 +220,7 @@ def test_readme_and_module_documents_match_the_code() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     version = pyproject["project"]["version"]
-    assert f"Release: `v{version}`" in readme
     wheel_url = f"/releases/download/v{version}/infra2_sdk-{version}-py3-none-any.whl"
-    assert wheel_url in readme
     assert wheel_url in (ROOT / "starter" / "pyproject.toml").read_text(encoding="utf-8")
     assert "## Versions" in readme
     for extra in pyproject["project"]["optional-dependencies"]:

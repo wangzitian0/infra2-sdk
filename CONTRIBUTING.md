@@ -58,9 +58,10 @@ Changes wait in the `## Unreleased` part of `CHANGELOG.md`, and one release hold
 Each release is a new Canary image and an infra2 pin PR, so fewer releases mean fewer Staging
 trains.
 
-1. **Version** — `version` in `pyproject.toml`, the `Release:` line and the wheel URL of
-   `README.md` and `starter/pyproject.toml`, and `uv lock`. *Auto*: the guard test compares them.
-2. **Changes** — a `## X.Y.Z - <date>` section in `CHANGELOG.md` with each incompatible change
+1. **Version** — `scripts/bump_version.sh patch|minor|major`. `pyproject.toml` holds the
+   version; the script writes `uv.lock`, the wheel URL of `starter/pyproject.toml` and the
+   heading of the `## Unreleased` section. No other file holds it. *Auto*: the guard test.
+2. **Changes** — the section in `CHANGELOG.md` names each incompatible change
    and what replaces it. For each removed name or parameter, a search of infra2,
    finance_report and truealpha. *Manual*.
 3. **Compatibility** — the rule of README "Versions": a line that an App pins changes
