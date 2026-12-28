@@ -414,8 +414,12 @@ def check_app(compose: list[str]) -> None:
 
 
 def _records(compose: list[str]) -> list[dict]:
-    """Each OTLP record of the collector's file."""
-    code = "print(open('/data/signals.jsonl', encoding='utf-8').read())"
+    """Each whole OTLP record of the collector's file. The collector appends while this reads: a
+    tail without its newline is a record that the next read gets."""
+    code = (
+        "import sys; sys.stdout.write("
+        "open('/data/signals.jsonl', encoding='utf-8', errors='replace').read())"
+    )
     shown = subprocess.run(
         [*compose, "exec", "-T", "otlp-signals", "python", "-c", code],
         capture_output=True,
@@ -423,7 +427,8 @@ def _records(compose: list[str]) -> list[dict]:
         check=True,
         timeout=30,
     )
-    return [json.loads(line) for line in shown.stdout.splitlines() if line.startswith("{")]
+    whole = shown.stdout.split("\n")[:-1]
+    return [json.loads(line) for line in whole if line.startswith("{")]
 
 
 def _seen_operations(compose: list[str], trace_id: str) -> dict[str, set[str]]:
