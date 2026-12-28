@@ -74,7 +74,7 @@ services:
     depends_on:
       check: {condition: service_completed_successfully}
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:8000/health',timeout=2)"]
       interval: 1s
       timeout: 3s
       retries: 60

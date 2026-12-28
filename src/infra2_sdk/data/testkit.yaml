@@ -13,6 +13,7 @@ x-receiver: &receiver
   # Python as the first process ignores SIGTERM: without this, `down` waits for the kill.
   init: true
 
+# No space in a `python -c` check: podman 4.9 splits its arguments at spaces.
 x-check: &check
   interval: 1s
   timeout: 3s
@@ -118,7 +119,7 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request as u; u.urlopen('http://otlp:13133/', timeout=2); u.urlopen('http://127.0.0.1:4319/signals', timeout=2)"
+        - "[__import__('urllib.request').request.urlopen(url,timeout=2)for(url)in('http://otlp:13133/','http://127.0.0.1:4319/signals')]"
 
   openpanel:
     <<: *receiver
@@ -131,7 +132,7 @@ services:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_OPENPANEL_PORT:-24400}", target: 4400}
     healthcheck:
       <<: *check
-      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:4400/received', timeout=2)"]
+      test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:4400/received',timeout=2)"]
 
   llm:
     <<: *receiver
@@ -146,7 +147,7 @@ services:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_LLM_PORT:-28081}", target: 8081}
     healthcheck:
       <<: *check
-      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8081/received', timeout=2)"]
+      test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:8081/received',timeout=2)"]
 
   prefect:
     image: ${TESTKIT_PREFECT_IMAGE:-prefecthq/prefect:3.9.9-python3.12}
@@ -160,7 +161,7 @@ services:
     healthcheck:
       <<: *check
       retries: 120
-      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:4200/api/health', timeout=2)"]
+      test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:4200/api/health',timeout=2)"]
 
 volumes:
   postgres-data:
