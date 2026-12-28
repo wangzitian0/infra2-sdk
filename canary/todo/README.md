@@ -36,7 +36,7 @@ step (`COMPONENT_STEPS`).
 |---|---|---|
 | PostgreSQL | add, list, move to another day, complete, delete a task | `create`, `list`, `move`, `update`, `delete_todo`, `todo_gone` |
 | Redis | keeps the chosen view in a session cookie; ending the session deletes it | `session_start`, `session_view`, `session_end` |
-| S3 | attach a quote to a task, download it by a presigned URL, compare, delete | `upload`, `attach`, `presign`, `download`, `delete_file`, `file_gone` |
+| S3 | attach a quote to a task, open its signed URL, download it through the App, compare, delete | `upload`, `attach`, `presign`, `download`, `delete_file`, `file_gone` |
 | LLM | ask for the weekly report over the demo | `seed`, `summary` (`--summary`) |
 | Prefect | "remind me in ten seconds"; the page shows the message | `remind`, `reminder` |
 | OTLP and OpenPanel | nothing: they watch | `stack_check.py` finds each action of the journey in a product event, a log line and a metric |
@@ -73,10 +73,12 @@ To check the monitoring, search for `trace_id`: each request carries it in a sam
 
 The upload routes: `PUT /api/attachments/{name}` takes a raw `text/plain` body of at most 64 KiB
 and answers 201 with `{"key": "uploads/<unique>-<name>"}`; `DELETE /api/attachments?key=...`
-deletes only under `uploads/`. The object is `<S3_KEY_PREFIX><key>`. The download is
-`GET /api/attachments/presign?key=...`, so where the journey runs must reach the URL: set
-`S3_PUBLIC_ENDPOINT` when `S3_ENDPOINT` is internal. The routes have no login of their own, as the
-todo routes have none.
+deletes only under `uploads/`. The object is `<S3_KEY_PREFIX><key>`.
+`GET /api/attachments/download?key=...` returns one upload through the App, so the object store
+need not be reachable from the user. `GET /api/attachments/presign?key=...` still issues a signed
+URL; the journey opens it too, so set `S3_PUBLIC_ENDPOINT` when `S3_ENDPOINT` is internal, or run
+it with `--no-presigned-fetch` where the store cannot be reached. The routes have no login of their
+own, as the todo routes have none.
 
 ## Rules it keeps
 

@@ -1,15 +1,19 @@
 """One user journey against a running Canary Todo, under one trace id. Standard library only.
 
-    python journey.py <base_url> [--read-only | --summary | --seed]
+    python journey.py <base_url> [--read-only | --summary | --seed] [--no-presigned-fetch]
 
 Steps, as one user renovating a flat would take them: health; open a session and keep a view;
 create a task, list it, move its due date, complete it; ask for a reminder in ten seconds; upload
-a quote, attach it to the task, presign it, download it and compare the bytes; delete the file;
-wait for the reminder; delete the task; check that both are gone; end the session. A failed step
-does not stop the later ones, so the cleanup runs. `COMPONENT_STEPS` names the steps of each
-component. `--read-only` sends GETs only (health and list). `--summary` adds the demo data
+a quote, attach it to the task, presign it, download it through the App and compare the bytes;
+delete the file; wait for the reminder; delete the task; check that both are gone; end the session.
+A failed step does not stop the later ones, so the cleanup runs. `COMPONENT_STEPS` names the steps
+of each component. `--read-only` sends GETs only (health and list). `--summary` adds the demo data
 (`demo_data.py`) and the weekly report, which calls a model and, behind a login wall, fails.
-`--seed` only makes the demo data.
+`--seed` only makes the demo data. The signed URL is opened too, unless `--no-presigned-fetch`
+says that this machine cannot reach the object store.
+
+Behind an access gate that wants request headers, put them in `JOURNEY_HEADERS` as a JSON object
+of strings. They go to the origin of <base_url> only.
 
 Each request carries a W3C `traceparent` with the trace id of the run, sampled, so that the
 server spans of the run can be found in the monitoring. The health route makes no span.
@@ -23,6 +27,7 @@ from __future__ import annotations
 import argparse
 import http.cookiejar
 import json
+import os
 import re
 import secrets
 import sys
@@ -81,11 +86,36 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _origin(url: str) -> tuple[str, str]:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.netloc
+
+
+def _gate_headers() -> dict[str, str]:
+    """`JOURNEY_HEADERS`. An error names the variable and never its value: it holds a secret."""
+    raw = os.environ.get("JOURNEY_HEADERS", "").strip()
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        value = None
+    if not isinstance(value, dict) or not all(isinstance(v, str) for v in value.values()):
+        raise ValueError("JOURNEY_HEADERS is not a JSON object of strings")
+    return value
+
+
 def run(
-    base_url: str, *, read_only: bool = False, summary: bool = False, seed_only: bool = False
+    base_url: str,
+    *,
+    read_only: bool = False,
+    summary: bool = False,
+    seed_only: bool = False,
+    fetch_presigned: bool = True,
 ) -> dict[str, Any]:
     """Run the journey and return its report."""
     base = base_url.rstrip("/")
+    gate = _gate_headers()
     trace_id = secrets.token_hex(16)
     started_at = _now()
     title = f"journey {trace_id}"
@@ -103,16 +133,19 @@ def run(
         timeout: float = TIMEOUT_SECONDS,
         extra: Mapping[str, str] | None = None,
     ) -> tuple[int, bytes]:
+        # The session cookie and the gate headers go to the App only, not to the object store of a
+        # presigned URL. No redirect is followed, so none of them travels on.
+        to_app = _origin(url) == _origin(base)
         headers = {
             "User-Agent": USER_AGENT,
             "traceparent": f"00-{trace_id}-{secrets.token_hex(8)}-01",
             **(extra or {}),
+            **(gate if to_app else {}),
         }
         if content_type:
             headers["Content-Type"] = content_type
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
-        # The session cookie goes to the App only, not to the object store of a presigned URL.
-        opener = app_opener if url.startswith(base) else _OPENER
+        opener = app_opener if to_app else _OPENER
         try:
             with opener.open(request, timeout=timeout) as response:
                 return response.status, response.read()
@@ -269,15 +302,23 @@ def run(
         _check(body["attachment_key"] == made["file"], "the task does not name the file")
         return "attached"
 
-    def presign() -> str:
-        made["URL"] = presigned_url()
-        return "URL issued"
-
-    def download() -> str:
-        got, body = send("GET", need("URL"))
+    def fetch_and_compare(url: str) -> str:
+        got, body = send("GET", url)
         _check(got == 200, f"HTTP {got}")
         _check(body == content, f"got {len(body)} bytes that differ from the upload")
         return f"{len(body)} bytes match"
+
+    def download_url() -> str:
+        return f"{base}/api/attachments/download?key={urllib.parse.quote(need('file'))}"
+
+    def presign() -> str:
+        url = presigned_url()
+        if not fetch_presigned:
+            return "URL issued, not fetched"
+        return f"URL issued, {fetch_and_compare(url)}"
+
+    def download() -> str:
+        return fetch_and_compare(download_url())
 
     def delete_file() -> str:
         call("DELETE", f"/api/attachments?key={urllib.parse.quote(need('file'))}")
@@ -289,7 +330,7 @@ def run(
         return "deleted"
 
     def file_gone() -> str:
-        got, _ = send("GET", presigned_url())
+        got, _ = send("GET", download_url())
         _check(got == 404, f"HTTP {got}, not 404")
         return "HTTP 404"
 
@@ -350,8 +391,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--read-only", action="store_true", help="send GETs only: health and list")
     mode.add_argument("--summary", action="store_true", help="also run the weekly report")
     mode.add_argument("--seed", action="store_true", help="only make the demo data")
+    parser.add_argument(
+        "--no-presigned-fetch",
+        action="store_true",
+        help="the object store is not reachable from here: issue the signed URL, do not open it",
+    )
     args = parser.parse_args(argv)
-    report = run(args.base_url, read_only=args.read_only, summary=args.summary, seed_only=args.seed)
+    report = run(
+        args.base_url,
+        read_only=args.read_only,
+        summary=args.summary,
+        seed_only=args.seed,
+        fetch_presigned=not args.no_presigned_fetch,
+    )
     print(json.dumps(report, separators=(",", ":")))
     return 0 if report["ok"] else 1
 
