@@ -8,7 +8,7 @@ Staging, with a real LLM call, before an App moves to the release.
 
 | File | Shows |
 |---|---|
-| `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; todos with a due date and a project on PostgreSQL (`/api/todos`); a session on Redis (`/api/session`); a text upload and delete on S3 with a presigned download (`/api/attachments`); a weekly report with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); a reminder on Prefect (`POST /api/todos/{id}/remind`); `/api/canary/status`; the health routes are those of `init_service` |
+| `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; todos with a due date and a project on PostgreSQL (`/api/todos`); a session on Redis (`/api/session`); a text upload and delete on S3, with a download through the App and a presigned URL (`/api/attachments`); a weekly report with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); a reminder on Prefect (`POST /api/todos/{id}/remind`); `/api/canary/status`; the health routes are those of `init_service` |
 | `operations.py` | Each thing that a user does, one name for each. A route of this table records a metric, a log line and, when it works, a product event |
 | `report.py` | The input of the weekly report: done in the last 7 days, overdue, due in the next 7, with days relative to `as_of` |
 | `reminders.py` | The process that serves the reminder flow; it is in the image (`python /app/reminders.py`) |
@@ -54,8 +54,13 @@ request. The reminder is delivered by another process, in the trace of the reque
 One command checks a running slot as a user would, with the standard library only:
 
 ```bash
-python journey.py <base_url> [--read-only | --summary | --seed]   # in the image: /app/journey.py
+python journey.py <base_url> [--read-only | --summary | --seed] [--no-presigned-fetch]
 ```
+
+In the image the script is `/app/journey.py`. `--no-presigned-fetch` is for a place that cannot
+reach the object store: the signed URL is then not opened. Behind an access gate, set
+`JOURNEY_HEADERS` to a JSON object of the headers that the gate wants; they go to the origin of
+`<base_url>` only.
 
 It takes the steps of the table above. The cleanup runs also after a failed step. The demo data
 stays: it is made once and again when it ends less than a week from today. `--read-only` sends

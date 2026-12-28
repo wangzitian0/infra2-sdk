@@ -227,7 +227,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     document.getElementById('todoList').addEventListener('click', async (e) => {
       const line = e.target.closest('[data-id]'); const act = e.target.dataset.act;
       if (act === 'download') {
-        window.location.assign('/api/attachments/download?key=' + encodeURIComponent(e.target.dataset.key));
+        const link = document.createElement('a');
+        link.href = '/api/attachments/download?key=' + encodeURIComponent(e.target.dataset.key);
+        link.download = '';  // a failed download must not leave the page
+        link.click();
         return;
       }
       if (act === 'remind') {
