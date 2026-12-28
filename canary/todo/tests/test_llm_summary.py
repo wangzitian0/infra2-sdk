@@ -686,3 +686,23 @@ async def test_a_recorded_weekly_report_replays_on_a_later_day(
     assert first.status == later.status == "pass", (first, later)
     assert first.summary == later.summary and first.prompt_sha256 == later.prompt_sha256
     assert first.todo_count == later.todo_count > 10
+
+
+def test_a_long_section_does_not_read_as_an_empty_week() -> None:
+    today = date(2026, 3, 10)
+    done = [
+        {"title": f"done {n:02d}", "completed": True, "completed_at": "2026-03-09T08:00:00Z"}
+        for n in range(25)
+    ]
+    late = [{"title": "pay the plumber", "due_at": "2026-03-01T08:00:00Z"}]
+    soon = [{"title": f"soon {n}", "due_at": "2026-03-12T08:00:00Z"} for n in range(3)]
+
+    prompt, count = build_prompt(done + late + soon, as_of=today, limit=5)
+
+    assert count == 5
+    assert "- pay the plumber (9 days late)" in prompt and "- soon 0 (in 2 days)" in prompt
+    assert "- and 23 more" in prompt and "- and 1 more" in prompt
+    assert prompt.count("- (none)") == 1  # only the tasks with no date: there are none
+
+    one, _ = build_prompt(done + late, as_of=today, limit=1)
+    assert "Overdue:\n- and 1 more" in one

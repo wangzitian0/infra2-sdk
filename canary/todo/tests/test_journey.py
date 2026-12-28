@@ -122,9 +122,9 @@ def stack(monkeypatch) -> Iterator[SimpleNamespace]:
 
     # Prefect is stood in for: the run that the App asks for happens at once, and does what
     # the flow does to the database (`reminders.mark_delivered`).
-    def schedule(todo_id: int, _at: Any, _service: str) -> None:
+    def schedule(todo_id: int, at: Any, _service: str) -> None:
         state.scheduled.append(todo_id)
-        assert reminders.mark_delivered(todo_id, os.environ["DATABASE_URL"])
+        assert reminders.mark_delivered(todo_id, at, os.environ["DATABASE_URL"])
 
     monkeypatch.setattr(todo_mod, "_schedule_reminder", schedule)
     monkeypatch.setattr(todo_mod.SUMMARY_RATE_LIMIT, "acquire", lambda cost=1: (True, 0.0))
@@ -395,3 +395,56 @@ def test_each_route_that_does_something_has_a_name_in_the_table(stack) -> None:
         if method != "HEAD" and not (method == "GET" and route.path in reads)
     }
     assert routes == set(OPERATIONS)
+
+
+def test_a_report_that_no_model_made_sends_no_product_event(stack, monkeypatch) -> None:
+    client = TestClient(stack.app)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    answer = client.post("/api/todos/summary", json={})
+
+    assert answer.status_code == 200 and answer.json()["status"] == "unconfigured"
+    assert stack.events == []
+
+
+def test_a_stream_that_breaks_after_its_first_words_sends_no_product_event(
+    stack, monkeypatch
+) -> None:
+    async def breaks(*_a: Any, **_k: Any) -> Any:
+        yield "Last week"
+        raise RuntimeError("the model went away")
+
+    async def whole(*_a: Any, **_k: Any) -> Any:
+        yield "Last week"
+
+    prepared = (1, "prompt", "sha", "model", None, None)
+    monkeypatch.setattr(stack.module, "_prepare_todo_summary", lambda **_k: prepared)
+    client = TestClient(stack.app)
+
+    monkeypatch.setattr(stack.module, "stream_text", breaks)
+    broken = client.post("/api/todos/summary", json={"stream": True})
+    assert broken.status_code == 200 and "event: error" in broken.text
+    assert stack.events == []
+
+    monkeypatch.setattr(stack.module, "stream_text", whole)
+    assert "event: done" in client.post("/api/todos/summary", json={"stream": True}).text
+    assert [name for name, _ in stack.events] == ["canary_report_generated"]
+
+
+def test_a_date_that_cannot_be_read_back_is_refused(stack) -> None:
+    client = TestClient(stack.app)
+    far = {"title": "t", "due_at": "0999-01-01T12:00:00Z"}
+
+    assert client.post("/api/todos", json=far).status_code == 400
+    assert stack.todos.rows == []
+
+
+def test_completing_a_done_task_again_keeps_its_day(stack) -> None:
+    client = TestClient(stack.app)
+    done = {"title": "t", "completed": True, "completed_at": "2026-01-01T09:00:00Z"}
+    todo_id = client.post("/api/todos", json=done).json()["id"]
+
+    again = client.patch(f"/api/todos/{todo_id}", json={"completed": True}).json()
+    assert again["completed_at"] == "2026-01-01T09:00:00Z"
+    opened = client.patch(f"/api/todos/{todo_id}", json={"completed": False}).json()
+    assert opened["completed_at"] is None
+    assert client.patch(f"/api/todos/{todo_id}", json={"completed": True}).json()["completed_at"]

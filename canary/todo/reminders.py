@@ -14,6 +14,7 @@ import argparse
 import logging
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from opentelemetry import metrics as otel_metrics
@@ -48,20 +49,20 @@ except ImportError:
 LOGGER = logging.getLogger("platform-todo-reminder")
 
 
-def mark_delivered(todo_id: int, database_url: str) -> bool:
+def mark_delivered(todo_id: int, remind_at: datetime, database_url: str) -> bool:
     """Mark the reminder of one todo delivered. False when there is nothing to deliver: the todo
-    is gone, or an earlier run delivered it."""
+    is gone, a run delivered it, or a later request moved the reminder to another time."""
     postgres = Postgres(url=database_url, connect_timeout=5.0, statement_timeout=5.0)
     with postgres.connection() as conn:
         row = conn.execute(
-            "UPDATE todos SET reminded_at = now() WHERE id = %s AND remind_at IS NOT NULL "
+            "UPDATE todos SET reminded_at = now() WHERE id = %s AND remind_at = %s "
             "AND reminded_at IS NULL RETURNING id",
-            (todo_id,),
+            (todo_id, remind_at),
         ).fetchone()
     return row is not None
 
 
-def deliver(todo_id: int, traceparent: str = "") -> bool:
+def deliver(todo_id: int, remind_at: datetime, traceparent: str = "") -> bool:
     """One delivery, with its span, log line, metric and product event."""
     cfg = CanarySettings.from_environ(os.environ)
     manifest = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
@@ -69,7 +70,7 @@ def deliver(todo_id: int, traceparent: str = "") -> bool:
         tracer = otel_trace.get_tracer("canary.reminder")
         parent = extract({"traceparent": traceparent}) if traceparent else None
         with tracer.start_as_current_span("canary.reminder.deliver", context=parent) as span:
-            delivered = mark_delivered(todo_id, cfg.database_url)
+            delivered = mark_delivered(todo_id, remind_at, cfg.database_url)
             outcome = "ok" if delivered else "nothing_to_deliver"
             span.set_attribute("canary.todo.id", todo_id)
             span.set_attribute("canary.reminder.outcome", outcome)
@@ -91,8 +92,8 @@ def deliver(todo_id: int, traceparent: str = "") -> bool:
 
 
 @flow(name=REMINDER_FLOW, log_prints=False)
-def remind(todo_id: int, traceparent: str = "") -> bool:
-    return deliver(todo_id, traceparent)
+def remind(todo_id: int, remind_at: datetime, traceparent: str = "") -> bool:
+    return deliver(todo_id, remind_at, traceparent)
 
 
 def registered(service: str) -> bool:

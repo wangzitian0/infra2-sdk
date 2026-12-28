@@ -143,6 +143,9 @@ class FakeTodoPgConnection:
             if "LIMIT %s" in normalized:
                 rows = rows[: values.pop(0)]
             return FakeTodoCursor([_tuple(r) for r in rows])
+        if normalized == "SELECT remind_at, reminded_at FROM todos WHERE id = %s":
+            rows = [r for r in self._store.rows if r["id"] == params[0]]
+            return FakeTodoCursor([(r["remind_at"], r["reminded_at"]) for r in rows])
         if normalized.startswith("INSERT INTO todos"):
             names = [n.strip() for n in normalized.split("(", 1)[1].split(")", 1)[0].split(",")]
             self._store.next_id += 1
@@ -154,11 +157,14 @@ class FakeTodoPgConnection:
         if normalized.startswith("UPDATE todos SET"):
             set_clause, where = normalized.split("UPDATE todos SET ", 1)[1].split(" WHERE ", 1)
             values = list(params)
-            todo_id = values.pop()
-            target = next((r for r in self._store.rows if r["id"] == todo_id), None)
-            if target is None or (
-                "remind_at IS NOT NULL AND reminded_at IS NULL" in where
-                and (target["remind_at"] is None or target["reminded_at"] is not None)
+            tail = where.split(" RETURNING ", 1)[0].count("%s")
+            matched = values[len(values) - tail :]
+            del values[len(values) - tail :]
+            target = next((r for r in self._store.rows if r["id"] == matched[0]), None)
+            if (
+                target is None
+                or ("AND remind_at = %s" in where and target["remind_at"] != matched[1])
+                or ("reminded_at IS NULL" in where and target["reminded_at"] is not None)
             ):
                 return FakeTodoCursor([])
             before = dict(target)
@@ -170,6 +176,10 @@ class FakeTodoPgConnection:
                     target[column] = not before["completed"]
                 elif value == "CASE WHEN completed THEN NULL ELSE now() END":
                     target[column] = None if before["completed"] else datetime.now(UTC)
+                elif value == "CASE WHEN completed THEN completed_at ELSE now() END":
+                    target[column] = (
+                        before["completed_at"] if before["completed"] else datetime.now(UTC)
+                    )
                 elif value == "now()":
                     target[column] = datetime.now(UTC)
                 elif value == "NULL":

@@ -26,17 +26,18 @@ from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import Body, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
+from opentelemetry import context as otel_context
 from opentelemetry import metrics as otel_metrics
 from opentelemetry import trace as otel_trace
 from opentelemetry.propagate import inject
-from pydantic import BaseModel, Field, StrictBool, StrictStr
+from pydantic import AfterValidator, BaseModel, Field, StrictBool, StrictStr
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from infra2_sdk import __version__ as _SDK_VERSION
@@ -298,13 +299,23 @@ class TodoItem(BaseModel):
     reminded_at: str | None = None
 
 
+def _in_range(value: datetime) -> datetime:
+    """A year far outside these cannot be read back, and one such row would fail every list."""
+    if not 1900 <= value.year <= 2200:
+        raise ValueError("a date of a task lies between the years 1900 and 2200")
+    return value
+
+
+TaskDate = Annotated[datetime, AfterValidator(_in_range)]
+
+
 class TodoCreateRequest(BaseModel):
     title: StrictStr | None = None
     completed: StrictBool = False
     capability: StrictStr = "general"
     project: StrictStr | None = Field(default=None, max_length=64)
-    due_at: datetime | None = None
-    completed_at: datetime | None = None
+    due_at: TaskDate | None = None
+    completed_at: TaskDate | None = None
 
 
 class TodoPatchRequest(BaseModel):
@@ -315,7 +326,7 @@ class TodoPatchRequest(BaseModel):
     completed: StrictBool | None = None
     capability: StrictStr | None = None
     project: StrictStr | None = Field(default=None, max_length=64)
-    due_at: datetime | None = None
+    due_at: TaskDate | None = None
     attachment_key: StrictStr | None = None
 
 
@@ -822,6 +833,27 @@ def _operation_outcome(status: int) -> str:
     return "rejected" if status < 500 else "failed"
 
 
+def _record_when_sent(body: Any, record: Callable[[bool], None]) -> Any:
+    """``body``, then ``record(sent in full)`` in the trace of the request: a stream can fail after
+    its status line says 200."""
+    request_context = otel_context.get_current()
+
+    async def sent() -> Any:
+        in_full = False
+        try:
+            async for chunk in body:
+                yield chunk
+            in_full = True
+        finally:
+            token = otel_context.attach(request_context)
+            try:
+                record(in_full)
+            finally:
+                otel_context.detach(token)
+
+    return sent()
+
+
 def _record_operation(operation: str, outcome: str, properties: Mapping[str, Any]) -> None:
     """The metric and the log line of one thing that a user did, and, when it worked, its
     product event. All three carry the trace of the request."""
@@ -858,11 +890,20 @@ class _ObservedRoute(APIRoute):
             except Exception:
                 _record_operation(operation, "failed", {})
                 raise
-            _record_operation(
-                operation,
-                _operation_outcome(response.status_code),
-                getattr(request.state, "event_properties", {}),
-            )
+
+            def record(in_full: bool = True) -> None:
+                # A route that answers 200 without doing the work says so in operation_outcome.
+                said = getattr(request.state, "operation_outcome", None)
+                _record_operation(
+                    operation,
+                    (said or _operation_outcome(response.status_code)) if in_full else "failed",
+                    getattr(request.state, "event_properties", {}),
+                )
+
+            if isinstance(response, StreamingResponse):
+                response.body_iterator = _record_when_sent(response.body_iterator, record)
+            else:
+                record()
             return response
 
         return observed
@@ -1038,9 +1079,12 @@ def fastapi_update_todo(
                 if val is not None:
                     updates.append(f"{col} = %s")
                     params.append(val)
-            if patch.completed is not None:
-                updates.append("completed_at = %s")
-                params.append(datetime.now(UTC) if patch.completed else None)
+            if patch.completed:  # a task that was done keeps the day it was done
+                updates.append(
+                    "completed_at = CASE WHEN completed THEN completed_at ELSE now() END"
+                )
+            elif patch.completed is not None:
+                updates.append("completed_at = NULL")
             for col in ("project", "due_at", "attachment_key"):
                 if col in patch.model_fields_set:
                     updates.append(f"{col} = %s")
@@ -1101,7 +1145,11 @@ def _schedule_reminder(todo_id: int, at: datetime, service: str) -> None:
     inject(carrier)
     run_deployment(
         f"{REMINDER_FLOW}/{service}",
-        parameters={"todo_id": todo_id, "traceparent": carrier.get("traceparent", "")},
+        parameters={
+            "todo_id": todo_id,
+            "remind_at": at.isoformat(),
+            "traceparent": carrier.get("traceparent", ""),
+        },
         scheduled_time=at,
         timeout=0,
         as_subflow=False,
@@ -1131,24 +1179,35 @@ def fastapi_remind_todo(
         )
     at = datetime.now(UTC) + timedelta(seconds=(payload or RemindRequest()).seconds)
 
-    def _set(value: datetime | None) -> dict[str, Any] | None:
-        def _update(conn: Any) -> dict[str, Any] | None:
-            row = conn.execute(
-                "UPDATE todos SET remind_at = %s, reminded_at = NULL WHERE id = %s "
-                f"RETURNING {TODO_COLUMNS}",
-                (value, todo_id),
-            ).fetchone()
-            return _row_to_todo(row) if row else None
+    def _ask(conn: Any) -> tuple[dict[str, Any], tuple[Any, ...]] | None:
+        before = conn.execute(
+            "SELECT remind_at, reminded_at FROM todos WHERE id = %s", (todo_id,)
+        ).fetchone()
+        row = conn.execute(
+            "UPDATE todos SET remind_at = %s, reminded_at = NULL WHERE id = %s "
+            f"RETURNING {TODO_COLUMNS}",
+            (at, todo_id),
+        ).fetchone()
+        return (_row_to_todo(row), tuple(before)) if row else None
 
-        return _with_todo_conn(_update)
+    def _put_back(before: tuple[Any, ...]) -> None:
+        # Only while it still holds what this request wrote: a newer request keeps its own.
+        _with_todo_conn(
+            lambda conn: conn.execute(
+                "UPDATE todos SET remind_at = %s, reminded_at = %s "
+                "WHERE id = %s AND remind_at = %s RETURNING id",
+                (*before, todo_id, at),
+            )
+        )
 
     def _do() -> Response:
-        if (todo := _set(at)) is None:
+        if (asked := _with_todo_conn(_ask)) is None:
             return JSONResponse(status_code=404, content={"error": "Todo not found"})
+        todo, before = asked
         try:
             _schedule_reminder(todo_id, at, cfg.canary_service_name)
-        except Exception as exc:  # noqa: BLE001 - no run: the todo must not wait for one
-            _set(None)
+        except Exception as exc:  # noqa: BLE001 - no run: the todo must not wait for this one
+            _put_back(before)
             detail = redact(exc)
             LOGGER.warning("reminder not scheduled: %s", detail)
             return JSONResponse(
@@ -1389,7 +1448,7 @@ async def summarize_recent_todos(
     },
 )
 async def fastapi_summarize_todos(
-    payload: TodoSummaryRequest | None = Body(default=None),
+    request: Request, payload: TodoSummaryRequest | None = Body(default=None)
 ) -> Response:
     allowed, retry_after = SUMMARY_RATE_LIMIT.acquire()
     if not allowed:
@@ -1405,7 +1464,10 @@ async def fastapi_summarize_todos(
     req = payload or TodoSummaryRequest()
     if req.stream:
         return await _stream_todos_summary_sse(
-            limit=req.limit, project=req.project, as_of=req.as_of
+            limit=req.limit,
+            project=req.project,
+            as_of=req.as_of,
+            on_failure=lambda: setattr(request.state, "operation_outcome", "failed"),
         )
     try:
         res = await summarize_recent_todos(
@@ -1413,6 +1475,8 @@ async def fastapi_summarize_todos(
         )
     except Exception as exc:  # noqa: BLE001
         return _summary_error_response(exc)
+    if res.status != PASS:  # no model: 200 for the caller, and no report was made
+        request.state.operation_outcome = "failed"
     return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
 
 
@@ -1453,7 +1517,13 @@ async def _stream_todos_summary_sse(
     project: str | None = None,
     as_of: date | None = None,
     todos_loader: Callable[[int], list[dict[str, Any]]] | None = None,
+    on_failure: Callable[[], None] | None = None,
 ) -> Response:
+    def _failed(exc: BaseException) -> tuple[int, str, str]:
+        if on_failure is not None:
+            on_failure()
+        return _summary_error(exc)
+
     try:
         prepared = _prepare_todo_summary(
             limit=limit,
@@ -1480,7 +1550,7 @@ async def _stream_todos_summary_sse(
             "prompt_sha256": p_sha,
         },
         done=usage_out,
-        on_error=_summary_error,
+        on_error=_failed,
     )
 
 

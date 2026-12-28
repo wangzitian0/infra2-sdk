@@ -63,7 +63,8 @@ def test_a_reminder_is_between_one_second_and_one_hour(app, seconds) -> None:
 def test_a_reminder_is_delivered_once_in_the_trace_of_its_request(app, monkeypatch) -> None:
     module, store, client = app
     todo_id = _todo(client)
-    monkeypatch.setattr(module, "_schedule_reminder", lambda *_a: None)
+    asked: list[Any] = []
+    monkeypatch.setattr(module, "_schedule_reminder", lambda _id, at, _s: asked.append(at))
     assert client.post(f"/api/todos/{todo_id}/remind").status_code == 202
 
     events: list[tuple[str, dict[str, Any]]] = []
@@ -74,8 +75,8 @@ def test_a_reminder_is_delivered_once_in_the_trace_of_its_request(app, monkeypat
     monkeypatch.setattr(otel_trace, "get_tracer_provider", lambda: provider)
     traceparent = f"00-{TRACE}-b7ad6b7169203331-01"
 
-    assert reminders.deliver(todo_id, traceparent) is True
-    assert reminders.deliver(todo_id, traceparent) is False  # a second run of the same reminder
+    assert reminders.deliver(todo_id, asked[0], traceparent) is True
+    assert reminders.deliver(todo_id, asked[0], traceparent) is False  # the same run twice
 
     assert store.rows[0]["reminded_at"] is not None
     assert [(name, props["trace_id"]) for name, props in events] == [
@@ -87,6 +88,27 @@ def test_a_reminder_is_delivered_once_in_the_trace_of_its_request(app, monkeypat
     delivery = [s for s in spans if s.name == "canary.reminder.deliver"]
     outcomes = [s.attributes["canary.reminder.outcome"] for s in delivery]
     assert outcomes == ["ok", "nothing_to_deliver"]
+
+
+def test_the_latest_request_says_when_the_reminder_comes(app, monkeypatch) -> None:
+    module, store, client = app
+    todo_id = _todo(client)
+    asked: list[Any] = []
+    monkeypatch.setattr(module, "_schedule_reminder", lambda _id, at, _s: asked.append(at))
+    for seconds in (10, 3600):
+        client.post(f"/api/todos/{todo_id}/remind", json={"seconds": seconds})
+
+    database = "postgresql://unused"
+    assert reminders.mark_delivered(todo_id, asked[0], database) is False  # the run at 10 s
+    assert store.rows[0]["reminded_at"] is None
+
+    def down(*_a: Any) -> None:
+        raise ConnectionError("prefect is down")
+
+    monkeypatch.setattr(module, "_schedule_reminder", down)
+    assert client.post(f"/api/todos/{todo_id}/remind").status_code == 502
+    assert store.rows[0]["remind_at"] == asked[1]  # the earlier reminder still stands
+    assert reminders.mark_delivered(todo_id, asked[1], database) is True
 
 
 def test_the_server_refuses_to_serve_without_a_prefect_url(monkeypatch, capsys) -> None:

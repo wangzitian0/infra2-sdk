@@ -31,7 +31,10 @@ def _days(count: int) -> str:
 
 
 def build_prompt(items: Sequence[Mapping[str, Any]], *, as_of: date, limit: int) -> tuple[str, int]:
-    """``(prompt, number of tasks in it)``: at most ``limit`` tasks, in the order of `SECTIONS`."""
+    """``(prompt, number of tasks in it)``: at most ``limit`` tasks under the four `SECTIONS`.
+
+    The sections take turns for a place, so a long one does not empty the others. A section that
+    lists fewer tasks than it has says how many it left out: it never reads as "(none)"."""
     found: list[list[tuple[int, str, str]]] = [[] for _ in SECTIONS]
     for item in items:
         title = str(item.get("title", ""))
@@ -47,13 +50,21 @@ def build_prompt(items: Sequence[Mapping[str, Any]], *, as_of: date, limit: int)
         elif ahead <= WINDOW_DAYS:
             found[2].append((ahead, title, "today" if ahead == 0 else f"in {_days(ahead)}"))
 
+    takes = [0] * len(SECTIONS)
+    while sum(takes) < limit:
+        waiting = [i for i, entries in enumerate(found) if takes[i] < len(entries)]
+        if not waiting:
+            break
+        for i in waiting[: limit - sum(takes)]:
+            takes[i] += 1
+
     lines: list[str] = []
-    used = 0
-    for heading, entries in zip(SECTIONS, found, strict=True):
-        take = sorted(entries)[: max(0, limit - used)]
-        used += len(take)
+    for heading, entries, count in zip(SECTIONS, found, takes, strict=True):
+        take = sorted(entries)[:count]
         lines.append(f"{heading}:")
         lines += [f"- {title} ({when})" if when else f"- {title}" for _, title, when in take]
-        if not take:
+        if not entries:
             lines.append("- (none)")
-    return "\n".join(lines), used
+        elif len(entries) > count:
+            lines.append(f"- and {len(entries) - count} more")
+    return "\n".join(lines), sum(takes)

@@ -51,7 +51,7 @@ COMPONENT_STEPS = {
     "prefect": ("remind", "reminder"),
 }
 REMINDER_SECONDS = 10
-REMINDER_TIMEOUT_SECONDS = 90.0
+REMINDER_TIMEOUT_SECONDS = 45.0
 # The demo data is made again when it ends less than a week from today.
 DEMO_LAST_DAY = max(due for _, due, _ in TASKS)
 DEMO_FRESH_DAYS = 7
