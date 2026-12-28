@@ -86,6 +86,10 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+# A header name of HTTP. A value is printable ASCII: http.client prints one that it refuses.
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+
+
 def _origin(url: str) -> tuple[str, str]:
     parts = urllib.parse.urlsplit(url)
     return parts.scheme, parts.netloc
@@ -100,8 +104,15 @@ def _gate_headers() -> dict[str, str]:
         value = json.loads(raw)
     except json.JSONDecodeError:
         value = None
-    if not isinstance(value, dict) or not all(isinstance(v, str) for v in value.values()):
-        raise ValueError("JOURNEY_HEADERS is not a JSON object of strings")
+    if not isinstance(value, dict) or not all(
+        _HEADER_NAME.fullmatch(name)
+        and name.lower() != "cookie"  # the journey holds its own session cookie
+        and isinstance(v, str)
+        and v.isascii()
+        and v.isprintable()
+        for name, v in value.items()
+    ):
+        raise ValueError("JOURNEY_HEADERS is not a JSON object of printable headers, no Cookie")
     return value
 
 
@@ -332,6 +343,9 @@ def run(
     def file_gone() -> str:
         got, _ = send("GET", download_url())
         _check(got == 404, f"HTTP {got}, not 404")
+        if fetch_presigned:  # ask the store too, not only the App
+            got, _ = send("GET", presigned_url())
+            _check(got == 404, f"the store answers HTTP {got}, not 404")
         return "HTTP 404"
 
     def todo_gone() -> str:

@@ -201,7 +201,7 @@ def test_the_journey_passes_and_the_server_spans_carry_its_trace_id(
     assert len(stack.scheduled) == 1
     trace_id = report["trace_id"]
     parents = [parent for _, _, parent in seen] + stack.downloads
-    assert len(stack.downloads) == 1  # the signed URL; the download goes through the App
+    assert len(stack.downloads) == 2  # the signed URL, before and after the delete
     for parent in parents:
         version, got, span_id, flags = parent.split("-")
         assert (version, got, len(span_id), flags) == ("00", trace_id, 16, "01"), parent
@@ -250,7 +250,7 @@ def test_the_gate_headers_reach_the_app_and_never_the_object_store(
 
     assert code == 0, report
     assert at_app and set(at_app) == {"open-sesame"}
-    assert stack.gate_at_store == [None]
+    assert stack.gate_at_store == [None, None]
     assert "open-sesame" not in json.dumps(report)
 
 
@@ -259,6 +259,29 @@ def test_a_malformed_gate_header_value_is_refused_without_showing_it(monkeypatch
     with pytest.raises(ValueError, match="JOURNEY_HEADERS") as refused:
         journey.main(["http://127.0.0.1:9", "--read-only"])
     assert "open-sesame" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{"X-Gate": "open-sesame\n"}, {"X-Gate": "open-sesame\r\nX: y"}, {"Cookie": "open-sesame"}],
+)
+def test_a_header_that_cannot_be_sent_is_refused_without_showing_it(
+    monkeypatch, capsys, headers
+) -> None:
+    monkeypatch.setenv("JOURNEY_HEADERS", json.dumps(headers))
+    with pytest.raises(ValueError, match="JOURNEY_HEADERS") as refused:
+        journey.main(["http://127.0.0.1:9", "--read-only"])
+    assert "open-sesame" not in str(refused.value) + capsys.readouterr().out
+
+
+def test_the_download_route_answers_with_a_file_that_the_browser_saves(stack) -> None:
+    client = TestClient(stack.app)
+    text = {"Content-Type": "text/plain; charset=utf-8"}
+    key = client.put("/api/attachments/a.txt", content=b"one", headers=text).json()["key"]
+    got = client.get("/api/attachments/download", params={"key": key})
+    assert (got.status_code, got.content) == (200, b"one")
+    assert got.headers["content-disposition"] == f'attachment; filename="{key.split("/")[-1]}"'
+    assert got.headers["x-content-type-options"] == "nosniff"
 
 
 def test_the_download_route_reaches_uploads_only(stack) -> None:
