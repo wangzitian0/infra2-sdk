@@ -930,9 +930,9 @@ def test_the_image_runs_as_the_user_of_the_platform_and_migrates_before_the_app(
     )
 
 
-def test_the_stack_check_cuts_each_gating_dependency_of_the_app() -> None:
-    """`stack_check.py` is not a test module: it cuts the dependencies that it lists, so the list
-    must be the gating dependencies of the App."""
+def test_the_stack_check_lists_each_gating_dependency_of_the_app() -> None:
+    """`stack_check.py` is not a test module: it expects a health check for each dependency that it
+    lists, so the list must be the gating dependencies of the App."""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("todo_stack_check", TODO_DIR / "stack_check.py")

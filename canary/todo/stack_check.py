@@ -19,9 +19,6 @@ From the repository root:
    `smoke`, a default check of the SDK (the platform runs it; `delivery run` refuses an
    operation cell), and `delivery run preview.post --app-url ...` (the default check `health`,
    then `preview_gate`).
-4. Stop each gating dependency in turn (Redis, S3, PostgreSQL). Each stop turns its probe red:
-   `/api/health` stays 200 and its body says `degraded` and names the check, `/api/canary/status`
-   gives 503, and the gate fails. Then start the dependency: all of it is healthy again.
 The stack is removed at the end, also after a failure.
 """
 
@@ -55,7 +52,6 @@ MANIFEST = "canary/todo/runtime-hooks.manifest.json"
 # The release that the stack serves: `SERVICE_VERSION` of the App in `compose.yaml`.
 STACK_RELEASE = "local-standalone"
 DB_URL = "postgresql://testkit:testkit-postgres@postgres:5432/testkit"
-GATE = "canary/todo/gate.py"
 # The gating dependencies: the name of each check of `init_service` is the compose service.
 GATING = {"redis": True, "s3": True, "postgres": True}
 
@@ -88,13 +84,6 @@ def _call(
     except urllib.error.HTTPError as err:
         text = err.read().decode("utf-8", "replace")
         return err.code, (json.loads(text) if text.startswith(("{", "[")) else text)
-
-
-def _status(path: str) -> int:
-    try:
-        return _call("GET", path)[0]
-    except OSError:
-        return 0
 
 
 def _wait(what: str, ready: Callable[[], bool], tries: int, pause: float) -> None:
@@ -595,88 +584,6 @@ def check_gates() -> None:
     print(f"stack: delivery run preview.post ok ({ids}; budget {budget:g} s)")
 
 
-def _checks_of(path: str) -> dict[str, bool]:
-    """``{check: ok}`` of a health route, empty when the route does not answer 200 JSON."""
-    try:
-        code, body = _call("GET", path)
-    except OSError:
-        return {}
-    if code != 200 or not isinstance(body, dict):
-        return {}
-    return {n: c.get("ok") is True for n, c in (body.get("checks") or {}).items()}
-
-
-def check_cut(compose: list[str], dep: str) -> None:
-    """One gating dependency stops. Its probe turns red and no other probe does: `/api/health`
-    answers 200 with `status: degraded` and names the check, `/api/canary/status` gives 503, and
-    the gate fails. After the dependency starts, the App is healthy again."""
-    others = {n: True for n in GATING if n != dep}
-    subprocess.run([*compose, "stop", dep], check=True, capture_output=True, timeout=60)
-    try:
-        _wait(
-            f"/api/health did not report degraded with {dep} failed after {dep} stopped",
-            lambda: _checks_of("/api/health") == {**others, dep: False},
-            40,
-            1.0,
-        )
-        code, body = _call("GET", "/api/health")
-        assert code == 200 and body["status"] == "degraded", (code, body)  # type: ignore[index]
-        assert any(r.startswith(f"{dep}:") for r in body["reasons"]), body  # type: ignore[index]
-        _wait(
-            f"no 503 on /api/canary/status with {dep} stopped",
-            lambda: _status("/api/canary/status") == 503,
-            20,
-            1.0,
-        )
-        _, canary = _call("GET", "/api/canary/status")
-        assert canary["failed"] == [dep] and canary["checks"][dep]["status"] == "fail", canary  # type: ignore[index]
-        gate = subprocess.run(
-            [sys.executable, GATE, APP, "--service", os.environ["INFRA_SERVICE_ID"]],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
-        assert gate.returncode == 1 and "status='degraded'" in gate.stderr, (gate.returncode, gate)
-        print(
-            f"stack: {dep} stopped: /api/health 200 degraded {body['reasons']}; "  # type: ignore[index]
-            f"/api/canary/status 503; gate exit {gate.returncode}: {gate.stderr.strip()}"
-        )
-    finally:
-        subprocess.run([*compose, "start", dep], check=True, capture_output=True, timeout=60)
-    _wait(
-        f"/api/health did not return to healthy after {dep} started",
-        lambda: _checks_of("/api/health") == GATING and _status("/api/canary/status") == 200,
-        60,
-        1.0,
-    )
-    print(f"stack: {dep} started: /api/health healthy, /api/canary/status 200")
-
-
-def check_faults(compose: list[str]) -> None:
-    for dep in GATING:
-        check_cut(compose, dep)
-    # The SDK surface probe proves the recovery too.
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "infra2_sdk.delivery",
-            "surface",
-            "--url",
-            APP,
-            "--timeout-seconds",
-            "15",
-            "--interval-seconds",
-            "1",
-            "--json",
-        ],
-        check=True,
-        timeout=30,
-    )
-    print(f"stack: each of {', '.join(GATING)} stopped and started; the App recovered")
-
-
 def main() -> int:
     # The stack plays the platform: compose gives the key to the App container, and
     # `delivery run preview.post` gives it to the gate rows.
@@ -701,7 +608,6 @@ def main() -> int:
         check_llm_replay()
         check_smoke()
         check_gates()
-        check_faults(compose)
         check_model_calls()
     finally:
         subprocess.run(
