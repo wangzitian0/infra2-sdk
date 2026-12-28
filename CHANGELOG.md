@@ -4,6 +4,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **Canary Todo**: `journey.py <base_url> [--read-only] [--summary]`, in the image: one journey (health, todo create/update/delete, upload, presigned download, cleanup) under one W3C trace id, with one JSON line of results. New routes `PUT /api/attachments/{name}` (`text/plain`, at most 64 KiB) and `DELETE /api/attachments?key=...` (under `uploads/` only). `compose.yaml` sets `S3_PUBLIC_ENDPOINT` to the S3 port of the host. No public Python name.
+
 ## [4.18.5] - 2026-12-27
 
 A patch of 4.18.4: it adds the `testkit` stand-ins and moves the Canary Todo onto them. It removes, renames and narrows no public Python name, parameter, option or manifest key.

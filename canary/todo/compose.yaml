@@ -53,6 +53,8 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *s3
+      # A presigned URL names the S3 port of the host, where the journey runs.
+      S3_PUBLIC_ENDPOINT: http://127.0.0.1:${TESTKIT_S3_PORT:-29000}
       ENVIRONMENT: ${ENVIRONMENT:-staging}
       # The service key, as infra2/infra3 sets it in each App container. Defaults to todo/app for
       # copy-paste local runs; stack_check.py sets it from runtime-hooks.manifest.json.

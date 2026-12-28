@@ -40,7 +40,7 @@ RUN set -eu; \
 
 COPY canary/todo/app.py canary/todo/ui.py canary/todo/canary_settings.py \
      canary/todo/canary_schema.py canary/todo/worker.py canary/todo/gate.py \
-     canary/todo/runtime-hooks.manifest.json canary/todo/alembic.ini /app/
+     canary/todo/journey.py canary/todo/runtime-hooks.manifest.json canary/todo/alembic.ini /app/
 COPY canary/todo/migrations /app/migrations
 
 ARG GIT_COMMIT_SHA=unknown
