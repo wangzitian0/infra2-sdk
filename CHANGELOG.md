@@ -15,6 +15,8 @@ removes, renames and narrows no public Python name or parameter.
 - **The journey** (`journey.py`) sends the headers of `JOURNEY_HEADERS` to the App for an access
   gate, downloads through the App, opens the signed URL in the `presign` step, and has
   `--no-presigned-fetch` for a place that cannot reach the store.
+- **Canary Todo**: `stack_check.py` no longer stops and starts Redis, S3 and PostgreSQL. It proves
+  the stack with its checks only.
 
 ## [4.18.7] - 2026-12-28
 
