@@ -24,6 +24,9 @@ jobs:
       TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
       RUN_ID: ${{ github.event.workflow_run.id }}
       IMAGE: ghcr.io/${{ github.repository_owner }}/infra2-canary-todo
+    outputs:
+      exists: ${{ steps.meta.outputs.exists }}
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -164,3 +167,28 @@ jobs:
             exit 1
           fi
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" dist/* --generate-notes --verify-tag "--latest=${LATEST}"
+
+  # The image and the App template of the testkit (docs/testkit.md). A job of its own, after the
+  # release: a failure here leaves the wheel, the Canary image and the tag as they are, and
+  # "re-run failed jobs" repeats it.
+  testkit:
+    needs: release
+    if: needs.release.outputs.exists == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      # A patch of an older line has no testkit image, so its release has no template.
+      - name: Promote the testkit image and publish the App template
+        if: hashFiles('testkit.Dockerfile') != ''
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: scripts/release_testkit.sh "$TAG" "$TARGET_SHA"

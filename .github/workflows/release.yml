@@ -109,3 +109,20 @@ jobs:
             exit 1
           fi
           echo "canary image: ${repo_lc}@${promoted_digest} (promoted from ${short_sha})" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The image and the App template of the testkit (docs/testkit.md).
+  testkit:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Promote the testkit image and publish the App template
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: scripts/release_testkit.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"

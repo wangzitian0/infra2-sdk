@@ -1,0 +1,80 @@
+# The whole local environment of an App (docs/testkit.md): the stand-ins of testkit.yaml, one
+# check of them, and the App. Not a file to include: scripts/testkit_template.sh merges it with
+# testkit.yaml through `docker compose config`, and a release publishes the result.
+
+# The image of the SDK runs the receivers and the check. scripts/testkit_template.sh writes the
+# image of the release in place of `infra2-testkit:local`.
+x-sdk: &sdk
+  image: ${TESTKIT_IMAGE:-infra2-testkit:local}
+
+# What the check and the App read.
+x-settings: &settings
+  ENVIRONMENT: local_test
+  DATABASE_URL: postgresql://testkit:testkit-postgres@postgres:5432/testkit
+  REDIS_URL: redis://:testkit-redis@redis:6379/0
+  S3_ENDPOINT: http://s3:9000
+  # For a presigned URL that the host opens.
+  S3_PUBLIC_ENDPOINT: http://127.0.0.1:${TESTKIT_S3_PORT:-29000}
+  S3_BUCKET: testkit
+  S3_ACCESS_KEY: testkit-s3
+  S3_SECRET_KEY: testkit-s3-secret
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
+  OPENPANEL_API_URL: http://openpanel:4400
+  OPENPANEL_CLIENT_ID: ${TESTKIT_OPENPANEL_CLIENT_ID:-testkit-client}
+  LLM_PROVIDER: openai-compatible
+  LLM_BASE_URL: http://llm:8081/v1
+  LLM_API_KEY: ${TESTKIT_LLM_API_KEY:-testkit-llm-key}
+  LLM_LARGE_MODEL: testkit
+  LLM_SMALL_MODEL: testkit
+  PREFECT_API_URL: http://prefect:4200/api
+
+services:
+  otlp-signals:
+    <<: *sdk
+    volumes: !override
+      - otlp-data:/data:ro
+  openpanel:
+    <<: *sdk
+    volumes: !reset []
+  llm:
+    <<: *sdk
+    volumes: !reset []
+  prefect:
+    profiles: !reset []
+
+  check:
+    <<: *sdk
+    command: ["python", "-m", "infra2_sdk._testkit_check"]
+    restart: "no"
+    environment:
+      <<: *settings
+      TESTKIT_OTLP_SIGNALS_URL: http://otlp-signals:4319
+      # Each stand-in is a neighbour: a proxy of the Docker client is not for them.
+      NO_PROXY: "*"
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      s3: {condition: service_healthy}
+      otlp-signals: {condition: service_healthy}
+      openpanel: {condition: service_healthy}
+      llm: {condition: service_healthy}
+      prefect: {condition: service_healthy}
+
+  app:
+    # A published file needs an image name. `pull_policy: build` builds `.` at each `up`, and
+    # pulls no image of that name.
+    image: ${COMPOSE_PROJECT_NAME}-app
+    build:
+      context: .
+    pull_policy: build
+    environment: *settings
+    ports:
+      - {host_ip: 127.0.0.1, published: "${TESTKIT_APP_PORT:-8000}", target: 8000}
+    # `up --wait` does not wait for a one-shot that nothing depends on.
+    depends_on:
+      check: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 1s
+      timeout: 3s
+      retries: 60

@@ -4,6 +4,44 @@ An App tests against stand-ins for the services that it talks to, and does not w
 They catch basic mistakes in what a client sends: a wrong path, bucket, key, payload or
 credential. They need Docker with Compose (or Podman), and no extra of the SDK.
 
+## The whole environment of a new App
+
+The `compose.yaml` of a new App is three lines, with the tag of a release:
+
+```yaml
+include:
+  - path: oci://ghcr.io/wangzitian0/infra2-testkit-app:vX.Y.Z
+    project_directory: .
+```
+
+```bash
+docker compose up --build --wait
+```
+
+It starts the seven stand-ins below, runs one check of them, and then builds `.` and starts the
+App. No Python or SDK is needed on the machine. It is tested with Docker Compose 2.38 and 5.8.
+
+- **The App** listens on port 8000 and answers `GET /health` with 200. It is on
+  `http://127.0.0.1:8000` (`TESTKIT_APP_PORT` moves it). It gets the settings of the table below
+  under the service names, `S3_BUCKET=testkit`, `LLM_PROVIDER=openai-compatible`,
+  `LLM_LARGE_MODEL` and `LLM_SMALL_MODEL` of `testkit`, and `ENVIRONMENT=local_test`. Its
+  health check runs `python` in its image; an image without it sets its own.
+- **The check** is a container of the SDK's image. On each stand-in it writes and reads, and
+  deletes where there is something to delete. `docker compose logs check` has one line for each,
+  with what it did and how long it took, and names each broken one. `up` fails when one is
+  broken, and the App does not start. What the check sends is not in `/received` or `/signals`
+  (it is in `/checks` of each receiver).
+- **Settings of the App** go into `compose.override.yaml` next to `compose.yaml`:
+
+  ```yaml
+  services:
+    app:
+      environment:
+        S3_BUCKET: uploads
+  ```
+
+`docker compose down --volumes` removes all of it with its data.
+
 **Not here:** recorded model answers (`llm.LlmReplayServer`), deploy compose files (infra2), and
 the App itself or its workers, which are images of the App.
 

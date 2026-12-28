@@ -5,10 +5,13 @@
 ## Layout
 
 - Nine public modules, one file each: `config`, `telemetry`, `analytics`, `http`, `service`,
-  `storage`, `llm`, `delivery`, `testkit`. Four private modules: `_core`, `_runner`, `_schema_gate`, `_telemetry_runtime`.
+  `storage`, `llm`, `delivery`, `testkit`. Private modules: `_core`, `_llm_replay`, `_runner`, `_schema_gate`,
+  `_telemetry_runtime`, `_testkit_check`.
 - The SDK has no deploy logic: Vault, Traefik, deploy Compose files and the release train stay
   in infra2. Test stand-ins are the same for each App, so they are here: `testkit` and its
-  compose file `data/testkit.yaml`, which no deploy reads.
+  compose file `data/testkit.yaml`, which no deploy reads. The App template is that file with
+  `data/testkit_app.yaml`, its image is `testkit.Dockerfile`, and `scripts/release_testkit.sh`
+  publishes both.
 - A module imports only these modules of the SDK (`tests/test_architecture_guards.py`):
 
 | Module | May import |
@@ -20,6 +23,7 @@
 | `llm` | `_core`, `_llm_replay`, `telemetry` |
 | `service` | `_core`, `_telemetry_runtime`, `analytics`, `config`, `telemetry` |
 | `delivery` | `_core`, `_runner`, `_schema_gate`, `config` |
+| `_testkit_check` | `analytics`, `llm`, `storage`, `telemetry` |
 | `testkit` | — (its compose file runs it in a plain Python image) |
 
 - The core needs `pydantic`, `pyyaml` and `opentelemetry-api` only. A module imports an optional
@@ -51,7 +55,7 @@
 
 ## Release checklist
 
-A release publishes an immutable wheel and image, so check each item before the tag. **Auto**
+A release publishes an immutable wheel, images and App template, so check each item before the tag. **Auto**
 items fail CI or the release workflow by themselves.
 
 Changes wait in the `## Unreleased` part of `CHANGELOG.md`, and one release holds a batch.
@@ -85,8 +89,9 @@ trains.
 6. **Tag** — merge the release pull request, wait for `ci.yml` to pass on the merge commit,
    then push `vX.Y.Z`. *Auto*: `release.yml` refuses a tag that is not `version`, not on the
    branch of its line (`scripts/check_release_branch.sh`: `main`, or `release/X.Y` for an
-   older line), or without a green CI, publishes the wheel and the Canary image, and checks
-   that the image runs that SDK version. A second run of a tag keeps the release and the
+   older line), or without a green CI, publishes the wheel, the Canary image, the testkit image
+   and the App template, and checks
+   that the Canary image runs that SDK version. A second run of a tag keeps the release and the
    image that exist: `scripts/registry_tag_digest.sh` reads the registry before the build,
    and the job fails when the registry gives no clear answer.
 7. **Staging** — infra2 opens the pull request that pins its Canary slot to the release. The

@@ -4,7 +4,7 @@ The runtime library that each App of the infra2 platform uses. Python 3.11 or la
 Releases: [latest](https://github.com/wangzitian0/infra2-sdk/releases/latest). History: [CHANGELOG.md](CHANGELOG.md).
 
 The SDK has no deploy logic: Vault, Traefik, deploy Compose files and the release train are in
-infra2. The only Compose file here is the one of the test stand-ins ([docs/testkit.md](docs/testkit.md)).
+infra2. The only Compose files here are those of the test stand-ins ([docs/testkit.md](docs/testkit.md)).
 
 ## Rules
 
