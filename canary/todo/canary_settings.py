@@ -81,6 +81,14 @@ class CanarySettings(BaseModel):
         "", "Liveness URL of Authentik.", empty_ok=True, group="liveness"
     )
 
+    # The reminder: the App schedules a flow run, `reminders.py` serves it.
+    prefect_api_url: str = _field(
+        "",
+        "Prefect API URL. Without it `POST /api/todos/{id}/remind` answers 503.",
+        empty_ok=True,
+        group="reminders",
+    )
+
     # The service key that the platform gives each App container. No default: without it the
     # Canary does not start.
     infra_service_id: str = Field(

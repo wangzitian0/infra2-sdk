@@ -4,6 +4,26 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+No public Python name of the SDK changes.
+
+### Added
+
+- **Canary Todo** uses each component of the SDK (#468): tasks have a due date and a project; a
+  session on Redis keeps the chosen view (`/api/session`); a file can be attached to a task; the
+  summary is a weekly report (done in the last 7 days, overdue, due next); a reminder runs as a
+  Prefect flow (`POST /api/todos/{id}/remind`, served by `python /app/reminders.py`); a demo of 38
+  tasks. Each action of a user records a metric, a log line and a product event with one name.
+  Migration `0003_todo_dates_reminders` adds nullable columns only.
+
+### Changed
+
+- **Canary Todo**: a slot needs a Prefect server (`PREFECT_API_URL`) and the reminder process.
+  Without them the app runs, `remind` answers 503, and `journey.py` fails at `remind`.
+- **Canary Todo**: `journey.py` takes more steps and has `--seed`. The summary has the decoding
+  version `todo.summary.v2`. `stack_check.py` runs the whole journey and finds each action in the
+  stand-ins. The `canary` dependency group holds `prefect-client`, which moves `fastapi` to 0.165
+  in `uv.lock`.
+
 ## [4.18.6] - 2026-12-28
 
 A patch of 4.18.5: it gives the Canary Todo a text upload and one traced user journey. It removes, renames and narrows no public Python name, parameter, option or manifest key.

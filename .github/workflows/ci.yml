@@ -181,6 +181,11 @@ jobs:
           cache-to: type=gha,scope=canary-todo,mode=max
       - name: The image runs the SDK version of this commit
         run: scripts/check_canary_image_sdk.sh infra2-canary-todo:local
+      # A download is no part of a check, nor of its time budget.
+      - name: The images of the stand-ins
+        run: >-
+          docker compose -f canary/todo/compose.yaml pull --quiet
+          postgres redis s3 otlp otlp-signals openpanel llm prefect
       - name: The pipeline of the Canary (delivery run ci.pre)
         env:
           SKIP_COMPOSE_BUILD: "1"
@@ -274,7 +279,7 @@ jobs:
       compose_file: canary/todo/compose.yaml
       override_file: canary/todo/compose.images.yaml
       start_command: >-
-        docker compose up -d --no-build todo &&
+        docker compose up -d --no-build --wait todo reminders &&
         uv run --no-sync python -m infra2_sdk.delivery poll --url http://127.0.0.1:8000/api/health
       journey_command: >-
         uv run --no-sync pytest canary/todo/journeys -q -p no:cacheprovider

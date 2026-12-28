@@ -63,6 +63,47 @@ def load_todo_module(name: str) -> ModuleType:
     return module
 
 
+# The columns of `todos`, in the order that the App selects them.
+COLUMNS = (
+    "id",
+    "title",
+    "completed",
+    "capability",
+    "created_at",
+    "project",
+    "due_at",
+    "completed_at",
+    "attachment_key",
+    "remind_at",
+    "reminded_at",
+)
+CREATED_AT = datetime(2026, 11, 17, 5, 0, 0, tzinfo=UTC)
+
+
+def _tuple(row: dict) -> tuple:
+    return tuple(row.get(column) for column in COLUMNS)
+
+
+class FakeRedis:
+    """The calls of the App on its sessions: get, setex, delete."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
+
+    def client(self) -> FakeRedis:
+        return self
+
+    def get(self, key: str) -> str | None:
+        return self.values.get(key)
+
+    def setex(self, key: str, ttl: int, value: str) -> None:
+        self.values[key], self.ttls[key] = value, ttl
+
+    def delete(self, key: str) -> None:
+        self.values.pop(key, None)
+
+
 class FakeTodoCursor:
     def __init__(self, rows: list[tuple] | None = None) -> None:
         self._rows = rows or []
@@ -91,76 +132,68 @@ class FakeTodoPgConnection:
         if normalized.startswith(("DO ", "CREATE ", "ALTER ", "DROP ")):
             # The migrations make the schema; the app runs no DDL.
             raise AssertionError(f"the app ran DDL: {normalized[:60]}")
-        if normalized.startswith("SELECT id, title, completed, capability, created_at FROM todos"):
-            reverse = "ORDER BY id DESC" in normalized
-            rows = sorted(self._store.rows, key=lambda r: r["id"], reverse=reverse)
-            return FakeTodoCursor(
-                [
-                    (r["id"], r["title"], r["completed"], r["capability"], r["created_at"])
-                    for r in rows
-                ]
+        if normalized.startswith(f"SELECT {', '.join(COLUMNS)} FROM todos"):
+            values = list(params)
+            rows = sorted(
+                self._store.rows, key=lambda r: r["id"], reverse="ORDER BY id DESC" in normalized
             )
+            if "WHERE project = %s" in normalized:
+                project = values.pop(0)
+                rows = [r for r in rows if r["project"] == project]
+            if "LIMIT %s" in normalized:
+                rows = rows[: values.pop(0)]
+            return FakeTodoCursor([_tuple(r) for r in rows])
+        if normalized == "SELECT remind_at, reminded_at FROM todos WHERE id = %s FOR UPDATE":
+            rows = [r for r in self._store.rows if r["id"] == params[0]]
+            return FakeTodoCursor([(r["remind_at"], r["reminded_at"]) for r in rows])
         if normalized.startswith("INSERT INTO todos"):
-            title, completed, capability = params
+            names = [n.strip() for n in normalized.split("(", 1)[1].split(")", 1)[0].split(",")]
             self._store.next_id += 1
-            row = {
-                "id": self._store.next_id,
-                "title": title,
-                "completed": bool(completed),
-                "capability": capability,
-                "created_at": datetime(2026, 11, 17, 5, 0, 0, tzinfo=UTC),
-            }
+            row = dict.fromkeys(COLUMNS)
+            row |= dict(zip(names, params, strict=True))
+            row |= {"id": self._store.next_id, "created_at": CREATED_AT}
             self._store.rows.append(row)
-            return FakeTodoCursor(
-                [(row["id"], row["title"], row["completed"], row["capability"], row["created_at"])]
-            )
+            return FakeTodoCursor([_tuple(row)])
         if normalized.startswith("UPDATE todos SET"):
-            set_clause = normalized.split("UPDATE todos SET ", 1)[1].split(" WHERE id = %s", 1)[0]
-            todo_id = params[-1]
-            values = list(params[:-1])
-            target = next((r for r in self._store.rows if r["id"] == todo_id), None)
-            if target is None:
+            set_clause, where = normalized.split("UPDATE todos SET ", 1)[1].split(" WHERE ", 1)
+            values = list(params)
+            tail = where.split(" RETURNING ", 1)[0].count("%s")
+            matched = values[len(values) - tail :]
+            del values[len(values) - tail :]
+            target = next((r for r in self._store.rows if r["id"] == matched[0]), None)
+            if (
+                target is None
+                or ("AND remind_at = %s" in where and target["remind_at"] != matched[1])
+                or ("reminded_at IS NULL" in where and target["reminded_at"] is not None)
+            ):
                 return FakeTodoCursor([])
-            idx = 0
+            before = dict(target)
             for assignment in (part.strip() for part in set_clause.split(",")):
-                if assignment == "completed = NOT completed":
-                    target["completed"] = not target["completed"]
-                elif assignment == "title = %s":
-                    target["title"] = values[idx]
-                    idx += 1
-                elif assignment == "completed = %s":
-                    target["completed"] = bool(values[idx])
-                    idx += 1
-                elif assignment == "capability = %s":
-                    target["capability"] = values[idx]
-                    idx += 1
-            return FakeTodoCursor(
-                [
-                    (
-                        target["id"],
-                        target["title"],
-                        target["completed"],
-                        target["capability"],
-                        target["created_at"],
+                column, _, value = (word.strip() for word in assignment.partition("="))
+                if value == "%s":
+                    target[column] = values.pop(0)
+                elif value == "NOT completed":
+                    target[column] = not before["completed"]
+                elif value == "CASE WHEN completed THEN NULL ELSE now() END":
+                    target[column] = None if before["completed"] else datetime.now(UTC)
+                elif value == "CASE WHEN completed THEN completed_at ELSE now() END":
+                    target[column] = (
+                        before["completed_at"] if before["completed"] else datetime.now(UTC)
                     )
-                ]
-            )
+                elif value == "now()":
+                    target[column] = datetime.now(UTC)
+                elif value == "NULL":
+                    target[column] = None
+                else:
+                    raise AssertionError(f"Unexpected assignment in fake todo DB: {assignment}")
+            assert not values, f"unused parameters: {sql}"
+            answer = (target["id"],) if where.endswith("RETURNING id") else _tuple(target)
+            return FakeTodoCursor([answer])
         if normalized.startswith("DELETE FROM todos WHERE id = %s"):
             todo_id = params[0]
             for pos, row in enumerate(self._store.rows):
                 if row["id"] == todo_id:
-                    removed = self._store.rows.pop(pos)
-                    return FakeTodoCursor(
-                        [
-                            (
-                                removed["id"],
-                                removed["title"],
-                                removed["completed"],
-                                removed["capability"],
-                                removed["created_at"],
-                            )
-                        ]
-                    )
+                    return FakeTodoCursor([_tuple(self._store.rows.pop(pos))])
             return FakeTodoCursor([])
         raise AssertionError(f"Unexpected SQL in fake todo DB: {sql}")
 

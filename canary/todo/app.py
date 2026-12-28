@@ -23,18 +23,22 @@ import urllib.parse
 import urllib.request
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import Body, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
+from opentelemetry import context as otel_context
 from opentelemetry import metrics as otel_metrics
 from opentelemetry import trace as otel_trace
-from pydantic import BaseModel, Field, StrictBool, StrictStr
+from opentelemetry.propagate import inject
+from pydantic import AfterValidator, BaseModel, Field, StrictBool, StrictStr
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from infra2_sdk import __version__ as _SDK_VERSION
 from infra2_sdk.analytics import flush_analytics, track_event
@@ -57,6 +61,8 @@ from infra2_sdk.telemetry import (
 try:
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME
     from canary_settings import CanarySettings
+    from operations import OPERATION_LOG, OPERATION_METRIC, OPERATIONS, REMINDER_FLOW
+    from report import build_prompt
     from ui import (
         HTML_TEMPLATE,
         browser_telemetry_env,
@@ -69,6 +75,8 @@ except ImportError:
         sys.path.insert(0, _todo_dir)
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME
     from canary_settings import CanarySettings
+    from operations import OPERATION_LOG, OPERATION_METRIC, OPERATIONS, REMINDER_FLOW
+    from report import build_prompt
     from ui import (
         HTML_TEMPLATE,
         browser_telemetry_env,
@@ -86,7 +94,7 @@ GATING_CHECKS = ("postgres", "redis", "s3")
 INFORMATIONAL_CHECKS = ("signoz", "openpanel", "authentik")
 TODO_SUMMARY_CALL_SITE = "todo.summary"
 TODO_SUMMARY_DECODING = DecodingSpec(
-    decoding_version="todo.summary.v1",
+    decoding_version="todo.summary.v2",
     thinking=False,
     temperature=0.0,
     max_tokens=512,
@@ -97,6 +105,15 @@ SUMMARY_RATE_LIMIT = RateLimitWindow(max_requests=30, window_seconds=60.0)
 UPLOAD_PREFIX = "uploads/"
 UPLOAD_MAX_BYTES = 64 * 1024
 UPLOAD_MAX_NAME = 128
+# The most todos that one weekly report reads, newest first.
+REPORT_READ_MAX = 500
+TODO_COLUMNS = (
+    "id, title, completed, capability, created_at, "
+    "project, due_at, completed_at, attachment_key, remind_at, reminded_at"
+)
+SESSION_COOKIE = "todo_session"
+SESSION_TTL_SECONDS = 7 * 24 * 3600
+SESSION_VIEWS = ("all", "last_week", "next_week")
 
 _METER_LOCK = threading.Lock()
 _METER_INSTRUMENTS: tuple[Any, Any, Any] | None = None
@@ -222,33 +239,42 @@ def _with_todo_conn(fn: Callable[[Any], Any]) -> Any:
         return fn(conn)
 
 
+def _stamp(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return aware.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return str(value)
+
+
 def _row_to_todo(row: tuple[Any, ...]) -> dict[str, Any]:
-    val = row[4]
-    if isinstance(val, datetime):
-        dt = val if val.tzinfo is not None else val.replace(tzinfo=UTC)
-        ts = dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    else:
-        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if val is None else str(val)
     return {
         "id": int(row[0]),
         "title": str(row[1]),
         "completed": bool(row[2]),
         "capability": str(row[3] or "general"),
-        "created_at": ts,
+        "created_at": _stamp(row[4]) or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "project": row[5],
+        "due_at": _stamp(row[6]),
+        "completed_at": _stamp(row[7]),
+        "attachment_key": row[8],
+        "remind_at": _stamp(row[9]),
+        "reminded_at": _stamp(row[10]),
     }
 
 
-def _list_todos_db(limit: int | None = None) -> list[dict[str, Any]]:
+def _list_todos_db(limit: int | None = None, project: str | None = None) -> list[dict[str, Any]]:
+    """Each todo, oldest first; with ``limit``, the newest ones first; with ``project``, its own."""
+
     def _query(conn: Any) -> list[dict[str, Any]]:
+        where = "" if project is None else " WHERE project = %s"
+        params: tuple[Any, ...] = () if project is None else (project,)
         if limit is None:
-            rows = conn.execute(
-                "SELECT id, title, completed, capability, created_at FROM todos ORDER BY id ASC"
-            ).fetchall()
+            order = " ORDER BY id ASC"
         else:
-            rows = conn.execute(
-                "SELECT id, title, completed, capability, created_at FROM todos ORDER BY id DESC LIMIT %s",
-                (limit,),
-            ).fetchall()
+            order, params = " ORDER BY id DESC LIMIT %s", (*params, limit)
+        rows = conn.execute(f"SELECT {TODO_COLUMNS} FROM todos{where}{order}", params).fetchall()
         return [_row_to_todo(r) for r in rows]
 
     return _with_todo_conn(_query)
@@ -265,18 +291,51 @@ class TodoItem(BaseModel):
     completed: bool
     capability: str = "general"
     created_at: str
+    project: str | None = None
+    due_at: str | None = None
+    completed_at: str | None = None
+    attachment_key: str | None = None
+    remind_at: str | None = None
+    reminded_at: str | None = None
+
+
+def _in_range(value: datetime) -> datetime:
+    """A year far outside these cannot be read back, and one such row would fail every list."""
+    if not 1900 <= value.year <= 2200:
+        raise ValueError("a date of a task lies between the years 1900 and 2200")
+    return value
+
+
+TaskDate = Annotated[datetime, AfterValidator(_in_range)]
 
 
 class TodoCreateRequest(BaseModel):
     title: StrictStr | None = None
     completed: StrictBool = False
     capability: StrictStr = "general"
+    project: StrictStr | None = Field(default=None, max_length=64)
+    due_at: TaskDate | None = None
+    completed_at: TaskDate | None = None
 
 
 class TodoPatchRequest(BaseModel):
+    """A field that is absent stays. `due_at`, `project` and `attachment_key` are cleared with
+    `null`."""
+
     title: StrictStr | None = None
     completed: StrictBool | None = None
     capability: StrictStr | None = None
+    project: StrictStr | None = Field(default=None, max_length=64)
+    due_at: TaskDate | None = None
+    attachment_key: StrictStr | None = None
+
+
+class RemindRequest(BaseModel):
+    seconds: int = Field(default=10, ge=1, le=3600)
+
+
+class SessionRequest(BaseModel):
+    view: StrictStr
 
 
 class TodoDeleteResponse(BaseModel):
@@ -317,11 +376,16 @@ class TodoSummaryOutput(BaseModel):
     open_count: int
     completed_count: int
     focus: str
+    done_last_week: str = ""
+    overdue: str = ""
+    next_week: str = ""
 
 
 class TodoSummaryRequest(BaseModel):
     limit: int = Field(default=20, ge=1, le=50)
     stream: StrictBool = False
+    project: StrictStr | None = Field(default=None, max_length=64)
+    as_of: date | None = None
 
 
 class TodoSummaryResponse(BaseModel):
@@ -710,6 +774,7 @@ def run_all_checks() -> dict[str, Any]:
             "browser_git_sha": browser_env["NEXT_PUBLIC_GIT_SHA"] or None,
             "llm_configured": bool(cfg.llm_api_key),
             "s3_public_endpoint_set": bool(cfg.s3_public_endpoint),
+            "prefect_configured": bool(cfg.prefect_api_url),
             "schema_enum": CANARY_CAPABILITY_ENUM_NAME,
         },
     }
@@ -761,6 +826,89 @@ async def _canary_lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await asyncio.to_thread(_close_storage_clients)
 
 
+def _operation_outcome(status: int) -> str:
+    """``ok``; ``rejected``: the request was wrong; ``failed``: the App could not do it."""
+    if status < 400:
+        return "ok"
+    return "rejected" if status < 500 else "failed"
+
+
+def _record_when_sent(body: Any, record: Callable[[bool], None]) -> Any:
+    """``body``, then ``record(sent in full)`` in the trace of the request: a stream can fail after
+    its status line says 200."""
+    request_context = otel_context.get_current()
+
+    async def sent() -> Any:
+        in_full = False
+        try:
+            async for chunk in body:
+                yield chunk
+            in_full = True
+        finally:
+            token = otel_context.attach(request_context)
+            try:
+                record(in_full)
+            finally:
+                otel_context.detach(token)
+
+    return sent()
+
+
+def _record_operation(operation: str, outcome: str, properties: Mapping[str, Any]) -> None:
+    """The metric and the log line of one thing that a user did, and, when it worked, its
+    product event. All three carry the trace of the request."""
+    otel_metrics.get_meter(SERVICE_TRACER_NAME).create_counter(OPERATION_METRIC, unit="1").add(
+        1, {"operation": operation, "outcome": outcome}
+    )
+    LOGGER.info(OPERATION_LOG, operation, outcome)
+    if outcome != "ok":
+        return
+    context = otel_trace.get_current_span().get_span_context()
+    trace = {"trace_id": format(context.trace_id, "032x")} if context.is_valid else {}
+    track_event(operation, {"service": _settings().canary_service_name, **trace, **properties})
+
+
+class _ObservedRoute(APIRoute):
+    """A route of `OPERATIONS` records itself, inside the span of its request."""
+
+    def get_route_handler(self) -> Callable[[Request], Any]:
+        handle = super().get_route_handler()
+        path = self.path
+
+        async def observed(request: Request) -> Response:
+            operation = OPERATIONS.get((request.method, path))
+            if operation is None:
+                return await handle(request)
+            try:
+                response = await handle(request)
+            except RequestValidationError:
+                _record_operation(operation, "rejected", {})
+                raise
+            except StarletteHTTPException as exc:
+                _record_operation(operation, _operation_outcome(exc.status_code), {})
+                raise
+            except Exception:
+                _record_operation(operation, "failed", {})
+                raise
+
+            def record(in_full: bool = True) -> None:
+                # A route that answers 200 without doing the work says so in operation_outcome.
+                said = getattr(request.state, "operation_outcome", None)
+                _record_operation(
+                    operation,
+                    (said or _operation_outcome(response.status_code)) if in_full else "failed",
+                    getattr(request.state, "event_properties", {}),
+                )
+
+            if isinstance(response, StreamingResponse):
+                response.body_iterator = _record_when_sent(response.body_iterator, record)
+            else:
+                record()
+            return response
+
+        return observed
+
+
 CANARY_ENV_MANIFEST = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
 fastapi_app = FastAPI(
     title="Canary Todo",
@@ -769,6 +917,7 @@ fastapi_app = FastAPI(
     redoc_url=None,
     lifespan=_canary_lifespan,
 )
+fastapi_app.router.route_class = _ObservedRoute
 
 
 def _local_only_cors() -> bool:
@@ -865,26 +1014,33 @@ def fastapi_get_todos() -> Response:
     response_model=TodoItem,
     responses={400: {"model": TodoErrorResponse}, 503: {"model": TodoErrorResponse}},
 )
-def fastapi_create_todo(payload: TodoCreateRequest) -> Response:
+def fastapi_create_todo(payload: TodoCreateRequest, request: Request) -> Response:
     title = payload.title.strip() if payload.title is not None else f"Todo #{int(time.time())}"
     if not title:
         return JSONResponse(status_code=400, content={"error": "Field 'title' must not be blank"})
 
+    completed_at = payload.completed_at or (datetime.now(UTC) if payload.completed else None)
+
     def _do() -> Response:
         def _insert(conn: Any) -> dict[str, Any]:
             row = conn.execute(
-                "INSERT INTO todos (title, completed, capability) VALUES (%s, %s, %s) RETURNING id, title, completed, capability, created_at",
-                (title, bool(payload.completed), str(payload.capability)),
+                "INSERT INTO todos (title, completed, capability, project, due_at, completed_at) "
+                f"VALUES (%s, %s, %s, %s, %s, %s) RETURNING {TODO_COLUMNS}",
+                (
+                    title,
+                    bool(payload.completed),
+                    str(payload.capability),
+                    payload.project,
+                    payload.due_at,
+                    completed_at,
+                ),
             ).fetchone()
             if not row:
                 raise _TodoStoreUnavailable("INSERT into todos returned no row")
             return _row_to_todo(row)
 
         created = _with_todo_conn(_insert)
-        track_event(
-            "canary_todo_created",
-            {"capability": created["capability"], "service": _settings().canary_service_name},
-        )
+        request.state.event_properties = {"capability": created["capability"]}
         return JSONResponse(status_code=201, content=created)
 
     return _run_todo_db(_do)
@@ -908,6 +1064,10 @@ def fastapi_update_todo(
     if patch.title is not None and not title:
         return JSONResponse(status_code=400, content={"error": "Field 'title' must not be blank"})
 
+    key = patch.attachment_key
+    if key is not None and (_safe_key(key) != key or not key.startswith(UPLOAD_PREFIX)):
+        return _invalid_key_response()
+
     def _do() -> Response:
         def _update(conn: Any) -> dict[str, Any] | None:
             updates, params = [], []
@@ -919,11 +1079,22 @@ def fastapi_update_todo(
                 if val is not None:
                     updates.append(f"{col} = %s")
                     params.append(val)
+            if patch.completed:  # a task that was done keeps the day it was done
+                updates.append(
+                    "completed_at = CASE WHEN completed THEN completed_at ELSE now() END"
+                )
+            elif patch.completed is not None:
+                updates.append("completed_at = NULL")
+            for col in ("project", "due_at", "attachment_key"):
+                if col in patch.model_fields_set:
+                    updates.append(f"{col} = %s")
+                    params.append(getattr(patch, col))
             if not updates:
                 updates.append("completed = NOT completed")
+                updates.append("completed_at = CASE WHEN completed THEN NULL ELSE now() END")
             params.append(todo_id)
             row = conn.execute(
-                f"UPDATE todos SET {', '.join(updates)} WHERE id = %s RETURNING id, title, completed, capability, created_at",
+                f"UPDATE todos SET {', '.join(updates)} WHERE id = %s RETURNING {TODO_COLUMNS}",
                 tuple(params),
             ).fetchone()
             return _row_to_todo(row) if row else None
@@ -948,7 +1119,7 @@ def fastapi_delete_todo(todo_id: int) -> Response:
     def _do() -> Response:
         def _delete(conn: Any) -> dict[str, Any] | None:
             row = conn.execute(
-                "DELETE FROM todos WHERE id = %s RETURNING id, title, completed, capability, created_at",
+                f"DELETE FROM todos WHERE id = %s RETURNING {TODO_COLUMNS}",
                 (todo_id,),
             ).fetchone()
             return _row_to_todo(row) if row else None
@@ -965,6 +1136,172 @@ def fastapi_delete_todo(todo_id: int) -> Response:
     return _run_todo_db(_do)
 
 
+def _schedule_reminder(todo_id: int, at: datetime, service: str) -> None:
+    """One run of the reminder flow at ``at`` (`reminders.py` serves it). The trace of this
+    request goes with it, so the delivery is part of the same trace."""
+    from prefect.deployments import run_deployment
+
+    carrier: dict[str, str] = {}
+    inject(carrier)
+    run_deployment(
+        f"{REMINDER_FLOW}/{service}",
+        parameters={
+            "todo_id": todo_id,
+            "remind_at": at.isoformat(),
+            "traceparent": carrier.get("traceparent", ""),
+        },
+        scheduled_time=at,
+        timeout=0,
+        as_subflow=False,
+    )
+
+
+@fastapi_app.post(
+    "/api/todos/{todo_id}/remind",
+    tags=["Todos"],
+    status_code=202,
+    response_model=TodoItem,
+    responses={
+        404: {"model": TodoErrorResponse},
+        502: {"model": TodoErrorResponse},
+        503: {"model": TodoErrorResponse},
+    },
+)
+def fastapi_remind_todo(
+    todo_id: int, payload: RemindRequest | None = Body(default=None)
+) -> Response:
+    """Ask for one message about this todo after ``seconds``."""
+    cfg = _settings()
+    if not cfg.prefect_api_url:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "Prefect is not configured", "detail": "prefect_unconfigured"},
+        )
+    at = datetime.now(UTC) + timedelta(seconds=(payload or RemindRequest()).seconds)
+
+    def _ask(conn: Any) -> tuple[dict[str, Any], tuple[Any, ...]] | None:
+        before = conn.execute(
+            "SELECT remind_at, reminded_at FROM todos WHERE id = %s FOR UPDATE", (todo_id,)
+        ).fetchone()
+        row = conn.execute(
+            "UPDATE todos SET remind_at = %s, reminded_at = NULL WHERE id = %s "
+            f"RETURNING {TODO_COLUMNS}",
+            (at, todo_id),
+        ).fetchone()
+        return (_row_to_todo(row), tuple(before)) if row else None
+
+    def _put_back(before: tuple[Any, ...]) -> None:
+        # Only while it still holds what this request wrote: a newer request keeps its own.
+        _with_todo_conn(
+            lambda conn: conn.execute(
+                "UPDATE todos SET remind_at = %s, reminded_at = %s "
+                "WHERE id = %s AND remind_at = %s RETURNING id",
+                (*before, todo_id, at),
+            )
+        )
+
+    def _do() -> Response:
+        if (asked := _with_todo_conn(_ask)) is None:
+            return JSONResponse(status_code=404, content={"error": "Todo not found"})
+        todo, before = asked
+        try:
+            _schedule_reminder(todo_id, at, cfg.canary_service_name)
+        except Exception as exc:  # noqa: BLE001 - no run: the todo must not wait for this one
+            _put_back(before)
+            detail = redact(exc)
+            LOGGER.warning("reminder not scheduled: %s", detail)
+            return JSONResponse(
+                status_code=502, content={"error": "Reminder not scheduled", "detail": detail}
+            )
+        return JSONResponse(status_code=202, content=todo)
+
+    return _run_todo_db(_do)
+
+
+def _with_session_redis(fn: Callable[[Any, str], Response]) -> Response:
+    """Run ``fn`` with a Redis client and the key prefix of the sessions of this slot."""
+    cfg = _settings()
+    if not cfg.redis_url:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "Redis is not configured", "detail": "redis_unconfigured"},
+        )
+    try:
+        return fn(_get_redis(cfg.redis_url).client(), f"{cfg.redis_key_prefix}session:")
+    except Exception as exc:  # noqa: BLE001
+        detail = redact(exc, extra_secrets=(cfg.redis_url,))
+        LOGGER.warning("Todo session store unavailable: %s", detail)
+        return JSONResponse(
+            status_code=503, content={"error": "Session store unavailable", "detail": detail}
+        )
+
+
+def _session_id(request: Request) -> str | None:
+    value = request.cookies.get(SESSION_COOKIE, "")
+    return value if re.fullmatch(r"[A-Za-z0-9_-]{20,64}", value) else None
+
+
+def _session_response(request: Request, sid: str, view: str, *, new: bool) -> Response:
+    response = JSONResponse(status_code=200, content={"view": view, "new": new})
+    secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(
+        SESSION_COOKIE,
+        sid,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=secure,
+    )
+    return response
+
+
+@fastapi_app.get("/api/session", tags=["Session"])
+def fastapi_get_session(request: Request) -> Response:
+    """The session of the cookie; without one, a new session."""
+
+    def _do(redis: Any, prefix: str) -> Response:
+        sid = _session_id(request)
+        stored = redis.get(prefix + sid) if sid else None
+        if stored is None:
+            sid, view, new = secrets.token_urlsafe(24), "all", True
+        else:
+            view, new = json.loads(stored)["view"], False
+        redis.setex(prefix + sid, SESSION_TTL_SECONDS, json.dumps({"view": view}))
+        return _session_response(request, sid, view, new=new)
+
+    return _with_session_redis(_do)
+
+
+@fastapi_app.put("/api/session", tags=["Session"])
+def fastapi_put_session(payload: SessionRequest, request: Request) -> Response:
+    """Keep the view that the user chose."""
+    if payload.view not in SESSION_VIEWS:
+        return JSONResponse(
+            status_code=400, content={"error": f"view must be one of {', '.join(SESSION_VIEWS)}"}
+        )
+
+    def _do(redis: Any, prefix: str) -> Response:
+        sid = _session_id(request)
+        if not sid or redis.get(prefix + sid) is None:
+            return JSONResponse(status_code=404, content={"error": "No session"})
+        redis.setex(prefix + sid, SESSION_TTL_SECONDS, json.dumps({"view": payload.view}))
+        return _session_response(request, sid, payload.view, new=False)
+
+    return _with_session_redis(_do)
+
+
+@fastapi_app.delete("/api/session", tags=["Session"])
+def fastapi_delete_session(request: Request) -> Response:
+    def _do(redis: Any, prefix: str) -> Response:
+        if sid := _session_id(request):
+            redis.delete(prefix + sid)
+        response = JSONResponse(status_code=200, content={"ended": True})
+        response.delete_cookie(SESSION_COOKIE)
+        return response
+
+    return _with_session_redis(_do)
+
+
 @functools.lru_cache(maxsize=4)
 def _summary_agent(settings: LlmSettings, *, structured: bool, max_attempts: int) -> Any:
     """One agent for each configuration: its requests share connections."""
@@ -974,7 +1311,11 @@ def _summary_agent(settings: LlmSettings, *, structured: bool, max_attempts: int
         role="small",
         settings=settings,
         decoding=TODO_SUMMARY_DECODING,
-        instructions="Summarize recent infrastructure todo items concisely. Report open_count, completed_count, a brief headline, and the next focus.",
+        instructions=(
+            "Write a weekly review of a to-do list, concisely. Say what was done in the last seven "
+            "days, what is overdue, and what is due in the next seven days. Report open_count, "
+            "completed_count, a brief headline and the next focus."
+        ),
         max_attempts=max_attempts,
         **output,
     )
@@ -983,11 +1324,13 @@ def _summary_agent(settings: LlmSettings, *, structured: bool, max_attempts: int
 def _prepare_todo_summary(
     *,
     limit: int,
+    project: str | None = None,
+    as_of: date | None = None,
     todos_loader: Callable[[int], list[dict[str, Any]]] | None = None,
     max_attempts: int = 3,
     usage_limits: Any | None = None,
     structured: bool = True,
-) -> tuple[list[dict[str, Any]], str, str, str, Any, Any] | None:
+) -> tuple[int, str, str, str, Any, Any] | None:
     """The input of one summary run. The last two items are the agent and its usage limit."""
     if not _settings().llm_api_key:
         return None
@@ -1002,12 +1345,10 @@ def _prepare_todo_summary(
         raise _LlmNotConfigured(redact(exc)) from None
 
     bounded = max(1, min(int(limit), 50))
-    items = (todos_loader or _list_todos_db)(bounded)[:bounded]
-    lines = [
-        f"- [{'done' if item.get('completed') else 'open'}] ({item.get('capability', 'general')}) {item.get('title', '')}"
-        for item in items
-    ]
-    prompt_text = "Recent todos:\n" + ("\n".join(lines) if lines else "(none)")
+    loader = todos_loader or functools.partial(_list_todos_db, project=project)
+    prompt_text, count = build_prompt(
+        loader(REPORT_READ_MAX), as_of=as_of or datetime.now(UTC).date(), limit=bounded
+    )
     p_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
     from pydantic_ai import UsageLimits
 
@@ -1017,21 +1358,25 @@ def _prepare_todo_summary(
         total_tokens_limit=4096,
         cost_limit=Decimal("0.05"),
     )
-    return items, prompt_text, p_sha, model_label, agent, eff_limits
+    return count, prompt_text, p_sha, model_label, agent, eff_limits
 
 
 async def summarize_recent_todos(
     *,
     limit: int = 20,
+    project: str | None = None,
+    as_of: date | None = None,
     stream: bool = False,
     model_override: Any | None = None,
     todos_loader: Callable[[int], list[dict[str, Any]]] | None = None,
     max_attempts: int = 3,
     usage_limits: Any | None = None,
 ) -> TodoSummaryResponse:
-    """Summarize recent persisted todos through `infra2_sdk.llm.create_llm_agent`."""
+    """The weekly review of the persisted todos through `infra2_sdk.llm.create_llm_agent`."""
     prepared = _prepare_todo_summary(
         limit=limit,
+        project=project,
+        as_of=as_of,
         todos_loader=todos_loader,
         max_attempts=max_attempts,
         usage_limits=usage_limits,
@@ -1043,7 +1388,7 @@ async def summarize_recent_todos(
             decoding_version=TODO_SUMMARY_DECODING.decoding_version,
             detail="Missing LLM_API_KEY",
         )
-    items, prompt_text, p_sha, model_label, agent, limits = prepared
+    count, prompt_text, p_sha, model_label, agent, limits = prepared
     run_kw: dict[str, Any] = {"usage_limits": limits, "model": model_override}
     s_sha = hashlib.sha256(
         json.dumps(
@@ -1076,19 +1421,19 @@ async def summarize_recent_todos(
         else:
             run_res = await agent.run(prompt_text, **run_kw)
             summary_out, usage = run_res.output, run_res.usage
-        LOGGER.info("todo summary ok: todos=%d stream=%s model=%s", len(items), stream, model_label)
+        LOGGER.info("todo summary ok: todos=%d stream=%s model=%s", count, stream, model_label)
 
     return TodoSummaryResponse(
         status=PASS,
         summary=summary_out,
-        todo_count=len(items),
+        todo_count=count,
         model=model_label,
         decoding_version=TODO_SUMMARY_DECODING.decoding_version,
         prompt_sha256=p_sha,
         request_sha256=r_sha,
         input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
         output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
-        detail=f"summarized {len(items)} todo item(s)",
+        detail=f"summarized {count} todo item(s)",
     )
 
 
@@ -1103,7 +1448,7 @@ async def summarize_recent_todos(
     },
 )
 async def fastapi_summarize_todos(
-    payload: TodoSummaryRequest | None = Body(default=None),
+    request: Request, payload: TodoSummaryRequest | None = Body(default=None)
 ) -> Response:
     allowed, retry_after = SUMMARY_RATE_LIMIT.acquire()
     if not allowed:
@@ -1118,11 +1463,20 @@ async def fastapi_summarize_todos(
         )
     req = payload or TodoSummaryRequest()
     if req.stream:
-        return await _stream_todos_summary_sse(limit=req.limit)
+        return await _stream_todos_summary_sse(
+            limit=req.limit,
+            project=req.project,
+            as_of=req.as_of,
+            on_failure=lambda: setattr(request.state, "operation_outcome", "failed"),
+        )
     try:
-        res = await summarize_recent_todos(limit=req.limit, stream=req.stream)
+        res = await summarize_recent_todos(
+            limit=req.limit, project=req.project, as_of=req.as_of, stream=req.stream
+        )
     except Exception as exc:  # noqa: BLE001
         return _summary_error_response(exc)
+    if res.status != PASS:  # no model: 200 for the caller, and no report was made
+        request.state.operation_outcome = "failed"
     return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
 
 
@@ -1160,10 +1514,24 @@ def _summary_error_response(exc: Exception) -> Response:
 async def _stream_todos_summary_sse(
     *,
     limit: int = 20,
+    project: str | None = None,
+    as_of: date | None = None,
     todos_loader: Callable[[int], list[dict[str, Any]]] | None = None,
+    on_failure: Callable[[], None] | None = None,
 ) -> Response:
+    def _failed(exc: BaseException) -> tuple[int, str, str]:
+        if on_failure is not None:
+            on_failure()
+        return _summary_error(exc)
+
     try:
-        prepared = _prepare_todo_summary(limit=limit, todos_loader=todos_loader, structured=False)
+        prepared = _prepare_todo_summary(
+            limit=limit,
+            project=project,
+            as_of=as_of,
+            todos_loader=todos_loader,
+            structured=False,
+        )
     except Exception as exc:  # noqa: BLE001
         return _summary_error_response(exc)
     if prepared is None:
@@ -1171,18 +1539,18 @@ async def _stream_todos_summary_sse(
             status_code=503,
             content={"error": "LLM stream unavailable", "detail": "Missing LLM_API_KEY"},
         )
-    items, prompt_text, p_sha, model_label, agent, limits = prepared
+    count, prompt_text, p_sha, model_label, agent, limits = prepared
     usage_out: dict[str, int] = {}
     return await sse_response(
         stream_text(agent, prompt_text, usage_limits=limits, usage_out=usage_out),
         meta={
             "model": model_label,
-            "todo_count": len(items),
+            "todo_count": count,
             "decoding_version": TODO_SUMMARY_DECODING.decoding_version,
             "prompt_sha256": p_sha,
         },
         done=usage_out,
-        on_error=_summary_error,
+        on_error=_failed,
     )
 
 

@@ -88,7 +88,9 @@ docker compose up --wait web
 ```
 
 `docker compose up web` starts `web` and what it depends on. A plain `docker compose up` starts
-each stand-in but `prefect`. For the collector, depend on `otlp-signals`: the collector image
+each stand-in but `prefect`; a compose file that needs it in a plain `up` resets its profile in
+an override of the `include` ([canary/todo/testkit.override.yaml](../canary/todo/testkit.override.yaml)).
+For the collector, depend on `otlp-signals`: the collector image
 has no shell, so that service carries its health. Values such as `TESTKIT_LLM_ANSWER` come from
 the shell, or from the `env_file` of the `include`
 ([canary/todo/compose.yaml](../canary/todo/compose.yaml) does this).

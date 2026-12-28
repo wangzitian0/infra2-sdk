@@ -16,7 +16,7 @@ import httpx
 import pytest
 import worker
 from canary_settings import CanarySettings
-from conftest import SERVICE_KEY, TODO_DIR, load_todo_module, wire_fake_todo_pg
+from conftest import COLUMNS, SERVICE_KEY, TODO_DIR, load_todo_module, wire_fake_todo_pg
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -93,6 +93,7 @@ def test_canary_endpoints_and_probes(monkeypatch) -> None:
         "browser_git_sha": "abc1234",
         "llm_configured": False,
         "s3_public_endpoint_set": False,
+        "prefect_configured": False,
         "schema_enum": "canary_todo_capability",
     }
 
@@ -207,9 +208,11 @@ def test_canary_rate_limit_logging_settings_and_schema(monkeypatch) -> None:
     manifest = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
     assert manifest.validate_offline() == []
 
-    # Schema metadata exposes enum & all 5 columns of todos.
+    # Schema metadata exposes the enum and each column of todos; the added ones are nullable.
     assert "todos" in canary_schema.METADATA.tables
-    assert len(canary_schema.METADATA.tables["todos"].columns) == 5
+    columns = canary_schema.METADATA.tables["todos"].columns
+    assert [c.name for c in columns] == list(COLUMNS)
+    assert all(c.nullable for c in list(columns)[5:])
     cap_col = next(
         c for c in canary_schema.METADATA.tables["todos"].columns if c.name == "capability"
     )

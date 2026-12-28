@@ -8,7 +8,11 @@ Staging, with a real LLM call, before an App moves to the release.
 
 | File | Shows |
 |---|---|
-| `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; Todo CRUD on PostgreSQL (`/api/todos`); a text upload and delete on S3 with a presigned download (`/api/attachments`); an LLM summary with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); `/api/canary/status`; the health routes are those of `init_service` |
+| `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; todos with a due date and a project on PostgreSQL (`/api/todos`); a session on Redis (`/api/session`); a text upload and delete on S3 with a presigned download (`/api/attachments`); a weekly report with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); a reminder on Prefect (`POST /api/todos/{id}/remind`); `/api/canary/status`; the health routes are those of `init_service` |
+| `operations.py` | Each thing that a user does, one name for each. A route of this table records a metric, a log line and, when it works, a product event |
+| `report.py` | The input of the weekly report: done in the last 7 days, overdue, due in the next 7, with days relative to `as_of` |
+| `reminders.py` | The process that serves the reminder flow; it is in the image (`python /app/reminders.py`) |
+| `demo_data.py` | The demo: a flat being renovated, eight weeks back and two ahead |
 | `worker.py` | A worker: `Telemetry.init`, a log context and one HTTP probe with `create_http_client` (`--once`, `--health-url`, `--validate-env`) |
 | `canary_settings.py` | `CanarySettings`: each variable that the Canary code reads, with the shared names from `RuntimeEnvKey`; the manifest comes from it at start |
 | `env.manifest.json` | The environment manifest of `CanarySettings`, from `python -m infra2_sdk.config export canary_settings:CanarySettings --json env.manifest.json --source canary/todo` in `canary/todo`; the check `env_manifest` keeps it current, and infra2 syncs and validates it for each Canary App |
@@ -17,25 +21,51 @@ Staging, with a real LLM call, before an App moves to the release.
 | `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The check `health` of the SDK, which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
 | `journey.py` | One user journey against a running slot, under one trace id (below); it is in the image |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
-| `compose.yaml`, `testkit.env` | The App on the stand-ins of [the testkit](../../docs/testkit.md), and the client id, key and model answer that the Canary asks of it |
+| `compose.yaml`, `testkit.env`, `testkit.override.yaml` | The App on the stand-ins of [the testkit](../../docs/testkit.md), the client id, key and model answer that the Canary asks of it, and Prefect without its profile |
 | `ui.py` | The page at `/` |
 
 For a minimal new FastAPI App template with zero Canary probes or file renames, see [starter/README.md](../../starter/README.md).
+
+## What it covers
+
+Each component that the SDK supports does something that a user of a to-do list would ask for,
+and `journey.py` takes each of these steps. A test fails when a stand-in of the testkit has no
+step (`COMPONENT_STEPS`).
+
+| Component | What the user does | Steps of the journey |
+|---|---|---|
+| PostgreSQL | add, list, move to another day, complete, delete a task | `create`, `list`, `move`, `update`, `delete_todo`, `todo_gone` |
+| Redis | keeps the chosen view in a session cookie; ending the session deletes it | `session_start`, `session_view`, `session_end` |
+| S3 | attach a quote to a task, download it by a presigned URL, compare, delete | `upload`, `attach`, `presign`, `download`, `delete_file`, `file_gone` |
+| LLM | ask for the weekly report over the demo | `seed`, `summary` (`--summary`) |
+| Prefect | "remind me in ten seconds"; the page shows the message | `remind`, `reminder` |
+| OTLP and OpenPanel | nothing: they watch | `stack_check.py` finds each action of the journey in a product event, a log line and a metric |
+
+The LLM answer can be recorded and replayed (`llm.LlmReplayServer`): the report names days
+relative to `as_of`, so the same list gives the same prompt on a later day.
+
+Each action of `operations.py` counts `canary.todo.operations{operation,outcome}` and logs
+`todo operation <name> outcome=<outcome>`, where the outcome is `ok`, `rejected` (the request was
+wrong) or `failed`. Only an action that worked sends a product event, with the `trace_id` of its
+request. The reminder is delivered by another process, in the trace of the request that asked.
 
 ## The journey
 
 One command checks a running slot as a user would, with the standard library only:
 
 ```bash
-python journey.py <base_url> [--read-only] [--summary]   # in the image: /app/journey.py
+python journey.py <base_url> [--read-only | --summary | --seed]   # in the image: /app/journey.py
 ```
 
-It reads the health, creates, lists and completes a todo, uploads a text file, downloads it by its
-presigned URL, compares the bytes, deletes both and checks that they are gone. The cleanup runs
-also after a failed step. `--read-only` sends GETs only. `--summary` adds the LLM summary; behind
-a login wall it fails, as the journey sends no login. It prints one JSON line,
+It takes the steps of the table above. The cleanup runs also after a failed step. The demo data
+stays: it is made once and again when it ends less than a week from today. `--read-only` sends
+GETs only. `--summary` adds the demo data and the weekly report; behind a login wall it fails, as
+the journey sends no login. `--seed` only makes the demo data. It prints one JSON line,
 `{"trace_id", "started_at", "finished_at", "ok", "steps": [{"name", "ok", "detail"}]}`, and exits 0
 only when each step passed.
+
+The reminder needs a Prefect server (`PREFECT_API_URL`) and the process `reminders.py`. Without
+them the steps `remind` and `reminder` fail: a component that was not checked is not a pass.
 
 To check the monitoring, search for `trace_id`: each request carries it in a sampled W3C
 `traceparent`, and the App continues that trace in its server spans (FastAPI reads the header).
@@ -97,13 +127,14 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
 - `env_manifest`: `python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo`
   (in `canary/todo`) fails when `env.manifest.json` is not the manifest of `CanarySettings`. To
   update it, run the same command with `export`.
-- `unit`: `pytest canary/todo/tests`. PostgreSQL is a fake that refuses DDL; the LLM answers
+- `unit`: `pytest canary/todo/tests`, four workers. PostgreSQL is a fake that refuses DDL; the LLM answers
   are stubbed by an in-process HTTP stub.
 - `stack`: `stack_check.py` sets `INFRA_SERVICE_ID` to the manifest `service` (`todo/app`) and
   starts `compose.yaml` with `docker compose` or `podman compose` (which runs Compose, not
   `podman-compose`):
   the stand-ins of [the testkit](../../docs/testkit.md) (PostgreSQL, Redis, S3, an
-  OpenTelemetry Collector, OpenPanel and the model). It checks the
+  OpenTelemetry Collector, OpenPanel, the model and Prefect). It runs the whole journey and finds
+  each of its actions in the stand-ins, and it checks the
   migrations (`alembic check`), `delivery check-schema --manifest` (class A, no pending migration), the
   health routes, Todo CRUD, the LLM summary and its SSE stream, the worker, and what the
   stand-ins received: OTLP signals by service name, OpenPanel events and model calls.

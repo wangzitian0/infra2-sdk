@@ -9,7 +9,9 @@ name: infra2-canary-todo
 include:
   # The stand-ins of this tree. An App outside this repository includes the path that
   # `python -m infra2_sdk.testkit compose-file` prints for its installed SDK (docs/testkit.md).
-  - path: ../../src/infra2_sdk/data/testkit.yaml
+  - path:
+      - ../../src/infra2_sdk/data/testkit.yaml
+      - testkit.override.yaml
     env_file: testkit.env
 services:
   s3-init:
@@ -78,6 +80,7 @@ services:
       LLM_BASE_URL: http://llm:8081/v1
       LLM_SMALL_MODEL: glm-4.5-air
       LLM_API_KEY: local-test-llm-key
+      PREFECT_API_URL: http://prefect:4200/api
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -104,3 +107,32 @@ services:
       OTEL_SERVICE_NAME: platform-todo-worker
       OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
     command: ["python", "/app/worker.py", "--interval", "30", "--health-url", "http://todo:8000/health"]
+
+  # Serves the reminder flow. A run is one task of this process, at the time the App asked for.
+  reminders:
+    image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
+    pull_policy: ${CANARY_PULL_POLICY:-missing}
+    depends_on:
+      prefect:
+        condition: service_healthy
+      todo:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:-todo/app}"
+      SERVICE_VERSION: ${SERVICE_VERSION:-local-standalone}
+      DATABASE_URL: postgresql://testkit:testkit-postgres@postgres:5432/testkit
+      PREFECT_API_URL: http://prefect:4200/api
+      PREFECT_RUNNER_POLL_FREQUENCY: "2"
+      OPENPANEL_CLIENT_ID: local-canary-client
+      OPENPANEL_API_URL: http://openpanel:4400
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
+      OTEL_SERVICE_NAME: platform-todo-reminder
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
+    command: ["python", "/app/reminders.py"]
+    healthcheck:
+      # Ready when the Prefect server knows the deployment that the App asks for.
+      test: ["CMD", "python", "/app/reminders.py", "--registered"]
+      interval: 5s
+      timeout: 30s
+      retries: 30

@@ -40,7 +40,9 @@
         "canary/todo/tests",
         "-q",
         "-p",
-        "no:cacheprovider"
+        "no:cacheprovider",
+        "-n",
+        "4"
       ],
       "needs": [
         "code"
