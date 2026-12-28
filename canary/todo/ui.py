@@ -227,8 +227,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     document.getElementById('todoList').addEventListener('click', async (e) => {
       const line = e.target.closest('[data-id]'); const act = e.target.dataset.act;
       if (act === 'download') {
-        const res = await api('/api/attachments/presign?key=' + encodeURIComponent(e.target.dataset.key));
-        if (res.ok) window.open((await res.json()).url, '_blank', 'noopener');
+        window.location.assign('/api/attachments/download?key=' + encodeURIComponent(e.target.dataset.key));
         return;
       }
       if (act === 'remind') {

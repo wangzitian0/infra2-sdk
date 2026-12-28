@@ -28,6 +28,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 
+from botocore.exceptions import ClientError
 from fastapi import Body, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -1596,6 +1597,39 @@ def fastapi_presign_attachment(key: str) -> Response:
     return JSONResponse(
         status_code=200,
         content={"key": full_key, "url": url, "expires_in": 300},
+    )
+
+
+@fastapi_app.get("/api/attachments/download", tags=["Storage"])
+def fastapi_download_attachment(key: str) -> Response:
+    """The bytes of one upload, through the App: the object store need not be reachable.
+
+    Reaches `uploads/` only, as the delete route does.
+    """
+    clean = _safe_key(key)
+    if clean is None or not clean.startswith(UPLOAD_PREFIX):
+        return _invalid_key_response()
+    cfg = _settings()
+    if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
+        return unconfigured
+    with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
+        try:
+            stored = s3.client().get_object(Bucket=s3.bucket, Key=f"{cfg.s3_key_prefix}{clean}")
+            body = stored["Body"].read()
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") not in ("NoSuchKey", "404"):
+                raise
+            return JSONResponse(
+                status_code=404, content={"error": "Attachment not found", "detail": "not_found"}
+            )
+    filename = clean.rsplit("/", 1)[-1]  # `_safe_key` allows no quote or line break
+    return Response(
+        content=body,
+        media_type="text/plain",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

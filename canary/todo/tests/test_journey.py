@@ -7,6 +7,7 @@ presigned URLs.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import threading
@@ -22,6 +23,7 @@ import pytest
 import reminders
 import uvicorn
 import yaml
+from botocore.exceptions import ClientError
 from conftest import FakeRedis, load_todo_module, wire_fake_todo_pg
 from demo_data import TASKS
 from opentelemetry import trace as otel_trace
@@ -66,6 +68,7 @@ def stack(monkeypatch) -> Iterator[SimpleNamespace]:
         scheduled=[],  # (todo id, traceparent) of each reminder run that the App asked for
         objects={},
         downloads=[],  # the traceparent of each GET of a presigned URL
+        gate_at_store=[],  # the gate header as the object store got it
         corrupt=False,
     )
 
@@ -75,6 +78,7 @@ def stack(monkeypatch) -> Iterator[SimpleNamespace]:
 
         def do_GET(self) -> None:  # noqa: N802
             state.downloads.append(self.headers.get("traceparent"))
+            state.gate_at_store.append(self.headers.get("X-Gate"))
             data = state.objects.get(self.path.split("?")[0].lstrip("/"))
             body = b"" if data is None else (b"other bytes" if state.corrupt else data)
             self.send_response(404 if data is None else 200)
@@ -110,6 +114,12 @@ def stack(monkeypatch) -> Iterator[SimpleNamespace]:
 
         def delete_object(self, *, Bucket: str, Key: str) -> None:
             state.objects.pop(Key, None)
+
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
+            data = state.objects.get(Key)
+            if data is None:
+                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            return {"Body": io.BytesIO(b"other bytes" if state.corrupt else data)}
 
         def presign_get(self, key: str, **_k: Any) -> str:
             return f"http://127.0.0.1:{files.server_address[1]}/{key}?X-Amz-Signature=secret"
@@ -191,7 +201,7 @@ def test_the_journey_passes_and_the_server_spans_carry_its_trace_id(
     assert len(stack.scheduled) == 1
     trace_id = report["trace_id"]
     parents = [parent for _, _, parent in seen] + stack.downloads
-    assert len(stack.downloads) == 2  # the download, and the check that the file is gone
+    assert len(stack.downloads) == 1  # the signed URL; the download goes through the App
     for parent in parents:
         version, got, span_id, flags = parent.split("-")
         assert (version, got, len(span_id), flags) == ("00", trace_id, 16, "01"), parent
@@ -202,6 +212,7 @@ def test_the_journey_passes_and_the_server_spans_carry_its_trace_id(
     routes = {(s.attributes["http.request.method"], s.attributes["http.route"]) for s in servers}
     assert ("PUT", "/api/attachments/{name}") in routes
     assert ("DELETE", "/api/attachments") in routes
+    assert ("GET", "/api/attachments/download") in routes
 
 
 def test_a_wrong_download_fails_the_run_and_the_cleanup_still_runs(stack, capsys) -> None:
@@ -210,8 +221,51 @@ def test_a_wrong_download_fails_the_run_and_the_cleanup_still_runs(stack, capsys
         code, report = _run(capsys, url)
 
     failed = {step["name"] for step in report["steps"] if not step["ok"]}
-    assert (code, report["ok"], failed) == (1, False, {"download"}), report
+    assert (code, report["ok"], failed) == (1, False, {"presign", "download"}), report
     assert stack.objects == {} and stack.todos.rows == []
+
+
+def test_without_the_signed_url_a_wrong_byte_through_the_app_still_fails(stack, capsys) -> None:
+    stack.corrupt = True
+    with _served(stack.app, []) as url:
+        code, report = _run(capsys, url, "--no-presigned-fetch")
+
+    failed = {step["name"] for step in report["steps"] if not step["ok"]}
+    assert (code, failed, stack.downloads) == (1, {"download"}, []), report
+
+
+def test_the_gate_headers_reach_the_app_and_never_the_object_store(
+    stack, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("JOURNEY_HEADERS", '{"X-Gate": "open-sesame"}')
+    at_app: list[str] = []
+
+    async def gated(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            at_app.append(dict(scope["headers"]).get(b"x-gate", b"").decode())
+        await stack.app(scope, receive, send)
+
+    with _served(gated, []) as url:
+        code, report = _run(capsys, url)
+
+    assert code == 0, report
+    assert at_app and set(at_app) == {"open-sesame"}
+    assert stack.gate_at_store == [None]
+    assert "open-sesame" not in json.dumps(report)
+
+
+def test_a_malformed_gate_header_value_is_refused_without_showing_it(monkeypatch) -> None:
+    monkeypatch.setenv("JOURNEY_HEADERS", "open-sesame")
+    with pytest.raises(ValueError, match="JOURNEY_HEADERS") as refused:
+        journey.main(["http://127.0.0.1:9", "--read-only"])
+    assert "open-sesame" not in str(refused.value)
+
+
+def test_the_download_route_reaches_uploads_only(stack) -> None:
+    client = TestClient(stack.app)
+    assert client.get("/api/attachments/download", params={"key": "other.txt"}).status_code == 400
+    missing = client.get("/api/attachments/download", params={"key": "uploads/none.txt"})
+    assert missing.status_code == 404
 
 
 def test_without_s3_the_file_steps_fail_and_the_todo_is_still_deleted(
