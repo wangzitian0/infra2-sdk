@@ -84,8 +84,10 @@ template: a copy in a mirror of ghcr.io, or an image that `docker load` put on t
 does not move the App template itself: Compose fetches that `include` from ghcr.io at each
 command, so a machine with no network uses the compose file, not the template.
 
-No stand-in mounts a file of the host, so the Docker daemon need not see the files of the
-client, as with a development container that uses the daemon of its host.
+No stand-in definition in `testkit.yaml` mounts a file of the host, so the Docker daemon need not
+see the files of the client, as with a development container that uses the daemon of its host.
+When `TESTKIT_LLM_RECORDINGS` is set for `python -m infra2_sdk.testkit up llm`, the CLI adds a
+temporary Compose override that bind-mounts that directory read-only at `/recordings` (see below).
 
 ## The stand-ins
 
@@ -132,9 +134,14 @@ makes them new (`up --force-recreate`): a check must not pass on an earlier run'
 with a tool, the text is the arguments of a call of the first tool, so an App with a structured
 output sets it to the JSON of that output. Set `TESTKIT_LLM_RECORDINGS` (or pass `--recordings`
 to `serve llm`) to serve recorded answers instead; a request with no matching recording returns
-HTTP 400 and never falls back to `TESTKIT_LLM_ANSWER`. For scripted prompt replies, hold/release
-gates, and request/image inspection over HTTP, see the `/control/*` and `/requests` endpoints
-in [`docs/llm.md`](llm.md).
+HTTP 400 and never falls back to `TESTKIT_LLM_ANSWER`. `python -m infra2_sdk.testkit up llm`
+bind-mounts `TESTKIT_LLM_RECORDINGS` read-only into the container at `/recordings` through a
+temporary Compose override (removed after `compose up` exits), keeping the published
+`testkit.yaml` artifact free of host bind mounts, and fails with exit code 2 without invoking
+Compose if the directory does not exist. `serve llm` also fails with exit code 2 when
+`TESTKIT_LLM_RECORDINGS` does not point to an existing directory. For scripted prompt replies,
+hold/release gates, and request/image inspection over HTTP, see the `/control/*` and `/requests`
+endpoints in [`docs/llm.md`](llm.md).
 
 ## In the compose file of an App
 
