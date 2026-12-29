@@ -37,6 +37,7 @@ __all__ = ("Auth", "AuthUser")
 
 _LOGGER = logging.getLogger("infra2_sdk.auth")
 _READS = frozenset({"GET", "HEAD", "OPTIONS"})
+_ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
 _PASSWORD_MIN, _PASSWORD_MAX = 8, 128
 _NAME_MAX = 40
 # A password hash is slow on purpose and takes 64 MiB: this many run at once.
@@ -618,9 +619,20 @@ def _build(
         password: str = Field(repr=False)
 
     def same_origin(request: Request) -> None:
-        """A browser names the origin of a request that changes data: it is this App's own."""
+        """Check ``Sec-Fetch-Site`` first, then ``Origin`` against ``Host``, on write requests."""
+        if request.method in _READS:
+            return
+        fetch_sites = [
+            value.strip().lower()
+            for value in request.headers.getlist("sec-fetch-site")
+            if value.strip()
+        ]
+        if fetch_sites:
+            if len(fetch_sites) != 1 or fetch_sites[0] not in _ALLOWED_FETCH_SITES:
+                raise HTTPException(403, detail="Cross-origin request")
+            return
         origin = request.headers.get("origin")
-        if request.method in _READS or origin is None:
+        if origin is None:
             return
         if urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower():
             raise HTTPException(403, detail="Cross-origin request")

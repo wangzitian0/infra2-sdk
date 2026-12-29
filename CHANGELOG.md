@@ -14,6 +14,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Fixed
 
+- **`auth`**: check `Sec-Fetch-Site` (`same-origin` or `none` allowed; any other value refused
+  with 403) before falling back to `Origin` vs `Host` on write requests, matching Go's
+  `http.CrossOriginProtection`, so a reverse proxy that rewrites `Host` does not break the App's
+  own writes; `X-Forwarded-Host` is not trusted (#532).
 - **`redact` / `delivery run`**: pattern rules and secret values are now hidden by the union of
   their raw-text spans (sharing the regexes in `_core`, with no 512-character limit), and
   `redact_url` preserves original host case and leaves unmodified query strings untouched (#438).

@@ -336,6 +336,51 @@ def test_the_page_of_the_app_changes_data(client) -> None:
     assert client.post("/api/private", headers=headers).status_code == 200
 
 
+@pytest.mark.parametrize("site", ["same-origin", "none", "SAME-ORIGIN", " None "])
+def test_a_proxy_rewriting_host_passes_with_allowed_sec_fetch_site(client, site) -> None:
+    headers = {
+        "Host": "internal.service:8000",
+        "Origin": "https://app.example",
+        "Sec-Fetch-Site": site,
+    }
+    assert client.post("/api/users/register", json=ACCOUNT, headers=headers).status_code == 201
+    _login(client)
+    assert client.post("/api/private", headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize("site", ["cross-site", "same-site", "unknown", "CROSS-SITE"])
+def test_a_disallowed_sec_fetch_site_is_refused_on_writes_and_exempt_on_reads(client, site) -> None:
+    _register(client)
+    _login(client)
+    headers = {"Origin": "https://testserver", "Sec-Fetch-Site": site}
+    assert client.post("/api/private", headers=headers).status_code == 403
+    assert client.put("/api/private", headers=headers).status_code == 403
+    assert client.get("/api/private", headers=headers).status_code == 200
+
+
+def test_duplicate_sec_fetch_site_headers_are_refused(client) -> None:
+    _register(client)
+    _login(client)
+    headers = [("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")]
+    assert client.post("/api/private", headers=headers).status_code == 403
+
+
+def test_without_sec_fetch_site_foreign_origin_is_refused_even_with_x_forwarded_host(
+    client,
+) -> None:
+    _register(client)
+    _login(client)
+    foreign = {
+        "Origin": "https://evil.example",
+        "X-Forwarded-Host": "evil.example",
+    }
+    assert client.post("/api/private", headers=foreign).status_code == 403
+    matching = {"Origin": "https://testserver"}
+    assert client.post("/api/private", headers=matching).status_code == 200
+    blank_site = {"Sec-Fetch-Site": "   "} | foreign
+    assert client.post("/api/private", headers=blank_site).status_code == 403
+
+
 def test_an_account_deleted_between_the_read_and_the_write_is_401(client, stores) -> None:
     _register(client)
     _login(client)
