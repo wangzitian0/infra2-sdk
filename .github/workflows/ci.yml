@@ -658,3 +658,5 @@ jobs:
           enable-cache: true
       - name: Copy starter/ out, lock, build, start, read health, add a revision
         run: scripts/starter_copy_check.sh "$(find dist -name 'infra2_sdk-*-py3-none-any.whl' -print -quit)"
+      - name: Copy starter/ out and verify image build and /api/items with its pinned release
+        run: scripts/starter_pinned_check.sh
