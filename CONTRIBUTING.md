@@ -68,8 +68,8 @@ trains.
    holds it. *Auto*: the guard test (the starter URL and tag), the Canary image build
    (`uv export --locked`).
 2. **Changes** — the section in `CHANGELOG.md` names each incompatible change
-   and what replaces it. For each removed name or parameter, a search of infra2,
-   finance_report and truealpha. *Manual*.
+   and what replaces it. For each removed name or parameter, a search of infra2
+   and truealpha. *Manual*.
 3. **Compatibility** — the rule of README "Versions": a line that an App pins changes
    incompatibly only on a new minor line, and a new minor line needs an incompatible change.
    *Auto*: `scripts/check_minor_bump.py` (the `package` job and `release.yml`) compares the
