@@ -393,138 +393,6 @@ jobs:
             echo "testkit sha image: ${repo_lc}:${short_sha}" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  # The testkit and starter/ on a host with Podman and no Docker (#518).
-  podman:
-    needs: [changes, package]
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: The wheel of the package job
-        uses: actions/download-artifact@v4
-        with:
-          name: python-package
-          path: dist
-      - uses: astral-sh/setup-uv@v6
-        with:
-          python-version: "3.12"
-      - name: Set up Podman with Docker Compose v5.8.1 and remove Docker
-        run: |
-          set -euo pipefail
-          sudo systemctl disable --now docker.service docker.socket containerd.service || true
-          sudo rm -f /usr/bin/docker /usr/local/bin/docker
-          ! command -v docker
-          command -v podman >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq podman)
-          mkdir -p ~/.docker/cli-plugins
-          arch="$(uname -m)"
-          bin="docker-compose-linux-${arch}"
-          case "$arch" in
-            x86_64) expected_sha="cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359" ;;
-            aarch64) expected_sha="e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce" ;;
-            *) echo "::error::unsupported architecture: $arch" >&2; exit 1 ;;
-          esac
-          curl -fsSL "https://github.com/docker/compose/releases/download/v5.8.1/${bin}" \
-            -o ~/.docker/cli-plugins/docker-compose
-          echo "${expected_sha}  ${HOME}/.docker/cli-plugins/docker-compose" | sha256sum -c -
-          chmod +x ~/.docker/cli-plugins/docker-compose
-          if systemctl --user enable --now podman.socket 2>/dev/null; then
-            sock="unix:///run/user/$(id -u)/podman/podman.sock"
-          else
-            sock="unix://$RUNNER_TEMP/podman.sock"
-            nohup podman system service --time=0 "$sock" >"$RUNNER_TEMP/podman-service.log" 2>&1 &
-            echo "DOCKER_HOST=$sock" >> "$GITHUB_ENV"
-            echo "CONTAINER_HOST=$sock" >> "$GITHUB_ENV"
-          fi
-          for _ in $(seq 1 25); do [ -S "${sock#unix://}" ] && break; sleep 0.2; done
-          if [ ! -S "${sock#unix://}" ]; then
-            cat "$RUNNER_TEMP/podman-service.log" 2>/dev/null || true
-            exit 1
-          fi
-          podman --version
-          podman compose version
-      - name: Start postgres, redis, and s3 with testkit under Podman
-        env:
-          TESTKIT_IMAGE: infra2-testkit:local
-        run: |
-          set -euo pipefail
-          wheel="$(find "$PWD/dist" -name '*.whl' -print -quit)"
-          mkdir -p "$RUNNER_TEMP/sdk/dist"
-          cp pyproject.toml uv.lock "$RUNNER_TEMP/sdk/"
-          cp "$wheel" "$RUNNER_TEMP/sdk/dist/"
-          podman build -t infra2-testkit:local -f testkit.Dockerfile "$RUNNER_TEMP/sdk"
-          cd "$RUNNER_TEMP"
-          uv venv venv-podman
-          uv pip install --python venv-podman/bin/python "$wheel"
-          venv-podman/bin/python -m infra2_sdk.testkit up postgres redis s3
-          venv-podman/bin/python -m infra2_sdk.testkit down
-      - name: Publish the App template and start a copy of starter/ under Podman
-        run: |
-          set -euo pipefail
-          base="$("$RUNNER_TEMP/venv-podman/bin/python" -m infra2_sdk.testkit compose-file)"
-          wheel="$(find "$PWD/dist" -name 'infra2_sdk-*-py3-none-any.whl' -print -quit)"
-          certs="$RUNNER_TEMP/podman-certs"
-          mkdir -p "$certs"
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
-            -addext 'subjectAltName=DNS:localhost' -keyout "$certs/key.pem" -out "$certs/cert.pem"
-          sudo cp "$certs/cert.pem" /usr/local/share/ca-certificates/testkit-podman-registry.crt
-          sudo update-ca-certificates
-          podman run --detach --name podman-registry --publish 127.0.0.1:5000:5000 \
-            --volume "$certs:/certs:ro" \
-            --env REGISTRY_HTTP_TLS_CERTIFICATE=/certs/cert.pem \
-            --env REGISTRY_HTTP_TLS_KEY=/certs/key.pem docker.io/library/registry:2
-          curl --fail --silent --retry 10 --retry-connrefused --retry-delay 1 https://localhost:5000/v2/
-          scripts/testkit_template.sh "$base" infra2-testkit:local > "$RUNNER_TEMP/podman-template.yaml"
-          podman compose --project-name testkit-template --file "$RUNNER_TEMP/podman-template.yaml" \
-            publish --yes --with-env localhost:5000/infra2-testkit-app:ci
-          app="$RUNNER_TEMP/starter-podman"
-          mkdir -p "$app/vendor"
-          cp -R starter/. "$app/"
-          find "$app" -name __pycache__ -prune -exec rm -rf {} +
-          cp "$wheel" "$app/vendor/"
-          python3 - "$app" "$(basename "$wheel")" <<'PY'
-          import re
-          import sys
-          from pathlib import Path
-
-          app, wheel = Path(sys.argv[1]), sys.argv[2]
-          pyproject = app / "pyproject.toml"
-          text = pyproject.read_text(encoding="utf-8")
-          pattern = r'"infra2-sdk\[([^\]]*)\] @ [^"]+"'
-          assert len(re.findall(pattern, text)) == 1, "starter/pyproject.toml: one infra2-sdk URL dependency"
-          text = re.sub(pattern, r'"infra2-sdk[\1]"', text)
-          pyproject.write_text(
-              text + f'\n[tool.uv.sources]\ninfra2-sdk = {{ path = "vendor/{wheel}" }}\n',
-              encoding="utf-8",
-          )
-          dockerfile = app / "Dockerfile"
-          text = dockerfile.read_text(encoding="utf-8")
-          anchor = "COPY pyproject.toml uv.lock ./"
-          assert text.count(anchor) == 1, "starter/Dockerfile: one COPY of pyproject.toml and uv.lock"
-          dockerfile.write_text(
-              text.replace(anchor, "COPY vendor ./vendor\n" + anchor), encoding="utf-8"
-          )
-          compose = app / "compose.yaml"
-          text, found = re.subn(
-              r"oci://ghcr\.io/wangzitian0/infra2-testkit-app:v[0-9.]+",
-              "oci://localhost:5000/infra2-testkit-app:ci",
-              compose.read_text(encoding="utf-8"),
-          )
-          assert found == 1, "starter/compose.yaml: one include of the published App template"
-          compose.write_text(text, encoding="utf-8")
-          PY
-          cd "$app"
-          uv lock
-          podman compose up --build --wait || {
-            podman compose logs --tail 40 check app || true
-            exit 1
-          }
-          podman compose logs --no-log-prefix check
-          curl --fail --silent http://127.0.0.1:8000/health | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "healthy"'
-          curl --fail --silent http://127.0.0.1:8000/api/items | grep -qx '\[\]'
-          podman compose down --volumes
-          test -z "$(podman compose ps -a -q)"
-
   # The Canary as a caller of the two reusable App image workflows (docs/app-images.md): build,
   # start, journeys and report. No merge pushes a package: only a manual run publishes.
   app-images:
@@ -548,7 +416,7 @@ jobs:
       publish: true
 
   app-images-publish:
-    needs: [changes, test, package, extras-smoke, canary-todo, testkit, podman, starter-copy, app-images]
+    needs: [changes, test, package, extras-smoke, canary-todo, testkit, starter-copy, app-images]
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
     permissions:
       contents: read

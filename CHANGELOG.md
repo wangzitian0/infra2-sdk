@@ -22,10 +22,9 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   (`COMPOSE_PROFILES=...`), and `check` tests the stand-ins that are up (#498).
 - **`testkit` App template**: the local Compose `app` healthcheck parses `/health` JSON and
   requires `status == "healthy"` instead of accepting any HTTP 200 response (#528).
-- **`testkit`**: removed spaces from the App template `python -c` health check so Podman 4.9 does
-  not split it, qualified Docker Hub images with `docker.io/` for default Podman installs, added
-  a `podman` CI job covering `testkit up` and `starter/`, and documented the supported Podman
-  Compose provider (`Docker Compose v5.8.1`) in `docs/testkit.md` (#518).
+- **`testkit`**: removed spaces from the App template `python -c` health check and qualified
+  Docker Hub images with `docker.io/`; documented Docker with Compose on Linux (as in CI) and
+  Podman with `docker-compose` as a macOS-only fallback in `docs/testkit.md` (#518, #544).
 
 ## [4.19.0] - 2026-12-29
 
