@@ -26,7 +26,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import SplitResult, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, urlsplit, urlunsplit
 
 _STANDINS = ("postgres", "redis", "s3", "otlp", "openpanel", "llm", "prefect")
 _PROFILES = ("openpanel", "llm", "prefect")
@@ -298,26 +298,39 @@ def standin_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     return values
 
 
+_LIBPQ_OVERRIDE_PARAMS = frozenset({"host", "hostaddr", "port", "service", "user", "password"})
+
+
 def _require_standin_database_url(url: str, env: Mapping[str, str]) -> SplitResult:
     parsed = urlsplit(url)
     base_scheme = parsed.scheme.split("+", 1)[0].lower()
     if base_scheme not in {"postgresql", "postgres"} or not parsed.hostname:
         raise ValueError("DATABASE_URL must be a PostgreSQL URL")
+    query_keys = {k.lower() for k in parse_qs(parsed.query, keep_blank_values=True)}
+    if "dbname" in query_keys:
+        raise ValueError("DATABASE_URL must not set the dbname query parameter")
     is_compose_standin = parsed.hostname == "postgres" and parsed.port in (None, 5432)
     is_host_standin = parsed.hostname in {"127.0.0.1", "localhost", "::1"} and parsed.port not in (
         None,
         5432,
     )
+    has_override = bool(query_keys & _LIBPQ_OVERRIDE_PARAMS)
     is_standin = (
         parsed.username == "testkit"
         and parsed.password == "testkit-postgres"
         and (is_compose_standin or is_host_standin)
+        and not has_override
     )
     allowed = env.get("TESTKIT_ALLOW_EXTERNAL_DB", "").strip().lower() in {"1", "true", "yes"}
     if not is_standin and not allowed:
         location = f"{parsed.hostname}:{parsed.port or 5432}{parsed.path}"
+        reason = (
+            f"query override {sorted(query_keys & _LIBPQ_OVERRIDE_PARAMS)}"
+            if has_override
+            else location
+        )
         raise RuntimeError(
-            f"refusing non-testkit DATABASE_URL ({location}); "
+            f"refusing non-testkit DATABASE_URL ({reason}); "
             "set TESTKIT_ALLOW_EXTERNAL_DB=1 to allow creating and dropping test databases "
             "on this server"
         )
@@ -363,13 +376,15 @@ def test_database(
     db_name = name or f"{clean_prefix}_{os.getpid()}_{secrets.token_hex(6)}"
     target_url = urlunsplit((parsed.scheme, parsed.netloc, f"/{db_name}", parsed.query, ""))
 
-    admin = psycopg.connect(admin_dsn, connect_timeout=connect_timeout, autocommit=True)
     # Create is outside the teardown try so DuplicateDatabase never drops a pre-existing DB.
-    try:
+    with psycopg.connect(admin_dsn, connect_timeout=connect_timeout, autocommit=True) as admin:
         if template is not None:
-            _close_sdk_pools()
             tpl_name = urlsplit(template).path.lstrip("/") if "://" in template else template
-            _terminate_backends(admin, tpl_name)
+            if not tpl_name:
+                raise ValueError("template database name must not be empty")
+            if tpl_name != db_name:
+                _close_sdk_pools()
+                _terminate_backends(admin, tpl_name)
             admin.execute(
                 sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
                     sql.Identifier(db_name), sql.Identifier(tpl_name)
@@ -377,9 +392,6 @@ def test_database(
             )
         else:
             admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
-    except BaseException:
-        admin.close()
-        raise
 
     try:
         if migrate is not None:
@@ -401,16 +413,17 @@ def test_database(
                         f"{completed.returncode}:\n{output}"
                     )
             _close_sdk_pools()
-            _terminate_backends(admin, db_name)
+            with psycopg.connect(
+                admin_dsn, connect_timeout=connect_timeout, autocommit=True
+            ) as admin:
+                _terminate_backends(admin, db_name)
         yield target_url
     finally:
         _close_sdk_pools()
-        try:
+        with psycopg.connect(admin_dsn, connect_timeout=connect_timeout, autocommit=True) as admin:
             admin.execute(
                 sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name))
             )
-        finally:
-            admin.close()
 
 
 # Prevent pytest from collecting this helper when imported in a test_*.py module.

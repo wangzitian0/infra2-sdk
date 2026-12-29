@@ -75,6 +75,9 @@ def test_standin_env_defaults_and_environment_overrides() -> None:
     [
         "postgresql://postgres:secret-pw@127.0.0.1:5432/app",
         "postgresql://app:secret-pw@db.example.test:5432/prod",
+        "postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit?host=prod.example.test&port=5432",
+        "postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit?hostaddr=10.0.0.5",
+        "postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit?service=prod&password=secret-pw",
     ],
 )
 def test_non_standin_database_url_is_refused_and_names_allow_variable(
@@ -109,6 +112,15 @@ def test_non_standin_database_url_is_refused_and_names_allow_variable(
     error_lines = [line for line in combined.splitlines() if "refusing non-testkit" in line]
     assert error_lines, combined
     assert all("secret-pw" not in line for line in error_lines), error_lines
+
+
+def test_dbname_query_parameter_is_rejected_even_when_allowed() -> None:
+    url = "postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit?dbname=other"
+    with (
+        pytest.raises(ValueError, match="dbname"),
+        test_database(url, environ={"TESTKIT_ALLOW_EXTERNAL_DB": "1"}),
+    ):
+        pass
 
 
 def test_first_test_writes_rows_into_its_empty_migrated_database(
