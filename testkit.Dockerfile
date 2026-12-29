@@ -2,7 +2,7 @@
 # App template.
 # Build context: the repository root with the built wheel in dist/ (`uv build --wheel`), as for
 # the Canary image. The dependencies are the locked ones of the extras that the check uses.
-FROM --platform=$BUILDPLATFORM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS deps-export
+FROM --platform=$BUILDPLATFORM docker.io/library/python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS deps-export
 
 COPY --from=ghcr.io/astral-sh/uv:0.11.7 /uv /usr/local/bin/uv
 
@@ -12,7 +12,7 @@ RUN uv export --locked --no-dev --no-emit-project --no-header --no-annotate \
       --extra telemetry --extra postgres --extra redis --extra s3 --extra llm \
       --output-file /tmp/requirements.txt
 
-FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+FROM docker.io/library/python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
 
 LABEL org.opencontainers.image.source="https://github.com/wangzitian0/infra2-sdk"
 

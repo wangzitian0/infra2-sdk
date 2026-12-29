@@ -23,7 +23,7 @@ default stand-ins (`postgres`, `redis`, `s3`, `otlp`), runs one check of each ru
 and starts the App. `openpanel`, `llm` and `prefect` are on demand by Compose profile: set
 `COMPOSE_PROFILES=openpanel,llm,prefect` (or the subset you need) in `.env` next to
 `compose.yaml` or in your shell. No Python or SDK is needed on the machine. It is tested with
-Docker Compose 2.38 and 5.8.
+Docker Compose 2.38 and 5.8, and with Podman 4.9+ running Docker Compose `v5.8.1`.
 
 - **The App** listens on port 8000 and answers `GET /health` with 200 and a JSON object whose
   `status` is `"healthy"` (as `service.init_service` does when every check passes; `init_service`
@@ -158,9 +158,31 @@ has no shell, so that service carries its health. Values such as `TESTKIT_LLM_AN
 the shell, or from the `env_file` of the `include`
 ([canary/todo/compose.yaml](../canary/todo/compose.yaml) does this).
 
-**The `env_file` of an `include` needs Compose.** With Podman, `podman compose` that runs
-`podman-compose` (1.6.0) ignores it, so such values come from the shell there. `up` and `down`
-above work with both.
+## Podman
+
+On a host with Podman and no Docker, install **Docker Compose `v5.8.1`** as the external Compose
+provider that `podman compose` invokes (this is the version the `podman` CI job tests):
+
+```bash
+mkdir -p ~/.docker/cli-plugins
+curl -fsSL "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-$(uname -m)" \
+  -o ~/.docker/cli-plugins/docker-compose
+chmod +x ~/.docker/cli-plugins/docker-compose
+systemctl --user enable --now podman.socket
+podman compose version
+```
+
+On a host without a user `systemd` session (such as an agent sandbox or container), set
+`cgroup_manager = "cgroupfs"` in `~/.config/containers/containers.conf`, run
+`podman system service --time=0 "unix://$XDG_RUNTIME_DIR/podman/podman.sock" &`, and export
+`DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"` (and `CONTAINER_HOST`).
+
+All remote Docker Hub images in `testkit.yaml` are qualified with `docker.io/` so Podman pulls
+them without editing `/etc/containers/registries.conf`.
+
+**The `env_file` and `oci://` `include` features need Docker Compose.** With Podman,
+`podman compose` that runs `podman-compose` (1.6.0) ignores `env_file` on an `include` and is not
+supported for the three-line App template.
 
 ## In CI
 
