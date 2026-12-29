@@ -56,6 +56,9 @@ FULL_JOURNEY = [
     "avatar_gone",
     "todo_gone",
     "session_end",
+    "change_password",
+    "sign_out_everywhere",
+    "sign_in_limit",
     "logout",
     "account_delete",
 ]
@@ -214,9 +217,8 @@ def test_the_journey_passes_and_the_server_spans_carry_its_trace_id(
     assert [step["name"] for step in report["steps"]] == FULL_JOURNEY
     assert stack.objects == {} and stack.todos.rows == [] and _accounts(stack) == 0
     assert stack.redis.keys("*probe:session:*") == []  # the view session ended
-    # One sign-in session for each of the two accounts stays until it expires: the one that
-    # deleted the account. It opens nothing. Every other one was signed out or used again.
-    assert len(stack.redis.keys("*auth:session:*")) == 2
+    # Each sign-in session was signed out, or went with its account.
+    assert stack.redis.keys("*auth:session:*") == []
     assert len(stack.scheduled) == 1
     trace_id = report["trace_id"]
     parents = [parent for _, _, parent in seen] + stack.downloads

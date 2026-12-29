@@ -165,6 +165,7 @@ def run(
     started_at = _now()
     title = f"journey {trace_id}"
     made: dict[str, Any] = {}
+    password_of: dict[str, str] = {}  # the password of an account that changed its own
     steps: list[dict[str, Any]] = []
     app_opener, other_opener, stranger = _app_opener(), _app_opener(), _app_opener()
     # The accounts of this run. `--seed` uses the one that it keeps.
@@ -211,7 +212,8 @@ def run(
         return json.loads(body) if body else None
 
     def account(email: str, opener: urllib.request.OpenerDirector | None = None) -> None:
-        form = urllib.parse.urlencode({"username": email, "password": password}).encode()
+        secret = password_of.get(email, password)
+        form = urllib.parse.urlencode({"username": email, "password": secret}).encode()
         call(
             "POST",
             "/api/users/login",
@@ -449,13 +451,60 @@ def run(
         _check(need("todo") not in todo_ids(), "the todo is still in the list")
         return "not in the list"
 
-    def logout() -> str:
-        jar = app_opener.jar  # type: ignore[attr-defined]
+    def session_token(opener: urllib.request.OpenerDirector) -> str:
+        jar = opener.jar  # type: ignore[attr-defined]
         token = next((c.value for c in jar if c.name == "todo_login"), "")
         _check(bool(token), "no sign-in cookie")
-        call("POST", "/api/users/logout", status=204)
+        return token
+
+    def answers(token: str) -> int:
+        """What the App says to a client that sends this session cookie and no other."""
         cookie = {"Cookie": f"todo_login={token}"}
-        got, _ = send("GET", base + "/api/users/me", extra=cookie, opener=stranger)
+        return send("GET", base + "/api/users/me", extra=cookie, opener=stranger)[0]
+
+    def change_password() -> str:
+        need("user")
+        old = session_token(app_opener)
+        new = secrets.token_urlsafe(18)
+        body = {"old_password": password_of.get(email, password), "new_password": new}
+        call("POST", "/api/users/me/password", status=204, json_body=body)
+        password_of[email] = new
+        got = answers(old)
+        _check(got == 401, f"HTTP {got}: the session from before the change still works")
+        got = answers(session_token(app_opener))
+        _check(got == 200, f"HTTP {got}: the session of the change does not work")
+        return "the earlier session ended"
+
+    def sign_out_everywhere() -> str:
+        need("user")
+        elsewhere = _app_opener()
+        account(email, opener=elsewhere)
+        tokens = [session_token(app_opener), session_token(elsewhere)]
+        call("POST", "/api/users/logout-all", status=204, opener=elsewhere)
+        for token in tokens:
+            got = answers(token)
+            _check(got == 401, f"HTTP {got}: a session still works")
+        account(email)  # the next steps are signed in
+        return "both sessions ended"
+
+    def sign_in_limit() -> str:
+        # An email with no account: the App counts the attempts, and no account is locked.
+        form = {"username": f"journey-limit-{trace_id}@example.com", "password": "not the one"}
+        data = urllib.parse.urlencode(form).encode()
+        kind = "application/x-www-form-urlencoded"
+        for attempt in range(1, 31):
+            got, body = send(
+                "POST", f"{base}/api/users/login", data=data, content_type=kind, opener=stranger
+            )
+            if got == 429:
+                return f"attempt {attempt} is refused"
+            _check(got == 400, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
+        raise _Failed("30 wrong passwords in a row were all read")
+
+    def logout() -> str:
+        token = session_token(app_opener)
+        call("POST", "/api/users/logout", status=204)
+        got = answers(token)
         _check(got == 401, f"HTTP {got}: the signed-out cookie still works")
         return "signed out"
 
@@ -463,7 +512,7 @@ def run(
         # Sign in only where no session is left: each sign-in is one more session in the store.
         if send("GET", base + "/api/users/me", opener=opener)[0] != 200:
             account(address, opener=opener)
-        call("DELETE", "/api/users/me", opener=opener)
+        call("DELETE", "/api/users/me", status=204, opener=opener)
         got, _ = send("GET", base + "/api/users/me", opener=opener)
         _check(got == 401, f"HTTP {got}: the deleted account still answers")
 
@@ -527,6 +576,9 @@ def run(
         step("avatar_gone", avatar_gone)
         step("todo_gone", todo_gone)
         step("session_end", session_end)
+        step("change_password", change_password)
+        step("sign_out_everywhere", sign_out_everywhere)
+        step("sign_in_limit", sign_in_limit)
         step("logout", logout)
         step("account_delete", account_delete)
 

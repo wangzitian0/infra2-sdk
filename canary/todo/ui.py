@@ -163,10 +163,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <span>
           <label class="button">Change avatar<input id="avatarInput" type="file" accept="image/png,image/jpeg,image/webp" hidden></label>
           <button onclick="rename()">Rename</button>
+          <button onclick="togglePassword()">Change password</button>
           <button onclick="signOut()">Sign out</button>
+          <button onclick="signOutEverywhere()">Sign out everywhere</button>
           <button onclick="deleteAccount()">Delete account</button>
         </span>
       </div>
+      <form id="passwordForm" class="row" onsubmit="changePassword(event)" style="display:none;flex-wrap:wrap">
+        <input id="oldPasswordInput" type="password" placeholder="Current password" autocomplete="current-password" maxlength="128" required style="flex:1">
+        <input id="newPasswordInput" type="password" placeholder="New password (8 or more)" autocomplete="new-password" minlength="8" maxlength="128" required style="flex:1">
+        <button type="submit">Save</button>
+      </form>
     </div>
   </div>
   <div class="card">
@@ -245,6 +252,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       $('guestHint').style.display = me ? 'none' : 'block';
       $('summaryBtn').style.display = me ? '' : 'none';
       $('tabMine').style.display = me ? '' : 'none';
+      $('passwordForm').reset();
+      $('passwordForm').style.display = 'none';
       if (!me) { waiting.clear(); $('todoSummaryBox').style.display = 'none'; if (tab === 'mine') return chooseTab('all'); }
       else $('me').innerHTML = `${face(me.avatar, me.display_name)} <strong>${esc(me.display_name)}</strong>`;
       return loadTodos();
@@ -279,6 +288,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       await loadAccount();
     }
     async function signOut() { await api('/api/users/logout', 'POST'); await showAccount(null); }
+    async function signOutEverywhere() {
+      const res = await api('/api/users/logout-all', 'POST');
+      if (!res.ok) return notify('Not signed out: ' + await errorText(res));
+      await showAccount(null);
+    }
+    function togglePassword() {
+      const form = $('passwordForm');
+      form.reset();
+      form.style.display = form.style.display === 'none' ? 'flex' : 'none';
+    }
+    async function changePassword(e) {
+      e.preventDefault();
+      const body = {old_password: $('oldPasswordInput').value, new_password: $('newPasswordInput').value};
+      const res = await api('/api/users/me/password', 'POST', body);
+      if (!res.ok) return notify('Password not changed: ' + await errorText(res));
+      togglePassword();
+      notify('Password changed. Your other devices are signed out.');
+    }
     async function rename() {
       const name = prompt('Your name, as everyone sees it', me.display_name);
       if (name === null) return;

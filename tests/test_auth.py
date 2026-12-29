@@ -23,6 +23,7 @@ import pytest
 import redis
 import redis.asyncio
 import redis.exceptions
+import sqlalchemy.engine
 import sqlalchemy.event
 import sqlalchemy.ext.asyncio
 from fastapi import Depends, FastAPI
@@ -323,6 +324,23 @@ def test_the_page_of_the_app_changes_data(client) -> None:
     assert client.post("/api/users/register", json=ACCOUNT, headers=headers).status_code == 201
     _login(client)
     assert client.post("/api/private", headers=headers).status_code == 200
+
+
+def test_an_account_deleted_between_the_read_and_the_write_is_401(client, stores) -> None:
+    _register(client)
+    _login(client)
+
+    def delete_first(_conn: Any, _cursor: Any, statement: str, *_a: Any) -> None:
+        if statement.startswith("UPDATE users"):
+            stores.rows("DELETE FROM users")
+
+    event, engines = "before_cursor_execute", sqlalchemy.engine.Engine
+    sqlalchemy.event.listen(engines, event, delete_first)
+    try:
+        answer = client.patch("/api/users/me", json={"display_name": "Ada L"})
+    finally:
+        sqlalchemy.event.remove(engines, event, delete_first)
+    assert answer.status_code == 401, answer.text
 
 
 @pytest.mark.parametrize("store", ["database_url", "redis_url"])
