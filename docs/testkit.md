@@ -18,8 +18,9 @@ include:
 docker compose up --build --wait
 ```
 
-It starts the seven stand-ins below, runs one check of them, and then builds `.` and starts the
-App. No Python or SDK is needed on the machine. It is tested with Docker Compose 2.38 and 5.8.
+It builds `.`, so the folder holds the App and its `Dockerfile`; then it starts the seven
+stand-ins below, runs one check of them, and starts the App. No Python or SDK is needed on the
+machine. It is tested with Docker Compose 2.38 and 5.8.
 
 - **The App** listens on port 8000 and answers `GET /health` with 200. It is on
   `http://127.0.0.1:8000` (`TESTKIT_APP_PORT` moves it). It gets the settings of the table below
