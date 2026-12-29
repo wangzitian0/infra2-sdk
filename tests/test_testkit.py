@@ -15,6 +15,7 @@ import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -388,3 +389,204 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> Non
     run, lines = run_check(TESTKIT_APP_TEMPLATE="", OPENPANEL_API_URL="")
     assert run.returncode == 1, run.stderr
     assert lines[4:7] == [["FAIL", "openpanel"], ["FAIL", "llm"], ["FAIL", "prefect"]], run.stdout
+
+
+def test_only_llm_replay_serves_http_for_the_model() -> None:
+    """Confirm testkit.py has no duplicate LLM server and delegates to _llm_replay."""
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    testkit_src = (root / "src" / "infra2_sdk" / "testkit.py").read_text(encoding="utf-8")
+    tree = ast.parse(testkit_src)
+    fn_names = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    assert "_llm" not in fn_names
+    assert "_completion" not in fn_names
+    assert "/chat/completions" not in testkit_src
+    assert "_llm_replay" in testkit_src
+
+
+def test_llm_replay_top_level_imports_are_stdlib_only() -> None:
+    """testkit.py and _llm_replay.py must import cleanly without pydantic-ai or third-party deps."""
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("src/infra2_sdk/_llm_replay.py", "src/infra2_sdk/testkit.py"):
+        tree = ast.parse((root / rel).read_text(encoding="utf-8"), filename=rel)
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                names = [alias.name.split(".", 1)[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    raise AssertionError(f"{rel}:{node.lineno}: relative top-level import")
+                names = [(node.module or "").split(".", 1)[0]]
+            else:
+                continue
+            for name in names:
+                assert name in sys.stdlib_module_names, f"{rel}:{node.lineno}: imports {name}"
+
+
+def test_testkit_llm_recordings_mode_and_control_endpoints(tmp_path: Path) -> None:
+    """serve llm supports recordings (error on miss) and HTTP /control/* endpoints."""
+    import base64
+
+    recorded_body = {"model": "m", "messages": [{"role": "user", "content": "hello"}]}
+    # Seed a recording using the public LlmReplayServer via an inline upstream.
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers["Content-Length"]))
+            payload = json.dumps(
+                {
+                    "id": "rec-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "m",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "from-recording"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    from infra2_sdk.llm import LlmReplayServer
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    try:
+        with LlmReplayServer(
+            tmp_path, upstream_url=f"http://127.0.0.1:{upstream.server_port}/v1"
+        ) as rec:
+            assert (
+                post(f"{rec.base_url}/chat/completions", json.dumps(recorded_body).encode(), {})
+                == 200
+            )
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+
+    def _post_json(
+        url: str, payload: object, headers: dict[str, str] | None = None
+    ) -> tuple[int, Any]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", **(headers or {})},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.load(resp)
+        except urllib.error.HTTPError as err:
+            return err.code, json.load(err)
+
+    # Recordings mode: hit succeeds, miss returns HTTP 400 (never TESTKIT_LLM_ANSWER).
+    with receiver(
+        "llm",
+        "--recordings",
+        str(tmp_path),
+        TESTKIT_LLM_ANSWER="must-not-appear",
+        TESTKIT_LLM_API_KEY="k",
+    ) as url:
+        headers = {"Authorization": "Bearer k"}
+        status, hit = _post_json(f"{url}/v1/chat/completions", recorded_body, headers)
+        assert status == 200
+        assert hit["choices"][0]["message"]["content"] == "from-recording"
+        miss_body = {"model": "m", "messages": [{"role": "user", "content": "unrecorded"}]}
+        status, miss = _post_json(f"{url}/v1/chat/completions", miss_body, headers)
+        assert status == 400
+        assert "must-not-appear" not in json.dumps(miss)
+
+    # Scripted HTTP control endpoints on container stand-in (including hold/release & image part).
+    image_url = f"data:image/png;base64,{base64.b64encode(b'imgbytes').decode()}"
+    with receiver("llm", TESTKIT_LLM_ANSWER="default-ok", TESTKIT_LLM_API_KEY="k") as url:
+        headers = {"Authorization": "Bearer k"}
+        assert _post_json(f"{url}/control/says", {"match": "cat", "reply": "meow"})[0] == 200
+        assert _post_json(f"{url}/control/hold", {"count": 1})[0] == 200
+
+        holder: dict[str, Any] = {}
+
+        def _ask() -> None:
+            holder["result"] = _post_json(
+                f"{url}/v1/chat/completions",
+                {
+                    "model": "m",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "describe cat"},
+                                {"type": "image_url", "image_url": {"url": image_url}},
+                            ],
+                        }
+                    ],
+                },
+                headers,
+            )
+
+        thread = threading.Thread(target=_ask, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while get(f"{url}/requests")["held"] == 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        state = get(f"{url}/requests")
+        assert state["held"] == 1
+        assert state["requests"][0]["prompt"] == "describe cat"
+        assert state["requests"][0]["pictures"][0]["url"] == image_url
+        assert _post_json(f"{url}/control/release", {})[0] == 200
+        thread.join(timeout=5)
+        status, answer = holder["result"]
+        assert status == 200
+        assert answer["choices"][0]["message"]["content"] == "meow"
+
+        assert _post_json(f"{url}/control/reset", {})[0] == 200
+        assert get(f"{url}/requests")["requests"] == []
+        status, fallback = _post_json(
+            f"{url}/v1/chat/completions",
+            {"model": "m", "messages": [{"role": "user", "content": "describe cat"}]},
+            headers,
+        )
+        assert status == 200
+        assert fallback["choices"][0]["message"]["content"] == "default-ok"
+
+
+def test_testkit_copied_script_serves_llm_like_dockerfile(tmp_path: Path) -> None:
+    """Running testkit.py copied outside the package tree (as in testkit.Dockerfile) works."""
+    import shutil
+
+    root = Path(__file__).resolve().parents[1]
+    copied = tmp_path / "testkit.py"
+    shutil.copy2(root / "src" / "infra2_sdk" / "testkit.py", copied)
+    with subprocess.Popen(
+        [sys.executable, str(copied), "serve", "llm", "--port", "0"],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=os.environ | {"TESTKIT_LLM_ANSWER": "from-script"},
+    ) as process:
+        try:
+            port = re.search(r"port (\d+)", process.stdout.readline()).group(1)
+            url = f"http://127.0.0.1:{port}"
+            req = urllib.request.Request(
+                f"{url}/v1/chat/completions",
+                data=json.dumps(
+                    {"model": "m", "messages": [{"role": "user", "content": "ping"}]}
+                ).encode(),
+                headers={"Content-Type": "application/json", **KEY},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.load(resp)
+            assert data["choices"][0]["message"]["content"] == "from-script"
+        finally:
+            process.kill()

@@ -96,7 +96,7 @@ Each password is public: use them for tests only.
 | `s3` | [Versity S3 Gateway](https://github.com/versity/versitygw) on a directory | `S3_ENDPOINT=http://127.0.0.1:29000`, `S3_ACCESS_KEY=testkit-s3`, `S3_SECRET_KEY=testkit-s3-secret`; make the bucket with `S3.ensure_bucket()`; a bucket cannot be named `health` |
 | `otlp` | OpenTelemetry Collector that writes to a file, and a reader of that file | `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:24318` (gRPC: 24317) |
 | `openpanel` | a receiver of `/track` | `OPENPANEL_API_URL=http://127.0.0.1:24400`, `OPENPANEL_CLIENT_ID=testkit-client` |
-| `llm` | a receiver of `chat/completions` with one fixed answer | `LLM_BASE_URL=http://127.0.0.1:28081/v1`, `LLM_API_KEY=testkit-llm-key` |
+| `llm` | `chat/completions` stand-in backed by `llm.LlmReplayServer` (fixed answer, recordings, or scripted replies) | `LLM_BASE_URL=http://127.0.0.1:28081/v1`, `LLM_API_KEY=testkit-llm-key` |
 | `prefect` | Prefect server on SQLite | `PREFECT_API_URL=http://127.0.0.1:24200/api`; the worker is the image of the App |
 
 Under a service name the port is the standard one (`postgres:5432`, `otlp:4318`). On the host
@@ -127,7 +127,11 @@ makes them new (`up --force-recreate`): a check must not pass on an earlier run'
 
 `TESTKIT_LLM_ANSWER` is the text of each model answer, `ok` when it is not set. For a request
 with a tool, the text is the arguments of a call of the first tool, so an App with a structured
-output sets it to the JSON of that output.
+output sets it to the JSON of that output. Set `TESTKIT_LLM_RECORDINGS` (or pass `--recordings`
+to `serve llm`) to serve recorded answers instead; a request with no matching recording returns
+HTTP 400 and never falls back to `TESTKIT_LLM_ANSWER`. For scripted prompt replies, hold/release
+gates, and request/image inspection over HTTP, see the `/control/*` and `/requests` endpoints
+in [`docs/llm.md`](llm.md).
 
 ## In the compose file of an App
 

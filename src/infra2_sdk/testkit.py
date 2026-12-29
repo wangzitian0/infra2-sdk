@@ -3,10 +3,11 @@
 ``python -m infra2_sdk.testkit up postgres s3 otlp`` starts them on 127.0.0.1, ``down`` removes
 them, and ``compose-file`` prints the file that an App includes in its own compose file.
 
-``serve`` is the receiver of OpenPanel, of the model, and of the collector's file. The image of
-the testkit (testkit.Dockerfile) holds this file as ``/testkit.py`` and the compose file runs it
-as a script, so it imports the standard library only. The receivers keep what the check of the
-App template sends apart (``GET /checks``).
+``serve`` is the receiver of OpenPanel, of the model (delegated to ``infra2_sdk._llm_replay``),
+and of the collector's file. The image of the testkit (testkit.Dockerfile) holds this file as
+``/testkit.py`` and the compose file runs it as a script, so it imports the standard library only
+at top level (``_llm_replay`` also has stdlib-only top-level imports). The receivers keep what
+the check of the App template sends apart (``GET /checks``).
 """
 
 from __future__ import annotations
@@ -43,7 +44,7 @@ _CHECK = "testkit-check"
 def _from_check(body: dict[str, Any]) -> bool:
     payload = body.get("payload")
     name = payload.get("name") if isinstance(payload, dict) else None
-    return _CHECK in (body.get("model"), name)
+    return name == _CHECK
 
 
 class _Refused(Exception):
@@ -80,54 +81,6 @@ def _openpanel(
     return body, "application/json", b"{}"
 
 
-def _llm(
-    answer: str, api_key: str, path: str, headers: Any, raw: bytes
-) -> tuple[dict[str, Any], str, bytes]:
-    if not path.endswith("/chat/completions"):
-        raise _Refused(404, "only chat/completions")
-    scheme, _, key = (headers.get("Authorization") or "").partition(" ")
-    if scheme.lower() != "bearer" or key != api_key:
-        raise _Refused(401, "wrong API key")
-    body = _object(raw)
-    messages = body.get("messages")
-    if not body.get("model") or not isinstance(messages, list) or not messages:
-        raise _Refused(400, "the body needs a model and messages")
-    if not all(isinstance(message, dict) and message.get("role") for message in messages):
-        raise _Refused(400, "each message needs a role")
-    return body, *_completion(body, answer)
-
-
-def _completion(request: dict[str, Any], answer: str) -> tuple[str, bytes]:
-    """``answer`` as the model gives it: as text, or as the arguments of the first tool."""
-    base = {"id": "testkit", "created": 1, "model": request["model"]}
-    usage = {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
-    message: dict[str, Any] = {"role": "assistant", "content": answer}
-    finish = "stop"
-    if tools := request.get("tools"):
-        try:
-            function = {"name": tools[0]["function"]["name"], "arguments": answer}
-        except (KeyError, IndexError, TypeError):
-            raise _Refused(400, "a tool needs a function name") from None
-        call = {"index": 0, "id": "call_1", "type": "function", "function": function}
-        message = {"role": "assistant", "content": None, "tool_calls": [call]}
-        finish = "tool_calls"
-    if not request.get("stream"):
-        choice = {"index": 0, "message": message, "finish_reason": finish}
-        whole = {**base, "object": "chat.completion", "choices": [choice], "usage": usage}
-        return "application/json", json.dumps(whole).encode()
-    half = len(answer) // 2
-    deltas = [message] if tools else [{**message, "content": answer[:half]}]
-    deltas += [] if tools else [{"content": answer[half:]}]
-    chunk = {**base, "object": "chat.completion.chunk"}
-    chunks = [
-        {**chunk, "choices": [{"index": 0, "delta": d, "finish_reason": None}]} for d in deltas
-    ]
-    last = {"index": 0, "delta": {}, "finish_reason": finish}
-    chunks.append({**chunk, "choices": [last], "usage": usage})
-    events = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
-    return "text/event-stream", events.encode()
-
-
 def _signals(file: Path) -> dict[str, list[str]]:
     """``{service.name: [signal, ...]}`` of the batches that the collector wrote to ``file``."""
     found: dict[str, set[str]] = {}
@@ -145,16 +98,32 @@ def _signals(file: Path) -> dict[str, list[str]]:
     return {name: sorted(signals) for name, signals in found.items()}
 
 
-def _serve(kind: str, host: str, port: int, signals_file: Path) -> None:
+def _serve(kind: str, host: str, port: int, signals_file: Path, recordings: Path | None) -> None:
+    if kind == "llm":
+        from infra2_sdk import _llm_replay
+
+        rec_dir = recordings or (os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip() or None)
+        answer = None if rec_dir is not None else os.environ.get("TESTKIT_LLM_ANSWER", "ok")
+        api_key = os.environ.get("TESTKIT_LLM_API_KEY", "testkit-llm-key")
+        server = _llm_replay.LlmReplayServer(
+            rec_dir,
+            answer=answer,
+            api_key=api_key,
+            host=host,
+            port=port,
+        )
+        print(f"testkit llm on port {server.port}", flush=True)
+        try:
+            server.serve_forever()
+        finally:
+            server.close()
+        return
+
     accepted: list[dict[str, Any]] = []
     checks: list[dict[str, Any]] = []
     refused: list[dict[str, str]] = []
     client_id = os.environ.get("TESTKIT_OPENPANEL_CLIENT_ID", "testkit-client")
-    answer = os.environ.get("TESTKIT_LLM_ANSWER", "ok")
-    api_key = os.environ.get("TESTKIT_LLM_API_KEY", "testkit-llm-key")
-    post = {"openpanel": partial(_openpanel, client_id), "llm": partial(_llm, answer, api_key)}.get(
-        kind
-    )
+    post = partial(_openpanel, client_id) if kind == "openpanel" else None
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args: object) -> None:
@@ -233,10 +202,19 @@ def _main(argv: Sequence[str] | None = None) -> int:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, required=True, help="0 takes a free port")
     serve.add_argument("--signals-file", type=Path, default=Path("/data/signals.jsonl"))
+    serve.add_argument(
+        "--recordings",
+        type=Path,
+        default=None,
+        help="recordings directory for llm (falls back to TESTKIT_LLM_RECORDINGS)",
+    )
     args = parser.parse_args(argv)
 
     if args.command == "serve":
-        _serve(args.kind, args.host, args.port, args.signals_file)
+        try:
+            _serve(args.kind, args.host, args.port, args.signals_file, args.recordings)
+        except ValueError as exc:
+            parser.error(str(exc))
     elif args.command == "compose-file":
         print(_compose_file())
     elif args.command == "down":

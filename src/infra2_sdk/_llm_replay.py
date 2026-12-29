@@ -1,8 +1,21 @@
-"""A local stand-in for an OpenAI-compatible provider that replays recorded answers.
+"""A local stand-in for an OpenAI-compatible provider with three modes.
 
 The App runs unchanged: its ``LLM_BASE_URL`` points here, so its own HTTP client, request
-shaping and response parsing are exercised. A request with no recording is an error, never a
-made-up answer.
+shaping and response parsing are exercised.
+
+Modes:
+1. **Fixed answer** (``answer=...``): answers every valid request with the given text (or, when
+   the request offers tools, as the arguments of the first tool call).
+2. **Recordings directory** (``recordings=...``): replays recorded answers (and records missing
+   ones when ``upstream_url`` is given). A request with no matching recording is an HTTP 400
+   error, never a made-up answer.
+3. **Scripted replies** (``says(...)``, ``hold(...)`` / ``release()``, ``received`` /
+   ``requests``, ``reset()``): tests set prompt-substring replies, hold/release requests, and
+   inspect received requests (including image/picture parts) via Python methods or HTTP
+   ``/control/*`` routes.
+
+This module imports only the Python standard library at top level so ``testkit`` can run
+without the ``llm`` extra (``pydantic-ai``) installed.
 """
 
 from __future__ import annotations
@@ -21,22 +34,159 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from infra2_sdk._core import (
-    DEPLOYED_TIERS,
-    RuntimeEnvKey,
-    resolve_tier,
-    validate_http_url,
-)
-
 _FORMAT = 1
 _API_PREFIX = "/v1"
 _STATS_PATH = "/stats"
+_RECEIVED_PATH = "/received"
+_CHECKS_PATH = "/checks"
+_REQUESTS_PATH = "/requests"
+_CONTROL_PREFIX = "/control/"
+_CHECK = "testkit-check"
 _KEY_LENGTH = 32
 _IGNORED = "<ignored>"
 _UPSTREAM_TIMEOUT_SECONDS = 300.0
+_DEFAULT_HOLD_TIMEOUT_SECONDS = 60.0
 _MIN_SECRET = 8
 _STREAM_END = "[DONE]"
 _READ_SIZE = 65536
+
+
+class _Refused(Exception):
+    """A request that the real provider would not take."""
+
+    def __init__(self, status: int, why: str) -> None:
+        super().__init__(why)
+        self.status = status
+
+
+def _from_check(body: Any) -> bool:
+    return isinstance(body, Mapping) and body.get("model") == _CHECK
+
+
+def _extract_prompt_and_pictures(body: Any) -> tuple[str, list[dict[str, str]]]:
+    """Extract prompt text and ``image_url`` parts from the last message in ``body``."""
+    if not isinstance(body, Mapping):
+        return "", []
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return "", []
+    last = messages[-1]
+    if not isinstance(last, Mapping):
+        return "", []
+    content = last.get("content")
+    if isinstance(content, str):
+        return content, []
+    if not isinstance(content, list):
+        return "", []
+    texts: list[str] = []
+    pictures: list[dict[str, str]] = []
+    for part in content:
+        if not isinstance(part, Mapping):
+            continue
+        part_type = part.get("type")
+        if part_type == "text" or (part_type is None and isinstance(part.get("text"), str)):
+            text = part.get("text")
+            if isinstance(text, str):
+                texts.append(text)
+        elif part_type == "image_url":
+            image_url = part.get("image_url")
+            url = image_url.get("url") if isinstance(image_url, Mapping) else image_url
+            if isinstance(url, str):
+                media_type = ""
+                data_base64 = ""
+                if url.startswith("data:") and "," in url:
+                    header, data_base64 = url.split(",", 1)
+                    media_type = header.removeprefix("data:").split(";", 1)[0]
+                pictures.append({"url": url, "media_type": media_type, "data_base64": data_base64})
+    return "".join(texts), pictures
+
+
+def _completion(
+    request: Mapping[str, Any],
+    answer: str | None = None,
+    *,
+    tool_calls: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[str, bytes]:
+    """Format ``answer`` or ``tool_calls`` as an OpenAI chat completion (JSON or SSE)."""
+    model = request.get("model") or "testkit"
+    base = {"id": "testkit", "created": 1, "model": model}
+    usage = {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+    if tool_calls is not None:
+        formatted_calls = []
+        for index, call in enumerate(tool_calls):
+            if not isinstance(call, Mapping) or not call.get("name"):
+                raise _Refused(400, "each tool call needs a name")
+            args = call.get("arguments", {})
+            formatted_calls.append(
+                {
+                    "index": index,
+                    "id": str(call.get("id") or f"call_{index + 1}"),
+                    "type": "function",
+                    "function": {
+                        "name": str(call["name"]),
+                        "arguments": args if isinstance(args, str) else json.dumps(args),
+                    },
+                }
+            )
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": formatted_calls,
+        }
+        finish = "tool_calls"
+    else:
+        text = "" if answer is None else answer
+        message = {"role": "assistant", "content": text}
+        finish = "stop"
+        if tools := request.get("tools"):
+            try:
+                function = {"name": tools[0]["function"]["name"], "arguments": text}
+            except (KeyError, IndexError, TypeError) as exc:
+                raise _Refused(400, "a tool needs a function name") from exc
+            call = {"index": 0, "id": "call_1", "type": "function", "function": function}
+            message = {"role": "assistant", "content": None, "tool_calls": [call]}
+            finish = "tool_calls"
+    if not request.get("stream"):
+        choice = {"index": 0, "message": message, "finish_reason": finish}
+        whole = {**base, "object": "chat.completion", "choices": [choice], "usage": usage}
+        return "application/json", json.dumps(whole).encode("utf-8")
+    if finish == "tool_calls":
+        deltas: list[dict[str, Any]] = [message]
+    else:
+        text = str(message["content"])
+        half = len(text) // 2
+        deltas = [{**message, "content": text[:half]}, {"content": text[half:]}]
+    chunk = {**base, "object": "chat.completion.chunk"}
+    chunks = [
+        {**chunk, "choices": [{"index": 0, "delta": d, "finish_reason": None}]} for d in deltas
+    ]
+    last = {"index": 0, "delta": {}, "finish_reason": finish}
+    chunks.append({**chunk, "choices": [last], "usage": usage})
+    events = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+    return "text/event-stream", events.encode("utf-8")
+
+
+def _validate_chat_request(
+    path: str, headers: Any, raw: bytes, api_key: str | None
+) -> dict[str, Any]:
+    if not _without_query(path).endswith("/chat/completions"):
+        raise _Refused(404, "only chat/completions")
+    if api_key is not None:
+        scheme, _, key = (headers.get("Authorization") or "").partition(" ")
+        if scheme.lower() != "bearer" or key != api_key:
+            raise _Refused(401, "wrong API key")
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise _Refused(400, "the body is not JSON") from None
+    if not isinstance(body, dict):
+        raise _Refused(400, "the body is not a JSON object")
+    messages = body.get("messages")
+    if not body.get("model") or not isinstance(messages, list) or not messages:
+        raise _Refused(400, "the body needs a model and messages")
+    if not all(isinstance(message, dict) and message.get("role") for message in messages):
+        raise _Refused(400, "each message needs a role")
+    return body
 
 
 def _mask(value: Any, patterns: Sequence[re.Pattern[str]]) -> Any:
@@ -127,10 +277,19 @@ class _Relay:
 
 
 class LlmReplayServer:
-    """Serve recorded model answers on ``base_url``; with ``upstream_url``, record them first.
+    """Serve fake OpenAI-compatible model answers on ``base_url``.
 
-    While it records, an event stream reaches the client part by part, as the upstream sends
-    it, and the recording is written when the answer is whole.
+    Supports three modes:
+    - **Fixed answer** (``answer=...``): answers every valid request with the given text (or as
+      the arguments of the first tool call when ``tools`` are present).
+    - **Recordings directory** (``recordings=...``): serves recorded answers (and records missing
+      ones when ``upstream_url`` is given). While recording, an event stream reaches the client
+      part by part, and the recording is written when the answer is whole. A request with no
+      matching recording answers 400, never a made-up answer.
+    - **Scripted replies** (``says(...)``, ``hold(...)`` / ``release()``, ``received`` /
+      ``requests``, ``reset()``): tests match substrings of the prompt, hold/release in-flight
+      requests, and inspect received requests including image/picture parts. The same controls
+      are available over HTTP under ``/control/*``.
 
     A recording is one JSON file in ``recordings``, named by a digest of the request path and
     body. ``ignore_fields`` (top-level keys of the body) and ``ignore_patterns`` (regular
@@ -138,49 +297,73 @@ class LlmReplayServer:
     to run. Everything else must be equal, so a changed prompt is a miss until it is recorded
     again.
 
-    A miss answers 400. Each request that gets no answer of the model (a miss, a recording
-    that cannot be read, a failed upstream) counts in ``missed``. An App can catch that error
-    and degrade, so a test that uses the server asserts ``missed == 0`` (or reads
-    ``GET /stats``).
+    Each request that gets no answer of the model (a miss, a recording that cannot be read, a
+    failed upstream) counts in ``missed``. An App can catch that error and degrade, so a test
+    that uses the server asserts ``missed == 0`` (or reads ``GET /stats``).
     """
 
     def __init__(
         self,
-        recordings: str | os.PathLike[str],
+        recordings: str | os.PathLike[str] | None = None,
         *,
         upstream_url: str | None = None,
         upstream_api_key: str | None = None,
         rewrite: bool = False,
         ignore_fields: Sequence[str] = (),
         ignore_patterns: Sequence[str] = (),
+        answer: str | None = None,
+        api_key: str | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         environ: Mapping[str, str] | None = None,
     ) -> None:
         env = os.environ if environ is None else environ
-        tier_name = (env.get(RuntimeEnvKey.ENVIRONMENT) or "").strip()
-        if tier_name and resolve_tier(tier_name) in DEPLOYED_TIERS:
-            raise ValueError(f"a model substitute does not run in a deployed tier ({tier_name})")
+        tier_name = (env.get("ENVIRONMENT") or "").strip()
+        if tier_name:
+            from infra2_sdk._core import DEPLOYED_TIERS, RuntimeEnvKey, resolve_tier
+
+            tier_name = (env.get(RuntimeEnvKey.ENVIRONMENT) or "").strip()
+            if tier_name and resolve_tier(tier_name) in DEPLOYED_TIERS:
+                raise ValueError(
+                    f"a model substitute does not run in a deployed tier ({tier_name})"
+                )
         if isinstance(ignore_fields, str) or isinstance(ignore_patterns, str):
             raise TypeError("ignore_fields and ignore_patterns take a sequence, not one string")
         if upstream_url is not None:
+            from infra2_sdk._core import validate_http_url
+
             validate_http_url(upstream_url, label="upstream_url", allow_fragment=False)
+            if recordings is None:
+                raise ValueError("upstream_url requires a recordings directory")
         elif rewrite:
             raise ValueError("rewrite records again: give upstream_url")
-        self._dir = Path(recordings)
-        if upstream_url is None and not self._dir.is_dir():
-            raise ValueError(f"no recordings directory: {self._dir}")
+        if recordings is not None:
+            self._dir: Path | None = Path(recordings)
+            if upstream_url is None and not self._dir.is_dir():
+                raise ValueError(f"no recordings directory: {self._dir}")
+        else:
+            self._dir = None
         self._upstream = upstream_url.rstrip("/") if upstream_url else None
         self._key = (upstream_api_key or "").strip()
         self._rewrite = rewrite
         self._ignore_fields = frozenset(ignore_fields)
         self._patterns = tuple(re.compile(pattern) for pattern in ignore_patterns)
+        self._answer = answer
+        self._api_key = api_key
+        self._validate_requests = self._dir is None or api_key is not None
         self._lock = threading.Lock()
         self._used: set[str] = set()
         self._rewritten: set[str] = set()
         self._served = 0
         self._recorded = 0
         self._missed = 0
+        self._replies: list[tuple[str, str | None, list[dict[str, Any]] | None]] = []
+        self._accepted: list[dict[str, Any]] = []
+        self._refused: list[dict[str, str]] = []
+        self._checks: list[dict[str, Any]] = []
+        self._hold_remaining = 0
+        self._held_count = 0
+        self._hold_event = threading.Event()
         self._serving = False
         self._thread: threading.Thread | None = None
         self._server = ThreadingHTTPServer((host, port), _handler(self))
@@ -192,6 +375,11 @@ class LlmReplayServer:
         """The value for ``LLM_BASE_URL`` of the App."""
         host, port = self._server.server_address[:2]
         return f"http://{host}:{port}{_API_PREFIX}"
+
+    @property
+    def port(self) -> int:
+        """The TCP port this server listens on."""
+        return int(self._server.server_address[1])
 
     @property
     def served(self) -> int:
@@ -208,8 +396,95 @@ class LlmReplayServer:
         """The requests that got no answer of the model."""
         return self._missed
 
+    @property
+    def held(self) -> int:
+        """The number of requests currently waiting inside a hold gate."""
+        with self._lock:
+            return self._held_count
+
+    @property
+    def received(self) -> dict[str, list[dict[str, Any]]]:
+        """Snapshot of ``{"accepted": [...], "refused": [...]}`` (excluding check requests)."""
+        with self._lock:
+            return {
+                "accepted": list(self._accepted),
+                "refused": list(self._refused),
+            }
+
+    @property
+    def requests(self) -> list[dict[str, Any]]:
+        """Snapshot of accepted requests, each including ``prompt`` and ``pictures``."""
+        with self._lock:
+            return list(self._accepted)
+
+    @property
+    def checks(self) -> list[dict[str, Any]]:
+        """Snapshot of isolated ``testkit-check`` requests."""
+        with self._lock:
+            return list(self._checks)
+
+    def says(
+        self,
+        text_in_the_prompt: str,
+        reply: Any = None,
+        *,
+        tool_calls: Sequence[Mapping[str, Any]] | None = None,
+    ) -> None:
+        """Script a reply for prompts containing ``text_in_the_prompt``."""
+        if not isinstance(text_in_the_prompt, str):
+            raise TypeError("text_in_the_prompt must be a string")
+        if reply is None and tool_calls is None:
+            raise ValueError("give reply or tool_calls")
+        normalized_tools: list[dict[str, Any]] | None = None
+        if tool_calls is not None:
+            normalized_tools = [dict(call) for call in tool_calls]
+            for call in normalized_tools:
+                if not call.get("name"):
+                    raise ValueError("each tool call needs a name")
+        text_reply: str | None = None
+        if tool_calls is None:
+            text_reply = reply if isinstance(reply, str) else json.dumps(reply)
+        with self._lock:
+            self._replies.append((text_in_the_prompt, text_reply, normalized_tools))
+
+    def hold(self, count: int = 1) -> None:
+        """Hold the next ``count`` non-check requests until ``release()`` is called."""
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ValueError("count must be an integer of 1 or more")
+        with self._lock:
+            self._hold_remaining += count
+
+    def release(self) -> int:
+        """Release all held requests and clear any remaining hold count."""
+        with self._lock:
+            released = self._held_count
+            self._hold_remaining = 0
+            old_event = self._hold_event
+            self._hold_event = threading.Event()
+        old_event.set()
+        return released
+
+    def reset(self) -> None:
+        """Clear scripted replies, recorded request logs, holds, and counters."""
+        with self._lock:
+            self._replies.clear()
+            self._accepted.clear()
+            self._refused.clear()
+            self._checks.clear()
+            self._used.clear()
+            self._rewritten.clear()
+            self._served = 0
+            self._recorded = 0
+            self._missed = 0
+            self._hold_remaining = 0
+            old_event = self._hold_event
+            self._hold_event = threading.Event()
+        old_event.set()
+
     def unused(self) -> list[str]:
         """The recording files that no request used: stale, or not covered by the run."""
+        if self._dir is None:
+            return []
         with self._lock:
             used = set(self._used)
         return sorted(p.name for p in self._dir.glob("*.json") if p.name not in used)
@@ -229,6 +504,7 @@ class LlmReplayServer:
 
     def close(self) -> None:
         """Stop serving, also a ``serve_forever`` of another thread, and free the port."""
+        self.release()
         if self._serving:
             self._serving = False
             self._server.shutdown()
@@ -250,12 +526,14 @@ class LlmReplayServer:
 
     def _file_of(self, path: str, body: Any) -> Path:
         """The recording of a request. ``path`` keeps its query: it is matched, never stored."""
+        assert self._dir is not None
         digest = hashlib.sha256(
             _canonical({"path": path, "body": self._match_form(body)}).encode("utf-8")
         ).hexdigest()
         return self._dir / f"{digest[:_KEY_LENGTH]}.json"
 
     def _nearest(self, path: str, body: Any) -> str:
+        assert self._dir is not None
         sent = self._match_form(body)
         best: tuple[int, str, str] | None = None
         for file in sorted(self._dir.glob("*.json")):
@@ -275,10 +553,53 @@ class LlmReplayServer:
             return f"no recording exists for {path}"
         return f"the closest recording {best[2]} differs first at {best[1]}"
 
-    def _answer(self, path: str, raw: bytes, relay: _Relay) -> tuple[int, str, bytes]:
+    def _record_refused(self, path: str, why: str) -> None:
+        with self._lock:
+            self._refused.append({"path": path, "why": why})
+
+    def _record_accepted(self, path: str, body: Any) -> tuple[str, list[dict[str, str]], bool]:
+        is_check = _from_check(body)
+        prompt, pictures = _extract_prompt_and_pictures(body)
+        with self._lock:
+            if is_check:
+                self._checks.append({"path": path, "body": body})
+            else:
+                self._accepted.append(
+                    {"path": path, "body": body, "prompt": prompt, "pictures": pictures}
+                )
+        return prompt, pictures, is_check
+
+    def _maybe_hold(self) -> bool:
+        """If a hold is queued, block until ``release()`` or timeout. Returns False on timeout."""
+        with self._lock:
+            if self._hold_remaining <= 0:
+                return True
+            self._hold_remaining -= 1
+            self._held_count += 1
+            event = self._hold_event
+        try:
+            return event.wait(timeout=_DEFAULT_HOLD_TIMEOUT_SECONDS)
+        finally:
+            with self._lock:
+                self._held_count -= 1
+
+    def _match_script(self, prompt: str) -> tuple[str | None, list[dict[str, Any]] | None] | None:
+        with self._lock:
+            for needle, text_reply, tool_calls in self._replies:
+                if needle in prompt:
+                    return text_reply, tool_calls
+        return None
+
+    def _answer_request(
+        self, full_path: str, path: str, headers: Any, raw: bytes, relay: _Relay
+    ) -> tuple[int, str, bytes]:
         """The answer to a request. A started ``relay`` has sent it, as far as there is one."""
         try:
-            status, content_type, body = self._respond(path, raw, relay)
+            status, content_type, body = self._respond(full_path, path, headers, raw, relay)
+        except _Refused as error:
+            self._record_refused(full_path, str(error))
+            print(f"llm server: refused POST {full_path}: {error}", file=sys.stderr, flush=True)
+            status, content_type, body = _error(error.status, "replay_refused", str(error))
         except (
             http.client.HTTPException,
             OSError,
@@ -299,11 +620,42 @@ class LlmReplayServer:
         with self._lock:
             self._missed += 1
 
-    def _respond(self, path: str, raw: bytes, relay: _Relay) -> tuple[int, str, bytes]:
-        try:
-            body = json.loads(raw.decode("utf-8"))
-        except ValueError:
-            return _error(400, "replay_bad_request", "the request body is not JSON")
+    def _respond(
+        self, full_path: str, path: str, headers: Any, raw: bytes, relay: _Relay
+    ) -> tuple[int, str, bytes]:
+        if self._validate_requests:
+            body: Any = _validate_chat_request(full_path, headers, raw, self._api_key)
+        else:
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                return _error(400, "replay_bad_request", "the request body is not JSON")
+        prompt, _pictures, is_check = self._record_accepted(full_path, body)
+        if is_check:
+            content_type, answer = _completion(body, "ok" if self._answer is None else self._answer)
+            return 200, content_type, answer
+        if not self._maybe_hold():
+            return _error(504, "replay_hold_timeout", "request hold timed out before release")
+        scripted = self._match_script(prompt)
+        if scripted is not None:
+            text_reply, tool_calls = scripted
+            content_type, answer = _completion(body, text_reply, tool_calls=tool_calls)
+            return 200, content_type, answer
+        if self._dir is not None:
+            return self._respond_recording(path, raw, body, relay)
+        if self._answer is not None:
+            content_type, answer = _completion(body, self._answer)
+            return 200, content_type, answer
+        message = (
+            f"no scripted reply matched POST {_without_query(path)}. "
+            "Set a reply with says(), pass answer=..., or provide a recordings directory."
+        )
+        return _error(400, "replay_miss", message)
+
+    def _respond_recording(
+        self, path: str, raw: bytes, body: Any, relay: _Relay
+    ) -> tuple[int, str, bytes]:
+        assert self._dir is not None
         file = self._file_of(path, body)
         with self._lock:
             again = self._rewrite and file.name not in self._rewritten
@@ -335,6 +687,7 @@ class LlmReplayServer:
     def _record(
         self, path: str, raw: bytes, body: Any, file: Path, relay: _Relay
     ) -> tuple[int, str, bytes]:
+        assert self._dir is not None
         headers = {"Content-Type": "application/json"}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
@@ -393,6 +746,51 @@ class LlmReplayServer:
             relay.end()
         return status, content_type, answer
 
+    def _handle_control(self, action: str, raw: bytes) -> tuple[int, str, bytes]:
+        try:
+            body: Any = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            return _error(400, "replay_bad_request", "the body is not JSON")
+        if not isinstance(body, dict):
+            return _error(400, "replay_bad_request", "the body must be a JSON object")
+        try:
+            if action == "says":
+                if "match" not in body:
+                    return _error(400, "replay_bad_request", "says needs a 'match' string")
+                if "reply" not in body and "tool_calls" not in body:
+                    return _error(400, "replay_bad_request", "says needs 'reply' or 'tool_calls'")
+                self.says(
+                    body["match"],
+                    body.get("reply"),
+                    tool_calls=body.get("tool_calls"),
+                )
+                with self._lock:
+                    count = len(self._replies)
+                return _json_ok({"rules": count})
+            if action == "hold":
+                count = body.get("count", 1)
+                self.hold(count)
+                with self._lock:
+                    return _json_ok(
+                        {"held": self._held_count, "hold_remaining": self._hold_remaining}
+                    )
+            if action == "release":
+                released = self.release()
+                with self._lock:
+                    return _json_ok(
+                        {
+                            "released": released,
+                            "held": self._held_count,
+                            "hold_remaining": self._hold_remaining,
+                        }
+                    )
+            if action == "reset":
+                self.reset()
+                return _json_ok({"ok": True})
+        except (TypeError, ValueError) as exc:
+            return _error(400, "replay_bad_request", str(exc))
+        return _error(404, "replay_not_found", f"unknown control endpoint /control/{action}")
+
 
 def _relay_stream(response: http.client.HTTPResponse, relay: _Relay) -> tuple[bytes, bytes]:
     """Read an event stream to its end and relay each part when it arrives.
@@ -442,6 +840,10 @@ def _upstream_failed(message: str) -> tuple[int, str, bytes]:
     return _error(502, "replay_upstream", message)
 
 
+def _json_ok(payload: object) -> tuple[int, str, bytes]:
+    return 200, "application/json", json.dumps(payload).encode("utf-8")
+
+
 def _error(status: int, kind: str, message: str) -> tuple[int, str, bytes]:
     payload = {"error": {"type": kind, "message": message}}
     return status, "application/json", json.dumps(payload).encode("utf-8")
@@ -459,19 +861,44 @@ def _handler(owner: LlmReplayServer) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.wfile.write(payload)
+            except OSError:
+                return
 
         def do_GET(self) -> None:
-            if self.path != _STATS_PATH:
-                self._send(*_error(404, "replay_not_found", "only GET /stats"))
-                return
-            stats = {
-                "served": owner.served,
-                "recorded": owner.recorded,
-                "missed": owner.missed,
-                "unused": owner.unused(),
-            }
-            self._send(200, "application/json", json.dumps(stats).encode("utf-8"))
+            if self.path == _STATS_PATH:
+                stats = {
+                    "served": owner.served,
+                    "recorded": owner.recorded,
+                    "missed": owner.missed,
+                    "unused": owner.unused(),
+                }
+                self._send(*_json_ok(stats))
+            elif self.path == _RECEIVED_PATH:
+                self._send(*_json_ok(owner.received))
+            elif self.path == _CHECKS_PATH:
+                self._send(*_json_ok(owner.checks))
+            elif self.path == _REQUESTS_PATH:
+                with owner._lock:
+                    hold_remaining = owner._hold_remaining
+                self._send(
+                    *_json_ok(
+                        {
+                            "requests": owner.requests,
+                            "held": owner.held,
+                            "hold_remaining": hold_remaining,
+                        }
+                    )
+                )
+            else:
+                self._send(
+                    *_error(
+                        404,
+                        "replay_not_found",
+                        "only GET /stats, /received, /requests, or /checks",
+                    )
+                )
 
         def do_POST(self) -> None:
             length = self.headers.get("Content-Length")
@@ -481,6 +908,10 @@ def _handler(owner: LlmReplayServer) -> type[BaseHTTPRequestHandler]:
                 self._send(*_error(411, "replay_bad_request", "Content-Length is required"))
                 return
             raw = self.rfile.read(int(length))
+            if self.path.startswith(_CONTROL_PREFIX):
+                action = self.path.removeprefix(_CONTROL_PREFIX)
+                self._send(*owner._handle_control(action, raw))
+                return
             path = self.path.removeprefix(_API_PREFIX)
             # A path with no "/" would join the upstream URL as a part of its host name.
             if not path.startswith("/"):
@@ -488,7 +919,7 @@ def _handler(owner: LlmReplayServer) -> type[BaseHTTPRequestHandler]:
                 self._send(*_error(404, "replay_not_found", "the path does not start with /"))
                 return
             relay = _Relay(self)
-            answer = owner._answer(path, raw, relay)
+            answer = owner._answer_request(self.path, path, self.headers, raw, relay)
             if not relay.started:
                 self._send(*answer)
 

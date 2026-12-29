@@ -16,6 +16,17 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   cloned from one session template, refusing non-testkit URLs unless
   `TESTKIT_ALLOW_EXTERNAL_DB=1` is set (#519).
 
+### Changed
+
+- **`llm` / `testkit`**: unified the duplicate HTTP fake model servers into
+  `infra2_sdk._llm_replay` (`LlmReplayServer`), supporting three modes — fixed answer
+  (`answer=` / `TESTKIT_LLM_ANSWER`), recordings directory (`recordings=` /
+  `TESTKIT_LLM_RECORDINGS`, returning HTTP 400 on unmatched requests), and scripted replies
+  (`says`, `hold`, `release`, `received` / `requests` with extracted `prompt` and `pictures`,
+  and `reset`, available both in Python and over HTTP `/control/*` endpoints). Kept top-level
+  imports in `_llm_replay` stdlib-only so `testkit` runs without the `llm` extra. Added a
+  runnable `TestModel` unit-test example to `docs/llm.md` (#507).
+
 ### Fixed
 
 - **`auth`**: check `Sec-Fetch-Site` (`same-origin` or `none` allowed; any other value refused

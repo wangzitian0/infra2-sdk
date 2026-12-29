@@ -1121,3 +1121,132 @@ def test_close_stops_serve_forever_of_another_thread(tmp_path: Path) -> None:
     server.close()
     thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+def test_fixed_mode_and_api_key_enforcement() -> None:
+    with LlmReplayServer(answer='{"headline": "fixed"}', api_key="secret-k") as server:
+        unauth = urllib.request.Request(
+            f"{server.base_url}/chat/completions",
+            data=json.dumps(
+                {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(unauth, timeout=5)
+        assert exc.value.code == 401
+
+        auth = urllib.request.Request(
+            f"{server.base_url}/chat/completions",
+            data=json.dumps(
+                {
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "emit"}}],
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer secret-k"},
+            method="POST",
+        )
+        with urllib.request.urlopen(auth, timeout=5) as resp:
+            body = json.load(resp)
+        call = body["choices"][0]["message"]["tool_calls"][0]
+        assert call["function"] == {"name": "emit", "arguments": '{"headline": "fixed"}'}
+        assert len(server.received["refused"]) == 1
+        assert len(server.received["accepted"]) == 1
+
+
+def test_recordings_mode_never_falls_back_to_fixed_answer(
+    chat: _ChatServer, tmp_path: Path
+) -> None:
+    _record(chat, tmp_path, "recorded prompt")
+    with LlmReplayServer(tmp_path, answer="should-never-be-returned") as replay:
+        assert _ask(replay.base_url, "recorded prompt") == "wire-ok"
+        with pytest.raises(ModelHTTPError) as raised:
+            _ask(replay.base_url, "missing prompt")
+        assert raised.value.status_code == 400
+        assert (replay.served, replay.missed) == (1, 1)
+
+
+def test_scripted_mode_says_hold_release_pictures_and_reset() -> None:
+    import base64
+
+    image_bytes = b"\x89PNG\r\n\x1a\nfake"
+    image_url = f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"
+    with LlmReplayServer(answer="fallback") as server:
+        server.says("invoice", {"total": 42})
+        server.says("lookup", tool_calls=[{"name": "get_rate", "arguments": {"pair": "USD"}}])
+        server.hold(1)
+
+        result: dict[str, Any] = {}
+
+        def _send_held() -> None:
+            status, payload = _post(
+                server.base_url,
+                {
+                    "model": "m",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "read invoice"},
+                                {"type": "image_url", "image_url": {"url": image_url}},
+                            ],
+                        }
+                    ],
+                },
+            )
+            result["status"] = status
+            result["payload"] = json.loads(payload)
+
+        worker = threading.Thread(target=_send_held, daemon=True)
+        worker.start()
+        deadline = time.monotonic() + 5
+        while server.held == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert server.held == 1
+        assert len(server.requests) == 1
+        req = server.requests[0]
+        assert req["prompt"] == "read invoice"
+        assert req["pictures"] == [
+            {
+                "url": image_url,
+                "media_type": "image/png",
+                "data_base64": base64.b64encode(image_bytes).decode(),
+            }
+        ]
+        assert server.release() == 1
+        worker.join(timeout=5)
+        assert result["status"] == 200
+        assert result["payload"]["choices"][0]["message"]["content"] == '{"total": 42}'
+
+        status, tool_raw = _post(
+            server.base_url,
+            {"model": "m", "messages": [{"role": "user", "content": "please lookup USD"}]},
+        )
+        assert status == 200
+        tool_call = json.loads(tool_raw)["choices"][0]["message"]["tool_calls"][0]
+        assert tool_call["function"] == {"name": "get_rate", "arguments": '{"pair": "USD"}'}
+
+        server.reset()
+        assert server.requests == []
+        assert server.held == 0
+        status, after_reset = _post(
+            server.base_url,
+            {"model": "m", "messages": [{"role": "user", "content": "read invoice"}]},
+        )
+        assert status == 200
+        assert json.loads(after_reset)["choices"][0]["message"]["content"] == "fallback"
+
+
+def test_docs_llm_testmodel_example_runs() -> None:
+    import re
+
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "llm.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```python\n(.*?)```", doc, flags=re.S)
+    assert blocks, "docs/llm.md must include a runnable Python TestModel example"
+    example = blocks[0]
+    assert "TestModel" in example
+    namespace: dict[str, Any] = {}
+    exec(compile(example, "docs/llm.md", "exec"), namespace)  # noqa: S102
