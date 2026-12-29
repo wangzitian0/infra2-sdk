@@ -2,8 +2,11 @@
 
 import asyncio
 import contextlib
+import io
+import logging
 import os
 import sqlite3
+import sys
 import threading
 import uuid
 from collections.abc import Iterator
@@ -17,6 +20,7 @@ import psycopg
 import pytest
 import redis
 import redis.asyncio
+import redis.exceptions
 import sqlalchemy.event
 import sqlalchemy.ext.asyncio
 from fastapi import Depends, FastAPI
@@ -24,6 +28,7 @@ from fastapi.testclient import TestClient
 from fastapi_users.password import PasswordHelper
 
 from infra2_sdk.auth import Auth, AuthUser
+from infra2_sdk.auth import _main as auth_main
 
 # With both set, each test runs on real stores, on a database of its own that it drops after:
 #   AUTH_TEST_DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit
@@ -116,13 +121,17 @@ def stores(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Stores]:
     state.close()
 
 
-def _app(stores: Stores) -> FastAPI:
-    auth = Auth(
+def _auth(stores: Stores, **options: Any) -> Auth:
+    return Auth(
         database_url=lambda: stores.database_url,
         redis_url=lambda: stores.redis_url,
         key_prefix=lambda: stores.prefix,
-        session_seconds=600,
+        **{"session_seconds": 600, "register_limit": "100/hour"} | options,
     )
+
+
+def _app(stores: Stores, auth: Auth | None = None, **options: Any) -> FastAPI:
+    auth = auth or _auth(stores, **options)
     app = FastAPI()
     app.include_router(auth.router, prefix="/api/users")
 
@@ -136,6 +145,12 @@ def _app(stores: Stores) -> FastAPI:
 @pytest.fixture
 def client(stores: Stores) -> Iterator[TestClient]:
     with TestClient(_app(stores), base_url="https://testserver") as made:
+        yield made
+
+
+@contextlib.contextmanager
+def _browser(app: FastAPI) -> Iterator[TestClient]:
+    with TestClient(app, base_url="https://testserver") as made:
         yield made
 
 
@@ -162,14 +177,13 @@ def test_an_account_registers_signs_in_and_signs_out(client, stores) -> None:
     cookie = signed_in.headers["set-cookie"].lower()
     for flag in ("session=", "httponly", "secure", "samesite=lax", "max-age=600"):
         assert flag in cookie
-    (key,) = stores.keys()
-    assert key.startswith(f"{stores.prefix}session:")
+    assert len(stores.keys("session:")) == 1
     assert client.get("/api/private").json() == {"name": "Ada"}
     assert client.get("/api/users/me").json()["email"] == "ada@example.com"
 
     token = client.cookies["session"]
     assert client.post("/api/users/logout").status_code == 204
-    assert stores.keys() == []
+    assert stores.keys("session") == []  # the session and the list that named it
     # A kept copy of the cookie is worth nothing after the sign-out.
     client.cookies.set("session", token)
     assert client.get("/api/private").status_code == 401
@@ -295,7 +309,11 @@ def test_a_page_of_another_origin_changes_nothing(client, stores, origin) -> Non
     _login(client)
     assert client.post("/api/private", headers=headers).status_code == 403
     assert client.put("/api/private", headers=headers).status_code == 403
-    assert client.post("/api/users/logout", headers=headers).status_code == 403
+    change = {"old_password": ACCOUNT["password"], "new_password": "a longer secret"}
+    assert client.post("/api/users/me/password", json=change, headers=headers).status_code == 403
+    for path in ("/api/users/logout", "/api/users/logout-all"):
+        assert client.post(path, headers=headers).status_code == 403
+    assert client.delete("/api/users/me", headers=headers).status_code == 403
     assert client.get("/api/private", headers=headers).status_code == 200
 
 
@@ -348,3 +366,254 @@ def test_many_requests_at_once_on_a_fresh_database_are_all_answered(stores) -> N
             return [response.status_code for response in [*registered, *signed_in, *answers]]
 
     assert asyncio.run(asyncio.wait_for(run(), 60)) == [201] * 6 + [204] * 6 + [200] * 12
+
+
+def _change(client: TestClient, old: str, new: str) -> Any:
+    body = {"old_password": old, "new_password": new}
+    return client.post("/api/users/me/password", json=body)
+
+
+def test_a_new_password_needs_the_old_one_and_ends_the_other_sessions(stores) -> None:
+    app = _app(stores)
+    with _browser(app) as here, _browser(app) as elsewhere:
+        assert _register(here).status_code == 201
+        assert _login(here).status_code == _login(elsewhere).status_code == 204
+        assert _change(here, "wrong horse", "a longer secret").status_code == 400
+        weak = _change(here, ACCOUNT["password"], "short")
+        assert (weak.status_code, weak.json()["detail"]["code"]) == (
+            400,
+            "UPDATE_USER_INVALID_PASSWORD",
+        )
+        assert elsewhere.get("/api/private").status_code == 200  # nothing changed yet
+
+        changed = _change(here, ACCOUNT["password"], "a longer secret")
+        assert changed.status_code == 204, changed.text
+        assert here.get("/api/private").status_code == 200  # a new session of its own
+        assert elsewhere.get("/api/private").status_code == 401
+        assert _login(elsewhere).status_code == 400
+        assert _login(elsewhere, password="a longer secret").status_code == 204
+    assert len(stores.keys("session:")) == 2
+
+
+def test_sessions_that_cannot_be_ended_leave_the_password_as_it_was(client, monkeypatch) -> None:
+    _register(client)
+    _login(client)
+
+    async def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise redis.exceptions.ConnectionError("gone")
+
+    monkeypatch.setattr(redis.asyncio.Redis, "zrange", refuse)
+    assert _change(client, ACCOUNT["password"], "a longer secret").status_code == 503
+    assert _login(client, password="a longer secret").status_code == 400
+    assert _login(client).status_code == 204
+
+
+def test_an_old_password_that_is_no_text_is_wrong_not_an_outage(client) -> None:
+    _register(client)
+    _login(client)
+    for old in (b"\\ud800 and more", b"\\u0000 and more"):
+        answer = client.post(
+            "/api/users/me/password",
+            content=b'{"old_password": "' + old + b'", "new_password": "a longer secret"}',
+            headers={"content-type": "application/json"},
+        )
+        assert answer.status_code == 400, answer.text
+    assert client.get("/api/private").status_code == 200
+
+
+def test_signing_out_everywhere_ends_each_session_of_that_account_only(stores) -> None:
+    app = _app(stores)
+    with _browser(app) as here, _browser(app) as elsewhere, _browser(app) as other:
+        assert _register(here).status_code == 201
+        assert _register(other, email="bob@example.com").status_code == 201
+        assert _login(here).status_code == _login(elsewhere).status_code == 204
+        assert _login(other, email="bob@example.com").status_code == 204
+
+        assert here.post("/api/users/logout-all").status_code == 204
+        assert here.get("/api/private").status_code == 401
+        assert elsewhere.get("/api/private").status_code == 401
+        assert other.get("/api/private").status_code == 200
+
+
+def test_a_deleted_account_takes_its_sessions_and_tells_the_app(stores) -> None:
+    told: list[str] = []
+
+    class Hooks:
+        async def on_before_delete(self, user: Any, request: Any = None) -> None:
+            told.append(f"before {user.email}")
+
+        async def on_after_delete(self, user: Any, request: Any = None) -> None:
+            told.append(f"after {user.email}")
+
+    app = _app(stores, hooks=Hooks)
+    with _browser(app) as here, _browser(app) as elsewhere:
+        assert _register(here).status_code == 201
+        assert _login(here).status_code == _login(elsewhere).status_code == 204
+        deleted = here.delete("/api/users/me")
+        assert deleted.status_code == 204, deleted.text
+        assert 'session=""' in deleted.headers["set-cookie"]
+        assert elsewhere.get("/api/private").status_code == 401
+        assert _login(here).status_code == 400
+        assert _register(here).status_code == 201  # the email is free again
+    assert told == ["before ada@example.com", "after ada@example.com"]
+    assert stores.keys("session") == []
+
+
+def test_wrong_passwords_are_limited_by_email_and_caller(stores) -> None:
+    app = _app(stores, login_limit="3/minute", client_address=lambda r: r.headers["x-caller"])
+    with _browser(app) as client:
+        client.headers["x-caller"] = "one"
+        _register(client)
+        for _ in range(3):
+            assert _login(client, password="wrong horse").status_code == 400
+        refused = _login(client)  # the right password too
+        assert refused.status_code == 429
+        assert 0 < int(refused.headers["retry-after"]) <= 60
+        assert _login(client, email="ADA@example.com").status_code == 429  # one email
+        assert _login(client, email="bob@example.com").status_code == 400  # another one
+        client.headers["x-caller"] = "two"  # nobody locks another caller out
+        assert _login(client).status_code == 204
+    assert "@" not in " ".join(stores.keys())
+
+
+def test_the_right_password_forgets_the_earlier_mistakes(stores) -> None:
+    with _browser(_app(stores, login_limit="3/minute")) as client:
+        _register(client)
+        for _ in range(3):
+            assert _login(client, password="wrong horse").status_code == 400
+            assert _login(client, password="wrong horse").status_code == 400
+            assert _login(client).status_code == 204
+
+
+def test_guesses_sent_at_once_are_counted_before_any_password_is_read(stores) -> None:
+    async def run() -> list[int]:
+        transport = httpx.ASGITransport(app=_app(stores, login_limit="3/minute"))
+        async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as made:
+            assert (await made.post("/api/users/register", json=ACCOUNT)).status_code == 201
+            form = {"username": ACCOUNT["email"], "password": "wrong horse"}
+            answers = await asyncio.gather(
+                *(made.post("/api/users/login", data=form) for _ in range(12))
+            )
+            return sorted(answer.status_code for answer in answers)
+
+    assert asyncio.run(run()) == [400] * 3 + [429] * 9
+
+
+def test_the_old_password_of_a_change_is_limited_like_a_sign_in(stores) -> None:
+    with _browser(_app(stores, login_limit="2/minute")) as client:
+        _register(client)
+        _login(client)
+        for _ in range(2):
+            assert _change(client, "wrong horse", "a longer secret").status_code == 400
+        assert _change(client, ACCOUNT["password"], "a longer secret").status_code == 429
+
+
+def test_sign_ups_of_one_caller_are_limited(stores) -> None:
+    with _browser(_app(stores, register_limit="2/hour")) as client:
+        answers = [_register(client, email=f"u{n}@example.com").status_code for n in range(3)]
+    assert answers == [201, 201, 429]
+    assert stores.rows("SELECT count(*) FROM users") == [(2,)]
+
+
+def test_a_closed_app_takes_no_sign_up(stores) -> None:
+    with _browser(_app(stores, registration="closed")) as client:
+        assert _register(client).status_code == 404
+    assert stores.rows("SELECT count(*) FROM users") == [(0,)]
+
+
+def test_the_first_account_is_the_only_one_that_signs_up(stores) -> None:
+    with _browser(_app(stores, registration="first")) as client:
+        assert _register(client).status_code == 201
+        second = _register(client, email="bob@example.com")
+        assert (second.status_code, second.json()["detail"]) == (403, "Registration is closed")
+    assert stores.rows("SELECT count(*) FROM users") == [(1,)]
+
+
+@pytest.mark.skipif(not REAL_DATABASE, reason="two writers at once need Postgres")
+def test_two_first_accounts_at_once_make_one(stores) -> None:
+    async def run() -> list[int]:
+        transport = httpx.ASGITransport(app=_app(stores, registration="first"))
+        async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as made:
+            accounts = [ACCOUNT | {"email": f"u{n}@example.com"} for n in range(6)]
+            answers = await asyncio.gather(
+                *(made.post("/api/users/register", json=account) for account in accounts)
+            )
+            return sorted(answer.status_code for answer in answers)
+
+    assert asyncio.run(run()) == [201] + [403] * 5
+
+
+@pytest.mark.parametrize(
+    "options", [{"registration": "invite"}, {"login_limit": "often"}, {"register_limit": ""}]
+)
+def test_a_policy_that_means_nothing_is_refused_at_the_start(stores, options) -> None:
+    with pytest.raises(ValueError):
+        _auth(stores, **options)
+
+
+def test_what_happens_to_an_account_is_logged_without_its_email(stores, caplog) -> None:
+    caplog.set_level(logging.INFO, logger="infra2_sdk.auth")
+    with _browser(_app(stores, login_limit="1/minute")) as client:
+        _register(client)
+        _login(client, password="wrong horse")
+        _login(client)
+        _login(client, email="bob@example.com")
+    for event in ("registered", "sign_in_failed", "login_limited"):
+        assert f"auth event={event} " in caplog.text
+    assert "example.com" not in caplog.text and "testclient" not in caplog.text
+
+
+def test_the_reset_routes_of_the_library_end_the_sessions(stores) -> None:
+    """The library's own feature, mounted by the App with its secret and its mail hook."""
+    mailed: list[str] = []
+
+    class Hooks:
+        reset_password_token_secret = "a secret of the app, long enough for a signature"
+
+        async def on_after_forgot_password(
+            self, user: Any, token: str, request: Any = None
+        ) -> None:
+            mailed.append(token)
+
+    auth = _auth(stores, hooks=Hooks)
+    app = _app(stores, auth)
+    app.include_router(auth.library.get_reset_password_router(), prefix="/api/users")
+    with _browser(app) as client, _browser(app) as anyone:
+        _register(client)
+        _login(client)
+        asked = anyone.post("/api/users/forgot-password", json={"email": ACCOUNT["email"]})
+        assert asked.status_code == 202, asked.text
+        body = {"token": mailed[0], "password": "a longer secret"}
+        assert anyone.post("/api/users/reset-password", json=body).status_code == 200
+        assert client.get("/api/private").status_code == 401
+        assert _login(anyone, password="a longer secret").status_code == 204
+
+
+def test_the_operator_makes_an_account_and_takes_its_access(stores, monkeypatch, capsys) -> None:
+    auth = _auth(stores, registration="closed")  # the policy does not bind the operator
+    monkeypatch.setattr(sys.modules[__name__], "OPERATED", auth, raising=False)
+
+    def operate(action: str, password: str = "", *more: str) -> None:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(password + "\n"))
+        auth_main([f"{__name__}:OPERATED", action, "--email", ACCOUNT["email"], *more])
+
+    operate("create", ACCOUNT["password"], "--name", "Ada")
+    user_id = capsys.readouterr().out.split()[-1]
+    assert uuid.UUID(user_id)
+    with _browser(_app(stores, auth)) as client:
+        assert _login(client).status_code == 204
+        operate("password", "a longer secret")
+        assert client.get("/api/private").status_code == 401
+        assert _login(client, password="a longer secret").status_code == 204
+        operate("disable")
+        assert client.get("/api/private").status_code == 401
+        assert _login(client, password="a longer secret").status_code == 400
+        operate("enable")
+        assert _login(client, password="a longer secret").status_code == 204
+
+    with pytest.raises(SystemExit, match="already"):
+        operate("create", ACCOUNT["password"], "--name", "Ada")
+    with pytest.raises(SystemExit, match="characters"):
+        operate("password", "short")
+    with pytest.raises(SystemExit, match="No account"):
+        auth_main([f"{__name__}:OPERATED", "disable", "--email", "bob@example.com"])
