@@ -51,7 +51,11 @@ from infra2_sdk.config import (
     assert_env,
     resolve_tier,
 )
-from infra2_sdk.http import RateLimitWindow, create_async_http_client
+from infra2_sdk.http import (
+    KeyedRateLimiter,  # noqa: F401
+    RateLimitWindow,
+    create_async_http_client,
+)
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.service import (
     HealthVerdict,  # noqa: F401

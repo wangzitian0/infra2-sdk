@@ -12,7 +12,8 @@ trace, and that can try a transient failure again. Install the `http` extra.
 | `create_http_client(...)` | An `httpx.Client` |
 | `create_async_http_client(...)` | An `httpx.AsyncClient` with the same options |
 | `request_with_retry(client, method, url, *, max_attempts=3, ...)` | Runs one sync or async `httpx` request with outer retries, `around_attempt`, and `should_retry_response` |
-| `RateLimitWindow(max_requests, window_seconds)` | A thread-safe sliding window; `acquire(cost=1)` gives `(allowed, retry_after_seconds)` |
+| `RateLimitWindow(max_requests, window_seconds, *, clock=...)` | A thread-safe sliding window; `acquire(cost=1)` gives `(allowed, retry_after_seconds)` |
+| `KeyedRateLimiter(max_requests=None, window_seconds=None, *, limit=None, max_keys=10_000, clock=None, redis_client=None, key_prefix="limit")` | A bounded per-key sliding-window limiter in memory (LRU-bounded `RateLimitWindow` map, no optional deps) or on Redis (lazy-imports `limits`) |
 
 ## The client
 
@@ -47,3 +48,20 @@ The arguments and their defaults: `timeout=10.0`, `connect_timeout=None`, `max_c
   another `OSError`, a bad URL or a proxy error.
 - The wait is the `Retry-After` of the answer, else `backoff_base × 2^attempt`, and
   `max_backoff` at most.
+
+## Rate limiting
+
+- `RateLimitWindow(max_requests, window_seconds, *, clock=time.monotonic)` tracks one sliding
+  window without a key; `acquire(cost=1)` returns `(allowed, retry_after_seconds)`.
+- `KeyedRateLimiter` tracks one budget per string key:
+  - **Memory mode** (`redis_client=None`, default): pass `max_requests` and `window_seconds`
+    (optional `max_keys=10_000` and `clock`). It stores an LRU-bounded `OrderedDict` of
+    `RateLimitWindow` instances protected by a lock, evicts the least-recently-used key when a new
+    key arrives at capacity, and imports no optional dependency (`limits` is not required).
+    Use `hit(key, *, cost=1) -> (allowed, retry_after_seconds)`, `allow(key, *, cost=1) -> bool`,
+    or `clear(key)`. `async_hit` and `async_clear` also work in memory mode.
+  - **Redis mode** (`redis_client` given): pass `limit` (single `limits` expression such as
+    `"10/5minutes"`) or whole-second `max_requests` and `window_seconds`, plus optional
+    `key_prefix="limit"`. It lazily imports `limits` (`infra2-sdk[auth]`) and shares budgets
+    across processes via `redis_client.connection_pool`. Use `await async_hit(key, *, cost=1)`
+    and `await async_clear(key)`.

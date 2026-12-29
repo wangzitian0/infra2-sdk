@@ -9,7 +9,7 @@ import math
 import threading
 import time
 import urllib.request
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
@@ -693,6 +693,18 @@ def request_with_retry(
     )
 
 
+def _validate_limit(max_requests: int) -> int:
+    if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests <= 0:
+        raise ValueError("max_requests must be finite and positive")
+    return max_requests
+
+
+def _validate_cost(cost: int, limit: int) -> int:
+    if isinstance(cost, bool) or not isinstance(cost, int) or cost <= 0 or cost > limit:
+        raise ValueError("cost must be an integer between 1 and limit")
+    return cost
+
+
 class RateLimitWindow:
     """Thread-safe sliding-window request or token budget tracker."""
 
@@ -703,9 +715,7 @@ class RateLimitWindow:
         *,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests <= 0:
-            raise ValueError("max_requests must be finite and positive")
-        self.limit = max_requests
+        self.limit = _validate_limit(max_requests)
         self.window_seconds = validate_positive_float(window_seconds, label="window_seconds")
         self._clock = clock
         self._events: deque[tuple[float, int]] = deque()
@@ -720,8 +730,7 @@ class RateLimitWindow:
 
     def acquire(self, cost: int = 1) -> tuple[bool, float]:
         """Consume ``cost`` units when within budget; return ``(allowed, retry_after_seconds)``."""
-        if isinstance(cost, bool) or not isinstance(cost, int) or cost <= 0 or cost > self.limit:
-            raise ValueError("cost must be an integer between 1 and limit")
+        _validate_cost(cost, self.limit)
         with self._lock:
             now = self._clock()
             self._evict(now)
@@ -739,11 +748,142 @@ class RateLimitWindow:
             return False, max(0.0, wait_until - now)
 
 
+def _rate_from_window(limits: Any, max_requests: int, window_seconds: float) -> Any:
+    if not window_seconds.is_integer():
+        raise ValueError("Redis mode requires a whole-second window_seconds")
+    seconds = int(window_seconds)
+    for unit_seconds, unit_name in ((86400, "day"), (3600, "hour"), (60, "minute"), (1, "second")):
+        if seconds % unit_seconds == 0:
+            return limits.parse(f"{max_requests}/{seconds // unit_seconds}{unit_name}")
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+class KeyedRateLimiter:
+    """Bounded per-key sliding-window rate limiter in memory or on Redis.
+
+    Memory mode (default, ``redis_client=None``) uses a thread-safe LRU-bounded
+    ``OrderedDict`` of :class:`RateLimitWindow` instances with no optional dependencies.
+    Redis mode lazily imports ``limits`` (``infra2-sdk[auth]``) and shares budgets across
+    processes through ``redis_client.connection_pool``.
+    """
+
+    def __init__(
+        self,
+        max_requests: int | None = None,
+        window_seconds: float | None = None,
+        *,
+        limit: str | None = None,
+        max_keys: int = 10_000,
+        clock: Callable[[], float] | None = None,
+        redis_client: Any | None = None,
+        key_prefix: str = "limit",
+    ) -> None:
+        if isinstance(max_keys, bool) or not isinstance(max_keys, int) or max_keys <= 0:
+            raise ValueError("max_keys must be a positive integer")
+        self._max_keys = max_keys
+        self._lock = threading.Lock()
+        self._windows: OrderedDict[str, RateLimitWindow] | None = None
+        self._limiter: Any | None = None
+        self._rate: Any | None = None
+        self._window_seconds: float = 0.0
+        self._clock: Callable[[], float] = time.monotonic if clock is None else clock
+
+        if redis_client is None:
+            if limit is not None:
+                raise ValueError(
+                    "limit requires redis_client; pass max_requests and window_seconds "
+                    "for memory mode"
+                )
+            if max_requests is None or window_seconds is None:
+                raise ValueError("memory mode requires max_requests and window_seconds")
+            self._max_requests = _validate_limit(max_requests)
+            self._window_seconds = validate_positive_float(window_seconds, label="window_seconds")
+            self._windows = OrderedDict()
+            return
+
+        if clock is not None:
+            raise ValueError("clock is only supported in memory mode")
+        limits = require_optional("limits", extra="auth")
+        windows = require_optional("limits.aio.strategies", extra="auth")
+        counters = require_optional("limits.aio.storage", extra="auth")
+        if limit is not None:
+            if max_requests is not None or window_seconds is not None:
+                raise ValueError("pass either limit or max_requests/window_seconds, not both")
+            rates = limits.parse_many(limit)
+            if len(rates) != 1:
+                raise ValueError(f"a limit is one rate, such as 10/5minutes, not {limit!r}")
+            self._rate = rates[0]
+            self._max_requests = int(self._rate.amount)
+        else:
+            if max_requests is None or window_seconds is None:
+                raise ValueError("pass limit or both max_requests and window_seconds")
+            self._max_requests = _validate_limit(max_requests)
+            validated_window = validate_positive_float(window_seconds, label="window_seconds")
+            self._window_seconds = validated_window
+            self._rate = _rate_from_window(limits, self._max_requests, validated_window)
+
+        storage = counters.RedisStorage(
+            "async+redis://",
+            implementation="redispy",
+            connection_pool=redis_client.connection_pool,
+            key_prefix=key_prefix,
+        )
+        self._limiter = windows.MovingWindowRateLimiter(storage)
+
+    def hit(self, key: str, *, cost: int = 1) -> tuple[bool, float]:
+        """Consume ``cost`` units for ``key`` in memory; return ``(allowed, retry_after)``."""
+        if self._windows is None:
+            raise RuntimeError("use async_hit() for Redis-backed KeyedRateLimiter")
+        _validate_cost(cost, self._max_requests)
+        with self._lock:
+            window = self._windows.get(key)
+            if window is not None:
+                self._windows.move_to_end(key)
+            else:
+                while len(self._windows) >= self._max_keys:
+                    self._windows.popitem(last=False)
+                window = RateLimitWindow(
+                    self._max_requests, self._window_seconds, clock=self._clock
+                )
+                self._windows[key] = window
+        return window.acquire(cost=cost)
+
+    def allow(self, key: str, *, cost: int = 1) -> bool:
+        """Consume ``cost`` units for ``key`` in memory and return whether it was allowed."""
+        allowed, _ = self.hit(key, cost=cost)
+        return allowed
+
+    def clear(self, key: str) -> None:
+        """Drop the tracked budget for ``key`` in memory."""
+        if self._windows is None:
+            raise RuntimeError("use async_clear() for Redis-backed KeyedRateLimiter")
+        with self._lock:
+            self._windows.pop(key, None)
+
+    async def async_hit(self, key: str, *, cost: int = 1) -> tuple[bool, float]:
+        """Consume ``cost`` units for ``key`` (Redis or memory); return ``(allowed, wait)``."""
+        if self._limiter is None:
+            return self.hit(key, cost=cost)
+        _validate_cost(cost, self._max_requests)
+        if await self._limiter.hit(self._rate, key, cost=cost):
+            return True, 0.0
+        window = await self._limiter.get_window_stats(self._rate, key)
+        return False, max(0.0, window.reset_time - time.time())
+
+    async def async_clear(self, key: str) -> None:
+        """Drop the tracked budget for ``key`` (Redis or memory)."""
+        if self._limiter is None:
+            self.clear(key)
+            return
+        await self._limiter.clear(self._rate, key)
+
+
 def __dir__() -> list[str]:
     return sorted(__all__)
 
 
 __all__ = (
+    "KeyedRateLimiter",
     "RateLimitWindow",
     "create_async_http_client",
     "create_http_client",
