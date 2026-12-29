@@ -2,6 +2,16 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Added
+
+- **`service`**: added optional `critical: bool = False` on `CheckDetail`, exported
+  `CheckDetail` and `HealthResponse` (with `critical_failures()`), and added optional
+  `critical_checks` to `init_service` so Apps can mark health verdicts critical while old health
+  bodies without `critical` keep parsing as `critical=False`; `canary/todo` marks `postgres`
+  critical (#454).
+
 ## [4.19.1] - 2026-12-29
 
 ### Added

@@ -34,7 +34,7 @@ import infra2_sdk
 from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.delivery import RuntimeHooksManifest
 from infra2_sdk.http import create_http_client
-from infra2_sdk.service import ProbeResult
+from infra2_sdk.service import HealthResponse, ProbeResult
 
 
 def test_canary_endpoints_and_probes(monkeypatch) -> None:
@@ -751,6 +751,11 @@ def test_the_health_routes_are_the_sdk_routes_with_one_check_for_each_gating_dep
         assert {n: c["ok"] for n, c in body["checks"].items()} == {
             n: True for n in todo_mod.GATING_CHECKS
         }
+        parsed = HealthResponse.model_validate(body)
+        assert parsed.checks["postgres"].critical is True
+        assert parsed.checks["redis"].critical is False
+        assert parsed.checks["s3"].critical is False
+        assert parsed.critical_failures() == ()
         assert body["service"] == "platform-todo", "the telemetry name"
         assert body["infra_service_id"] == SERVICE_KEY
         assert body["sdk_version"] == infra2_sdk.__version__, "the gate reads it"
@@ -773,6 +778,8 @@ def test_a_gating_dependency_that_does_not_pass_turns_its_probe_red(
         assert {n: c["ok"] for n, c in body["checks"].items()} == {
             n: n != dep for n in todo_mod.GATING_CHECKS
         }
+        parsed = HealthResponse.model_validate(body)
+        assert parsed.critical_failures() == (("postgres",) if dep == "postgres" else ())
         assert body["reasons"] == [f"{dep}: failed"]
     status = client.get("/api/canary/status")
     assert status.status_code == 503

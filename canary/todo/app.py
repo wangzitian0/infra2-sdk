@@ -96,6 +96,7 @@ SERVICE_TRACER_NAME = _BOOT_CFG.canary_service_name
 CHECK_DEADLINE_SECONDS = 8.0
 PASS, FAIL, UNCONFIGURED = "pass", "fail", "unconfigured"
 GATING_CHECKS = ("postgres", "redis", "s3")
+CRITICAL_CHECKS = ("postgres",)
 INFORMATIONAL_CHECKS = ("signoz", "openpanel", "authentik")
 TODO_SUMMARY_CALL_SITE = "todo.summary"
 TODO_SUMMARY_DECODING = DecodingSpec(
@@ -1087,6 +1088,7 @@ init_service(
     fastapi_app,
     name=_BOOT_CFG.canary_service_name,
     checks={name: _gating_probe(name) for name in GATING_CHECKS},
+    critical_checks=CRITICAL_CHECKS,
     manifest=CANARY_ENV_MANIFEST,
     check_timeout_seconds=CHECK_DEADLINE_SECONDS,
     health_extra=_todo_health_extra,

@@ -10,7 +10,7 @@ import json
 import logging
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager, suppress
 from contextvars import copy_context
 from datetime import date, timedelta
@@ -24,7 +24,7 @@ from typing import Any
 from uuid import UUID
 
 from opentelemetry import trace
-from pydantic import BaseModel, ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict
 
 from infra2_sdk._core import (
     API_HEALTH_PATH,
@@ -209,11 +209,31 @@ def _normalize_probe_outcome(name: str, outcome: Any, elapsed_ms: float) -> Prob
     raise TypeError(f"probe {name!r} returned unsupported type {type(outcome).__name__}")
 
 
+def _coerce_critical_checks(
+    raw: Collection[str] | None, known_names: Collection[str]
+) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Collection):
+        raise TypeError("critical_checks must be a collection of check names")
+    known = set(known_names)
+    selected: set[str] = set()
+    for raw_name in raw:
+        name = str(raw_name).strip()
+        if not name:
+            raise ValueError("critical check name must not be blank")
+        if name not in known:
+            raise ValueError(f"critical check {name!r} is not in checks")
+        selected.add(name)
+    return frozenset(selected)
+
+
 async def _evaluate_health(
     entries: tuple[tuple[str, _ProbeFn], ...],
     *,
     running: _RunningProbes,
     timeout_seconds: float = _DEFAULT_CHECK_TIMEOUT_SECONDS,
+    critical: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     timeout_seconds = validate_positive_float(timeout_seconds, label="timeout_seconds")
     if not entries:
@@ -288,15 +308,18 @@ async def _evaluate_health(
                 public_detail,
                 result.detail or "failed",
             )
+        is_critical = result.name in critical
         public_checks[result.name] = {
             "ok": result.ok,
             "detail": public_detail,
             "duration_ms": result.duration_ms,
+            "critical": is_critical,
         }
         detailed_checks[result.name] = {
             "ok": result.ok,
             "detail": result.detail,
             "duration_ms": result.duration_ms,
+            "critical": is_critical,
         }
     failing = [name for name, entry in public_checks.items() if not entry["ok"]]
     status = _HealthStatus.DEGRADED if failing else _HealthStatus.HEALTHY
@@ -313,25 +336,35 @@ async def _evaluate_health(
     return public_body, detailed_body
 
 
-#: The OpenAPI response models. ``create_model`` gives each one its public schema name.
-_CheckDetail = create_model(
-    "CheckDetail",
-    __config__=ConfigDict(frozen=True, extra="forbid"),
-    ok=(bool, ...),
-    detail=(str, ...),
-    duration_ms=(float, ...),
-)
-_HealthResponse = create_model(
-    "HealthResponse",
-    __config__=ConfigDict(frozen=True, extra="allow"),
-    status=(str, ...),
-    service=(str, ...),
-    version=(str, ...),
-    git_sha=(str, ...),
-    image_digest=(str | None, None),
-    checks=(dict[str, _CheckDetail], ...),
-    reasons=(list[str], ...),
-)
+class CheckDetail(BaseModel):
+    """One check verdict inside a ``/health`` response body."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ok: bool
+    detail: str
+    duration_ms: float
+    critical: bool = False
+
+
+class HealthResponse(BaseModel):
+    """Response body of ``/health`` and ``/api/health``."""
+
+    model_config = ConfigDict(frozen=True, extra="allow")
+
+    status: str
+    service: str
+    version: str
+    git_sha: str
+    image_digest: str | None = None
+    checks: dict[str, CheckDetail]
+    reasons: list[str]
+
+    def critical_failures(self) -> tuple[str, ...]:
+        """Sorted names of checks marked ``critical=True`` that failed."""
+        return tuple(
+            sorted(name for name, check in self.checks.items() if check.critical and not check.ok)
+        )
 
 
 async def _rid_middleware(inner: Any, scope: Any, receive: Any, send: Any) -> None:
@@ -375,6 +408,7 @@ def init_service(
     name: str,
     *,
     checks: Mapping[str, _ProbeFn] | None = None,
+    critical_checks: Collection[str] | None = None,
     manifest: EnvironmentManifest | None = None,
     health_extra: Callable[[], Mapping[str, Any]] | None = None,
     check_timeout_seconds: float = _DEFAULT_CHECK_TIMEOUT_SECONDS,
@@ -420,6 +454,7 @@ def init_service(
         raise ValueError("cache_seconds must be a finite number that is not negative")
 
     all_entries = _coerce_checks(checks)
+    critical_names = _coerce_critical_checks(critical_checks, [name for name, _ in all_entries])
     sensitive, declared = _redaction_keys(manifest)
     start_process(
         name,
@@ -487,7 +522,10 @@ def init_service(
     async def evaluate() -> tuple[dict[str, Any], dict[str, Any]]:
         """Run each check, then ``health_extra``. Keep the result for ``cache_seconds``."""
         public_body, detailed_body = await _evaluate_health(
-            all_entries, running=running, timeout_seconds=check_timeout_seconds
+            all_entries,
+            running=running,
+            timeout_seconds=check_timeout_seconds,
+            critical=critical_names,
         )
         try:
             extra = await asyncio.wait_for(extra_fields(), timeout=check_timeout_seconds)
@@ -547,7 +585,7 @@ def init_service(
     @app.get(
         HEALTH_PATH,
         tags=tags,
-        response_model=_HealthResponse,
+        response_model=HealthResponse,
     )
     async def health():
         code, body = await report()
@@ -559,7 +597,7 @@ def init_service(
         @app.get(
             API_HEALTH_PATH,
             tags=tags,
-            response_model=_HealthResponse,
+            response_model=HealthResponse,
             include_in_schema=False,
         )
         async def api_health():
@@ -670,6 +708,8 @@ def __dir__() -> list[str]:
 
 
 __all__ = (
+    "CheckDetail",
+    "HealthResponse",
     "ProbeResult",
     "init_service",
     "serve",

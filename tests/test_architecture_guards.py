@@ -297,9 +297,10 @@ def test_fastapi_service_openapi_schema_and_routes(monkeypatch) -> None:
     components = schema["components"]["schemas"]
     assert {"CheckDetail", "HealthResponse"} <= set(components)
     check_props = components["CheckDetail"]["properties"]
-    assert set(check_props) == {"ok", "duration_ms", "detail"}
+    assert set(check_props) == {"ok", "duration_ms", "detail", "critical"}
     assert check_props["ok"]["type"] == "boolean"
     assert check_props["duration_ms"]["type"] == "number"
+    assert check_props["critical"]["type"] == "boolean"
 
 
 def test_functional_tests_use_public_surface_only() -> None:

@@ -9,8 +9,10 @@ text as SSE. Install the `fastapi` extra.
 
 | Name | What it gives |
 |---|---|
-| `init_service(app, name, *, checks=None, manifest=None, health_extra=None, check_timeout_seconds=2.0, cache_seconds=5.0, log_level=INFO)` | See below; mounts `/health` and `/api/health` (hidden from OpenAPI; an `/api/health` route that the App already has stays); a second call on the same app raises `RuntimeError` |
+| `init_service(app, name, *, checks=None, critical_checks=None, manifest=None, health_extra=None, check_timeout_seconds=2.0, cache_seconds=5.0, log_level=INFO)` | See below; mounts `/health` and `/api/health` (hidden from OpenAPI; an `/api/health` route that the App already has stays); a second call on the same app raises `RuntimeError` |
 | `ProbeResult(name, ok, detail="", duration_ms=0.0)` | The result of one check |
+| `CheckDetail(ok, detail, duration_ms, critical=False)` | One check verdict inside a `/health` body |
+| `HealthResponse(status, service, version, git_sha, checks, reasons, image_digest=None)` | The parsed response body of `/health` and `/api/health`; `critical_failures()` returns the sorted names of failing verdicts with `critical=True` |
 | `sse_response(text_stream, *, meta=None, done=None, on_error=None)` | An SSE response from an async iterator of text |
 | `serve(app, *, host="0.0.0.0", port=None, environ=None, log_level=None, **kwargs)` | uvicorn on `port`, else `PORT`, else 8000, with the logs of the SDK |
 
@@ -47,9 +49,14 @@ where `status` is `healthy` or `degraded`, and `degraded` does not pass.
   `health_extra` runs, for the same time at most. An answer can take twice
   `check_timeout_seconds`. Give a probe a timeout of its own below that value: a probe that is
   cut off keeps its thread, and the next evaluation reports it as still running.
-- The body has `status` (`healthy` or `degraded`), `checks` (each with `ok`, sanitized `detail`,
-  `duration_ms`), `reasons` (one sanitized line for each failed check), `service`, the release
-  fields above and the fields of `health_extra`. The fields are encoded as JSON (FastAPI
+- The body has `status` (`healthy` or `degraded`), `checks` (each a `CheckDetail` with `ok`,
+  sanitized `detail`, `duration_ms`, and `critical`, defaulting to `False` when omitted so older
+  health bodies keep parsing unchanged), `reasons` (one sanitized line for each failed check),
+  `service`, the release fields above and the fields of `health_extra`. Pass `critical_checks`
+  to `init_service` (a collection of check names present in `checks`) to mark those verdicts
+  `critical=True`. `HealthResponse.model_validate(body).critical_failures()` returns the sorted
+  names of failing verdicts with `critical=True`. A per-verdict `critical` flag cannot represent
+  an expected verdict that is missing from the body. The fields are encoded as JSON (FastAPI
   `jsonable_encoder`, so a `datetime` is an ISO string). Give JSON data: mappings, lists,
   strings, numbers, dates, enums, pydantic models or dataclasses. An object of another type
   (an engine, a function), a value that cannot be encoded, and a `NaN`, infinite number or
