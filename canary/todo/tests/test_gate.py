@@ -62,7 +62,11 @@ def _run_row(
 
 @contextmanager
 def _slot(
-    health: dict | None = None, *, health_status: int = 200, summary_status: int = 302
+    health: dict | None = None,
+    *,
+    health_status: int = 200,
+    summary_status: int = 302,
+    register_status: int = 302,
 ) -> Iterator[str]:
     # The body of the SDK health route, with the service key that the App adds.
     body = {
@@ -86,10 +90,9 @@ def _slot(
 
         def do_POST(self) -> None:  # noqa: N802
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            headers = (
-                {"Location": "https://sso.example/login"} if summary_status in SSO_STATUSES else {}
-            )
-            self._send(summary_status, b"{}", headers)
+            status = register_status if self.path == "/api/users/register" else summary_status
+            headers = {"Location": "https://sso.example/login"} if status in SSO_STATUSES else {}
+            self._send(status, b"{}", headers)
 
         def _send(self, status: int, payload: bytes, headers: dict | None = None) -> None:
             self.send_response(status)
@@ -206,24 +209,23 @@ def test_a_body_that_is_not_a_json_object_fails(monkeypatch: pytest.MonkeyPatch,
     assert len(problems) == 1 and "the body is not" in problems[0], problems
 
 
-def test_the_sso_row_is_the_sdk_check_of_the_login_wall_of_the_llm_route() -> None:
+def test_the_sso_row_is_the_sdk_check_of_the_login_wall() -> None:
     """The gate does not read the route: `delivery surface --expect-status` does, and tries again
     until its deadline, which a single request of the gate did not."""
     row = ROWS["sso"]
     assert row.resolve_cells() == ("staging.post", "prod.post", "scheduled_audit")
     assert "infra2_sdk.delivery surface" in row.argv[-1]
     assert row.required_env == ("APP_URL",)
-    # An open route is POSTed again until the deadline of the check: few attempts (the route may
-    # call the model), and the row outlives its own deadline.
+    # An open route is POSTed again until the deadline of the check: few attempts, and the row
+    # outlives its own deadline.
     deadline = int(row.argv[-1].split("--timeout-seconds ")[1].split()[0])
     interval = int(row.argv[-1].split("--interval-seconds ")[1].split()[0])
     assert deadline // interval <= 3, (deadline, interval)
     assert row.timeout_seconds > deadline
-    expected = [a for a in row.argv[-1].split("'") if a.startswith("POST:")]
-    assert len(expected) == 1, row.argv
-    method_path, codes = expected[0].split("=")
-    assert method_path == "POST:/api/todos/summary"
-    assert {int(c) for c in codes.split(",")} == SSO_STATUSES
+    expected = dict(a.split("=") for a in row.argv[-1].split("'") if a.startswith("POST:"))
+    assert set(expected) == {"POST:/api/users/register", "POST:/api/todos/summary"}, row.argv
+    for codes in expected.values():
+        assert {int(c) for c in codes.split(",")} == SSO_STATUSES
     # No gate row reads it a second time.
     assert all("--sso" not in " ".join(ROWS[i].argv) for i in GATE_ROWS)
 
@@ -239,6 +241,11 @@ def test_the_sso_row_passes_a_login_wall_and_fails_an_open_route() -> None:
         assert f"POST /api/todos/summary returned HTTP {status_code}" in (
             failed.stdout + failed.stderr
         ), (failed.stdout, failed.stderr)
+    # No wall in front: the App takes a registration, and answers 400 to an empty one.
+    with _slot(summary_status=401, register_status=400) as url:
+        failed = _run_row("sso", {"APP_URL": url}, deadline="1")
+    assert failed.returncode != 0
+    assert "POST /api/users/register returned HTTP 400" in failed.stdout + failed.stderr
 
 
 @pytest.mark.parametrize("row_id", ["staging_gate", "prod_gate"])

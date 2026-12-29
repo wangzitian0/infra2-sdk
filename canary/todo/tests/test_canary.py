@@ -16,7 +16,15 @@ import httpx
 import pytest
 import worker
 from canary_settings import CanarySettings
-from conftest import COLUMNS, SERVICE_KEY, TODO_DIR, load_todo_module, wire_fake_todo_pg
+from conftest import (
+    COLUMNS,
+    SERVICE_KEY,
+    TODO_DIR,
+    load_todo_module,
+    signed_in,
+    wire_fake_redis,
+    wire_fake_todo_pg,
+)
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -32,6 +40,8 @@ from infra2_sdk.service import ProbeResult
 def test_canary_endpoints_and_probes(monkeypatch) -> None:
     todo_mod = load_todo_module("todo_app_unit")
     store = wire_fake_todo_pg(monkeypatch)
+    signed_in(todo_mod, store)
+    wire_fake_redis(monkeypatch, todo_mod)
     client = TestClient(todo_mod.fastapi_app)
 
     # Probes return HTTP 200 when gating dependencies pass, with first 128 bytes holding verdict.
@@ -196,6 +206,7 @@ def test_canary_endpoints_and_probes(monkeypatch) -> None:
 def test_canary_rate_limit_logging_settings_and_schema(monkeypatch) -> None:
     todo_mod = load_todo_module("todo_app_contracts")
     monkeypatch.setattr(todo_mod.SUMMARY_RATE_LIMIT, "acquire", lambda cost=1: (False, 3.0))
+    signed_in(todo_mod, wire_fake_todo_pg(monkeypatch))
     client = TestClient(todo_mod.fastapi_app)
     resp = client.post("/api/todos/summary", json={"limit": 5})
     assert resp.status_code == 429 and resp.headers["Retry-After"] == "3"
@@ -211,7 +222,8 @@ def test_canary_rate_limit_logging_settings_and_schema(monkeypatch) -> None:
     # Schema metadata exposes the enum and each column of todos; the added ones are nullable.
     assert "todos" in canary_schema.METADATA.tables
     columns = canary_schema.METADATA.tables["todos"].columns
-    assert [c.name for c in columns] == list(COLUMNS)
+    # `attachment_key` stays in the table, unused: the release before this one selects it.
+    assert [c.name for c in columns] == [*COLUMNS[:8], "attachment_key", *COLUMNS[8:]]
     assert all(c.nullable for c in list(columns)[5:])
     cap_col = next(
         c for c in canary_schema.METADATA.tables["todos"].columns if c.name == "capability"
@@ -220,8 +232,12 @@ def test_canary_rate_limit_logging_settings_and_schema(monkeypatch) -> None:
     assert tuple(cap_col.type.enums) == canary_schema.CANARY_CAPABILITY_LABELS
 
     # Served routes contract.
-    routes = {r.path for r in todo_mod.fastapi_app.routes}
+    routes = {getattr(r, "path", None) for r in todo_mod.fastapi_app.routes}
+    routes |= set(todo_mod.fastapi_app.openapi()["paths"])
     assert {
+        "/api/todos/mine",
+        "/api/users/register",
+        "/api/users/me/avatar",
         "/",
         "/index.html",
         "/health",
@@ -337,7 +353,7 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
     monkeypatch.setenv("S3_KEY_PREFIX", "canary/slot-a/")
 
     todo_mod = load_todo_module("todo_app_slot_a")
-    wire_fake_todo_pg(monkeypatch)
+    signed_in(todo_mod, wire_fake_todo_pg(monkeypatch))
     seen_prefixes: list[str] = []
     monkeypatch.setattr(
         todo_mod.Redis,
@@ -458,7 +474,7 @@ def test_the_names_of_the_schema_load_no_sqlalchemy() -> None:
         "import sys, canary_schema\n"
         "assert 'sqlalchemy' not in sys.modules\n"
         "assert canary_schema.CANARY_CAPABILITY_ENUM_NAME == 'canary_todo_capability'\n"
-        "assert list(canary_schema.METADATA.tables) == ['todos']\n"
+        "assert list(canary_schema.METADATA.tables) == ['users', 'todos']\n"
         "assert 'sqlalchemy' in sys.modules\n"
     )
     done = subprocess.run(
@@ -676,49 +692,6 @@ def test_worker_interval_stops_cleanly_on_sigterm(monkeypatch) -> None:
     monkeypatch.setattr(worker, "run_once", _tick)
     assert worker.main(["--interval", "1.0", "--health-url", "http://127.0.0.1:8000/health"]) == 0
     assert calls >= 1
-
-
-def test_attachments_presign_endpoint(monkeypatch) -> None:
-    """Business S3 presign route validates keys, fails 503 when unconfigured, and signs URLs."""
-    todo_mod = load_todo_module("todo_app_presign_route")
-    client = TestClient(todo_mod.fastapi_app)
-
-    bad = client.get("/api/attachments/presign", params={"key": "../secret.txt"})
-    assert bad.status_code == 400
-
-    for key in ("S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY"):
-        monkeypatch.delenv(key, raising=False)
-    unconfigured = client.get("/api/attachments/presign", params={"key": "docs/a.pdf"})
-    assert unconfigured.status_code == 503
-
-    class _FakeS3:
-        @classmethod
-        def from_env(cls, *_a: Any, **_k: Any) -> _FakeS3:
-            return cls()
-
-        def __enter__(self) -> _FakeS3:
-            return self
-
-        def __exit__(self, *_a: object) -> bool:
-            return False
-
-        def presign_get(self, key: str, *, expires_in: int, public: bool) -> str:
-            assert expires_in == 300 and public is True
-            return f"https://files.example/bucket/{key}?X-Amz-Signature=ok"
-
-    monkeypatch.setattr(todo_mod, "S3", _FakeS3)
-    monkeypatch.setenv("S3_ENDPOINT", "http://s3:9000")
-    monkeypatch.setenv("S3_PUBLIC_ENDPOINT", "https://files.example")
-    monkeypatch.setenv("S3_BUCKET", "canary")
-    monkeypatch.setenv("S3_ACCESS_KEY", "ak")
-    monkeypatch.setenv("S3_SECRET_KEY", "sk")
-    monkeypatch.setenv("S3_KEY_PREFIX", "uploads/")
-    ok = client.get("/api/attachments/presign", params={"key": "docs/a.pdf"})
-    assert ok.status_code == 200
-    body = ok.json()
-    assert body["key"] == "uploads/docs/a.pdf"
-    assert body["url"].startswith("https://files.example/bucket/uploads/docs/a.pdf?")
-    assert body["expires_in"] == 300
 
 
 def _stub_gating(monkeypatch, todo_mod, *, delay: float = 0.05, **outcomes: str) -> list[str]:
@@ -1144,6 +1117,7 @@ def test_storage_singletons_reuse_pooled_adapters_and_close_on_lifespan_shutdown
     monkeypatch.setattr(todo_mod, "Postgres", _FakePostgres)
     monkeypatch.setattr(todo_mod, "Redis", _FakeRedis)
     monkeypatch.setenv("DATABASE_URL", "postgresql://todo:pw@db:5432/todo")
+    monkeypatch.setenv("REDIS_URL", "redis://:pw@redis:6379/0")  # the feed reads it too
 
     with TestClient(todo_mod.fastapi_app) as client:
         assert todo_mod._check_postgres("postgresql://todo:pw@db:5432/todo")["status"] == "pass"

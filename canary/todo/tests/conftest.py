@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sqlite3
 import sys
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
+import fakeredis
 import psycopg
 import pytest
+import redis.asyncio
 
+from infra2_sdk.auth import AuthUser
 from infra2_sdk.config import RuntimeEnvKey
 
 TODO_DIR = Path(__file__).resolve().parents[1]
@@ -73,35 +79,60 @@ COLUMNS = (
     "project",
     "due_at",
     "completed_at",
-    "attachment_key",
     "remind_at",
     "reminded_at",
+    "owner_id",
 )
 CREATED_AT = datetime(2026, 11, 17, 5, 0, 0, tzinfo=UTC)
 
 
-def _tuple(row: dict) -> tuple:
-    return tuple(row.get(column) for column in COLUMNS)
+def _utc(value: datetime) -> str:
+    return (value if value.tzinfo else value.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
+
+
+sqlite3.register_adapter(datetime, _utc)
+sqlite3.register_adapter(uuid.UUID, str)
+sqlite3.register_converter("TIMESTAMPTZ", lambda raw: datetime.fromisoformat(raw.decode()))
+sqlite3.register_converter("FLAG", lambda raw: bool(int(raw)))
+
+SCHEMA = f"""
+CREATE TABLE users (
+    id TEXT PRIMARY KEY, email TEXT NOT NULL, hashed_password TEXT NOT NULL,
+    is_active FLAG NOT NULL, is_superuser FLAG NOT NULL, is_verified FLAG NOT NULL,
+    display_name TEXT NOT NULL, avatar_key TEXT);
+CREATE UNIQUE INDEX users_email ON users (lower(email));
+CREATE TABLE todos (
+    id INTEGER PRIMARY KEY, title TEXT NOT NULL, completed FLAG NOT NULL DEFAULT 0,
+    capability TEXT NOT NULL DEFAULT 'general',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT '{CREATED_AT.isoformat()}', project TEXT,
+    due_at TIMESTAMPTZ, completed_at TIMESTAMPTZ, remind_at TIMESTAMPTZ,
+    reminded_at TIMESTAMPTZ, owner_id TEXT REFERENCES users (id) ON DELETE CASCADE);
+"""
 
 
 class FakeRedis:
-    """The calls of the App on its sessions: get, setex, delete."""
+    """A Redis in memory (fakeredis), for the App, its accounts and the reminders process."""
 
     def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-        self.ttls: dict[str, int] = {}
+        self.server = fakeredis.FakeServer()
 
-    def client(self) -> FakeRedis:
-        return self
+    def client(self) -> fakeredis.FakeStrictRedis:
+        return fakeredis.FakeStrictRedis(server=self.server)
 
-    def get(self, key: str) -> str | None:
-        return self.values.get(key)
+    def keys(self, pattern: str = "*") -> list[str]:
+        return sorted(key.decode() for key in self.client().keys(pattern))
 
-    def setex(self, key: str, ttl: int, value: str) -> None:
-        self.values[key], self.ttls[key] = value, ttl
 
-    def delete(self, key: str) -> None:
-        self.values.pop(key, None)
+def wire_fake_redis(monkeypatch, module: ModuleType, fake: FakeRedis | None = None) -> FakeRedis:
+    """Send the App's own Redis calls and the session store of its accounts to one fake."""
+    fake = fake or FakeRedis()
+    monkeypatch.setattr(module, "_get_redis", lambda _url: fake)
+    monkeypatch.setattr(
+        redis.asyncio.Redis,
+        "from_url",
+        lambda _url, **_k: fakeredis.FakeAsyncRedis(server=fake.server),
+    )
+    return fake
 
 
 class FakeTodoCursor:
@@ -116,6 +147,8 @@ class FakeTodoCursor:
 
 
 class FakeTodoPgConnection:
+    """The SQL of the App on SQLite, as written: `%s` is `?` and `FOR UPDATE` is dropped."""
+
     def __init__(self, store: FakeTodoPgStore) -> None:
         self._store = store
 
@@ -127,75 +160,32 @@ class FakeTodoPgConnection:
 
     def execute(self, sql: str, params: tuple = ()) -> FakeTodoCursor:
         normalized = " ".join(sql.split())
-        if normalized.startswith("SELECT to_regclass"):
-            return FakeTodoCursor([("todos" if self._store.table_created else None,)])
         if normalized.startswith(("DO ", "CREATE ", "ALTER ", "DROP ")):
             # The migrations make the schema; the app runs no DDL.
             raise AssertionError(f"the app ran DDL: {normalized[:60]}")
-        if normalized.startswith(f"SELECT {', '.join(COLUMNS)} FROM todos"):
-            values = list(params)
-            rows = sorted(
-                self._store.rows, key=lambda r: r["id"], reverse="ORDER BY id DESC" in normalized
-            )
-            if "WHERE project = %s" in normalized:
-                project = values.pop(0)
-                rows = [r for r in rows if r["project"] == project]
-            if "LIMIT %s" in normalized:
-                rows = rows[: values.pop(0)]
-            return FakeTodoCursor([_tuple(r) for r in rows])
-        if normalized == "SELECT remind_at, reminded_at FROM todos WHERE id = %s FOR UPDATE":
-            rows = [r for r in self._store.rows if r["id"] == params[0]]
-            return FakeTodoCursor([(r["remind_at"], r["reminded_at"]) for r in rows])
-        if normalized.startswith("INSERT INTO todos"):
-            names = [n.strip() for n in normalized.split("(", 1)[1].split(")", 1)[0].split(",")]
-            self._store.next_id += 1
-            row = dict.fromkeys(COLUMNS)
-            row |= dict(zip(names, params, strict=True))
-            row |= {"id": self._store.next_id, "created_at": CREATED_AT}
-            self._store.rows.append(row)
-            return FakeTodoCursor([_tuple(row)])
-        if normalized.startswith("UPDATE todos SET"):
-            set_clause, where = normalized.split("UPDATE todos SET ", 1)[1].split(" WHERE ", 1)
-            values = list(params)
-            tail = where.split(" RETURNING ", 1)[0].count("%s")
-            matched = values[len(values) - tail :]
-            del values[len(values) - tail :]
-            target = next((r for r in self._store.rows if r["id"] == matched[0]), None)
-            if (
-                target is None
-                or ("AND remind_at = %s" in where and target["remind_at"] != matched[1])
-                or ("reminded_at IS NULL" in where and target["reminded_at"] is not None)
-            ):
-                return FakeTodoCursor([])
-            before = dict(target)
-            for assignment in (part.strip() for part in set_clause.split(",")):
-                column, _, value = (word.strip() for word in assignment.partition("="))
-                if value == "%s":
-                    target[column] = values.pop(0)
-                elif value == "NOT completed":
-                    target[column] = not before["completed"]
-                elif value == "CASE WHEN completed THEN NULL ELSE now() END":
-                    target[column] = None if before["completed"] else datetime.now(UTC)
-                elif value == "CASE WHEN completed THEN completed_at ELSE now() END":
-                    target[column] = (
-                        before["completed_at"] if before["completed"] else datetime.now(UTC)
-                    )
-                elif value == "now()":
-                    target[column] = datetime.now(UTC)
-                elif value == "NULL":
-                    target[column] = None
-                else:
-                    raise AssertionError(f"Unexpected assignment in fake todo DB: {assignment}")
-            assert not values, f"unused parameters: {sql}"
-            answer = (target["id"],) if where.endswith("RETURNING id") else _tuple(target)
-            return FakeTodoCursor([answer])
-        if normalized.startswith("DELETE FROM todos WHERE id = %s"):
-            todo_id = params[0]
-            for pos, row in enumerate(self._store.rows):
-                if row["id"] == todo_id:
-                    return FakeTodoCursor([_tuple(self._store.rows.pop(pos))])
-            return FakeTodoCursor([])
-        raise AssertionError(f"Unexpected SQL in fake todo DB: {sql}")
+        translated = normalized.replace("%s", "?").replace(" FOR UPDATE", "")
+        try:
+            return FakeTodoCursor(self._store.db.execute(translated, tuple(params)).fetchall())
+        except sqlite3.IntegrityError as exc:
+            if "UNIQUE" in str(exc):
+                raise psycopg.errors.UniqueViolation(str(exc)) from None
+            raise psycopg.IntegrityError(str(exc)) from None
+
+
+class _Rows(list):
+    """A copy of the todos, oldest first; `append` writes a row to the table too."""
+
+    def __init__(self, store: FakeTodoPgStore, rows: list[dict]) -> None:
+        super().__init__(rows)
+        self._store = store
+
+    def append(self, row: dict) -> None:
+        names = [name for name in COLUMNS if name in row]
+        self._store.db.execute(
+            f"INSERT INTO todos ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
+            tuple(row[name] for name in names),
+        )
+        super().append(row)
 
 
 class FakeTodoPgStore:
@@ -203,7 +193,31 @@ class FakeTodoPgStore:
         # True: the migrations ran, as a deploy runs them before the app.
         self.table_created = migrated
         self.next_id = 0
-        self.rows: list[dict] = []
+        self.db = sqlite3.connect(
+            ":memory:",
+            check_same_thread=False,
+            isolation_level=None,
+            detect_types=sqlite3.PARSE_DECLTYPES,
+        )
+        self.db.executescript(SCHEMA)
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.create_function("now", 0, lambda: _utc(datetime.now(UTC)))
+        self.db.create_function(
+            "to_regclass", 1, lambda _name: "todos" if self.table_created else None
+        )
+
+    @property
+    def rows(self) -> _Rows:
+        cursor = self.db.execute(f"SELECT {', '.join(COLUMNS)} FROM todos ORDER BY id")
+        return _Rows(self, [dict(zip(COLUMNS, row, strict=True)) for row in cursor.fetchall()])
+
+    def add_user(self, email: str = "owner@example.com", name: str = "Owner") -> uuid.UUID:
+        user_id = uuid.uuid5(uuid.NAMESPACE_URL, email)
+        self.db.execute(
+            "INSERT OR IGNORE INTO users VALUES (?, ?, 'unused', 1, 0, 0, ?, NULL)",
+            (user_id, email, name),
+        )
+        return user_id
 
     def connect(self, *args, **kwargs) -> FakeTodoPgConnection:
         return FakeTodoPgConnection(self)
@@ -217,3 +231,30 @@ def wire_fake_todo_pg(monkeypatch, store: FakeTodoPgStore | None = None) -> Fake
     )
     monkeypatch.setattr(psycopg, "connect", pg_store.connect)
     return pg_store
+
+
+def signed_in(module: ModuleType, store: FakeTodoPgStore) -> AuthUser:
+    """Answer each guarded route as one user of ``store``, without the sign-in itself."""
+    user = AuthUser(
+        id=store.add_user(),
+        email="owner@example.com",
+        hashed_password="unused",
+        is_active=True,
+        is_superuser=False,
+        is_verified=False,
+        display_name="Owner",
+    )
+    module.fastapi_app.dependency_overrides[module.AUTH.current_user] = lambda: user
+    return user
+
+
+def sign_in(client: Any, email: str = "ada@example.com", name: str = "Ada") -> str:
+    """Register and sign in through the routes; the client keeps the cookie. Returns the id.
+
+    The client's base URL is ``https://``: the session cookie is ``Secure``."""
+    account = {"email": email, "password": "correct horse", "display_name": name}
+    made = client.post("/api/users/register", json=account)
+    assert made.status_code == 201, made.text
+    form = {"username": email, "password": account["password"]}
+    assert client.post("/api/users/login", data=form).status_code == 204
+    return made.json()["id"]

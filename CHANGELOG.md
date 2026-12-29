@@ -6,6 +6,22 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 - **New module `auth`** (extra `auth`): accounts with an email and a password, by FastAPI Users on
   the App's Postgres and Redis. Public names `auth.Auth` and `auth.AuthUser` (`docs/auth.md`).
+- **Incompatible for a caller of the Canary Todo**: a request that writes, the weekly report
+  included, needs a signed-in user; only the author changes a todo. The list stays readable
+  without signing in.
+- **Canary Todo**: register and sign in on the page; tabs "All" (newest first, with each author)
+  and "Mine"; the list comes from a Redis feed. An avatar replaces the text attachment: the
+  `/api/attachments` routes and `attachment_key` are gone (the column stays, so the release
+  before this one runs on the new table). Migration `0004_users` adds `users` and
+  `todos.owner_id`; a todo from before it has no author, and nobody can change it.
+- **Canary Todo** `journey.py` registers two throwaway accounts, checks that one cannot change the
+  other's todo, and deletes both. `--seed` needs `JOURNEY_EMAIL` and `JOURNEY_PASSWORD`.
+- **Canary Todo**: a title is one line of at most 200 characters (400 otherwise). A validation
+  error names the field and no longer sends the input or a server path back.
+- **Canary Todo**: the weekly report takes 5 requests a minute from one account.
+- **Canary Todo** row `sso`: reads the platform's login wall on `POST /api/users/register` too.
+- **Fixed, Canary Todo**: the script that reports a page load from the browser had one brace too
+  many and never ran.
 
 ## [4.18.10] - 2026-12-29
 

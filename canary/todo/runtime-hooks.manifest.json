@@ -171,7 +171,7 @@
       "argv": [
         "sh",
         "-c",
-        "exec python3 -m infra2_sdk.delivery surface --url \"${TARGET_URL:-$APP_URL}\" --timeout-seconds 10 --interval-seconds 4 --expect-status 'POST:/api/todos/summary=301,302,303,307,308,401,403'"
+        "exec python3 -m infra2_sdk.delivery surface --url \"${TARGET_URL:-$APP_URL}\" --timeout-seconds 10 --interval-seconds 4 --expect-status 'POST:/api/users/register=301,302,303,307,308,401,403' --expect-status 'POST:/api/todos/summary=301,302,303,307,308,401,403'"
       ],
       "needs": [
         "running_service"

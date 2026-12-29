@@ -66,6 +66,8 @@ services:
       INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:-todo/app}"
       SERVICE_VERSION: ${SERVICE_VERSION:-local-standalone}
       DATABASE_URL: postgresql://testkit:testkit-postgres@postgres:5432/testkit
+      # A delivered reminder clears the list that the page reads.
+      REDIS_URL: redis://:testkit-redis@redis:6379/0
       PREFECT_API_URL: http://prefect:4200/api
       PREFECT_RUNNER_POLL_FREQUENCY: "2"
       OPENPANEL_CLIENT_ID: local-canary-client

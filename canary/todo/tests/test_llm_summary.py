@@ -21,6 +21,7 @@ from conftest import (
     FakeTodoPgStore,
     clear_telemetry_env,
     load_todo_module,
+    signed_in,
     wire_fake_todo_pg,
 )
 from demo_data import demo_tasks
@@ -104,6 +105,7 @@ def _sample_summary_json() -> str:
 
 def _seed_store(store: FakeTodoPgStore) -> None:
     store.table_created = True
+    owner = store.add_user()
     for row in SAMPLE_TODOS:
         store.next_id += 1
         store.rows.append(
@@ -114,6 +116,7 @@ def _seed_store(store: FakeTodoPgStore) -> None:
                 "capability": row["capability"],
                 "created_at": datetime(2026, 11, 20, 5, 0, tzinfo=UTC),
                 "completed_at": row.get("completed_at"),
+                "owner_id": owner,
             }
         )
 
@@ -237,6 +240,7 @@ def test_summary_unconfigured_without_api_key_and_status_excludes_llm(
 
     store = wire_fake_todo_pg(monkeypatch)
     _seed_store(store)
+    signed_in(todo_mod, store)
     client = TestClient(todo_mod.fastapi_app)
     resp = client.post("/api/todos/summary", json={"limit": 10})
     assert resp.status_code == 200
@@ -255,7 +259,9 @@ def test_summary_names_a_missing_llm_variable(
     """A key with no provider or model is a red configuration, not an unhandled error."""
     _configure_llm(monkeypatch, "test-zai-key")
     monkeypatch.delenv(missing)
-    client = TestClient(_load_todo_app().fastapi_app, raise_server_exceptions=False)
+    todo_mod = _load_todo_app()
+    signed_in(todo_mod, wire_fake_todo_pg(monkeypatch))
+    client = TestClient(todo_mod.fastapi_app, raise_server_exceptions=False)
     resp = client.post("/api/todos/summary", json={"limit": 5, "stream": stream})
     assert resp.status_code == 503
     assert resp.json()["error"] == "LLM is not configured"
@@ -270,7 +276,9 @@ def test_summary_reports_a_model_that_the_provider_cannot_use_as_configuration(
     _configure_llm(monkeypatch, "test-openrouter-key")
     monkeypatch.setenv("LLM_PROVIDER", "openrouter")
     monkeypatch.setenv("LLM_SMALL_MODEL", "no-vendor-prefix")
-    client = TestClient(_load_todo_app().fastapi_app, raise_server_exceptions=False)
+    todo_mod = _load_todo_app()
+    signed_in(todo_mod, wire_fake_todo_pg(monkeypatch))
+    client = TestClient(todo_mod.fastapi_app, raise_server_exceptions=False)
     resp = client.post("/api/todos/summary", json={"limit": 5, "stream": stream})
     assert resp.status_code == 503
     assert resp.json()["error"] == "LLM is not configured"
@@ -393,6 +401,7 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
     todo_mod = _load_todo_app()
     store = wire_fake_todo_pg(monkeypatch)
     _seed_store(store)
+    signed_in(todo_mod, store)
     client = TestClient(todo_mod.fastapi_app)
 
     async def _raise_limit(**_kwargs: Any) -> Any:
@@ -408,6 +417,7 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
     client = TestClient(todo_mod.fastapi_app)
     store = wire_fake_todo_pg(monkeypatch)
     _seed_store(store)
+    signed_in(todo_mod, store)
 
     leaked_token = "sk-live-secret-99999"
     leaked_param = "zai-secret-88888"

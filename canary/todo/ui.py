@@ -132,6 +132,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .pass { background: #064e3b; color: #34d399; } .fail { background: #7f1d1d; color: #fca5a5; } .unconfigured { background: #78350f; color: #fcd34d; }
     input, button, select, .button { padding: .45rem .7rem; border-radius: 6px; border: 1px solid #374151; background: #0f172a; color: #f8fafc; cursor: pointer; font-size: 13px; }
     .meta { color: #94a3b8; font-size: 12px; }
+    .tab.on { background: #1d4ed8; border-color: #1d4ed8; }
+    .avatar { width: 28px; height: 28px; border-radius: 50%; object-fit: cover; background: #334155; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; flex: none; }
     #notices div { background: #064e3b; color: #a7f3d0; border-radius: 8px; padding: .5rem .8rem; margin-bottom: .5rem; }
   </style>
 </head>
@@ -146,21 +148,42 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
   <div id="notices" role="status"></div>
   <div class="card">
+    <form id="guest" class="row" onsubmit="submitAccount(event)" style="flex-wrap:wrap">
+      <input id="emailInput" type="email" placeholder="Email" autocomplete="username" required style="flex:1">
+      <input id="passwordInput" type="password" placeholder="Password (8 or more)" autocomplete="current-password" minlength="8" maxlength="128" required>
+      <input id="nameInput" placeholder="Your name (to register)" maxlength="40">
+      <button type="submit" name="signIn">Sign in</button>
+      <button type="submit" name="register">Register</button>
+    </form>
+    <div id="account" style="display:none">
+      <div class="row">
+        <span id="me" class="row"></span>
+        <span>
+          <label class="button">Change avatar<input id="avatarInput" type="file" accept="image/png,image/jpeg,image/webp" hidden></label>
+          <button onclick="rename()">Rename</button>
+          <button onclick="signOut()">Sign out</button>
+          <button onclick="deleteAccount()">Delete account</button>
+        </span>
+      </div>
+    </div>
+  </div>
+  <div class="card">
     <div class="row">
-      <strong>Todos</strong>
+      <span><button id="tabAll" class="tab on" onclick="chooseTab('all')">All</button> <button id="tabMine" class="tab" onclick="chooseTab('mine')">Mine</button></span>
       <select id="viewSelect" onchange="chooseView(this.value)">
         <option value="all">All</option>
         <option value="last_week">Done last week</option>
         <option value="next_week">Due next week</option>
       </select>
-      <button id="summaryBtn" onclick="weeklyReport()">Weekly report</button>
+      <button id="summaryBtn" onclick="weeklyReport()" style="display:none">Weekly report</button>
     </div>
     <div id="todoSummaryBox" style="display:none;font-size:13px;margin:.5rem 0;white-space:pre-line;"></div>
-    <form onsubmit="addTodo(event)" class="row">
-      <input id="todoInput" placeholder="New todo..." required style="flex:1">
+    <form id="addForm" onsubmit="addTodo(event)" class="row" style="display:none">
+      <input id="todoInput" placeholder="New todo..." required maxlength="200" style="flex:1">
       <input id="dueInput" type="date" aria-label="Due date">
       <button type="submit">Add</button>
     </form>
+    <p id="guestHint" class="meta">Everyone can read this list. Sign in to add a todo and to change your own.</p>
     <div id="todoList"></div>
     <div class="row"><span class="meta">The chosen view is kept in your session.</span><button onclick="endSession()">End session</button></div>
   </div>
@@ -189,59 +212,130 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       clearTimeout(poll);
       if (waiting.size) poll = setTimeout(loadTodos, 2000);
     }
+    let me = null;   // the signed-in user, or null
+    let tab = 'all';
+    const $ = (id) => document.getElementById(id);
+    // Every text of a user is escaped: a name and a title are shown to everyone.
+    const face = (url, name) => url ? `<img class="avatar" alt="" src="${esc(url)}">` : `<span class="avatar">${esc((name || '?').slice(0, 1).toUpperCase())}</span>`;
     function row(t) {
       const due = t.due_at ? ` · due ${esc(t.due_at.slice(0, 10))}` : '';
-      const file = t.attachment_key
-        ? `<button data-act="download" data-key="${esc(t.attachment_key)}">Quote</button>`
-        : '<label class="button">Attach quote<input type="file" accept="text/plain,.txt" data-act="attach" hidden></label>';
-      return `<div class="row" data-id="${t.id}" data-key="${esc(t.attachment_key || '')}"><label style="flex:1"><input type="checkbox" data-act="toggle" ${t.completed?'checked':''}> ${esc(t.title)} <span class="meta">[${esc(t.capability)}]${due}</span></label>${file}<button data-act="remind">Remind in 10s</button><button data-act="delete">Delete</button></div>`;
+      const own = Boolean(me) && t.author_id === me.id;
+      // "All" says who made each todo; "Mine" needs no name.
+      const who = tab === 'all' ? `${face(t.author_avatar, t.author_name)}<span class="meta">${esc(t.author_name || 'no author')}</span>` : '';
+      const box = `<input type="checkbox" data-act="toggle" ${t.completed?'checked':''} ${own?'':'disabled'}>`;
+      const acts = own ? '<button data-act="remind">Remind in 10s</button><button data-act="delete">Delete</button>' : '';
+      return `<div class="row" data-id="${Number(t.id)}">${who}<label style="flex:1">${box} ${esc(t.title)} <span class="meta">[${esc(t.capability)}]${due}</span></label>${acts}</div>`;
     }
     async function loadTodos() {
-      const res = await api('/api/todos'); if (!res.ok) return;
+      const res = await api(tab === 'mine' ? '/api/todos/mine' : '/api/todos');
+      if (res.status === 401) return showAccount(null);
+      if (!res.ok) return notify('The list is not available');
       const items = await res.json();
-      watchReminders(items);
-      document.getElementById('todoList').innerHTML = items.filter(inView).map(row).join('');
+      // A reminder is news for the author only.
+      watchReminders(items.filter((t) => me && t.author_id === me.id));
+      $('todoList').innerHTML = items.filter(inView).map(row).join('') || '<p class="meta">Nothing here yet.</p>';
     }
+    function showAccount(user) {
+      me = user;
+      $('guest').style.display = me ? 'none' : 'flex';
+      $('account').style.display = me ? 'block' : 'none';
+      $('addForm').style.display = me ? 'flex' : 'none';
+      $('guestHint').style.display = me ? 'none' : 'block';
+      $('summaryBtn').style.display = me ? '' : 'none';
+      $('tabMine').style.display = me ? '' : 'none';
+      if (!me) { waiting.clear(); $('todoSummaryBox').style.display = 'none'; if (tab === 'mine') return chooseTab('all'); }
+      else $('me').innerHTML = `${face(me.avatar, me.display_name)} <strong>${esc(me.display_name)}</strong>`;
+      return loadTodos();
+    }
+    async function loadAccount() {
+      const res = await api('/api/users/me');
+      const user = res.ok ? await res.json() : null;
+      // The avatar is this App's addition to an account, so it has its own route.
+      if (user) { const a = await api('/api/users/me/avatar'); user.avatar = a.ok ? (await a.json()).avatar : null; }
+      return showAccount(user);
+    }
+    async function errorText(res) {
+      const d = await res.json().catch(() => ({}));
+      if (typeof d.detail === 'string') return d.detail;
+      if (d.detail?.reason) return d.detail.reason;
+      return d.error || (Array.isArray(d.detail) ? d.detail.map((x) => x.msg).join(', ') : String(res.status));
+    }
+    // Not the name of a control of the form: inside `onsubmit` a control hides a function.
+    async function submitAccount(e) {
+      e.preventDefault();
+      const email = $('emailInput').value, password = $('passwordInput').value;
+      if (e.submitter?.name === 'register') {
+        const made = await api('/api/users/register', 'POST', {email, password, display_name: $('nameInput').value || email.split('@')[0].slice(0, 40)});
+        if (!made.ok) return notify('Not registered: ' + await errorText(made));
+      }
+      const res = await fetch('/api/users/login', {method:'POST', body: new URLSearchParams({username: email, password})});
+      if (!res.ok) return notify('Wrong email or password');
+      $('passwordInput').value = '';
+      await loadAccount();
+    }
+    async function signOut() { await api('/api/users/logout', 'POST'); await showAccount(null); }
+    async function rename() {
+      const name = prompt('Your name, as everyone sees it', me.display_name);
+      if (name === null) return;
+      const res = await api('/api/users/me', 'PATCH', {display_name: name});
+      if (!res.ok) return notify('Not renamed: ' + await errorText(res));
+      await loadAccount();
+    }
+    async function deleteAccount() {
+      if (!confirm('Delete your account and all your todos? This cannot be undone.')) return;
+      const res = await api('/api/users/me', 'DELETE');
+      if (!res.ok) return notify('Not deleted: ' + await errorText(res));
+      await showAccount(null);
+    }
+    // A square of 128 pixels: a few kilobytes, whatever the size of the photo.
+    async function smallPicture(file) {
+      const image = await createImageBitmap(file);
+      const side = Math.min(image.width, image.height);
+      const canvas = document.createElement('canvas'); canvas.width = canvas.height = 128;
+      canvas.getContext('2d').drawImage(image, (image.width - side) / 2, (image.height - side) / 2, side, side, 0, 0, 128, 128);
+      return new Promise((done) => canvas.toBlob(done, 'image/png'));
+    }
+    $('avatarInput').addEventListener('change', async (e) => {
+      const file = e.target.files[0]; e.target.value = '';
+      if (!file) return;
+      let small;
+      try { small = await smallPicture(file); } catch { return notify('Not a picture'); }
+      const res = await fetch('/api/users/me/avatar', {method:'PUT', headers:{'Content-Type':'image/png'}, body: small});
+      if (!res.ok) return notify('Upload failed: ' + await errorText(res));
+      await loadAccount();
+    });
     async function addTodo(e) {
       e.preventDefault();
-      const title = document.getElementById('todoInput'); const due = document.getElementById('dueInput');
+      const title = $('todoInput'); const due = $('dueInput');
       const body = {title: title.value, capability: 'postgres'};
       if (due.value) body.due_at = `${due.value}T12:00:00Z`;
       const res = await api('/api/todos', 'POST', body);
-      if (res.ok) window.op?.('track', 'canary_todo_created_ui', { capability: 'postgres' });
-      title.value = ''; due.value = ''; loadTodos();
+      if (res.ok) { window.op?.('track', 'canary_todo_created_ui', { capability: 'postgres' }); title.value = ''; due.value = ''; }
+      else notify('Not added: ' + await errorText(res));
+      loadTodos();
     }
-    async function attach(id, file) {
-      const name = file.name.replace(/[^A-Za-z0-9._-]/g, '_').slice(-100) || 'quote.txt';
-      const res = await fetch('/api/attachments/' + name, {method:'PUT', headers:{'Content-Type':'text/plain'}, body: file});
-      if (!res.ok) return notify('Upload failed: text files up to 64 KiB only');
-      await api('/api/todos/' + id, 'PATCH', {attachment_key: (await res.json()).key});
-    }
-    document.getElementById('todoList').addEventListener('change', async (e) => {
+    $('todoList').addEventListener('change', async (e) => {
+      const line = e.target.closest('[data-id]');
+      if (e.target.dataset.act !== 'toggle') return;
+      const res = await api('/api/todos/' + line.dataset.id, 'PATCH', {completed: e.target.checked});
+      if (!res.ok) notify('Not saved: ' + await errorText(res));
+      loadTodos();
+    });
+    $('todoList').addEventListener('click', async (e) => {
       const line = e.target.closest('[data-id]'); const act = e.target.dataset.act;
-      if (act === 'toggle') await api('/api/todos/' + line.dataset.id, 'PATCH', {completed: e.target.checked});
-      else if (act === 'attach' && e.target.files[0]) await attach(line.dataset.id, e.target.files[0]);
+      let res;
+      if (act === 'remind') res = await api(`/api/todos/${line.dataset.id}/remind`, 'POST', {seconds: 10});
+      else if (act === 'delete') res = await api('/api/todos/' + line.dataset.id, 'DELETE');
       else return;
+      if (!res.ok) notify('Not done: ' + await errorText(res));
       loadTodos();
     });
-    document.getElementById('todoList').addEventListener('click', async (e) => {
-      const line = e.target.closest('[data-id]'); const act = e.target.dataset.act;
-      if (act === 'download') {
-        const link = document.createElement('a');
-        link.href = '/api/attachments/download?key=' + encodeURIComponent(e.target.dataset.key);
-        link.download = '';  // a failed download must not leave the page
-        link.click();
-        return;
-      }
-      if (act === 'remind') {
-        const res = await api(`/api/todos/${line.dataset.id}/remind`, 'POST', {seconds: 10});
-        if (!res.ok) notify('Reminder not scheduled: ' + ((await res.json()).error || res.status));
-      } else if (act === 'delete') {
-        if (line.dataset.key) await api('/api/attachments?key=' + encodeURIComponent(line.dataset.key), 'DELETE');
-        await api('/api/todos/' + line.dataset.id, 'DELETE');
-      } else return;
-      loadTodos();
-    });
+    function chooseTab(value) {
+      tab = value;
+      $('tabAll').classList.toggle('on', tab === 'all');
+      $('tabMine').classList.toggle('on', tab === 'mine');
+      return loadTodos();
+    }
     async function loadSession() {
       const res = await api('/api/session'); if (!res.ok) return;
       view = (await res.json()).view;
@@ -264,7 +358,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         ? [r.headline, r.done_last_week, r.overdue, r.next_week, r.focus].filter(Boolean).join('\\n')
         : (d.detail || d.error || d.status);
     }
-    loadSession().finally(loadTodos); runInfraProbe();
+    loadSession().finally(loadAccount); runInfraProbe();
   </script>
 </body>
 </html>

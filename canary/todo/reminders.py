@@ -25,10 +25,11 @@ from prefect.client.orchestration import get_client
 
 from infra2_sdk.analytics import flush_analytics, track_event
 from infra2_sdk.config import EnvironmentManifest, assert_env
-from infra2_sdk.storage import Postgres
+from infra2_sdk.storage import Postgres, Redis
 from infra2_sdk.telemetry import Telemetry
 
 try:
+    import feed
     from canary_settings import CanarySettings
     from operations import (
         OPERATION_LOG,
@@ -38,6 +39,7 @@ try:
     )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import feed
     from canary_settings import CanarySettings
     from operations import (
         OPERATION_LOG,
@@ -71,6 +73,11 @@ def deliver(todo_id: int, remind_at: datetime, traceparent: str = "") -> bool:
         parent = extract({"traceparent": traceparent}) if traceparent else None
         with tracer.start_as_current_span("canary.reminder.deliver", context=parent) as span:
             delivered = mark_delivered(todo_id, remind_at, cfg.database_url)
+            if delivered and cfg.redis_url:  # the page reads the list from the feed
+                feed.changed(
+                    Redis(url=cfg.redis_url, connect_timeout=2.0, socket_timeout=2.0).client(),
+                    f"{cfg.redis_key_prefix}feed:",
+                )
             outcome = "ok" if delivered else "nothing_to_deliver"
             span.set_attribute("canary.todo.id", todo_id)
             span.set_attribute("canary.reminder.outcome", outcome)
