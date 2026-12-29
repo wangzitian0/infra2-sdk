@@ -2,7 +2,7 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.19.0] - 2026-12-29
 
 - **New module `auth`** (extra `auth`): accounts with an email and a password, by FastAPI Users on
   the App's Postgres and Redis. Public names `auth.Auth` and `auth.AuthUser` (`docs/auth.md`):
@@ -12,6 +12,8 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 - **Incompatible**: an App with `init_service` refuses a request body over 1 MiB (413). Set
   `FastAPI(max_body_size=...)` or a route's `max_body_size` for larger uploads. The extras
   `fastapi` and `auth` need `fastapi>=0.164`.
+- **Incompatible**: the extras `redis`, `auth` and `all` need `redis>=5.2`, which the limits on
+  attempts need.
 - **Canary Todo**: change the password and sign out everywhere on the page. `journey.py` takes
   both and sends wrong passwords until one is refused with 429.
 - **Incompatible for a caller of the Canary Todo**: a request that writes, the weekly report
