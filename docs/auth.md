@@ -125,8 +125,14 @@ address at the proxy does.
   after an upgrade strengthens its hashing. `<key_prefix>sessions:<user id>` lists the sessions of
   an account, for the end of all of them without a new password.
 - A password is written only over the one that was read: of two changes at once, one is refused.
-- A request that changes data and has an `Origin` of another host gets 403: the account routes, and
-  each route with `current_user`. A proxy in front of the App must keep the `Host` header.
+- A request that changes data (any method other than `GET`, `HEAD`, `OPTIONS`) on the account
+  routes or a route with `current_user` is checked like Go's `http.CrossOriginProtection`: when
+  `Sec-Fetch-Site` is present (case-insensitive, trimmed), `same-origin` and `none` pass and any
+  other value (such as `cross-site`, `same-site`, or an unknown value) gets 403. Only when
+  `Sec-Fetch-Site` is absent does the check fall back to comparing `Origin` against `Host` (a
+  foreign `Origin` gets 403; an omitted `Origin` passes). A reverse proxy in front of the App
+  must keep `Sec-Fetch-Site` and `Cookie`, and must keep `Origin` and `Host` for clients that
+  omit `Sec-Fetch-Site`. `X-Forwarded-Host` is **not** trusted.
 - A deleted or inactive account is refused at once, whatever its sessions.
 - Signing in again keeps the earlier sessions, so a person can use several browsers.
 - A password hash is slow on purpose. Registration, sign-in and a change of the password hash on
