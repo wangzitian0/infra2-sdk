@@ -196,7 +196,7 @@ def _serve(kind: str, host: str, port: int, signals_file: Path) -> None:
             self._send(200, content_type, reply)
 
     if started_dir := os.environ.get("TESTKIT_STARTED_DIR"):
-        (Path(started_dir) / kind).write_bytes(b"")
+        (Path(started_dir) / "started").write_bytes(b"")
     server = ThreadingHTTPServer((host, port), Handler)
     print(f"testkit {kind} on port {server.server_address[1]}", flush=True)
     server.serve_forever()

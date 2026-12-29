@@ -370,7 +370,8 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones(tmp_path
     assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout
 
     # 2. A stand-in started earlier (marker present) and then stopped fails even with default URL.
-    marker = tmp_path / "prefect"
+    marker = tmp_path / "prefect" / "started"
+    marker.parent.mkdir()
     marker.write_bytes(b"")
     run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api")
     assert run.returncode == 1, run.stderr
@@ -383,3 +384,8 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones(tmp_path
     assert run.returncode == 1, run.stderr
     assert lines[4:7] == [["FAIL", "openpanel"], ["skip", "llm:"], ["skip", "prefect:"]], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp, openpanel" in run.stdout
+
+    # 4. Without TESTKIT_STARTED_DIR, even an empty URL is not skipped.
+    run, lines = run_check(TESTKIT_STARTED_DIR="", OPENPANEL_API_URL="")
+    assert run.returncode == 1, run.stderr
+    assert lines[4:7] == [["FAIL", "openpanel"], ["FAIL", "llm"], ["FAIL", "prefect"]], run.stdout
