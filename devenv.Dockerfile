@@ -10,6 +10,7 @@ RUN apt-get update \
       ca-certificates \
       curl \
       git \
+      libatomic1 \
       openssh-client \
       procps \
     && rm -rf /var/lib/apt/lists/*
@@ -20,6 +21,10 @@ COPY --from=docker.io/library/node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c
 COPY --from=docker.io/library/node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+
+# Chromium system libraries only; Apps install their own Playwright browser binaries (#497).
+RUN DEBIAN_FRONTEND=noninteractive npx --yes playwright@1.66.1 install-deps chromium \
+    && rm -rf /root/.npm /root/.cache/ms-playwright /tmp/* /var/lib/apt/lists/*
 
 COPY --from=docker.io/oven/bun:1.2-slim@sha256:9654aa08d4b7e778b84148921bab8edc1409c8d0a85707b8c801dd7cf1878971 /usr/local/bin/bun /usr/local/bin/bun
 RUN ln -s bun /usr/local/bin/bunx

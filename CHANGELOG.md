@@ -58,6 +58,13 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `Postgres.async_session()`; `starter/app.py` adds `POST /api/items` using `Postgres.async_session()`
   and `starter/tests/test_app.py` adds a stand-in PostgreSQL migration/write/read test (#505).
 
+### Fixed
+
+- **`devenv`**: installed `libatomic1` (required by Playwright's bundled driver) and Chromium
+  system libraries via `npx --yes playwright@1.66.1 install-deps chromium` as `root` in
+  `devenv.Dockerfile` without baking browser binaries into the image, and added a `CI/devenv`
+  step that installs Playwright + Chromium as `dev` and asserts a headless Chromium launch (#497).
+
 ## [4.19.1] - 2026-12-29
 
 ### Added

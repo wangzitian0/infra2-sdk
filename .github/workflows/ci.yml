@@ -470,6 +470,15 @@ jobs:
           'uv --version && node --version && npm --version && bun --version &&
           ruff --version && actionlint -version && gitleaks version &&
           docker --version && docker compose version'
+      - name: Verify headless Chromium launches in the devenv image
+        run: |
+          docker run --rm infra2-devenv:local bash -euo pipefail -c '
+            cd /tmp
+            uv venv
+            uv pip install playwright
+            .venv/bin/playwright install chromium
+            .venv/bin/python -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = p.chromium.launch(); page = b.new_page(); page.set_content(\"<h1>ok</h1>\"); assert page.text_content(\"h1\") == \"ok\"; b.close(); p.stop(); print(\"CHROMIUM_OK\")"
+          '
       - name: Build the testkit image
         uses: docker/build-push-action@v6
         with:
