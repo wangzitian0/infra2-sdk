@@ -246,7 +246,22 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the testkit image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: testkit.Dockerfile
+          load: true
+          tags: infra2-testkit:local
+          cache-from: type=gha,scope=testkit
+          cache-to: type=gha,scope=testkit,mode=max
+      # testkit.yaml names the image of the release of this version, which holds another tree or
+      # is not yet published: the receivers run the image of this job.
       - name: Start each stand-in, then include them in the compose file of an App
+        env:
+          TESTKIT_IMAGE: infra2-testkit:local
         run: |
           set -euo pipefail
           wheel="$(find "$PWD/dist" -name '*.whl' -print -quit)"
@@ -270,17 +285,6 @@ jobs:
           export TESTKIT_COMPOSE="$("$RUNNER_TEMP/venv/bin/python" -m infra2_sdk.testkit compose-file)"
           docker compose run --rm client | grep -x PONG
           docker compose down --volumes
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - name: Build the testkit image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: testkit.Dockerfile
-          load: true
-          tags: infra2-testkit:local
-          cache-from: type=gha,scope=testkit
-          cache-to: type=gha,scope=testkit,mode=max
       # A new App: a Dockerfile and three lines of compose.yaml. The template comes from the
       # installed wheel and is published to a registry of this job.
       - name: Publish the App template and bring an App up with it

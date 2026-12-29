@@ -8,6 +8,8 @@ uv version --bump "${1:?patch, minor or major}" --no-sync >/dev/null
 version="$(uv version --short)"
 sed -i.bak -E "s#download/v[0-9.]+/infra2_sdk-[0-9.]+-py3#download/v${version}/infra2_sdk-${version}-py3#" starter/pyproject.toml
 sed -i.bak -E "s#(infra2-testkit-app:v)[0-9.]+#\1${version}#" starter/compose.yaml
+sed -i.bak -E "s#(infra2-testkit:v)[0-9.]+#\1${version}#" src/infra2_sdk/data/testkit.yaml
 sed -i.bak "s/^## Unreleased\$/## [${version}] - $(date -u +%F)/" CHANGELOG.md
-rm starter/pyproject.toml.bak starter/compose.yaml.bak CHANGELOG.md.bak
+rm starter/pyproject.toml.bak starter/compose.yaml.bak src/infra2_sdk/data/testkit.yaml.bak \
+  CHANGELOG.md.bak
 echo "${version}"

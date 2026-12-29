@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi import FastAPI
 
 from infra2_sdk import _core
@@ -224,7 +225,7 @@ def test_optional_extras_dev_and_ci_smoke_parity() -> None:
 
 def test_readme_and_module_documents_match_the_code() -> None:
     """README: the extras and a link to each module document; the starter pins this version,
-    in its wheel URL and in the tag of its App template.
+    in its wheel URL and in the tag of its App template, and testkit.yaml in the tag of its image.
     Each module document: each public name of its module."""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -233,6 +234,11 @@ def test_readme_and_module_documents_match_the_code() -> None:
     assert wheel_url in (ROOT / "starter" / "pyproject.toml").read_text(encoding="utf-8")
     template = f"/infra2-testkit-app:v{version}\n"
     assert template in (ROOT / "starter" / "compose.yaml").read_text(encoding="utf-8")
+    image = f"${{TESTKIT_IMAGE:-ghcr.io/wangzitian0/infra2-testkit:v{version}}}"
+    testkit = (ROOT / "src/infra2_sdk/data/testkit.yaml").read_text(encoding="utf-8")
+    services = yaml.safe_load(testkit)["services"]
+    for name in ("otlp-signals", "openpanel", "llm"):
+        assert services[name]["image"] == image, name
     assert "## Versions" in readme
     for extra in pyproject["project"]["optional-dependencies"]:
         assert f"| `{extra}` |" in readme, f"README.md misses the extra {extra}"

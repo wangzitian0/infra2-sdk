@@ -3,9 +3,10 @@
 ``python -m infra2_sdk.testkit up postgres s3 otlp`` starts them on 127.0.0.1, ``down`` removes
 them, and ``compose-file`` prints the file that an App includes in its own compose file.
 
-``serve`` is the receiver of OpenPanel, of the model, and of the collector's file. The compose
-file runs this file in a plain Python image, so it imports the standard library only. The
-receivers keep what the check of the App template sends apart (``GET /checks``).
+``serve`` is the receiver of OpenPanel, of the model, and of the collector's file. The image of
+the testkit (testkit.Dockerfile) holds this file as ``/testkit.py`` and the compose file runs it
+as a script, so it imports the standard library only. The receivers keep what the check of the
+App template sends apart (``GET /checks``).
 """
 
 from __future__ import annotations
