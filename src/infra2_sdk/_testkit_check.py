@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
-import socket
 import sys
 import time
-import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from infra2_sdk.analytics import track_event
@@ -115,42 +115,39 @@ _CHECKS: dict[str, Callable[[], str]] = {
     "llm": _llm,
     "prefect": _prefect,
 }
-_OPTIONAL_URLS: dict[str, tuple[str, str]] = {
-    "openpanel": ("OPENPANEL_API_URL", "openpanel"),
-    "llm": ("LLM_BASE_URL", "llm"),
-    "prefect": ("PREFECT_API_URL", "prefect"),
+_OPTIONAL_DEFAULTS: dict[str, tuple[str, str]] = {
+    "openpanel": ("OPENPANEL_API_URL", "http://openpanel:4400"),
+    "llm": ("LLM_BASE_URL", "http://llm:8081/v1"),
+    "prefect": ("PREFECT_API_URL", "http://prefect:4200/api"),
 }
 
 
-def _standin_present(name: str) -> bool:
-    """True for the four default stand-ins, and for an optional stand-in that is up or
-    pointed at an explicit host. Inside Compose, an inactive profile leaves its default
-    service name unresolved in container DNS (EAI_NONAME)."""
-    spec = _OPTIONAL_URLS.get(name)
+def _standin_requested(name: str) -> bool:
+    """True for the four default stand-ins, and for an optional stand-in that was
+    requested by profile, started in this Compose project, or given an explicit URL."""
+    spec = _OPTIONAL_DEFAULTS.get(name)
     if spec is None:
         return True
-    env_key, service_host = spec
+    env_key, default_url = spec
     raw = os.environ.get(env_key, "").strip()
-    if not raw:
+    started_dir = os.environ.get("TESTKIT_STARTED_DIR", "").strip()
+    if not started_dir:
+        return bool(raw)
+    if not raw or raw != default_url:
         return True
-    parsed = urllib.parse.urlsplit(raw)
-    host = parsed.hostname
-    if not host or host != service_host:
+    profiles = {
+        item for item in re.split(r"[,\s]+", os.environ.get("COMPOSE_PROFILES", "")) if item
+    }
+    if name in profiles or "*" in profiles:
         return True
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    try:
-        socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        # Both EAI_NONAME and EAI_AGAIN occur for an inactive single-label Compose service name.
-        return False
-    return True
+    return (Path(started_dir) / name).exists()
 
 
 def _main() -> int:
     ran = 0
     failed = []
     for name, check in _CHECKS.items():
-        if not _standin_present(name):
+        if not _standin_requested(name):
             print(f"skip {name}: not started", flush=True)
             continue
         ran += 1
