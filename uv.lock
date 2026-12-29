@@ -1303,7 +1303,6 @@ telemetry = [
 canary = [
     { name = "alembic" },
     { name = "prefect-client", marker = "python_full_version < '3.15'" },
-    { name = "sqlalchemy" },
 ]
 dev = [
     { name = "aiosqlite" },
@@ -1388,7 +1387,6 @@ provides-extras = ["telemetry", "http", "fastapi", "postgres", "redis", "s3", "a
 canary = [
     { name = "alembic", specifier = ">=1.13,<2" },
     { name = "prefect-client", marker = "python_full_version < '3.15'", specifier = ">=3.9.9,<3.10" },
-    { name = "sqlalchemy", specifier = ">=2.0,<3" },
 ]
 dev = [
     { name = "aiosqlite", specifier = ">=0.20,<1" },
@@ -1414,7 +1412,6 @@ dev = [
     { name = "pytest-xdist", specifier = ">=3.6,<4" },
     { name = "redis", specifier = ">=5.0,<7" },
     { name = "ruff", specifier = ">=0.12,<1" },
-    { name = "sqlalchemy", specifier = ">=2.0,<3" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.28,<1" },
 ]

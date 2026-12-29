@@ -5,10 +5,12 @@ import contextlib
 import io
 import logging
 import os
+import runpy
 import sqlite3
 import sys
 import threading
 import uuid
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any
@@ -28,7 +30,6 @@ from fastapi.testclient import TestClient
 from fastapi_users.password import PasswordHelper
 
 from infra2_sdk.auth import Auth, AuthUser
-from infra2_sdk.auth import _main as auth_main
 
 # With both set, each test runs on real stores, on a database of its own that it drops after:
 #   AUTH_TEST_DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit
@@ -593,9 +594,16 @@ def test_the_operator_makes_an_account_and_takes_its_access(stores, monkeypatch,
     auth = _auth(stores, registration="closed")  # the policy does not bind the operator
     monkeypatch.setattr(sys.modules[__name__], "OPERATED", auth, raising=False)
 
+    def command(*args: str) -> None:
+        """``python -m infra2_sdk.auth``, run in this process, where the stores of the test are."""
+        monkeypatch.setattr(sys, "argv", ["auth", f"{__name__}:OPERATED", *args])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # the module is imported already
+            runpy.run_module("infra2_sdk.auth", run_name="__main__")
+
     def operate(action: str, password: str = "", *more: str) -> None:
         monkeypatch.setattr(sys, "stdin", io.StringIO(password + "\n"))
-        auth_main([f"{__name__}:OPERATED", action, "--email", ACCOUNT["email"], *more])
+        command(action, "--email", ACCOUNT["email"], *more)
 
     operate("create", ACCOUNT["password"], "--name", "Ada")
     user_id = capsys.readouterr().out.split()[-1]
@@ -616,4 +624,4 @@ def test_the_operator_makes_an_account_and_takes_its_access(stores, monkeypatch,
     with pytest.raises(SystemExit, match="characters"):
         operate("password", "short")
     with pytest.raises(SystemExit, match="No account"):
-        auth_main([f"{__name__}:OPERATED", "disable", "--email", "bob@example.com"])
+        command("disable", "--email", "bob@example.com")
