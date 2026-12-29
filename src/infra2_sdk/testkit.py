@@ -385,13 +385,16 @@ def test_database(
     import psycopg
     from psycopg import sql
 
+    # Bind at entry so monkeypatching psycopg.connect in a test cannot break teardown (#564).
+    connect = psycopg.connect
+
     admin_dsn = urlunsplit(("postgresql", parsed.netloc, "/postgres", parsed.query, ""))
     clean_prefix = re.sub(r"[^a-z0-9_]", "_", prefix.lower()).strip("_") or "testkit"
     db_name = name or f"{clean_prefix}_{os.getpid()}_{secrets.token_hex(6)}"
     target_url = urlunsplit((parsed.scheme, parsed.netloc, f"/{db_name}", parsed.query, ""))
 
     # Create is outside the teardown try so DuplicateDatabase never drops a pre-existing DB.
-    with psycopg.connect(admin_dsn, connect_timeout=connect_timeout, autocommit=True) as admin:
+    with connect(admin_dsn, connect_timeout=connect_timeout, autocommit=True) as admin:
         if template is not None:
             tpl_name = urlsplit(template).path.lstrip("/") if "://" in template else template
             if not tpl_name:
@@ -427,14 +430,12 @@ def test_database(
                         f"{completed.returncode}:\n{output}"
                     )
             _close_sdk_pools()
-            with psycopg.connect(
-                admin_dsn, connect_timeout=connect_timeout, autocommit=True
-            ) as admin:
+            with connect(admin_dsn, connect_timeout=connect_timeout, autocommit=True) as admin:
                 _terminate_backends(admin, db_name)
         yield target_url
     finally:
         _close_sdk_pools()
-        with psycopg.connect(admin_dsn, connect_timeout=connect_timeout, autocommit=True) as admin:
+        with connect(admin_dsn, connect_timeout=connect_timeout, autocommit=True) as admin:
             admin.execute(
                 sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name))
             )

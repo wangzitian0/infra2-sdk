@@ -168,3 +168,23 @@ def test_concurrent_clones_and_force_drop_with_active_session(
             (created_names,),
         ).fetchall()
         assert remaining == [], remaining
+
+
+def test_database_is_dropped_when_psycopg_connect_is_replaced(
+    _pg_standin: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_connect = psycopg.connect
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("replaced psycopg.connect")
+
+    with test_database(_pg_standin, prefix="patched") as url:
+        db_name = urlsplit(url).path.lstrip("/")
+        monkeypatch.setattr(psycopg, "connect", _fail)
+
+    with real_connect(_pg_standin, autocommit=True) as conn:
+        remaining = conn.execute(
+            "SELECT datname FROM pg_database WHERE datname = %s",
+            (db_name,),
+        ).fetchall()
+        assert remaining == [], remaining
