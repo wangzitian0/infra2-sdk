@@ -1,6 +1,6 @@
 # The whole local environment of an App (docs/testkit.md): the stand-ins of testkit.yaml, one
-# check of them, and the App. Not a file to include: scripts/testkit_template.sh merges it with
-# testkit.yaml through `docker compose config`, and a release publishes the result.
+# check of them, and the App. Not a file to include on its own: scripts/testkit_template.sh merges
+# it with testkit.yaml through `docker compose config`, and a release publishes the result.
 
 # The image of the SDK runs the receivers and the check. scripts/testkit_template.sh writes the
 # image of the release in place of `infra2-testkit:local`.

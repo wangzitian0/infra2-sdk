@@ -41,7 +41,7 @@ New code and review follow these four rules (`infra2-sdk#413`):
 
 - Unresolved review findings weighted by literal `severity: <level>` tags (`>= 1.0` blocks merge; `cornerstone` `prr` skill).
 - Required CI jobs in `.github/workflows/ci.yml` (`test` across Python 3.11–3.13, `package`, `extras-smoke` across `core`, `telemetry`, `http`, `fastapi`, `postgres`, `redis`, `s3`, `auth`, `llm`, `all`, `canary-todo`, and `starter-copy`) must pass on the current `head SHA`. The `testkit` job also runs, and the `main` ruleset does not require it.
-- Merging to `main` is Stage 1 (Code Landed). The agent pushes a `vX.Y.Z` tag when a consumer needs the change. The tag triggers `.github/workflows/release.yml`, which publishes the wheel with no approval.
+- Merging to `main` is Stage 1 (Code Landed). The agent merges a release pull request when a consumer needs the change. After the green CI of the merge commit, `.github/workflows/auto-release.yml` tags it `vX.Y.Z` and publishes the release with no approval (`CONTRIBUTING.md`, release checklist step 6).
 
 ## Load on demand
 

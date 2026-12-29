@@ -180,9 +180,9 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
 - Image: `Dockerfile` installs the built wheel from `dist/` (`uv build --wheel`), as an App
   installs the SDK, and the `canary` group from `uv.lock`. `.dockerignore` keeps `src/` out of
   the build context. `scripts/check_canary_image_sdk.sh` fails when the image runs another SDK
-  version or an SDK that is not from a wheel. A release builds the image from the wheel of
-  the GitHub release, and pushes the image of a tag one time: a second run of the tag keeps
-  the image that the registry holds.
+  version or an SDK that is not from a wheel. A release builds no image: it gives its tag to
+  the image that CI built with the wheel that the release publishes, one time: a second run of
+  the tag keeps the image that the registry holds.
 
 - **Image and standalone runs.** `compose.yaml` defaults to `CANARY_TODO_IMAGE=infra2-canary-todo:local`
   (`CANARY_PULL_POLICY=missing`), `TESTKIT_IMAGE=infra2-testkit:local` (the SDK image of the
