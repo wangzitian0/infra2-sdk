@@ -89,3 +89,6 @@ groups:
       sensitive: false
     - name: JOBS_QUEUE
       sensitive: false
+  notify:
+    - name: NOTIFY_URLS
+      sensitive: true

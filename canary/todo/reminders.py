@@ -24,6 +24,7 @@ from opentelemetry.propagate import extract
 from infra2_sdk.analytics import flush_analytics, track_event
 from infra2_sdk.config import EnvironmentManifest, RuntimeEnvKey, assert_env
 from infra2_sdk.jobs import Jobs, JobSchedule
+from infra2_sdk.notify import Notify
 from infra2_sdk.storage import Postgres, Redis
 from infra2_sdk.telemetry import Telemetry
 
@@ -101,6 +102,13 @@ def deliver(todo_id: int, remind_at: datetime, traceparent: str = "") -> bool:
             ).add(1, {"operation": REMINDER_DELIVERED, "outcome": outcome})
             LOGGER.info(OPERATION_LOG, REMINDER_DELIVERED, outcome)
             if delivered:
+                notifier = Notify.from_env(os.environ)
+                if "reminder" in notifier.tags:
+                    notifier.send(
+                        "reminder",
+                        f"Reminder: todo #{todo_id}",
+                        f"Todo #{todo_id} is due at {remind_at.isoformat()}.",
+                    )
                 context = span.get_span_context()
                 track_event(
                     REMINDER_DELIVERED,

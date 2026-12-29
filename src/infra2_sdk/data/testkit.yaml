@@ -166,6 +166,17 @@ services:
       retries: 120
       test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:4200/api/health',timeout=2)"]
 
+  mail:
+    <<: *receiver
+    profiles: [mail]
+    command: ["python", "/testkit.py", "serve", "mail", "--host", "0.0.0.0", "--port", "1025", "--http-port", "8025"]
+    ports:
+      - {host_ip: 127.0.0.1, published: "${TESTKIT_MAIL_SMTP_PORT:-21025}", target: 1025}
+      - {host_ip: 127.0.0.1, published: "${TESTKIT_MAIL_PORT:-28025}", target: 8025}
+    healthcheck:
+      <<: *check
+      test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:8025/received',timeout=2)"]
+
 volumes:
   postgres-data:
   redis-data:

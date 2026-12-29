@@ -16,6 +16,7 @@ if _TYPE_CHECKING:
         http,
         jobs,
         llm,
+        notify,
         service,
         storage,
         telemetry,
@@ -34,6 +35,7 @@ __all__ = (
     "auth",
     "llm",
     "jobs",
+    "notify",
     "delivery",
     "testkit",
 )

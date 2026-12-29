@@ -27,6 +27,9 @@ x-settings: &settings
   LLM_LARGE_MODEL: testkit
   LLM_SMALL_MODEL: testkit
   PREFECT_API_URL: http://prefect:4200/api
+  NOTIFY_URLS: |
+    mail=mailto://mail:1025?from=testkit@example.test&to=check@example.test
+    webhook=json://mail:8025/received
 
 services:
   otlp-signals:
@@ -34,6 +37,8 @@ services:
   openpanel:
     <<: *sdk
   llm:
+    <<: *sdk
+  mail:
     <<: *sdk
 
   check:
@@ -55,6 +60,7 @@ services:
       openpanel: {condition: service_healthy, required: false}
       llm: {condition: service_healthy, required: false}
       prefect: {condition: service_healthy, required: false}
+      mail: {condition: service_healthy, required: false}
 
   app:
     # A published file needs an image name. `pull_policy: build` builds `.` at each `up`, and

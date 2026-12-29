@@ -63,7 +63,11 @@ llm = [
 jobs = [
     "prefect-client>=3.9.9,<3.10; python_version < '3.15'",
 ]
+notify = [
+    "apprise>=2.4,<3",
+]
 all = [
+    "apprise>=2.4,<3",
     "boto3>=1.34,<2",
     "fastapi-users[redis,sqlalchemy]>=15.0.5,<16",
     "limits>=5,<6",
@@ -89,6 +93,7 @@ canary = [
 ]
 dev = [
     { include-group = "canary" },
+    "apprise>=2.4,<3",
     "boto3>=1.34,<2",
     "build>=1.2,<2,!=1.5.1",
     "fastapi-users[redis,sqlalchemy]>=15.0.5,<16",

@@ -103,6 +103,7 @@ Each password is public: use them for tests only.
 | `openpanel` | a receiver of `/track` | `OPENPANEL_API_URL=http://127.0.0.1:24400`, `OPENPANEL_CLIENT_ID=testkit-client` |
 | `llm` | `chat/completions` stand-in backed by `llm.LlmReplayServer` (fixed answer, recordings, or scripted replies) | `LLM_BASE_URL=http://127.0.0.1:28081/v1`, `LLM_API_KEY=testkit-llm-key` |
 | `prefect` | Prefect server on SQLite | `PREFECT_API_URL=http://127.0.0.1:24200/api`; the worker is the image of the App |
+| `mail` | SMTP sink and `json://` webhook receiver | `NOTIFY_URLS` with `mailto://127.0.0.1:21025?from=...` and `json://127.0.0.1:28025/received` |
 
 Under a service name the port is the standard one (`postgres:5432`, `otlp:4318`). On the host
 it is not, so a PostgreSQL or a Redis of the machine does not stop a stand-in. A port moves with
@@ -118,6 +119,7 @@ image, so that the server matches the client of the App.
 | `GET http://127.0.0.1:24319/signals` | `{"<service.name>": ["logs", "metrics", "traces"]}`: the signal types that the collector wrote for each service |
 | `GET http://127.0.0.1:24400/received` | `{"accepted": [{"path", "body"}], "refused": [{"path", "why"}]}` of OpenPanel |
 | `GET http://127.0.0.1:28081/received` | the same for the model |
+| `GET http://127.0.0.1:28025/received` | `{"accepted": [...], "messages": [...], "refused": [...]}` of the `mail` stand-in (`accepted`: `json://` posts; `messages`: SMTP emails) |
 
 A check asserts on `accepted`, and that `refused` is empty: a client often hides the error.
 OpenPanel refuses a path other than `/track` (404), a wrong or missing `openpanel-client-id`

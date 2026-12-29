@@ -9,7 +9,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.7 /uv /usr/local/bin/uv
 WORKDIR /tmp/sdk
 COPY pyproject.toml uv.lock ./
 RUN uv export --locked --no-dev --no-emit-project --no-header --no-annotate \
-      --extra telemetry --extra postgres --extra redis --extra s3 --extra llm \
+      --extra telemetry --extra postgres --extra redis --extra s3 --extra llm --extra notify \
       --output-file /tmp/requirements.txt
 
 FROM docker.io/library/python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
