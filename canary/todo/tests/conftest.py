@@ -16,6 +16,9 @@ import fakeredis
 import psycopg
 import pytest
 import redis.asyncio
+from fastapi_users.password import PasswordHelper
+from pwdlib import PasswordHash
+from pwdlib.hashers.argon2 import Argon2Hasher
 
 from infra2_sdk.auth import AuthUser
 from infra2_sdk.config import RuntimeEnvKey
@@ -33,6 +36,17 @@ def clear_telemetry_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in list(os.environ):
         if key in declared or key.startswith("OTEL_"):
             monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _cheap_password_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Argon2 at its least cost. The tests check who may do what, not how slow a guess is, and at
+    full cost the sign-ins take the suite past the 25 s of the check `unit`."""
+    cheap = PasswordHash((Argon2Hasher(time_cost=1, memory_cost=8, parallelism=1),))
+    build = PasswordHelper.__init__
+    monkeypatch.setattr(
+        PasswordHelper, "__init__", lambda self, given=None: build(self, given or cheap)
+    )
 
 
 @pytest.fixture(autouse=True)
