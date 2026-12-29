@@ -107,7 +107,7 @@ def render_browser_otel_script(
         "if(window.crypto&&window.crypto.getRandomValues){window.crypto.getRandomValues(b);}"
         "else{for(var i=0;i<b.length;i++)b[i]=Math.floor(Math.random()*256);}"
         "return Array.prototype.map.call(b,function(x){return('0'+x.toString(16)).slice(-2);}).join('');}"
-        f"var now=String(Date.now()*1000000);var body=JSON.stringify({{resourceSpans:[{{resource:{{attributes:{attrs_json}}}}},"
+        f"var now=String(Date.now()*1000000);var body=JSON.stringify({{resourceSpans:[{{resource:{{attributes:{attrs_json}}},"
         "scopeSpans:[{scope:{name:'infra2.browser'},spans:[{traceId:hex(32),spanId:hex(16),name:'browser.page_load',"
         "kind:1,startTimeUnixNano:now,endTimeUnixNano:now,attributes:[{key:'url.path',value:{stringValue:"
         "String(window.location&&window.location.pathname||'/')}}]}]}]}]});"
