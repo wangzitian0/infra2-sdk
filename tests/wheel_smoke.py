@@ -12,7 +12,18 @@ import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-_SUPPORTED = ("core", "telemetry", "http", "fastapi", "postgres", "redis", "s3", "llm", "all")
+_SUPPORTED = (
+    "core",
+    "telemetry",
+    "http",
+    "fastapi",
+    "postgres",
+    "redis",
+    "s3",
+    "auth",
+    "llm",
+    "all",
+)
 
 
 class _Ok200Handler(BaseHTTPRequestHandler):
@@ -231,6 +242,23 @@ def _check_s3() -> None:
         s3.close()
 
 
+def _check_auth() -> None:
+    from fastapi import FastAPI
+    from fastapi_users.password import PasswordHelper
+
+    from infra2_sdk.auth import Auth
+
+    # No addresses: the App is built before its environment is read.
+    auth = Auth(database_url=lambda: "", redis_url=lambda: "", key_prefix=lambda: "smoke:")
+    app = FastAPI()
+    app.include_router(auth.router, prefix="/api/users")
+    routes = {(path, method) for path, item in app.openapi()["paths"].items() for method in item}
+    wanted = {("register", "post"), ("login", "post"), ("logout", "post"), ("me", "get")}
+    assert routes >= {(f"/api/users/{name}", method) for name, method in wanted}, routes
+    helper = PasswordHelper()
+    assert helper.verify_and_update("wheel smoke pass", helper.hash("wheel smoke pass"))[0]
+
+
 def _check_llm() -> None:
     import asyncio
 
@@ -298,6 +326,7 @@ def main(extra: str) -> None:
         "postgres": (_check_core, _check_postgres),
         "redis": (_check_core, _check_redis),
         "s3": (_check_core, _check_s3),
+        "auth": (_check_core, _check_auth),
         "llm": (_check_core, _check_llm),
         "all": (
             _check_core,
@@ -307,6 +336,7 @@ def main(extra: str) -> None:
             _check_postgres,
             _check_redis,
             _check_s3,
+            _check_auth,
             _check_llm,
             _check_all,
         ),
