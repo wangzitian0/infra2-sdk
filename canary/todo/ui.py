@@ -127,7 +127,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <style>
     body { font-family: system-ui, sans-serif; background: #0b0f19; color: #e2e8f0; margin: 2rem auto; max-width: 780px; padding: 0 1rem; }
     .card { background: #111827; border: 1px solid #1f2937; border-radius: 10px; padding: 1rem; margin-bottom: 1rem; }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: .4rem 0; }
+    .row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .75rem; padding: .4rem 0; }
+    input { min-width: 0; max-width: 100%; box-sizing: border-box; }
+    #todoList label { min-width: 11rem; overflow-wrap: anywhere; }
     .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #334155; }
     .pass { background: #064e3b; color: #34d399; } .fail { background: #7f1d1d; color: #fca5a5; } .unconfigured { background: #78350f; color: #fcd34d; }
     input, button, select, .button { padding: .45rem .7rem; border-radius: 6px; border: 1px solid #374151; background: #0f172a; color: #f8fafc; cursor: pointer; font-size: 13px; }
@@ -151,7 +153,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <form id="guest" class="row" onsubmit="submitAccount(event)" style="flex-wrap:wrap">
       <input id="emailInput" type="email" placeholder="Email" autocomplete="username" required style="flex:1">
       <input id="passwordInput" type="password" placeholder="Password (8 or more)" autocomplete="current-password" minlength="8" maxlength="128" required>
-      <input id="nameInput" placeholder="Your name (to register)" maxlength="40">
+      <input id="nameInput" placeholder="Your name (to register)" maxlength="40" onkeydown="if (event.key === 'Enter' &amp;&amp; !event.isComposing) { event.preventDefault(); this.form.requestSubmit(this.form.elements.register); }">
       <button type="submit" name="signIn">Sign in</button>
       <button type="submit" name="register">Register</button>
     </form>
@@ -265,11 +267,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       e.preventDefault();
       const email = $('emailInput').value, password = $('passwordInput').value;
       if (e.submitter?.name === 'register') {
-        const made = await api('/api/users/register', 'POST', {email, password, display_name: $('nameInput').value || email.split('@')[0].slice(0, 40)});
+        const name = $('nameInput').value.trim();
+        if (!name) return notify('To register, type the name that everyone sees');
+        const made = await api('/api/users/register', 'POST', {email, password, display_name: name});
         if (!made.ok) return notify('Not registered: ' + await errorText(made));
       }
       const res = await fetch('/api/users/login', {method:'POST', body: new URLSearchParams({username: email, password})});
-      if (!res.ok) return notify('Wrong email or password');
+      if (res.status === 400) return notify('Wrong email or password');
+      if (!res.ok) return notify('Sign-in does not work just now: ' + await errorText(res));
       $('passwordInput').value = '';
       await loadAccount();
     }
