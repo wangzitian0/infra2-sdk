@@ -92,6 +92,10 @@ class Stores:
                 redis.Redis.from_url(REAL_REDIS).delete(key)
 
 
+def _enforce_references(connection: Any, _record: Any) -> None:
+    connection.cursor().execute("PRAGMA foreign_keys=ON")  # off by default in SQLite
+
+
 def _refuse_to_connect(*_a: Any) -> None:
     raise sqlite3.OperationalError("connection refused to app:secret")
 
@@ -103,7 +107,12 @@ def stores(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Stores]:
         create = sqlalchemy.ext.asyncio.create_async_engine
 
         def on_sqlite(url: Any, **options: Any) -> Any:
-            engine = create(f"sqlite+aiosqlite:///{state.file}", poolclass=options["poolclass"])
+            engine = create(
+                f"sqlite+aiosqlite:///{state.file}",
+                poolclass=options["poolclass"],
+                hide_parameters=options["hide_parameters"],
+            )
+            sqlalchemy.event.listen(engine.sync_engine, "connect", _enforce_references)
             if url.port == 1:
                 sqlalchemy.event.listen(engine.sync_engine, "do_connect", _refuse_to_connect)
             return engine
@@ -392,6 +401,10 @@ def _change(client: TestClient, old: str, new: str) -> Any:
     return client.post("/api/users/me/password", json=body)
 
 
+def _delete(client: TestClient, password: str = ACCOUNT["password"]) -> Any:
+    return client.request("DELETE", "/api/users/me", json={"password": password})
+
+
 def test_a_new_password_needs_the_old_one_and_ends_the_other_sessions(stores) -> None:
     app = _app(stores)
     with _browser(app) as here, _browser(app) as elsewhere:
@@ -468,7 +481,10 @@ def test_a_deleted_account_takes_its_sessions_and_tells_the_app(stores) -> None:
     with _browser(app) as here, _browser(app) as elsewhere:
         assert _register(here).status_code == 201
         assert _login(here).status_code == _login(elsewhere).status_code == 204
-        deleted = here.delete("/api/users/me")
+        refused = _delete(here, "not the password")  # a session alone deletes nothing
+        assert (refused.status_code, refused.json()["detail"]) == (400, "Wrong password")
+        assert told == [] and elsewhere.get("/api/private").status_code == 200
+        deleted = _delete(here)
         assert deleted.status_code == 204, deleted.text
         assert 'session=""' in deleted.headers["set-cookie"]
         assert elsewhere.get("/api/private").status_code == 401
@@ -549,7 +565,10 @@ def test_the_first_account_is_the_only_one_that_signs_up(stores) -> None:
 
 
 @pytest.mark.skipif(not REAL_DATABASE, reason="two writers at once need Postgres")
-def test_two_first_accounts_at_once_make_one(stores) -> None:
+@pytest.mark.parametrize("isolation", ["read committed", "repeatable read"])
+def test_two_first_accounts_at_once_make_one(stores, isolation) -> None:
+    stores.rows(f"ALTER DATABASE {stores.name} SET default_transaction_isolation = '{isolation}'")
+
     async def run() -> list[int]:
         transport = httpx.ASGITransport(app=_app(stores, registration="first"))
         async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as made:
@@ -643,3 +662,169 @@ def test_the_operator_makes_an_account_and_takes_its_access(stores, monkeypatch,
         operate("password", "short")
     with pytest.raises(SystemExit, match="No account"):
         command("disable", "--email", "bob@example.com")
+
+
+def _hash(password: str) -> str:
+    return PasswordHelper().hash(password)
+
+
+def _set_hash(stores: Stores, password: str) -> None:
+    """The password changes under the App: a reset elsewhere, or an operator without Redis."""
+    stores.rows(f"UPDATE users SET hashed_password = '{_hash(password)}'")
+
+
+def test_a_session_of_an_earlier_password_is_no_session(client, stores) -> None:
+    _register(client)
+    _login(client)
+    assert client.get("/api/private").status_code == 200
+    _set_hash(stores, "set by another path")  # the session and its list are still there
+    assert len(stores.keys("session:")) == 1
+    assert client.get("/api/private").status_code == 401
+
+
+def test_a_change_that_another_change_passed_writes_nothing(stores) -> None:
+    """Between the check of the old password and the write, another change is committed."""
+    other = _hash("the other change")
+
+    class Hooks:
+        async def validate_password(self, password: str, user: Any) -> None:
+            if password == "a longer secret":
+                stores.rows(f"UPDATE users SET hashed_password = '{other}'")
+
+    with _browser(_app(stores, hooks=Hooks)) as client:
+        _register(client)
+        _login(client)
+        answer = _change(client, ACCOUNT["password"], "a longer secret")
+        assert (answer.status_code, answer.json()["detail"]) == (400, "Wrong password")
+    assert stores.rows("SELECT hashed_password FROM users") == [(other,)]
+
+
+@pytest.mark.skipif(not REAL_DATABASE, reason="SQLite locks no row")
+def test_of_two_changes_at_once_one_holds(stores, monkeypatch) -> None:
+    app = _app(stores)
+    with _browser(app) as client:
+        _register(client)
+    slow, both = PasswordHelper.hash, threading.Barrier(2, timeout=5)
+
+    def together(self: Any, password: str) -> str:
+        made = slow(self, password)
+        both.wait()  # both have checked the old password; neither has written
+        return made
+
+    async def run() -> tuple[list[int], list[int]]:
+        transport = httpx.ASGITransport(app=app)
+        options = {"transport": transport, "base_url": "https://testserver"}
+        async with httpx.AsyncClient(**options) as one, httpx.AsyncClient(**options) as two:
+            form = {"username": ACCOUNT["email"], "password": ACCOUNT["password"]}
+            for each in (one, two):
+                assert (await each.post("/api/users/login", data=form)).status_code == 204
+            monkeypatch.setattr(PasswordHelper, "hash", together)
+            news = ("the first new secret", "the second new secret")
+            changes = await asyncio.gather(
+                *(
+                    each.post(
+                        "/api/users/me/password",
+                        json={"old_password": ACCOUNT["password"], "new_password": new},
+                    )
+                    for each, new in zip((one, two), news, strict=True)
+                )
+            )
+            monkeypatch.setattr(PasswordHelper, "hash", slow)
+            logins = [
+                await one.post("/api/users/login", data=form | {"password": new}) for new in news
+            ]
+            return [a.status_code for a in changes], [a.status_code for a in logins]
+
+    changed, signs_in = asyncio.run(run())
+    assert sorted(changed) == [204, 400]
+    assert [204 if code == 204 else 400 for code in changed] == signs_in  # the one that was told so
+
+
+@pytest.mark.skipif(not REAL_DATABASE, reason="SQLite lowers ASCII only")
+def test_the_count_of_an_email_follows_the_lookup_of_it(stores) -> None:
+    """Postgres lowers U+0130 to `i` and Python to two characters: one account, one count."""
+    with _browser(_app(stores, login_limit="3/minute")) as client:
+        _register(client, email="iris@example.com")
+        assert _login(client, email="\u0130ris@example.com").status_code == 204
+        for email in ("\u0130ris@example.com", "iris@example.com", "IRIS@example.com"):
+            assert _login(client, email, "not the password").status_code == 400
+        assert _login(client, "iris@example.com", "not the password").status_code == 429
+        assert _login(client, "\u0130ris@example.com").status_code == 429
+
+
+def test_an_account_that_a_row_of_the_app_names_is_not_deleted(client, stores) -> None:
+    _register(client)
+    _login(client)
+    uid = "UUID" if REAL_DATABASE else "CHAR(36)"
+    stores.rows(f"CREATE TABLE notes (owner {uid} REFERENCES users (id))")
+    stores.rows("INSERT INTO notes SELECT id FROM users")
+    answer = _delete(client)
+    assert answer.status_code == 409, answer.text
+    assert client.get("/api/private").status_code == 200  # the account and its session stay
+    stores.rows("DELETE FROM notes")
+    assert _delete(client).status_code == 204
+
+
+def test_a_rule_of_the_app_on_the_table_is_not_a_used_email(client, stores) -> None:
+    if REAL_DATABASE:
+        stores.rows("ALTER TABLE users ADD CONSTRAINT named CHECK (display_name <> 'Nobody')")
+    else:
+        stores.rows(
+            "CREATE TRIGGER named BEFORE INSERT ON users WHEN NEW.display_name = 'Nobody'"
+            " BEGIN SELECT RAISE(ABORT, 'named'); END"
+        )
+    with pytest.raises(sqlalchemy.exc.IntegrityError):  # a fault of the App: 500, not "used"
+        _register(client, display_name="Nobody")
+
+
+def test_the_log_of_a_store_that_refuses_a_write_holds_no_value(client, stores, caplog) -> None:
+    if REAL_DATABASE:
+        stores.rows(f"ALTER DATABASE {stores.name} SET default_transaction_read_only = on")
+    else:
+        stores.file.chmod(0o444)
+    with caplog.at_level(logging.WARNING, logger="infra2_sdk.auth"):
+        assert _register(client, display_name="Very Private Name").status_code == 503
+    assert "account store unavailable" in caplog.text
+    assert "Very Private Name" not in caplog.text and "argon2id" not in caplog.text
+
+
+def test_a_disabled_account_counts_each_attempt(stores) -> None:
+    with _browser(_app(stores, login_limit="3/minute")) as client:
+        _register(client)
+        stores.rows("UPDATE users SET is_active = false")
+        assert [_login(client).status_code for _ in range(4)] == [400, 400, 400, 429]
+
+
+def test_a_limit_is_one_rate(stores) -> None:
+    with pytest.raises(ValueError, match="one rate"):
+        _auth(stores, login_limit="10/minute;20/day")
+
+
+def test_a_form_that_decodes_to_no_text_is_a_wrong_password(client) -> None:
+    _register(client)
+    head = 'Content-Disposition: form-data; name="{}"'
+    parts = [("username", ACCOUNT["email"]), ("password", "\\ud800 and more")]
+    body = "".join(f"--x\r\n{head.format(name)}\r\n\r\n{value}\r\n" for name, value in parts)
+    answer = client.post(
+        "/api/users/login",
+        content=f"{body}--x--\r\n".encode(),
+        headers={"content-type": "multipart/form-data; boundary=x; charset=unicode_escape"},
+    )
+    assert answer.status_code == 400, answer.text
+
+
+def test_a_shorter_session_time_leaves_the_earlier_sessions_on_the_list(stores) -> None:
+    with _browser(_app(stores, session_seconds=600)) as early:
+        _register(early)
+        _login(early)
+        with _browser(_app(stores, session_seconds=30)) as late:
+            _login(late)
+            (listing,) = stores.keys("sessions:")
+            client = (
+                redis.Redis.from_url(REAL_REDIS)
+                if REAL_REDIS
+                else fakeredis.FakeStrictRedis(server=stores.redis)
+            )
+            assert client.ttl(listing) > 500
+            assert late.post("/api/users/logout-all").status_code == 204
+        assert early.get("/api/private").status_code == 401

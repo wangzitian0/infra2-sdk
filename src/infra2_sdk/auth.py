@@ -131,8 +131,21 @@ _Name = Annotated[str, AfterValidator(_clean_name)]
 
 
 def _is_text(value: str) -> bool:
-    """A lone surrogate comes through JSON, and no store or hash takes it."""
+    """A lone surrogate comes through JSON or a form, and no store or hash takes it."""
     return not any("\ud800" <= char <= "\udfff" for char in value)
+
+
+def _mark(user: Any) -> str:
+    """Changes with the password. A session holds it, so a change ends every earlier session."""
+    return hashlib.sha256(user.hashed_password.encode()).hexdigest()[:32]
+
+
+def _rate(value: str) -> Any:
+    """One limit, such as ``10/5minutes``: ``limits`` would drop all but the first of several."""
+    rates = require_optional("limits", extra="auth").parse_many(value)
+    if len(rates) != 1:
+        raise ValueError(f"a limit is one rate, such as 10/5minutes, not {value!r}")
+    return rates[0]
 
 
 @functools.lru_cache(maxsize=1)
@@ -178,12 +191,17 @@ def _build(
     pool = require_optional("sqlalchemy.pool", extra="auth")
     require_optional("psycopg", extra="auth")
     redis_errors = require_optional("redis.exceptions", extra="auth")
-    limits = require_optional("limits", extra="auth")
     windows = require_optional("limits.aio.strategies", extra="auth")
     counters = require_optional("limits.aio.storage", extra="auth")
     Depends, HTTPException, Request = fastapi.Depends, fastapi.HTTPException, fastapi.Request
     Account = _account_table()
-    login_rate, register_rate = limits.parse(login_limit), limits.parse(register_limit)
+    login_rate, register_rate = _rate(login_limit), _rate(register_limit)
+
+    class Moved(HTTPException):
+        """The password changed since it was read: what was read is not the password now."""
+
+        def __init__(self) -> None:
+            super().__init__(409, detail="The password changed meanwhile")
 
     def unavailable(exc: BaseException | str, address: str = "") -> Exception:
         _LOGGER.warning(
@@ -214,6 +232,10 @@ def _build(
                     sql.make_url(dsn).set(drivername="postgresql+psycopg"),
                     poolclass=pool.NullPool,
                     connect_args=connect_args,
+                    # A query after a lock sees what the other holder of the lock committed.
+                    isolation_level="READ COMMITTED",
+                    # An error text names no value: it goes to the log.
+                    hide_parameters=True,
                 )
             except (ValueError, sql_errors.ArgumentError) as exc:
                 raise unavailable(exc, url) from None
@@ -265,13 +287,14 @@ def _build(
         raise HTTPException(429, detail="Too many attempts", headers={"Retry-After": str(wait)})
 
     class Table(library_db.SQLAlchemyUserDatabase):
-        """The library's adapter. A database that does not answer is 503, not 500."""
+        """The library's adapter. A database that does not answer is 503, not 500, and a password
+        is written only over the one that was read."""
 
         async def _guard(self, work: Coroutine[Any, Any, Any]) -> Any:
             try:
                 return await work
-            except sql_errors.IntegrityError:
-                raise users.exceptions.UserAlreadyExists() from None
+            except sql_errors.IntegrityError:  # a rule of the table: the caller says which
+                raise
             except orm_errors.StaleDataError:  # deleted since it was read
                 raise HTTPException(401, detail="Unauthorized") from None
             except (sql_errors.SQLAlchemyError, OSError) as exc:
@@ -285,14 +308,42 @@ def _build(
                 return None
             return await self._guard(super().get_by_email(email))
 
+        async def folded(self, email: str) -> str:
+            """``email`` as the lookup compares it: Python and Postgres lower some letters apart."""
+            if "\x00" in email:
+                return email
+            made = await self._guard(self.session.scalar(sql.select(sql.func.lower(email))))
+            await self.session.commit()  # no connection is held while the password is read
+            return made
+
         async def create(self, create_dict: dict[str, Any]) -> Any:
-            return await self._guard(super().create(create_dict))
+            try:
+                return await self._guard(super().create(create_dict))
+            except sql_errors.IntegrityError:
+                await self.session.rollback()
+                if await self.get_by_email(create_dict["email"]) is None:
+                    raise  # not the address: a rule of the App that the account breaks
+                raise users.exceptions.UserAlreadyExists() from None
 
         async def update(self, user: Any, update_dict: dict[str, Any]) -> Any:
+            if "hashed_password" in update_dict:  # a change, a reset or a newer hash
+                read = user.hashed_password
+                held = await self._guard(
+                    self.session.get(Account, user.id, with_for_update=True, populate_existing=True)
+                )  # the row is locked until the write is committed
+                if held is None or held.hashed_password != read:
+                    raise Moved()
+                user = held
             return await self._guard(super().update(user, update_dict))
 
         async def delete(self, user: Any) -> None:
-            await self._guard(super().delete(user))
+            account = user.id
+            try:
+                await self._guard(super().delete(user))
+            except sql_errors.IntegrityError:
+                _LOGGER.warning("a row of the App still names the account: user=%s", account)
+                detail = "The account still has data that stops its deletion"
+                raise HTTPException(409, detail=detail) from None
 
         async def any_account(self) -> bool:
             """Is there an account? Until this transaction ends, no other one can ask."""
@@ -370,15 +421,22 @@ def _build(
 
         async def authenticate(self, credentials: Any) -> Any:
             if self.worker:
-                return await super().authenticate(credentials)
+                try:
+                    return await super().authenticate(credentials)
+                except Moved:  # changed while a newer hash of it was to be written
+                    return None
+            if not (_is_text(credentials.username) and _is_text(credentials.password)):
+                _event("sign_in_failed")
+                return None
             attempt = None
             if self.request is not None:
-                email, caller = credentials.username.lower(), client_address(self.request)
-                attempt = await spend(login_rate, "login", email, caller)
+                email = await self.user_db.folded(credentials.username)
+                attempt = await spend(login_rate, "login", email, client_address(self.request))
             user = await off_loop(lambda on_thread: on_thread.authenticate(credentials))
-            if user is None:
-                _event("sign_in_failed")
-            elif attempt is not None:  # the right password: earlier mistakes count no more
+            if user is None or not user.is_active:  # a disabled account keeps the count
+                _event("sign_in_failed", None if user is None else user.id)
+                return None
+            if attempt is not None:  # the right password: earlier mistakes count no more
                 try:
                     await limiter().clear(login_rate, "login", attempt)
                 except (redis_errors.RedisError, OSError) as exc:
@@ -399,13 +457,22 @@ def _build(
             await self.on_after_register(made, request)
             return made
 
-        async def change_password(self, user: Any, password: str, request: Any = None) -> None:
-            async def change(on_thread: Any) -> None:
-                fresh = await on_thread.get(user.id)
-                await on_thread.update(schemas.BaseUserUpdate(password=password), fresh, safe=True)
+        async def change_password(
+            self, user: Any, password: str, request: Any = None, *, read: str | None = None
+        ) -> Any:
+            """Set the password, and give the account as it then is. With ``read``, a hash, only
+            while that is still the password."""
 
-            await off_loop(change)
+            async def change(on_thread: Any) -> Any:
+                fresh = await on_thread.get(user.id)
+                if read is not None and fresh.hashed_password != read:
+                    raise Moved()
+                await on_thread.update(schemas.BaseUserUpdate(password=password), fresh, safe=True)
+                return fresh
+
+            made = await off_loop(change)
             await self.on_after_update(user, {"password": password}, request)
+            return made
 
         def parse_id(self, value: Any) -> uuid.UUID:
             return super().parse_id(value.decode() if isinstance(value, bytes) else value)
@@ -426,8 +493,9 @@ def _build(
         pass
 
     class Sessions(transports.RedisStrategy):
-        """Sessions on Redis, with a list of them for each account, so that all can end. A store
-        that does not answer is 503, not 500."""
+        """Sessions on Redis. Each holds the mark of the password it was opened with, so a change
+        of the password ends them all, and a list for each account names them, so that all can end
+        without one. A store that does not answer is 503, not 500."""
 
         def __init__(self, client: Any, prefix: str) -> None:
             super().__init__(
@@ -436,23 +504,37 @@ def _build(
             self.listed = f"{prefix}sessions:"
 
         async def read_token(self, token: str | None, user_manager: Any) -> Any:
+            if token is None:
+                return None
             try:
-                user = await super().read_token(token, user_manager)
+                held = await self.redis.get(f"{self.key_prefix}{token}")
             except (redis_errors.RedisError, OSError) as exc:
                 raise unavailable(exc) from None
+            if held is None:
+                return None
+            value = held.decode() if isinstance(held, bytes) else held
+            user_id, _, mark = value.partition(" ")
+            try:
+                user = await user_manager.get(user_manager.parse_id(user_id))
+            except (users.exceptions.UserNotExists, users.exceptions.InvalidID):
+                user = None
             # The route of the App may run long: give the connection back before it starts.
             await user_manager.user_db.session.close()
-            return user
+            return user if user is not None and mark == _mark(user) else None
 
         async def write_token(self, user: Any) -> str:
+            token = secrets.token_urlsafe()
+            now, listing = time.time(), f"{self.listed}{user.id}"
             try:
-                token = await super().write_token(user)
-                now, listing = time.time(), f"{self.listed}{user.id}"
                 steps = self.redis.pipeline()
+                value = f"{user.id} {_mark(user)}"
+                steps.set(f"{self.key_prefix}{token}", value, ex=session_seconds)
                 steps.zadd(listing, {token: now + session_seconds})
                 steps.zremrangebyscore(listing, "-inf", now)  # those that have run out
-                steps.expire(listing, session_seconds)
-                await steps.execute()
+                steps.zrevrange(listing, 0, 0, withscores=True)
+                *_, ((_, last),) = await steps.execute()
+                # As long as its longest session, which a shorter `session_seconds` leaves longer.
+                await self.redis.expireat(listing, math.ceil(last))
             except (redis_errors.RedisError, OSError) as exc:
                 raise unavailable(exc) from None
             return token
@@ -508,6 +590,9 @@ def _build(
         old_password: str = Field(repr=False)
         new_password: str = Field(repr=False)
 
+    class Password(ContractModel):
+        password: str = Field(repr=False)
+
     def same_origin(request: Request) -> None:
         """A browser names the origin of a request that changes data: it is this App's own."""
         origin = request.headers.get("origin")
@@ -543,26 +628,35 @@ def _build(
     Managed = Annotated[Any, Depends(manager)]
     Stored = Annotated[Any, Depends(sessions)]
 
+    async def confirmed(accounts: Any, user: Any, password: str) -> Any:
+        """The account, if ``password`` is its password: a session alone does not do what cannot
+        be undone. Counted like a sign-in."""
+        form = forms.OAuth2PasswordRequestForm(username=user.email, password=password)
+        if (found := await accounts.authenticate(form)) is None:
+            raise HTTPException(400, detail="Wrong password")
+        return found
+
     @router.post("/me/password", status_code=204, response_model=None)
     async def change_password(
         change: NewPassword, request: Request, user: Signed, accounts: Managed, stored: Stored
     ) -> Any:
-        old = change.old_password if _is_text(change.old_password) else ""
-        form = forms.OAuth2PasswordRequestForm(username=user.email, password=old)
-        if await accounts.authenticate(form) is None:  # counted like a sign-in
-            raise HTTPException(400, detail="Wrong password")
+        known = await confirmed(accounts, user, change.old_password)
         try:
             await accounts.validate_password(change.new_password, user)
         except users.InvalidPasswordException as exc:
             detail = {"code": "UPDATE_USER_INVALID_PASSWORD", "reason": exc.reason}
             raise HTTPException(400, detail=detail) from None
-        # Before the change: if Redis does not answer, nothing changes. After it, for a session
-        # that began in between.
+        # Before the change: if Redis does not answer, nothing changes. A session that begins in
+        # between holds the mark of the old password and is no session after the change.
         await stored.end_all(user.id)
-        await accounts.change_password(user, change.new_password, request)
-        await stored.end_all(user.id)
+        try:
+            changed = await accounts.change_password(
+                user, change.new_password, request, read=known.hashed_password
+            )
+        except Moved:  # another change came first
+            raise HTTPException(400, detail="Wrong password") from None
         _event("password_changed", user.id)
-        return await backend.login(stored, user)  # this browser stays signed in
+        return await backend.login(stored, changed)  # this browser stays signed in
 
     @router.post("/logout-all", status_code=204, response_model=None)
     async def sign_out_everywhere(user: Signed, stored: Stored) -> Any:
@@ -571,7 +665,10 @@ def _build(
         return await backend.transport.get_logout_response()
 
     @router.delete("/me", status_code=204, response_model=None)
-    async def delete_me(request: Request, user: Signed, accounts: Managed, stored: Stored) -> Any:
+    async def delete_me(
+        proof: Password, request: Request, user: Signed, accounts: Managed, stored: Stored
+    ) -> Any:
+        await confirmed(accounts, user, proof.password)
         await accounts.delete(user, request)  # the library: on_before_delete, on_after_delete
         await stored.end_all(user.id)
         return await backend.transport.get_logout_response()
@@ -584,12 +681,16 @@ def _build(
                 made = Create(email=email, password=password, display_name=name)
                 return (await accounts.create(made)).id
             user = await accounts.get_by_email(email)
-            if action == "password":
-                await accounts.change_password(user, password)
-            else:
-                await accounts.user_db.update(user, {"is_active": action == "enable"})
-            if action != "enable":
-                await (await sessions()).end_all(user.id)
+            stored = await sessions()
+            if action == "disable":  # first, so that it holds also when Redis does not answer
+                await accounts.user_db.update(user, {"is_active": False})
+                await stored.end_all(user.id)
+            else:  # the sessions first: if Redis does not answer, nothing changes
+                await stored.end_all(user.id)
+                if action == "password":
+                    await accounts.change_password(user, password)
+                else:
+                    await accounts.user_db.update(user, {"is_active": True})
             _event(f"account_{action}", user.id)
             return user.id
 
