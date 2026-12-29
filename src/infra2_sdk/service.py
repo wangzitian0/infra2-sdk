@@ -456,9 +456,13 @@ def init_service(
     app.state.service_release = release_info
     setattr(app.state, _INITIALIZED_ATTR, name)
 
-    app.add_middleware(limits.RequestBodyLimitMiddleware, max_body_size=_MAX_BODY_BYTES)
     orig_stack = app.build_middleware_stack
-    app.build_middleware_stack = lambda: partial(_rid_middleware, orig_stack())
+    # The default bound is outside every middleware of the App, so one that reads a body is bounded
+    # too. The App's own ``max_body_size`` is inside and wins.
+    app.build_middleware_stack = lambda: partial(
+        _rid_middleware,
+        limits.RequestBodyLimitMiddleware(orig_stack(), max_body_size=_MAX_BODY_BYTES),
+    )
     app.middleware_stack = None
 
     running, extra_running = _RunningProbes(), _RunningProbes()

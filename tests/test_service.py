@@ -11,7 +11,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from opentelemetry import trace
 
@@ -792,3 +793,42 @@ def test_a_request_body_is_bounded_and_the_app_sets_its_own_limit(
     for response in (answer, chunked):
         assert response.status_code == (200 if accepted else 413), response.text
     assert seen == ([5, len(data), len(data)] if accepted else [5])
+
+
+def test_a_middleware_that_reads_a_body_is_bounded_too() -> None:
+    """``init_service`` cannot know what an App adds after it: the bound is outside that."""
+    app = FastAPI()
+    held: list[int] = []
+
+    @app.post("/upload")
+    def upload() -> dict[str, str]:
+        return {}
+
+    init_service(app, "bounded-api", log_level=None)
+
+    @app.middleware("http")
+    async def reads(request: Any, call_next: Any) -> Any:
+        held.append(len(await request.body()))
+        return await call_next(request)
+
+    with TestClient(app) as client:
+        chunks = iter([b"x" * 1024 * 1024] * 8)
+        assert client.post("/upload", content=chunks).status_code == 413
+        assert client.post("/upload", content=b"x" * (2 * 1024 * 1024)).status_code == 413
+    assert held == []
+
+
+def test_the_limit_of_the_application_holds_for_a_mounted_app_and_a_plain_route() -> None:
+    app, inner = FastAPI(max_body_size=3 * 1024 * 1024), FastAPI()
+
+    async def size(request: Request) -> JSONResponse:
+        return JSONResponse({"size": len(await request.body())})
+
+    inner.add_route("/upload", size, methods=["POST"])
+    app.add_route("/plain", size, methods=["POST"])
+    app.mount("/inner", inner)
+    init_service(app, "bounded-api", log_level=None)
+    with TestClient(app) as client:
+        for path in ("/plain", "/inner/upload"):
+            assert client.post(path, content=b"x" * (2 * 1024 * 1024)).status_code == 200, path
+            assert client.post(path, content=b"x" * (4 * 1024 * 1024)).status_code == 413, path
