@@ -366,6 +366,48 @@ def test_an_object_store_that_is_down_is_503(slot, monkeypatch) -> None:
     assert ada.put("/api/users/me/avatar", content=PNG, headers=png).status_code == 503
 
 
+def test_a_wrong_s3_bucket_is_503_on_avatar_upload_and_read(slot, monkeypatch) -> None:
+    import boto3
+    import botocore.exceptions
+
+    from infra2_sdk.storage import S3
+
+    ada, _, stranger = _people(slot)
+    png = {"Content-Type": "image/png"}
+    url = ada.put("/api/users/me/avatar", content=PNG, headers=png).json()["avatar"]
+
+    class _NoSuchBucketClient:
+        def _fail(self, op: str) -> Any:
+            raise botocore.exceptions.ClientError(
+                {
+                    "Error": {"Code": "NoSuchBucket", "Message": "bucket does not exist"},
+                    "ResponseMetadata": {"HTTPStatusCode": 404},
+                },
+                op,
+            )
+
+        def put_object(self, **_kw: Any) -> Any:
+            return self._fail("PutObject")
+
+        def get_object(self, **_kw: Any) -> Any:
+            return self._fail("GetObject")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(slot.module, "S3", S3)
+    monkeypatch.setattr(boto3, "client", lambda *_a, **_k: _NoSuchBucketClient())
+    monkeypatch.setenv("S3_BUCKET", "wrong-bucket")
+
+    upload = ada.put("/api/users/me/avatar", content=PNG, headers=png)
+    assert upload.status_code == 503
+    assert upload.json()["detail"] == "s3_unavailable"
+
+    read = stranger.get(url)
+    assert read.status_code == 503
+    assert read.json()["detail"] == "s3_unavailable"
+
+
 @pytest.mark.parametrize(
     "fields",
     [
