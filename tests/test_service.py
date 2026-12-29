@@ -17,7 +17,14 @@ from fastapi.testclient import TestClient
 from opentelemetry import trace
 
 from infra2_sdk.config import EnvironmentManifest
-from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
+from infra2_sdk.service import (
+    CheckDetail,
+    HealthResponse,
+    ProbeResult,
+    init_service,
+    serve,
+    sse_response,
+)
 from infra2_sdk.telemetry import redact
 
 
@@ -832,3 +839,99 @@ def test_the_limit_of_the_application_holds_for_a_mounted_app_and_a_plain_route(
         for path in ("/plain", "/inner/upload"):
             assert client.post(path, content=b"x" * (2 * 1024 * 1024)).status_code == 200, path
             assert client.post(path, content=b"x" * (4 * 1024 * 1024)).status_code == 413, path
+
+
+def test_critical_health_verdicts_and_backward_compatible_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "local_dev")
+
+    # Old health bodies without `critical` parse cleanly with critical=False.
+    old_body = {
+        "status": "degraded",
+        "service": "orders-api",
+        "version": "1.0.0",
+        "git_sha": "abc1234",
+        "checks": {
+            "postgres": {"ok": False, "detail": "failed", "duration_ms": 1.2},
+            "cache": {"ok": True, "detail": "ok", "duration_ms": 0.4},
+        },
+        "reasons": ["postgres: failed"],
+    }
+    parsed_old = HealthResponse.model_validate(old_body)
+    assert isinstance(parsed_old.checks["postgres"], CheckDetail)
+    assert parsed_old.checks["postgres"].critical is False
+    assert parsed_old.checks["cache"].critical is False
+    assert parsed_old.critical_failures() == ()
+
+    # Validation rejects non-collection, blank, or unknown critical check names.
+    with pytest.raises(TypeError, match="collection"):
+        init_service(
+            FastAPI(),
+            "bad-crit-str",
+            checks={"db": lambda: True},
+            critical_checks="db",  # type: ignore[arg-type]
+            log_level=None,
+        )
+    with pytest.raises(ValueError, match="blank"):
+        init_service(
+            FastAPI(),
+            "bad-crit-blank",
+            checks={"db": lambda: True},
+            critical_checks=("  ",),
+            log_level=None,
+        )
+    with pytest.raises(ValueError, match="not in checks"):
+        init_service(
+            FastAPI(),
+            "bad-crit-unknown",
+            checks={"db": lambda: True},
+            critical_checks=("missing",),
+            log_level=None,
+        )
+
+    # Failing critical verdict parses as a critical failure; failing non-critical does not.
+    app = FastAPI()
+    init_service(
+        app,
+        "crit-api",
+        checks={
+            "postgres": lambda: False,
+            "redis": lambda: False,
+            "s3": lambda: True,
+        },
+        critical_checks=("postgres", "s3"),
+        log_level=None,
+    )
+    with TestClient(app) as client:
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        parsed = HealthResponse.model_validate(body)
+        assert parsed.status == "degraded"
+        assert parsed.checks["postgres"].critical is True
+        assert parsed.checks["postgres"].ok is False
+        assert parsed.checks["redis"].critical is False
+        assert parsed.checks["redis"].ok is False
+        assert parsed.checks["s3"].critical is True
+        assert parsed.checks["s3"].ok is True
+        assert parsed.critical_failures() == ("postgres",)
+
+    # Passing critical verdict with failing non-critical verdict yields no critical failure.
+    non_crit_app = FastAPI()
+    init_service(
+        non_crit_app,
+        "non-crit-api",
+        checks={
+            "postgres": lambda: True,
+            "redis": lambda: False,
+        },
+        critical_checks=("postgres",),
+        log_level=None,
+    )
+    with TestClient(non_crit_app) as client:
+        parsed = HealthResponse.model_validate(client.get("/health").json())
+        assert parsed.status == "degraded"
+        assert parsed.checks["postgres"].critical is True
+        assert parsed.checks["redis"].critical is False
+        assert parsed.critical_failures() == ()

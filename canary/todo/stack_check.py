@@ -42,6 +42,7 @@ from pathlib import Path
 
 from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHooksManifest
 from infra2_sdk.llm import LlmReplayServer
+from infra2_sdk.service import CheckDetail, HealthResponse
 from infra2_sdk.testkit import standin_env, test_database
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -198,7 +199,11 @@ def check_app(compose: list[str]) -> None:
     for route in ("/health", "/api/health"):
         code, body = _call("GET", route)
         assert code == 200 and body["status"] == "healthy", (route, code, body)  # type: ignore[index]
-        assert {n: c["ok"] for n, c in body["checks"].items()} == GATING, body  # type: ignore[index,union-attr]
+        parsed = HealthResponse.model_validate(body)
+        assert all(isinstance(v, CheckDetail) for v in parsed.checks.values()), body
+        assert {n: v.ok for n, v in parsed.checks.items()} == GATING, body
+        assert parsed.checks["postgres"].critical is True, body
+        assert parsed.critical_failures() == (), body
         assert body["infra_service_id"] == service, body  # type: ignore[index]
     print(f"stack: /health and /api/health healthy; service key {service}")
 

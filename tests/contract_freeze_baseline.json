@@ -28,6 +28,8 @@
     "llm.LlmSettings",
     "llm.create_llm_agent",
     "llm.stream_text",
+    "service.CheckDetail",
+    "service.HealthResponse",
     "service.ProbeResult",
     "service.init_service",
     "service.serve",
