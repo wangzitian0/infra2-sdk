@@ -21,6 +21,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import partial
@@ -176,13 +177,15 @@ def _compose_file() -> Path:
     return Path(__file__).resolve().parent / "data" / "testkit.yaml"
 
 
-def _compose(*args: str) -> int:
+def _compose(*args: str, extra_files: Sequence[Path] = ()) -> int:
     runtime = "docker" if shutil.which("docker") else "podman"
     # One project for each directory: `down` in one repository keeps the stand-ins of another.
     here = Path.cwd().resolve()
     directory = re.sub(r"[^a-z0-9_-]", "-", here.name.lower())
     name = f"infra2-testkit-{directory}-{hashlib.sha256(bytes(here)).hexdigest()[:8]}"
     project = ["--project-name", name, "--file", str(_compose_file())]
+    for extra in extra_files:
+        project += ["--file", str(extra)]
     return subprocess.run([runtime, "compose", *project, *args], check=False).returncode
 
 
@@ -226,9 +229,44 @@ def _main(argv: Sequence[str] | None = None) -> int:
         services: list[str] = []
         for name in args.names:
             services += ["otlp", "otlp-signals"] if name == "otlp" else [name]
-        # New containers: the receivers start empty and the collector truncates its file, so
-        # no check passes on what an earlier run sent. PostgreSQL, Redis and S3 keep their data.
-        return _compose("up", "--detach", "--wait", "--force-recreate", *services)
+        override_path: Path | None = None
+        raw_rec = os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip()
+        try:
+            if raw_rec and "llm" in args.names:
+                rec_path = Path(raw_rec).expanduser().resolve()
+                if not rec_path.is_dir():
+                    print(
+                        f"TESTKIT_LLM_RECORDINGS directory does not exist: {rec_path}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                # `data/testkit.yaml` is published as an OCI artifact and cannot hold host bind
+                # mounts; pass a temporary override file with JSON-quoted source path instead.
+                source = json.dumps(str(rec_path).replace("$", "$$"))
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".yaml", delete=False, encoding="utf-8"
+                ) as tmp:
+                    override_path = Path(tmp.name)
+                    tmp.write(
+                        "services:\n"
+                        "  llm:\n"
+                        "    environment:\n"
+                        "      TESTKIT_LLM_RECORDINGS: /recordings\n"
+                        "    volumes:\n"
+                        "      - type: bind\n"
+                        f"        source: {source}\n"
+                        "        target: /recordings\n"
+                        "        read_only: true\n"
+                    )
+            # New containers: the receivers start empty and the collector truncates its file, so
+            # no check passes on what an earlier run sent. PostgreSQL, Redis and S3 keep their data.
+            extra_files = (override_path,) if override_path is not None else ()
+            return _compose(
+                "up", "--detach", "--wait", "--force-recreate", *services, extra_files=extra_files
+            )
+        finally:
+            if override_path is not None:
+                override_path.unlink(missing_ok=True)
     return 0
 
 

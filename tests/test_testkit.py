@@ -561,6 +561,115 @@ def test_testkit_llm_recordings_mode_and_control_endpoints(tmp_path: Path) -> No
         assert fallback["choices"][0]["message"]["content"] == "default-ok"
 
 
+def test_up_llm_mounts_recordings_via_temp_override_and_cleans_up(tmp_path: Path) -> None:
+    """`up llm` passes TESTKIT_LLM_RECORDINGS as a read-only bind mount via a temp override."""
+    capture = tmp_path / "override.yaml"
+    called = tmp_path / "called"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" > "{called}"\n'
+        "files=0\n"
+        "prev=\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$prev" = "--file" ]; then\n'
+        "    files=$((files + 1))\n"
+        '    if [ "$files" -eq 2 ]; then cp "$arg" '
+        f'"{capture}"; fi\n'
+        "  fi\n"
+        '  prev="$arg"\n'
+        "done\n"
+        'echo "$@"\n',
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    base_env = {k: v for k, v in os.environ.items() if k != "TESTKIT_LLM_RECORDINGS"}
+    env = base_env | {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    compose_file = subprocess.check_output([*CLI, "compose-file"], text=True, env=env).strip()
+    compose_data = yaml.safe_load(Path(compose_file).read_text(encoding="utf-8"))
+    assert compose_data["services"]["llm"]["environment"]["TESTKIT_LLM_RECORDINGS"] == (
+        "${TESTKIT_LLM_RECORDINGS:-}"
+    )
+
+    # 1. Without TESTKIT_LLM_RECORDINGS: no override --file.
+    no_rec = subprocess.run(
+        [*CLI, "up", "llm"], capture_output=True, text=True, check=True, env=env, cwd=tmp_path
+    ).stdout.strip()
+    assert no_rec.count(" --file ") == 1
+    assert f" --file {compose_file} " in no_rec
+    assert not capture.exists()
+
+    # 2. With existing dir (including space and quote): temp override mounts read-only & is deleted.
+    rec_dir = tmp_path / 'rec "dir"'
+    rec_dir.mkdir()
+    with_rec = subprocess.run(
+        [*CLI, "up", "llm"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env | {"TESTKIT_LLM_RECORDINGS": str(rec_dir)},
+        cwd=tmp_path,
+    ).stdout.strip()
+    tokens = with_rec.split()
+    file_args = [tokens[i + 1] for i, tok in enumerate(tokens) if tok == "--file"]
+    assert len(file_args) == 2
+    assert file_args[0] == compose_file
+    override_path = Path(file_args[1])
+    assert not override_path.exists(), f"temp override leaked: {override_path}"
+    override = yaml.safe_load(capture.read_text(encoding="utf-8"))
+    llm_svc = override["services"]["llm"]
+    assert llm_svc["environment"]["TESTKIT_LLM_RECORDINGS"] == "/recordings"
+    assert llm_svc["volumes"] == [
+        {
+            "type": "bind",
+            "source": str(rec_dir.resolve()),
+            "target": "/recordings",
+            "read_only": True,
+        }
+    ]
+
+    # 3. With nonexistent dir (or non-dir file): exit 2 without invoking compose.
+    called.unlink()
+    missing = tmp_path / "does-not-exist"
+    bad_dir = subprocess.run(
+        [*CLI, "up", "llm"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env | {"TESTKIT_LLM_RECORDINGS": str(missing)},
+        cwd=tmp_path,
+    )
+    assert bad_dir.returncode == 2
+    assert "TESTKIT_LLM_RECORDINGS" in bad_dir.stderr
+    assert str(missing.resolve()) in bad_dir.stderr
+    assert not called.exists()
+
+    bad_file_path = tmp_path / "not-a-dir.json"
+    bad_file_path.write_text("{}", encoding="utf-8")
+    bad_file = subprocess.run(
+        [*CLI, "up", "llm"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env | {"TESTKIT_LLM_RECORDINGS": str(bad_file_path)},
+        cwd=tmp_path,
+    )
+    assert bad_file.returncode == 2
+    assert "TESTKIT_LLM_RECORDINGS" in bad_file.stderr
+    assert not called.exists()
+
+    # 4. serve llm also fails loudly when TESTKIT_LLM_RECORDINGS does not exist.
+    bad_serve = subprocess.run(
+        [*CLI, "serve", "llm", "--port", "0"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env | {"TESTKIT_LLM_RECORDINGS": str(missing)},
+    )
+    assert bad_serve.returncode == 2
+    assert "no recordings directory" in bad_serve.stderr
+
+
 def test_testkit_copied_script_serves_llm_like_dockerfile(tmp_path: Path) -> None:
     """Running testkit.py copied outside the package tree (as in testkit.Dockerfile) works."""
     import shutil
