@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import collections
 import functools
 import hashlib
@@ -1008,13 +1009,16 @@ _PatternEntry = tuple[int, int, str, tuple[int, int] | None]
 
 
 def _enclosing_url_span(
-    start: int, end: int, url_spans: list[tuple[int, int]]
+    start: int,
+    end: int,
+    url_starts: list[int],
+    url_spans: list[tuple[int, int]],
 ) -> tuple[int, int] | None:
-    for u_start, u_end in url_spans:
-        if u_start <= start and end <= u_end:
-            return (u_start, u_end)
-        if u_start > start:
-            break
+    if not url_starts:
+        return None
+    idx = bisect.bisect_right(url_starts, start) - 1
+    if idx >= 0 and end <= url_spans[idx][1]:
+        return url_spans[idx]
     return None
 
 
@@ -1025,20 +1029,22 @@ def _scrub_pattern_entries(text: str) -> list[_PatternEntry]:
     """
     entries: list[_PatternEntry] = []
     url_spans_all: list[tuple[int, int]] = []
+    url_starts: list[int] = []
     for match in _PRIVATE_KEY_BLOCK_RE.finditer(text):
         entries.append((match.start(), match.end(), "[REDACTED]", None))
     for match in _INLINE_CRED_URL_RE.finditer(text):
         url_spans, url_span = _url_redaction_spans(match.group(0), match.start())
         url_spans_all.append(url_span)
+        url_starts.append(url_span[0])
         for start, end, rep in url_spans:
             entries.append((start, end, rep, url_span))
     for match in _SECRET_VAL_RE.finditer(text):
         s, e = match.start(), match.end()
-        entries.append((s, e, "[REDACTED]", _enclosing_url_span(s, e, url_spans_all)))
+        entries.append((s, e, "[REDACTED]", _enclosing_url_span(s, e, url_starts, url_spans_all)))
     for match in _SECRET_KV_RE.finditer(text):
         group = 2 if match.group(2) is not None else 3 if match.group(3) is not None else 4
         s, e = match.start(group), match.end(group)
-        entries.append((s, e, "[REDACTED]", _enclosing_url_span(s, e, url_spans_all)))
+        entries.append((s, e, "[REDACTED]", _enclosing_url_span(s, e, url_starts, url_spans_all)))
     return entries
 
 

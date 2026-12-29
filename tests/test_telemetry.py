@@ -845,6 +845,7 @@ def test_the_pattern_passes_take_linear_time_on_a_long_unbroken_value() -> None:
         ("ab-" * 42_667)[:128_000],
         "-" * 128_000,
         "a@b.co-" * 20_000,
+        "https://api.example.com/v1?token=secret12345678 " * 12_000,
     )
     for text in cases:
         started = time.monotonic()
