@@ -69,8 +69,9 @@ The receivers (`otlp-signals`, `openpanel`, `llm`) run in the image of the testk
 publishes. It is the image that the App template uses, so each App runs the same receivers.
 The first `up` of a receiver, also through the compose file of an App, pulls it from ghcr.io;
 it needs no login. `TESTKIT_IMAGE` names another image, for both the compose file and the App
-template: a copy in a mirror of ghcr.io, or an image that `docker load` put on a machine with no
-network.
+template: a copy in a mirror of ghcr.io, or an image that `docker load` put on the machine. It
+does not move the App template itself: Compose fetches that `include` from ghcr.io at each
+command, so a machine with no network uses the compose file, not the template.
 
 No stand-in mounts a file of the host, so the Docker daemon need not see the files of the
 client, as with a development container that uses the daemon of its host.
