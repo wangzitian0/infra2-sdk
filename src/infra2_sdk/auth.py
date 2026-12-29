@@ -1,21 +1,24 @@
 """Email and password accounts for a FastAPI App: FastAPI Users on the App's Postgres and Redis.
 
-FastAPI Users does the passwords, the sessions and the routes. This module gives it what an App
-has: the ``users`` table on its Postgres, its Redis for the sessions, and a check that a request
-which changes data comes from the App's own page. `docs/auth.md` states the table and the routes.
+FastAPI Users does the passwords, the sessions, the routes and, with its SQLAlchemy adapter, the
+``users`` table. This module gives it what an App has: the address of its Postgres, its Redis for
+the sessions, and a check that a request which changes data comes from the App's own page.
+`docs/auth.md` states the table and the routes.
 """
 
 import asyncio
 import contextvars
+import functools
 import logging
 import secrets
+import threading
 import uuid
 from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, Field
+from pydantic import AfterValidator, ConfigDict, Field
 
 from infra2_sdk._core import ContractModel, redact_value, require_optional
 from infra2_sdk.storage import Postgres, Redis
@@ -23,16 +26,6 @@ from infra2_sdk.storage import Postgres, Redis
 __all__ = ("Auth", "AuthUser")
 
 _LOGGER = logging.getLogger("infra2_sdk.auth")
-_COLUMNS = (
-    "id",
-    "email",
-    "hashed_password",
-    "is_active",
-    "is_superuser",
-    "is_verified",
-    "display_name",
-)
-_SELECT = f"SELECT {', '.join(_COLUMNS)} FROM users"
 _READS = frozenset({"GET", "HEAD", "OPTIONS"})
 _PASSWORD_MIN, _PASSWORD_MAX = 8, 128
 _NAME_MAX = 40
@@ -90,6 +83,23 @@ def _clean_name(value: str) -> str:
 _Name = Annotated[str, AfterValidator(_clean_name)]
 
 
+@functools.lru_cache(maxsize=1)
+def _account_table() -> Any:
+    """The library's model of an account, on the table ``users``, with the display name."""
+    library = require_optional("fastapi_users.db", extra="auth")
+    orm = require_optional("sqlalchemy.orm", extra="auth")
+    sql = require_optional("sqlalchemy", extra="auth")
+
+    class Base(orm.DeclarativeBase):
+        pass
+
+    class Account(library.SQLAlchemyBaseUserTableUUID, Base):
+        __tablename__ = "users"
+        display_name: orm.Mapped[str] = orm.mapped_column(sql.Text)
+
+    return Account
+
+
 def _build(
     database_url: Callable[[], str],
     redis_url: Callable[[], str],
@@ -101,8 +111,14 @@ def _build(
     users = require_optional("fastapi_users", extra="auth")
     schemas = require_optional("fastapi_users.schemas", extra="auth")
     transports = require_optional("fastapi_users.authentication", extra="auth")
-    database = require_optional("fastapi_users.db.base", extra="auth")
-    psycopg = require_optional("psycopg", extra="auth")
+    library_db = require_optional("fastapi_users.db", extra="auth")
+    sql = require_optional("sqlalchemy", extra="auth")
+    sql_errors = require_optional("sqlalchemy.exc", extra="auth")
+    orm_errors = require_optional("sqlalchemy.orm.exc", extra="auth")
+    aio = require_optional("sqlalchemy.ext.asyncio", extra="auth")
+    pool = require_optional("sqlalchemy.pool", extra="auth")
+    require_optional("psycopg", extra="auth")
+    Account = _account_table()
     redis_errors = require_optional("redis.exceptions", extra="auth")
     Depends, HTTPException, Request = fastapi.Depends, fastapi.HTTPException, fastapi.Request
 
@@ -115,80 +131,97 @@ def _build(
     # FastAPI Users hashes on the event loop, where one login would stop every other request.
     hashing = ThreadPoolExecutor(max_workers=_HASH_THREADS, thread_name_prefix="auth-password")
 
-    async def off_loop(call: Coroutine[Any, Any, Any]) -> Any:
+    # A password is checked on a thread with an event loop of its own. A connection belongs to
+    # the loop that opened it, so none is kept (NullPool). The first connection of an engine takes
+    # an asyncio lock, which two loops cannot share (the second waits for ever), so each thread
+    # has an engine of its own.
+    engines: dict[tuple[str, int], Any] = {}
+
+    def database() -> Any:
+        url = database_url().strip()
+        if not url:
+            raise unavailable("no database address")
+        key = (url, threading.get_ident())
+        made = engines.get(key)
+        if made is None:
+            try:
+                postgres = Postgres(url=url, connect_timeout=5.0, statement_timeout=5.0)
+                dsn, connect_args = postgres._connect_target({})
+                engine = aio.create_async_engine(
+                    sql.make_url(dsn).set(drivername="postgresql+psycopg"),
+                    poolclass=pool.NullPool,
+                    connect_args=connect_args,
+                )
+            except (ValueError, sql_errors.ArgumentError) as exc:
+                raise unavailable(exc, url) from None
+            made = engines[key] = aio.async_sessionmaker(engine, expire_on_commit=False)
+        return made
+
+    async def off_loop(work: Callable[[Any], Coroutine[Any, Any, Any]]) -> Any:
+        """Run ``work`` on a thread, with a manager and a database session of its own."""
+
+        async def run() -> Any:
+            async with database()() as session:
+                return await work(Manager(Table(session, Account), worker=True))
+
         context = contextvars.copy_context()  # the trace of the request goes along
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(hashing, context.run, asyncio.run, call)
+        return await loop.run_in_executor(hashing, context.run, asyncio.run, run())
 
-    class Store(database.BaseUserDatabase):
-        """The ``users`` table. The App's migration makes it (`docs/auth.md`)."""
+    class Table(library_db.SQLAlchemyUserDatabase):
+        """The library's adapter. A database that does not answer is 503, not 500."""
 
-        def _query(self, url: str, sql: str, params: tuple[Any, ...]) -> AuthUser | None:
-            postgres = Postgres(url=url, connect_timeout=5.0, statement_timeout=5.0)
-            with postgres.connection() as conn:
-                row = conn.execute(sql, params).fetchone()
-            return AuthUser(**dict(zip(_COLUMNS, row, strict=True))) if row else None
-
-        async def _one(self, sql: str, params: tuple[Any, ...]) -> AuthUser | None:
-            url = database_url().strip()
-            if not url:
-                raise unavailable("no database address")
+        async def _guard(self, work: Coroutine[Any, Any, Any]) -> Any:
             try:
-                return await asyncio.to_thread(self._query, url, sql, params)
-            except psycopg.errors.UniqueViolation:
+                return await work
+            except sql_errors.IntegrityError:
                 raise users.exceptions.UserAlreadyExists() from None
-            except (psycopg.Error, OSError, ValueError) as exc:
-                raise unavailable(exc, url) from None
+            except orm_errors.StaleDataError:  # deleted since it was read
+                raise HTTPException(401, detail="Unauthorized") from None
+            except (sql_errors.SQLAlchemyError, OSError) as exc:
+                raise unavailable(exc, database_url().strip()) from None
 
-        async def get(self, id: uuid.UUID) -> AuthUser | None:
-            return await self._one(f"{_SELECT} WHERE id = %s", (id,))
+        async def get(self, id: uuid.UUID) -> Any:
+            return await self._guard(super().get(id))
 
-        async def get_by_email(self, email: str) -> AuthUser | None:
+        async def get_by_email(self, email: str) -> Any:
             if "\x00" in email:  # no address holds it, and Postgres refuses it as an error
                 return None
-            return await self._one(f"{_SELECT} WHERE lower(email) = lower(%s)", (email,))
+            return await self._guard(super().get_by_email(email))
 
-        async def create(self, create_dict: dict[str, Any]) -> AuthUser:
-            values = {"id": uuid.uuid4(), "is_active": True, "is_superuser": False}
-            values |= {"is_verified": False} | create_dict
-            # Column names come from `_COLUMNS` only; each value is a parameter.
-            names = [name for name in _COLUMNS if name in values]
-            row = await self._one(
-                f"INSERT INTO users ({', '.join(names)}) VALUES "
-                f"({', '.join(['%s'] * len(names))}) RETURNING {', '.join(_COLUMNS)}",
-                tuple(values[name] for name in names),
-            )
-            if row is None:
-                raise unavailable("INSERT into users returned no row")
-            return row
+        async def create(self, create_dict: dict[str, Any]) -> Any:
+            return await self._guard(super().create(create_dict))
 
-        async def update(self, user: AuthUser, update_dict: dict[str, Any]) -> AuthUser:
-            changes = {
-                name: value
-                for name, value in update_dict.items()
-                if name in _COLUMNS and name != "id" and value is not None
-            }
-            if not changes:
-                return user
-            row = await self._one(
-                f"UPDATE users SET {', '.join(f'{name} = %s' for name in changes)} "
-                f"WHERE id = %s RETURNING {', '.join(_COLUMNS)}",
-                (*changes.values(), user.id),
-            )
-            if row is None:
-                raise users.exceptions.UserNotExists()
-            return row
+        async def update(self, user: Any, update_dict: dict[str, Any]) -> Any:
+            return await self._guard(super().update(user, update_dict))
+
+        async def delete(self, user: Any) -> None:
+            await self._guard(super().delete(user))
 
     class Manager(users.UUIDIDMixin, users.BaseUserManager):
         # No route sends a reset or a verification token; a process secret keeps them unusable.
         reset_password_token_secret = secrets.token_urlsafe(32)
         verification_token_secret = secrets.token_urlsafe(32)
 
-        async def authenticate(self, credentials: Any) -> Any:
-            return await off_loop(super().authenticate(credentials))
+        def __init__(self, user_db: Any, *, worker: bool = False) -> None:
+            super().__init__(user_db)
+            self.worker = worker  # True: already on a hashing thread
 
-        async def create(self, *args: Any, **kwargs: Any) -> Any:
-            return await off_loop(super().create(*args, **kwargs))
+        async def authenticate(self, credentials: Any) -> Any:
+            if self.worker:
+                return await super().authenticate(credentials)
+            return await off_loop(lambda on_thread: on_thread.authenticate(credentials))
+
+        async def create(self, user_create: Any, safe: bool = False, request: Any = None) -> Any:
+            if self.worker:
+                return await super().create(user_create, safe, request)
+            made = await off_loop(lambda on_thread: on_thread.create(user_create, safe, request))
+            await self.on_after_register(made, request)
+            return made
+
+        async def on_after_register(self, user: Any, request: Any = None) -> None:
+            if not self.worker:  # a hook belongs to the loop of the request
+                await super().on_after_register(user, request)
 
         def parse_id(self, value: Any) -> uuid.UUID:
             return super().parse_id(value.decode() if isinstance(value, bytes) else value)
@@ -208,9 +241,12 @@ def _build(
 
         async def read_token(self, token: str | None, user_manager: Any) -> Any:
             try:
-                return await super().read_token(token, user_manager)
+                user = await super().read_token(token, user_manager)
             except (redis_errors.RedisError, OSError) as exc:
                 raise unavailable(exc) from None
+            # The route of the App may run long: give the connection back before it starts.
+            await user_manager.user_db.session.close()
+            return user
 
         async def write_token(self, user: Any) -> str:
             try:
@@ -244,7 +280,8 @@ def _build(
         )
 
     async def manager() -> Any:
-        yield Manager(Store())
+        async with database()() as session:
+            yield Manager(Table(session, Account))
 
     backend = transports.AuthenticationBackend(
         name="session",
@@ -261,9 +298,11 @@ def _build(
     class Create(schemas.BaseUserCreate):
         display_name: _Name
 
-    # The name only. A change of email or password would need the old password and would have
-    # to end the other sessions; an App without that lets nobody take over an account.
-    class Update(ContractModel):  # a field that it does not name is refused (422)
+    # What `PATCH /me` takes: the name only, and a field that it does not name is refused (422).
+    # A change of email or password needs the old password and has to end the other sessions.
+    class Update(schemas.CreateUpdateDictModel):
+        model_config = ConfigDict(extra="forbid")
+
         display_name: _Name
 
     def same_origin(request: Request) -> None:
@@ -278,27 +317,17 @@ def _build(
 
     def current_user(request: Request, user: Annotated[Any, Depends(signed_in)]) -> Any:
         same_origin(request)
-        return user
+        return AuthUser.model_validate(user, from_attributes=True)
 
     router = fastapi.APIRouter(tags=["Users"], dependencies=[Depends(same_origin)])
     router.include_router(library.get_register_router(Read, Create))
     router.include_router(library.get_auth_router(backend))
 
-    @router.get("/me", response_model=Read)
-    async def read_me(user: Annotated[Any, Depends(current_user)]) -> Any:
-        return Read.model_validate(user)
-
-    @router.patch("/me", response_model=Read)
-    async def update_me(
-        changes: Update,
-        user: Annotated[Any, Depends(current_user)],
-        accounts: Annotated[Any, Depends(manager)],
-    ) -> Any:
-        try:
-            updated = await accounts.user_db.update(user, {"display_name": changes.display_name})
-        except users.exceptions.UserNotExists:  # deleted since the session was read
-            raise fastapi.HTTPException(status_code=401, detail="Unauthorized") from None
-        return Read.model_validate(updated)
+    # The library's routes for the signed-in account. Its routes for other accounts, `/{id}`,
+    # are for a superuser, and an App of this module has none: they are not mounted.
+    accounts = library.get_users_router(Read, Update)
+    accounts.routes = [route for route in accounts.routes if route.path == "/me"]
+    router.include_router(accounts)
 
     return router, current_user
 
