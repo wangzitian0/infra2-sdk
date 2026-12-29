@@ -273,7 +273,9 @@ def test_app_template_healthcheck_requires_healthy_status_body(
     # unqualified search registries (#518).
     for svc_name, svc in base_compose["services"].items():
         image = svc["image"]
-        assert image.startswith(("docker.io/", "${TESTKIT_")), (svc_name, image)
+        if ":-" in image and image.endswith("}"):
+            image = image.split(":-", 1)[1][:-1]
+        assert image.startswith(("docker.io/", "ghcr.io/")), (svc_name, svc["image"])
     for data in (base_compose, template):
         for svc_name, svc in data["services"].items():
             test_cmd = (svc.get("healthcheck") or {}).get("test") or []

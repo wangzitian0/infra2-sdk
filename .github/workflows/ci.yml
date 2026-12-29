@@ -417,8 +417,16 @@ jobs:
           ! command -v docker
           command -v podman >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq podman)
           mkdir -p ~/.docker/cli-plugins
-          curl -fsSL "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-$(uname -m)" \
+          arch="$(uname -m)"
+          bin="docker-compose-linux-${arch}"
+          case "$arch" in
+            x86_64) expected_sha="cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359" ;;
+            aarch64) expected_sha="e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce" ;;
+            *) echo "::error::unsupported architecture: $arch" >&2; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/docker/compose/releases/download/v5.8.1/${bin}" \
             -o ~/.docker/cli-plugins/docker-compose
+          echo "${expected_sha}  ${HOME}/.docker/cli-plugins/docker-compose" | sha256sum -c -
           chmod +x ~/.docker/cli-plugins/docker-compose
           if systemctl --user enable --now podman.socket 2>/dev/null; then
             sock="unix:///run/user/$(id -u)/podman/podman.sock"
@@ -429,7 +437,10 @@ jobs:
             echo "CONTAINER_HOST=$sock" >> "$GITHUB_ENV"
           fi
           for _ in $(seq 1 25); do [ -S "${sock#unix://}" ] && break; sleep 0.2; done
-          test -S "${sock#unix://}"
+          if [ ! -S "${sock#unix://}" ]; then
+            cat "$RUNNER_TEMP/podman-service.log" 2>/dev/null || true
+            exit 1
+          fi
           podman --version
           podman compose version
       - name: Start postgres, redis, and s3 with testkit under Podman
@@ -479,7 +490,9 @@ jobs:
           app, wheel = Path(sys.argv[1]), sys.argv[2]
           pyproject = app / "pyproject.toml"
           text = pyproject.read_text(encoding="utf-8")
-          text = re.sub(r'"infra2-sdk\[([^\]]*)\] @ [^"]+"', r'"infra2-sdk[\1]"', text)
+          pattern = r'"infra2-sdk\[([^\]]*)\] @ [^"]+"'
+          assert len(re.findall(pattern, text)) == 1, "starter/pyproject.toml: one infra2-sdk URL dependency"
+          text = re.sub(pattern, r'"infra2-sdk[\1]"', text)
           pyproject.write_text(
               text + f'\n[tool.uv.sources]\ninfra2-sdk = {{ path = "vendor/{wheel}" }}\n',
               encoding="utf-8",
@@ -487,6 +500,7 @@ jobs:
           dockerfile = app / "Dockerfile"
           text = dockerfile.read_text(encoding="utf-8")
           anchor = "COPY pyproject.toml uv.lock ./"
+          assert text.count(anchor) == 1, "starter/Dockerfile: one COPY of pyproject.toml and uv.lock"
           dockerfile.write_text(
               text.replace(anchor, "COPY vendor ./vendor\n" + anchor), encoding="utf-8"
           )
@@ -501,7 +515,10 @@ jobs:
           PY
           cd "$app"
           uv lock
-          podman compose up --build --wait
+          podman compose up --build --wait || {
+            podman compose logs --tail 40 check app || true
+            exit 1
+          }
           podman compose logs --no-log-prefix check
           curl --fail --silent http://127.0.0.1:8000/health | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "healthy"'
           curl --fail --silent http://127.0.0.1:8000/api/items | grep -qx '\[\]'
