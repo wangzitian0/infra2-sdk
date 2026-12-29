@@ -472,10 +472,11 @@ jobs:
           docker --version && docker compose version'
       - name: Verify headless Chromium launches in the devenv image
         run: |
+          docker run --rm --user 0 infra2-devenv:local sh -c 'test ! -e /root/.cache/ms-playwright && test ! -e /home/dev/.cache/ms-playwright'
           docker run --rm infra2-devenv:local bash -euo pipefail -c '
             cd /tmp
             uv venv
-            uv pip install playwright
+            uv pip install "playwright==1.66.1"
             .venv/bin/playwright install chromium
             .venv/bin/python -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = p.chromium.launch(); page = b.new_page(); page.set_content(\"<h1>ok</h1>\"); assert page.text_content(\"h1\") == \"ok\"; b.close(); p.stop(); print(\"CHROMIUM_OK\")"
           '
