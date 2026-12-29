@@ -21,7 +21,7 @@ Staging, with a real LLM call, before an App moves to the release.
 | `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The check `health` of the SDK, which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
 | `journey.py` | One user journey against a running slot, under one trace id (below); it is in the image |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
-| `compose.yaml`, `testkit.env` | The App template of [the testkit](../../docs/testkit.md) from the files of this tree, with the settings of the Canary and `s3-init`, `worker` and `reminders` on top; the client id, key and model answer that the Canary asks of the stand-ins |
+| `compose.yaml`, `testkit.override.yaml`, `testkit.env` | The App template of [the testkit](../../docs/testkit.md) from the files of this tree, with the settings of the Canary (the override) and `s3-init`, `worker` and `reminders` on top; the client id, key and model answer that the Canary asks of the stand-ins |
 | `ui.py` | The page at `/` |
 
 For a minimal new FastAPI App template with zero Canary probes or file renames, see [starter/README.md](../../starter/README.md).
