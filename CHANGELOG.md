@@ -29,6 +29,7 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `app-images-verify.yml`, `app-images-publish.yml`, and `app-release-tag.yml` at the pinned SDK
   tag (kept in sync by `scripts/bump_version.sh`), with the inline `publish-image` registry script
   removed (#523).
+- **`testkit`**: documented in `docs/testkit.md` that the `database` / `migrated_database` fixtures require the `postgres` extra (`infra2-sdk[postgres]`) and that a stopped optional stand-in started by service name (without `COMPOSE_PROFILES`) reads `skip <name>: not started` while one enabled in `COMPOSE_PROFILES` fails the check (#563).
 
 ## [4.19.1] - 2026-12-29
 

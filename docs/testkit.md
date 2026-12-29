@@ -37,7 +37,10 @@ and starts the App. `openpanel`, `llm` and `prefect` are on demand by Compose pr
   deletes where there is something to delete. `docker compose logs check` has one line for each,
   with what it did and how long it took, and names each broken one. `up` fails when one is
   broken, and the App does not start. What the check sends is not in `/received` or `/signals`
-  (it is in `/checks` of each receiver).
+  (it is in `/checks` of each receiver). An optional stand-in (`openpanel`, `llm`, `prefect`)
+  started by service name on the command line (without `COMPOSE_PROFILES`) and later stopped reads
+  `skip <name>: not started`, so the check passes; a stand-in enabled in `COMPOSE_PROFILES` fails
+  the check when stopped.
 - **Settings of the App** go into `compose.override.yaml` next to `compose.yaml`:
 
   ```yaml
@@ -208,6 +211,10 @@ code:
 `TESTKIT_ALLOW_EXTERNAL_DB=1` is set (the error names the variable and never prints the
 password). It creates the database outside the teardown `try` block, so a duplicate name never
 drops an existing database.
+
+The `migrated_database` and `database` fixtures (and `test_database`) require the `postgres`
+extra (`infra2-sdk[postgres]`, which provides `psycopg`); without it, tests fail with
+`ModuleNotFoundError`.
 
 In a sandbox with no container runtime, unit tests (including the `standin_env` and
 non-stand-in refusal tests) run without Docker; tests using `migrated_database` / `database`
