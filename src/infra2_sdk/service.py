@@ -41,6 +41,7 @@ from infra2_sdk._core import (
 from infra2_sdk._telemetry_runtime import flush_pipeline, process_identity, start_process
 from infra2_sdk.analytics import flush_analytics
 from infra2_sdk.config import EnvironmentManifest, _redaction_keys
+from infra2_sdk.storage import S3UnavailableError, unavailable_store
 from infra2_sdk.telemetry import redact
 
 _HTTP_OK = 200
@@ -431,6 +432,52 @@ def _release_info(name: str) -> dict[str, str]:
     return info
 
 
+def _store_error_classes() -> tuple[type[BaseException], ...]:
+    """Return installed storage exception classes to inspect for 503 mapping."""
+    classes: list[type[BaseException]] = [S3UnavailableError]
+    for module_name, attr_names in (
+        ("psycopg", ("OperationalError",)),
+        ("sqlalchemy.exc", ("DBAPIError", "TimeoutError", "DisconnectionError")),
+        ("redis.exceptions", ("ConnectionError", "TimeoutError")),
+        (
+            "botocore.exceptions",
+            (
+                "ConnectionError",
+                "ConnectionClosedError",
+                "ReadTimeoutError",
+                "IncompleteReadError",
+                "ClientError",
+            ),
+        ),
+    ):
+        try:
+            mod = __import__(module_name, fromlist=attr_names)
+        except ImportError:
+            continue
+        for attr in attr_names:
+            cls = getattr(mod, attr, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                classes.append(cls)
+    return tuple(classes)
+
+
+def _register_store_error_handlers(app: Any, json_response_cls: Any) -> None:
+    """Map unreachable/timed-out storage errors to 503 with one redacted warning log."""
+
+    async def _handle_store_unavailable(_request: Any, exc: BaseException) -> Any:
+        store = unavailable_store(exc)
+        if store is None:
+            raise exc
+        said = next(iter(str(exc).splitlines()), "")
+        _LOGGER.warning("store unavailable (%s): %s", store, redact(said))
+        return json_response_cls(status_code=503, content={"detail": f"{store}_unavailable"})
+
+    existing = getattr(app, "exception_handlers", {})
+    for exc_cls in _store_error_classes():
+        if exc_cls not in existing:
+            app.add_exception_handler(exc_cls, _handle_store_unavailable)
+
+
 def init_service(
     app: Any,
     name: str,
@@ -442,8 +489,16 @@ def init_service(
     check_timeout_seconds: float = _DEFAULT_CHECK_TIMEOUT_SECONDS,
     cache_seconds: float = 5.0,
     log_level: int | None = logging.INFO,
+    store_error_handlers: bool = True,
 ) -> None:
     """Mount the health routes and the request-ID middleware, and start logs and telemetry.
+
+    When ``store_error_handlers`` is true (default), installs FastAPI exception handlers that map
+    unreachable, lost, or timed-out PostgreSQL, Redis, and S3 errors (via
+    ``infra2_sdk.storage.unavailable_store``) to HTTP 503 ``{"detail": "<store>_unavailable"}``
+    with one redacted warning log. Schema errors, constraint violations, statement timeouts,
+    deadlocks, and missing S3 keys are re-raised as 500 (or handled by a more specific App
+    handler). Handlers the App already registered for those exact classes are left untouched.
 
     A request body is at most 1 MiB, because FastAPI reads it before it asks who sends it. A
     larger one gets 413. An App that takes more says so with FastAPI's own ``max_body_size``, on
@@ -518,6 +573,8 @@ def init_service(
 
     app.state.service_release = release_info
     setattr(app.state, _INITIALIZED_ATTR, name)
+    if store_error_handlers:
+        _register_store_error_handlers(app, JSONResponse)
 
     orig_stack = app.build_middleware_stack
     # The default bound is outside every middleware of the App, so one that reads a body is bounded

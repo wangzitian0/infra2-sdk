@@ -1003,3 +1003,189 @@ def test_critical_failures_cover_non_probe_verdicts_and_nightly_verdicts() -> No
     unknown_body = {**base_body, "nightly_verdicts": "unknown"}
     parsed_unknown = HealthResponse.model_validate(unknown_body)
     assert parsed_unknown.critical_failures() == ()
+
+
+def test_init_service_maps_store_unavailable_to_503_with_redacted_log(caplog) -> None:
+    import socket
+
+    import botocore.exceptions
+    import psycopg
+    import redis.exceptions
+    import sqlalchemy
+    import sqlalchemy.exc
+
+    from infra2_sdk.storage import Postgres, S3NotFoundError, S3UnavailableError
+
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "source": "store-503-test",
+            "fields": [{"field": "database_url", "env": "DATABASE_URL", "sensitive": True}],
+        }
+    )
+    app = FastAPI()
+    init_service(app, "store-503-api", manifest=manifest, log_level=None)
+
+    # Pick a closed local TCP port so Postgres.async_session() hits a real refused connection.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    stopped_db = Postgres(
+        url=f"postgresql://app:pg-top-secret@127.0.0.1:{closed_port}/app",
+        connect_timeout=1.0,
+    )
+
+    @app.get("/pg-session")
+    async def pg_session() -> dict[str, Any]:
+        async with stopped_db.async_session() as session:
+            await session.execute(sqlalchemy.text("SELECT 1"))
+        return {"ok": True}
+
+    @app.get("/pg-direct")
+    def pg_direct() -> None:
+        raise psycopg.OperationalError(
+            "connection failed to postgresql://app:pg-top-secret@db:5432/app\nDETAIL: secret-row"
+        )
+
+    @app.get("/redis-down")
+    def redis_down() -> None:
+        raise redis.exceptions.ConnectionError("redis://:redis-top-secret@redis:6379/0 refused")
+
+    @app.get("/s3-down")
+    def s3_down() -> None:
+        raise botocore.exceptions.EndpointConnectionError(endpoint_url="http://s3.internal:9000")
+
+    @app.get("/s3-wrapped")
+    def s3_wrapped() -> None:
+        raise S3UnavailableError("S3 unavailable: secret=s3-top-secret")
+
+    @app.get("/s3-503")
+    def s3_503() -> None:
+        raise botocore.exceptions.ClientError(
+            {"Error": {"Code": "ServiceUnavailable"}, "ResponseMetadata": {"HTTPStatusCode": 503}},
+            "GetObject",
+        )
+
+    # Counter-examples: must NOT become 503.
+    @app.get("/pg-missing-col")
+    def pg_missing_col() -> None:
+        raise sqlalchemy.exc.ProgrammingError(
+            "SELECT missing FROM users", {}, psycopg.errors.UndefinedColumn("missing")
+        )
+
+    @app.get("/pg-integrity")
+    def pg_integrity() -> None:
+        raise sqlalchemy.exc.IntegrityError(
+            "INSERT INTO users", {}, psycopg.errors.UniqueViolation("dup")
+        )
+
+    @app.get("/pg-stmt-timeout")
+    def pg_stmt_timeout() -> None:
+        raise sqlalchemy.exc.OperationalError(
+            "SELECT pg_sleep(99)", {}, psycopg.errors.QueryCanceled("statement timeout")
+        )
+
+    @app.get("/pg-deadlock")
+    def pg_deadlock() -> None:
+        raise sqlalchemy.exc.OperationalError(
+            "UPDATE users", {}, psycopg.errors.DeadlockDetected("deadlock")
+        )
+
+    @app.get("/s3-missing-key")
+    def s3_missing_key() -> None:
+        raise botocore.exceptions.ClientError(
+            {"Error": {"Code": "NoSuchKey"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
+            "GetObject",
+        )
+
+    @app.get("/s3-not-found")
+    def s3_not_found() -> None:
+        raise S3NotFoundError("no such key")
+
+    @app.get("/redis-auth")
+    def redis_auth() -> None:
+        raise redis.exceptions.AuthenticationError("invalid password redis-top-secret")
+
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            for path, expected_detail in (
+                ("/pg-session", "postgres_unavailable"),
+                ("/pg-direct", "postgres_unavailable"),
+                ("/redis-down", "redis_unavailable"),
+                ("/s3-down", "s3_unavailable"),
+                ("/s3-wrapped", "s3_unavailable"),
+                ("/s3-503", "s3_unavailable"),
+            ):
+                caplog.clear()
+                with caplog.at_level(logging.WARNING, logger="infra2_sdk.service"):
+                    resp = client.get(path)
+                assert resp.status_code == 503, f"{path}: {resp.status_code} {resp.text}"
+                assert resp.json() == {"detail": expected_detail}
+                warnings = [r for r in caplog.records if r.name == "infra2_sdk.service"]
+                assert len(warnings) == 1, f"{path} logged {len(warnings)} warnings"
+                msg = warnings[0].getMessage()
+                assert "pg-top-secret" not in msg
+                assert "redis-top-secret" not in msg
+                assert "s3-top-secret" not in msg
+                assert "secret-row" not in msg
+
+            for path in (
+                "/pg-missing-col",
+                "/pg-integrity",
+                "/pg-stmt-timeout",
+                "/pg-deadlock",
+                "/s3-missing-key",
+                "/s3-not-found",
+                "/redis-auth",
+            ):
+                caplog.clear()
+                with caplog.at_level(logging.WARNING, logger="infra2_sdk.service"):
+                    resp = client.get(path)
+                assert resp.status_code == 500, f"{path}: expected 500, got {resp.status_code}"
+                assert not [r for r in caplog.records if r.name == "infra2_sdk.service"]
+    finally:
+        stopped_db.close()
+
+
+def test_init_service_store_error_handlers_can_be_disabled_and_respect_app_handlers() -> None:
+    import psycopg
+
+    disabled = FastAPI()
+    init_service(disabled, "no-store-handlers", log_level=None, store_error_handlers=False)
+
+    @disabled.get("/down")
+    def disabled_down() -> None:
+        raise psycopg.OperationalError("connection refused")
+
+    with TestClient(disabled, raise_server_exceptions=False) as client:
+        assert client.get("/down").status_code == 500
+
+    custom = FastAPI()
+
+    @custom.exception_handler(psycopg.OperationalError)
+    async def _custom_pg(_request: Request, _exc: psycopg.OperationalError) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": "app_custom_pg"})
+
+    seen_500: list[str] = []
+
+    @custom.exception_handler(500)
+    async def _custom_500(_request: Request, exc: Exception) -> JSONResponse:
+        seen_500.append(type(exc).__name__)
+        return JSONResponse(status_code=500, content={"detail": "app_500"})
+
+    init_service(custom, "custom-handlers", log_level=None)
+
+    @custom.get("/pg-down")
+    def custom_pg_down() -> None:
+        raise psycopg.OperationalError("connection refused")
+
+    @custom.get("/pg-bug")
+    def custom_pg_bug() -> None:
+        raise psycopg.errors.UndefinedColumn("missing")
+
+    with TestClient(custom, raise_server_exceptions=False) as client:
+        assert client.get("/pg-down").json() == {"detail": "app_custom_pg"}
+        resp = client.get("/pg-bug")
+        assert resp.status_code == 500
+        assert resp.json() == {"detail": "app_500"}
+        assert seen_500 == ["UndefinedColumn"]

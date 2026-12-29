@@ -31,7 +31,7 @@ from pydantic import AfterValidator, ConfigDict, Field
 
 from infra2_sdk._core import ContractModel, redact_value, require_optional
 from infra2_sdk.http import KeyedRateLimiter
-from infra2_sdk.storage import Postgres, Redis
+from infra2_sdk.storage import Postgres, Redis, unavailable_store
 
 __all__ = ("Auth", "AuthUser")
 
@@ -194,7 +194,7 @@ def _build(
     sql_errors = require_optional("sqlalchemy.exc", extra="auth")
     orm_errors = require_optional("sqlalchemy.orm.exc", extra="auth")
     require_optional("psycopg", extra="auth")
-    redis_errors = require_optional("redis.exceptions", extra="auth")
+    require_optional("redis.exceptions", extra="auth")
     Depends, HTTPException, Request = fastapi.Depends, fastapi.HTTPException, fastapi.Request
     Account = _account_table()
     _rate(login_limit)
@@ -205,6 +205,11 @@ def _build(
 
         def __init__(self) -> None:
             super().__init__(409, detail="The password changed meanwhile")
+
+    def _is_unavailable(exc: BaseException) -> bool:
+        return unavailable_store(exc) is not None or isinstance(
+            exc, (ConnectionError, TimeoutError)
+        )
 
     def unavailable(exc: BaseException | str, address: str = "") -> Exception:
         # The first line only: the lines of a database error that follow can quote a whole row.
@@ -300,7 +305,9 @@ def _build(
         name = hashlib.sha256("\0".join(who).encode("utf-8", "surrogatepass")).hexdigest()
         try:
             allowed, retry_after = await limiter(kind, rate).async_hit(f"{kind}/{name}")
-        except (redis_errors.RedisError, OSError) as exc:
+        except Exception as exc:
+            if not _is_unavailable(exc):
+                raise
             raise unavailable(exc) from None
         if allowed:
             return name
@@ -319,7 +326,9 @@ def _build(
                 raise
             except orm_errors.StaleDataError:  # deleted since it was read
                 raise HTTPException(401, detail="Unauthorized") from None
-            except (sql_errors.SQLAlchemyError, OSError) as exc:
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
                 raise unavailable(exc, resolve_db_url()) from None
 
         async def get(self, id: uuid.UUID) -> Any:
@@ -473,7 +482,9 @@ def _build(
             if attempt is not None:  # the right password: earlier mistakes count no more
                 try:
                     await limiter("login", login_limit).async_clear(f"login/{attempt}")
-                except (redis_errors.RedisError, OSError) as exc:
+                except Exception as exc:
+                    if not _is_unavailable(exc):
+                        raise
                     raise unavailable(exc) from None
             return user
 
@@ -542,7 +553,9 @@ def _build(
                 return None
             try:
                 held = await self.redis.get(f"{self.key_prefix}{token}")
-            except (redis_errors.RedisError, OSError) as exc:
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
                 raise unavailable(exc) from None
             if held is None:
                 return None
@@ -569,7 +582,9 @@ def _build(
                 *_, ((_, last),) = await steps.execute()
                 # As long as its longest session, which a shorter `session_seconds` leaves longer.
                 await self.redis.expireat(listing, math.ceil(last))
-            except (redis_errors.RedisError, OSError) as exc:
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
                 raise unavailable(exc) from None
             return token
 
@@ -577,7 +592,9 @@ def _build(
             try:
                 await super().destroy_token(token, user)
                 await self.redis.zrem(f"{self.listed}{user.id}", token)
-            except (redis_errors.RedisError, OSError) as exc:
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
                 raise unavailable(exc) from None
 
         async def end_all(self, user_id: uuid.UUID) -> None:
@@ -588,7 +605,9 @@ def _build(
                     tokens = [t.decode() if isinstance(t, bytes) else t for t in batch]
                     await self.redis.delete(*(f"{self.key_prefix}{token}" for token in tokens))
                     await self.redis.zrem(listing, *tokens)
-            except (redis_errors.RedisError, OSError) as exc:
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
                 raise unavailable(exc) from None
 
     async def sessions() -> Any:

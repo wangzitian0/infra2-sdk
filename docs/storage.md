@@ -14,6 +14,7 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 | `S3` | `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION`, `S3_USE_PATH_STYLE` | `.client(public=False, **kwargs)`: a `boto3` client; `.put_bytes(key, data, content_type="application/octet-stream")`; `.get_bytes(key)`; `.aput_bytes(key, data, content_type="application/octet-stream")`; `.aget_bytes(key)`; `.ensure_bucket()`; `.presign_get(key, expires_in=3600, public=True)`; `.probe(write=False)` |
 | `S3NotFoundError` | — | `LookupError` raised by `get_bytes`/`aget_bytes` only on a missing object key (`NoSuchKey`, or HTTP `404` with code `404` or `NotFound`) |
 | `S3UnavailableError` | — | `RuntimeError` raised by `put_bytes`/`aput_bytes` on any failure, and by `get_bytes`/`aget_bytes` on `NoSuchBucket`, unreachable endpoints, timeouts, or other failures; messages are redacted of `access_key_id` and `secret_access_key` |
+| `unavailable_store(exc)` | — | Returns `"postgres"`, `"redis"`, `"s3"`, or `None` when `exc` represents an unreachable, lost, or timed-out store (or an S3 5xx error); unwraps SQLAlchemy `DBAPIError.orig` and excludes schema errors, constraint violations, statement timeouts, deadlocks, missing S3 keys, and auth errors |
 
 ## Make one
 
@@ -67,6 +68,30 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
   under `sdk:probe:` (Redis), an object under `sdk/probe/` (S3), each removed again.
 - A probe fits `service.init_service(checks=...)` as it is:
   `checks={"postgres": db.probe}`.
+
+## Unavailable predicate
+
+`unavailable_store(exc)` is the single check used by `infra2_sdk.service` and `infra2_sdk.auth`
+to decide whether an exception means a store is unreachable, lost, or timed out (HTTP 503) rather
+than a fault of the App (HTTP 500):
+
+- **PostgreSQL (`"postgres"`):** `psycopg_pool.PoolTimeout`, `psycopg.errors.ConnectionTimeout`,
+  `psycopg` SQLSTATE class `08` (connection exceptions), `57P01` (`admin_shutdown`), `57P02`
+  (`crash_shutdown`), `57P03` (`cannot_connect_now`), `53300` (`too_many_connections`), exact
+  `psycopg.OperationalError` with `sqlstate=None`, SQLAlchemy `TimeoutError`,
+  `DisconnectionError` (including `InvalidatePoolError`), and `DBAPIError` whose
+  `connection_invalidated` is true or whose `orig` matches the PostgreSQL rules (or stdlib
+  `ConnectionError` / `TimeoutError`). Excludes `IntegrityError` (`23xxx`), `ProgrammingError`
+  (`42xxx`, such as `UndefinedColumn`), `QueryCanceled` (`57014`), `DeadlockDetected` (`40P01`),
+  and `ReadOnlySqlTransaction` (`25006`).
+- **Redis (`"redis"`):** `redis.exceptions.ConnectionError` (including `BusyLoadingError` and
+  `MaxConnectionsError`) and `redis.exceptions.TimeoutError`. Excludes `AuthenticationError`,
+  `AuthorizationError`, and `ResponseError`.
+- **S3 (`"s3"`):** `S3UnavailableError`, `botocore.exceptions` `ConnectionError` (excluding
+  `SSLError`), `ConnectionClosedError`, `ReadTimeoutError`, `IncompleteReadError`, and
+  `ClientError` with HTTP status `500`–`599` (or code `InternalError`, `ServiceUnavailable`, or
+  `SlowDown` when no HTTP status is present). Excludes `S3NotFoundError` and 4xx `ClientError`
+  such as `NoSuchKey`.
 
 ## Secrets
 

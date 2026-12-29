@@ -19,7 +19,14 @@ from opentelemetry.trace import StatusCode
 
 from infra2_sdk.config import EnvironmentManifest, assert_env
 from infra2_sdk.service import ProbeResult
-from infra2_sdk.storage import S3, Postgres, Redis, S3NotFoundError, S3UnavailableError
+from infra2_sdk.storage import (
+    S3,
+    Postgres,
+    Redis,
+    S3NotFoundError,
+    S3UnavailableError,
+    unavailable_store,
+)
 
 
 def test_postgres_from_env_dsn_connect_and_probe(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1321,3 +1328,139 @@ def test_postgres_async_engine_url_limits_pool_and_thread_isolation(
         assert "pwsecret505" not in str(bad_exc.value)
     finally:
         Postgres.close_pools()
+
+
+def test_unavailable_store_classifies_real_outages_and_rejects_counterexamples() -> None:
+    import psycopg_pool
+    import redis.exceptions
+    import sqlalchemy.exc
+
+    # --- Positive cases: PostgreSQL ---
+    assert unavailable_store(psycopg.OperationalError("connection refused")) == "postgres"
+    assert unavailable_store(psycopg.errors.ConnectionTimeout("timeout")) == "postgres"
+    assert unavailable_store(psycopg.errors.ConnectionFailure("lost")) == "postgres"
+    assert unavailable_store(psycopg.errors.ConnectionDoesNotExist("closed")) == "postgres"
+    assert unavailable_store(psycopg.errors.AdminShutdown("shutdown")) == "postgres"
+    assert unavailable_store(psycopg.errors.CrashShutdown("crash")) == "postgres"
+    assert unavailable_store(psycopg.errors.CannotConnectNow("starting")) == "postgres"
+    assert unavailable_store(psycopg.errors.TooManyConnections("full")) == "postgres"
+    assert unavailable_store(psycopg_pool.PoolTimeout("pool timeout")) == "postgres"
+    assert unavailable_store(sqlalchemy.exc.TimeoutError("queue full")) == "postgres"
+    assert unavailable_store(sqlalchemy.exc.DisconnectionError("lost")) == "postgres"
+    assert unavailable_store(sqlalchemy.exc.InvalidatePoolError("lost")) == "postgres"
+
+    sa_conn_lost = sqlalchemy.exc.OperationalError(
+        "SELECT 1", {}, psycopg.OperationalError("server closed the connection unexpectedly")
+    )
+    assert unavailable_store(sa_conn_lost) == "postgres"
+
+    sa_invalidated = sqlalchemy.exc.DatabaseError(
+        "SELECT 1", {}, psycopg.errors.InternalError("broken"), connection_invalidated=True
+    )
+    assert unavailable_store(sa_invalidated) == "postgres"
+
+    sa_os_conn = sqlalchemy.exc.OperationalError("SELECT 1", {}, ConnectionResetError("reset"))
+    assert unavailable_store(sa_os_conn) == "postgres"
+
+    # --- Positive cases: Redis ---
+    assert unavailable_store(redis.exceptions.ConnectionError("refused")) == "redis"
+    assert unavailable_store(redis.exceptions.BusyLoadingError("loading")) == "redis"
+    assert unavailable_store(redis.exceptions.MaxConnectionsError("max")) == "redis"
+    assert unavailable_store(redis.exceptions.TimeoutError("timeout")) == "redis"
+
+    # --- Positive cases: S3 ---
+    assert unavailable_store(S3UnavailableError("down")) == "s3"
+    assert (
+        unavailable_store(botocore.exceptions.EndpointConnectionError(endpoint_url="http://s3"))
+        == "s3"
+    )
+    assert (
+        unavailable_store(botocore.exceptions.ConnectTimeoutError(endpoint_url="http://s3")) == "s3"
+    )
+    assert unavailable_store(botocore.exceptions.ProxyConnectionError(proxy_url="http://p")) == "s3"
+    assert (
+        unavailable_store(botocore.exceptions.ConnectionClosedError(endpoint_url="http://s3"))
+        == "s3"
+    )
+    assert unavailable_store(botocore.exceptions.ReadTimeoutError(endpoint_url="http://s3")) == "s3"
+    assert (
+        unavailable_store(botocore.exceptions.IncompleteReadError(actual_bytes=1, expected_bytes=5))
+        == "s3"
+    )
+    s3_500 = botocore.exceptions.ClientError(
+        {"Error": {"Code": "InternalError"}, "ResponseMetadata": {"HTTPStatusCode": 500}},
+        "GetObject",
+    )
+    s3_503 = botocore.exceptions.ClientError(
+        {"Error": {"Code": "ServiceUnavailable"}, "ResponseMetadata": {"HTTPStatusCode": 503}},
+        "GetObject",
+    )
+    s3_no_status_503 = botocore.exceptions.ClientError(
+        {"Error": {"Code": "SlowDown"}},
+        "GetObject",
+    )
+    assert unavailable_store(s3_500) == "s3"
+    assert unavailable_store(s3_503) == "s3"
+    assert unavailable_store(s3_no_status_503) == "s3"
+
+    # --- Counter-examples: must NOT be 503 ---
+    assert unavailable_store(psycopg.errors.UndefinedColumn("no column")) is None
+    assert unavailable_store(psycopg.errors.UndefinedTable("no table")) is None
+    assert unavailable_store(psycopg.errors.UniqueViolation("dup")) is None
+    assert unavailable_store(psycopg.errors.QueryCanceled("statement timeout")) is None
+    assert unavailable_store(psycopg.errors.DeadlockDetected("deadlock")) is None
+    assert unavailable_store(psycopg.errors.ReadOnlySqlTransaction("read only")) is None
+    assert unavailable_store(psycopg.errors.CancellationTimeout("cancel timeout")) is None
+    assert unavailable_store(psycopg.errors.PipelineAborted("aborted")) is None
+
+    assert (
+        unavailable_store(
+            sqlalchemy.exc.ProgrammingError("SELECT x", {}, psycopg.errors.UndefinedColumn("x"))
+        )
+        is None
+    )
+    assert (
+        unavailable_store(
+            sqlalchemy.exc.IntegrityError("INSERT", {}, psycopg.errors.UniqueViolation("dup"))
+        )
+        is None
+    )
+    assert (
+        unavailable_store(
+            sqlalchemy.exc.OperationalError("SELECT 1", {}, psycopg.errors.QueryCanceled("timeout"))
+        )
+        is None
+    )
+    assert (
+        unavailable_store(
+            sqlalchemy.exc.OperationalError("UPDATE", {}, psycopg.errors.DeadlockDetected("dl"))
+        )
+        is None
+    )
+
+    assert unavailable_store(redis.exceptions.AuthenticationError("bad pass")) is None
+    assert unavailable_store(redis.exceptions.AuthorizationError("denied")) is None
+    assert unavailable_store(redis.exceptions.ResponseError("WRONGTYPE")) is None
+
+    assert unavailable_store(S3NotFoundError("missing")) is None
+    s3_404 = botocore.exceptions.ClientError(
+        {"Error": {"Code": "NoSuchKey"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
+        "GetObject",
+    )
+    s3_403 = botocore.exceptions.ClientError(
+        {"Error": {"Code": "AccessDenied"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+        "GetObject",
+    )
+    assert unavailable_store(s3_404) is None
+    assert unavailable_store(s3_403) is None
+    assert (
+        unavailable_store(botocore.exceptions.SSLError(endpoint_url="https://s3", error="cert"))
+        is None
+    )
+    assert unavailable_store(botocore.exceptions.NoCredentialsError()) is None
+
+    # Generic non-storage exceptions must return None.
+    assert unavailable_store(ConnectionRefusedError("external api")) is None
+    assert unavailable_store(TimeoutError("external api")) is None
+    assert unavailable_store(FileNotFoundError("missing file")) is None
+    assert unavailable_store(RuntimeError("bug")) is None

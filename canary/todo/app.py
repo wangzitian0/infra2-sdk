@@ -64,7 +64,14 @@ from infra2_sdk.service import (
     serve,
     sse_response,
 )
-from infra2_sdk.storage import S3, Postgres, Redis, S3NotFoundError, S3UnavailableError
+from infra2_sdk.storage import (
+    S3,
+    Postgres,
+    Redis,
+    S3NotFoundError,
+    S3UnavailableError,
+    unavailable_store,
+)
 from infra2_sdk.telemetry import (
     bind_log_context,
     current_request_id,
@@ -941,8 +948,8 @@ def _todo_health_extra() -> dict[str, Any]:
 
 def _db_unavailable_response(exc: Exception) -> JSONResponse | None:
     if not (
-        isinstance(exc, (_TodoStoreUnavailable, OSError))
-        or type(exc).__module__.startswith("psycopg")
+        isinstance(exc, (_TodoStoreUnavailable, ConnectionError, TimeoutError))
+        or unavailable_store(exc) == "postgres"
     ):
         return None
     scrubbed = redact(exc, extra_secrets=(CanarySettings.read(os.environ, "database_url"),))

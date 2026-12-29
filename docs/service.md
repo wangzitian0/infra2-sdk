@@ -9,7 +9,7 @@ text as SSE. Install the `fastapi` extra.
 
 | Name | What it gives |
 |---|---|
-| `init_service(app, name, *, checks=None, critical_checks=None, manifest=None, health_extra=None, check_timeout_seconds=2.0, cache_seconds=5.0, log_level=INFO)` | See below; mounts `/health` and `/api/health` (hidden from OpenAPI; an `/api/health` route that the App already has stays); a second call on the same app raises `RuntimeError` |
+| `init_service(app, name, *, checks=None, critical_checks=None, manifest=None, health_extra=None, check_timeout_seconds=2.0, cache_seconds=5.0, log_level=INFO, store_error_handlers=True)` | See below; mounts `/health` and `/api/health` (hidden from OpenAPI; an `/api/health` route that the App already has stays); a second call on the same app raises `RuntimeError` |
 | `ProbeResult(name, ok, detail="", duration_ms=0.0)` | The result of one check |
 | `CheckDetail(ok, detail, duration_ms, critical=False)` | One check verdict inside a `/health` body |
 | `HealthVerdict(name, ok=None, critical=False)` | One non-probe verdict inside a `/health` body (extra keys allowed); `ok=None` on a critical verdict is not a pass |
@@ -35,6 +35,16 @@ text as SSE. Install the `fastapi` extra.
 - The shutdown of the App sends buffered telemetry and flushes queued `analytics` events, 5 s at most.
 - `app.state.service_release` holds `version`, `git_sha` and, when they are set,
   `configuration_sha256`, `image_digest` (`HealthResponse.image_digest` optional schema field) and `release_id`.
+- With `store_error_handlers=True` (the default), it installs FastAPI exception handlers for
+  `S3UnavailableError` and the installed storage driver classes (`psycopg.OperationalError`,
+  `sqlalchemy.exc.DBAPIError` / `TimeoutError` / `DisconnectionError`,
+  `redis.exceptions.ConnectionError` / `TimeoutError`, and `botocore.exceptions` network /
+  `ClientError` classes). When `storage.unavailable_store(exc)` returns `"postgres"`, `"redis"`,
+  or `"s3"`, the handler logs one redacted warning line (first line only) and answers HTTP 503
+  with `{"detail": "<store>_unavailable"}`. All other exceptions (schema errors, constraint
+  violations, statement timeouts, deadlocks, missing S3 keys, auth errors) are re-raised so they
+  stay HTTP 500 or hit a more specific App handler. Handlers already registered on `app` for the
+  same exact class are kept. Pass `store_error_handlers=False` to disable all of them.
 
 ## `/health`
 

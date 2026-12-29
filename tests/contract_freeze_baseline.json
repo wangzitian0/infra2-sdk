@@ -44,6 +44,7 @@
     "storage.S3",
     "storage.S3NotFoundError",
     "storage.S3UnavailableError",
+    "storage.unavailable_store",
     "telemetry.Telemetry",
     "telemetry.bind_log_context",
     "telemetry.current_request_id",
