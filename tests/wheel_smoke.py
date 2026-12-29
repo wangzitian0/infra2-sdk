@@ -96,15 +96,15 @@ def _check_core() -> None:
     assert "wheel-secret-1" not in redact("leaked: wheel-secret-1")
     assert "staging.operation" in CELL_POLICIES
     assert STAGE_METADATA["policy_version"] == 1
-    # The wheel ships the testkit: its compose files and the file that they mount.
+    # The wheel ships the testkit: its compose files and the receivers.
     command = [sys.executable, "-m", "infra2_sdk.testkit", "compose-file"]
     compose = Path(subprocess.check_output(command, text=True).strip())
-    mounted = (
+    shipped = (
         compose,
         compose.with_name("testkit_app.yaml"),
         compose.parents[1] / "testkit.py",
     )
-    assert all(file.is_file() for file in mounted), mounted
+    assert all(file.is_file() for file in shipped), shipped
     assert CheckRow(id="smoke", argv=("echo", "ok"), needs=("running_service",)).resolve_cells()
 
 

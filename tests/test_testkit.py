@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import BaseModel
 from pydantic_ai import models
 
@@ -176,6 +177,19 @@ def test_the_check_names_what_is_broken_and_an_app_test_does_not_see_its_request
         for url in (llm, openpanel):
             assert get(f"{url}/received") == {"accepted": [], "refused": []}
             assert len(get(f"{url}/checks")) == 1
+
+
+def test_no_stand_in_mounts_a_path_of_the_host() -> None:
+    """The daemon may not see the files of the client: each volume is a named one of the file."""
+    path = subprocess.check_output([*CLI, "compose-file"], text=True).strip()
+    compose = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    # A named volume with `driver_opts` can be a folder of the host, and so can a file of
+    # `configs` or `secrets`.
+    assert not any(compose["volumes"].values()), compose["volumes"]
+    assert not {"configs", "secrets"} & compose.keys()
+    for name, service in compose["services"].items():
+        for volume in service.get("volumes", []):
+            assert str(volume).split(":")[0] in compose["volumes"], (name, volume)
 
 
 def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> None:

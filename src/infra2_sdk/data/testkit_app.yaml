@@ -31,14 +31,10 @@ x-settings: &settings
 services:
   otlp-signals:
     <<: *sdk
-    volumes: !override
-      - otlp-data:/data:ro
   openpanel:
     <<: *sdk
-    volumes: !reset []
   llm:
     <<: *sdk
-    volumes: !reset []
   prefect:
     profiles: !reset []
 

@@ -235,7 +235,7 @@ def test_a_commit_that_is_not_after_the_newest_tag_is_not_a_candidate(app) -> No
 
 
 def test_a_record_of_another_app_or_of_a_run_of_another_branch_is_ignored(app) -> None:
-    other_app = record(app["c4"], units=[f"app:finance_report@{app['c4']}"])
+    other_app = record(app["c4"], units=[f"app:other@{app['c4']}"])
     world = World(sources(app["c4"]))
     assert (
         go(app, [entry(other_app), entry(record(app["c4"]), branch="feat/x")], world)["action"]

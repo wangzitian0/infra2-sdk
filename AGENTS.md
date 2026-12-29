@@ -14,7 +14,7 @@ The single definition of the production reservation. Other tiers, skills and gat
 
 ## SDK role and contract boundaries
 
-The `infra2-sdk` repository owns the public code contract between `infra2` and downstream applications (`finance_report`, `truealpha`).
+The `infra2-sdk` repository owns the public code contract between `infra2` and downstream applications (`truealpha` and the Canary Todo).
 
 1. **Contract and open-protocol adapter boundary (P1):** Own pure data contracts, offline validators, and explicitly invoked open-protocol adapters (`boto3`, `psycopg`, `redis`, `httpx`, `fastapi`, `uvicorn`, `opentelemetry`, `pydantic-ai-slim`). Never add import-time I/O, network calls, or global provider configuration (`tests/test_architecture_guards.py`). Applications must run and pass CI with plain environment variables and zero `infra2` runtime dependency.
 2. **One source per fact and Manifest v3 supply chain (P2):** `EnvironmentManifest` (`contract_version == 3`) holds the application variable schema with platform supply metadata kept in `infra2`. Cross-repository generic libraries across 10 modules (`config`, `telemetry`, `analytics`, `http`, `service`, `storage`, `auth`, `llm`, `delivery`, `testkit`) live here so applications do not duplicate infrastructure logic. `LlmSettings.from_env()` reads `LLM_*_MODEL` roles directly from `shared_env.yaml` with no hardcoded model defaults.

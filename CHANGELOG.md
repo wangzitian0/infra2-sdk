@@ -26,6 +26,11 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 - **Canary Todo** row `sso`: reads the platform's login wall on `POST /api/users/register` too.
 - **Fixed, Canary Todo**: the script that reports a page load from the browser had one brace too
   many and never ran.
+- **`testkit` receivers run the published image**: `llm`, `openpanel` and `otlp-signals` run
+  `ghcr.io/wangzitian0/infra2-testkit:vX.Y.Z` of the SDK's version, as the App template does,
+  and mount no file of the host, so they also start where the Docker daemon does not see the
+  files of the client. `up`, and an App that includes the compose file, pull that image from
+  ghcr.io; `TESTKIT_IMAGE` names another one.
 
 ## [4.18.10] - 2026-12-29
 
