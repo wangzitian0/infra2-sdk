@@ -2,6 +2,15 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Fixed
+
+- **`ci`**: added `scripts/starter_pinned_check.sh` to the `starter-copy` job so CI verifies
+  `starter/` builds and serves `GET /api/items` (200) against its pinned release (`v4.19.2`),
+  while keeping release PRs working with the run's wheel when the pinned tag does not exist yet
+  (#560).
+
 ## [4.19.2] - 2026-12-29
 
 ### Added
