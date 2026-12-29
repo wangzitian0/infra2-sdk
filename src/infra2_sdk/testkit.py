@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 _STANDINS = ("postgres", "redis", "s3", "otlp", "openpanel", "llm", "prefect")
+_PROFILES = ("openpanel", "llm", "prefect")
 _SIGNALS = (("traces", "resourceSpans"), ("metrics", "resourceMetrics"), ("logs", "resourceLogs"))
 _OPENPANEL_FILES = {
     "/healthcheck": ("application/json", b'{"ok":true}'),
@@ -237,7 +238,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
         print(_compose_file())
     elif args.command == "down":
         # A service of a profile is removed only when its profile is named.
-        return _compose("--profile", "prefect", "down", "--volumes")
+        profiles = [item for name in _PROFILES for item in ("--profile", name)]
+        return _compose(*profiles, "down", "--volumes")
     else:
         # `otlp-signals` depends on the collector: its health is the health of both.
         services: list[str] = []

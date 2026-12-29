@@ -1,5 +1,5 @@
 # On top of the two files of the template, in the `include` of compose.yaml: what the Canary
-# changes in their services. The template has Prefect in a plain `up` already.
+# changes in their services. canary/todo/.env enables the openpanel, llm and prefect profiles.
 services:
   # The SDK image of the template, built from this tree.
   check:

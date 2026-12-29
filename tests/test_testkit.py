@@ -213,7 +213,10 @@ def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> 
     assert re.fullmatch(r"infra2-testkit-[a-z0-9_-]+-[0-9a-f]{8}", project), project
     prefix = f"compose --project-name {project} --file {compose_file}"
     assert up == f"{prefix} up --detach --wait --force-recreate otlp otlp-signals s3"
-    assert run("down") == f"{prefix} --profile prefect down --volumes"
+    assert (
+        run("down")
+        == f"{prefix} --profile openpanel --profile llm --profile prefect down --volumes"
+    )
     # Another directory is another project, also under the same name.
     other = tmp_path / "other" / tmp_path.name
     other.mkdir(parents=True)
@@ -283,3 +286,44 @@ def test_app_template_healthcheck_requires_healthy_status_body(
         server.should_exit = True
         thread.join(timeout=5.0)
         sock.close()
+
+
+def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> None:
+    """Optional stand-ins whose default Compose hostname does not resolve are skipped; an
+    explicit address that fails still fails the check (#498)."""
+    nowhere = "127.0.0.1:1"
+    env = os.environ | {
+        "DATABASE_URL": f"postgresql://u:p@{nowhere}/d",
+        "REDIS_URL": f"redis://{nowhere}/0",
+        "S3_ENDPOINT": f"http://{nowhere}",
+        "S3_BUCKET": "testkit",
+        "S3_ACCESS_KEY": "k",
+        "S3_SECRET_KEY": "s",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://{nowhere}",
+        "TESTKIT_OTLP_SIGNALS_URL": f"http://{nowhere}",
+        "OPENPANEL_API_URL": "http://openpanel:4400",
+        "OPENPANEL_CLIENT_ID": "testkit-client",
+        "LLM_PROVIDER": "openai-compatible",
+        "LLM_BASE_URL": "http://llm:8081/v1",
+        "LLM_API_KEY": "testkit-llm-key",
+        "PREFECT_API_URL": f"http://{nowhere}/api",
+        "NO_PROXY": "*",
+    }
+    run = subprocess.run(
+        [sys.executable, "-m", "infra2_sdk._testkit_check"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    lines = [line.split()[:2] for line in run.stdout.splitlines()]
+    assert run.returncode == 1, run.stderr
+    assert lines[:5] == [
+        ["FAIL", "postgres"],
+        ["FAIL", "redis"],
+        ["FAIL", "s3"],
+        ["FAIL", "otlp"],
+        ["FAIL", "prefect"],
+    ], run.stdout
+    assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout

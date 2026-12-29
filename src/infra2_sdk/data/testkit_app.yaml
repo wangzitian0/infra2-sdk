@@ -35,8 +35,6 @@ services:
     <<: *sdk
   llm:
     <<: *sdk
-  prefect:
-    profiles: !reset []
 
   check:
     <<: *sdk
@@ -52,9 +50,9 @@ services:
       redis: {condition: service_healthy}
       s3: {condition: service_healthy}
       otlp-signals: {condition: service_healthy}
-      openpanel: {condition: service_healthy}
-      llm: {condition: service_healthy}
-      prefect: {condition: service_healthy}
+      openpanel: {condition: service_healthy, required: false}
+      llm: {condition: service_healthy, required: false}
+      prefect: {condition: service_healthy, required: false}
 
   app:
     # A published file needs an image name. `pull_policy: build` builds `.` at each `up`, and

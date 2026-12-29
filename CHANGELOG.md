@@ -17,6 +17,9 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   masking consecutive addresses separated by `.`, `-`, `+`, or `%` (#517, #533).
 - **`redact`**: enclosing-URL lookup in pattern redaction uses binary search so values holding
   thousands of URLs stay linear (#535).
+- **`testkit` App template**: a plain `compose up` now starts `postgres`, `redis`, `s3` and `otlp`
+  only; `openpanel`, `llm` and `prefect` each live in a Compose profile of their own name
+  (`COMPOSE_PROFILES=...`), and `check` tests the stand-ins that are up (#498).
 - **`testkit` App template**: the local Compose `app` healthcheck parses `/health` JSON and
   requires `status == "healthy"` instead of accepting any HTTP 200 response (#528).
 
