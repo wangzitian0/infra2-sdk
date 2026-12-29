@@ -12,7 +12,7 @@ retries, and provider errors without provider text. Install the `llm` extra.
 | `LlmSettings` | `provider`, `api_key`, `base_url`, `large_model`, `small_model`, `multimodal_model`; `from_env()` reads `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_LARGE_MODEL`, `LLM_SMALL_MODEL`, `LLM_MULTIMODAL_MODEL` |
 | `DecodingSpec` | `decoding_version`, `thinking`, `temperature`, `top_p`, `seed`, `max_tokens`, `timeout` |
 | `create_llm_agent(call_site, *, role="small", settings=None, model=None, decoding=None, max_attempts=3, model_settings=None, capabilities=(), **agent_kwargs)` | A `pydantic_ai.Agent` |
-| `LlmReplayServer(recordings, *, upstream_url=None, upstream_api_key=None, rewrite=False, ignore_fields=(), ignore_patterns=(), host="127.0.0.1", port=0, environ=None)` | A local provider that replays recorded answers: `base_url`, `served`, `recorded`, `missed`, `unused()`, `start()`, `serve_forever()`, `close()` |
+| `LlmReplayServer(recordings=None, *, upstream_url=None, upstream_api_key=None, rewrite=False, ignore_fields=(), ignore_patterns=(), answer=None, api_key=None, host="127.0.0.1", port=0, environ=None)` | One local OpenAI-compatible stand-in with three modes (fixed answer, recordings, scripted replies): `base_url`, `port`, `served`, `recorded`, `missed`, `held`, `received`, `requests`, `checks`, `unused()`, `says(...)`, `hold(count=1)`, `release()`, `reset()`, `start()`, `serve_forever()`, `close()` |
 | `stream_text(agent, prompt, *, usage_limits=None, usage_out=None, **run_kwargs)` | An async iterator of each text delta when it arrives |
 
 ## Settings
@@ -60,11 +60,67 @@ retries, and provider errors without provider text. Install the `llm` extra.
 read or close the iterator. Pass it to `service.sse_response()`: a failure before the first
 delta is an HTTP 503 answer with no stream.
 
-## Replay recorded answers
+## Unit tests without HTTP (`TestModel`)
 
-Set `LLM_BASE_URL` of the App to `LlmReplayServer.base_url`. The App runs unchanged, with its
-own HTTP client, request shaping and response parsing. The SDK gives the mechanism; the App
-chooses the recordings and what varies.
+For unit tests that do not need to exercise HTTP serialization or client retries, pass
+`pydantic_ai.models.test.TestModel` directly to `create_llm_agent`:
+
+```python
+from pydantic import BaseModel
+from pydantic_ai.models.test import TestModel
+
+from infra2_sdk.llm import create_llm_agent
+
+
+class Summary(BaseModel):
+    headline: str
+
+
+agent = create_llm_agent(
+    "orders.summary",
+    model=TestModel(custom_output_args={"headline": "ok"}),
+    output_type=Summary,
+)
+result = agent.run_sync("summarize order 1")
+assert result.output == Summary(headline="ok")
+```
+
+## Fake model server (fixed, replay, scripted)
+
+`LlmReplayServer` is the single HTTP model stand-in shared by `infra2_sdk.llm` and
+`infra2_sdk.testkit` (`python -m infra2_sdk.testkit serve llm`). Set `LLM_BASE_URL` of the App
+to `LlmReplayServer.base_url`. The App runs unchanged, with its own HTTP client, request
+shaping and response parsing. It supports three modes:
+
+1. **Fixed answer** (`answer=...` / `TESTKIT_LLM_ANSWER`): answers every valid request with the
+   given text (or, when the request offers tools, as the arguments of the first tool call).
+2. **Recordings directory** (`recordings=...` / `TESTKIT_LLM_RECORDINGS`): serves recorded
+   answers (and records missing ones when `upstream_url` is given). A request with no matching
+   recording answers HTTP 400 (`replay_miss`), never a made-up answer.
+3. **Scripted replies** (Python methods and HTTP `/control/*` endpoints): tests register
+   substring rules with `says(text_in_the_prompt, reply, tool_calls=...)`, hold/release
+   in-flight requests with `hold(count=1)` / `release()`, inspect received requests (including
+   extracted `prompt` and `pictures` from `image_url` content parts) via `received` /
+   `requests`, and clear scripted state with `reset()`.
+
+Requests matching `model == "testkit-check"` bypass holds and are isolated under `GET /checks`
+so template health checks never pollute test assertions. When `api_key=...` is set (as in
+`testkit` via `TESTKIT_LLM_API_KEY`), requests must send `Authorization: Bearer <api_key>`, a
+path ending in `/chat/completions`, a `model`, and a non-empty `messages` list; refused requests
+are logged under `received["refused"]`.
+
+### HTTP inspection and control endpoints
+
+| Request | What it does |
+|---|---|
+| `GET /stats` | `{"served", "recorded", "missed", "unused"}` |
+| `GET /received` | `{"accepted": [{"path", "body", "prompt", "pictures"}], "refused": [{"path", "why"}]}` |
+| `GET /requests` | `{"requests": [...], "held": <int>, "hold_remaining": <int>}` |
+| `GET /checks` | Isolated `testkit-check` requests |
+| `POST /control/says` | Body: `{"match": "<substring>", "reply": <str\|obj\|list>}` or `{"match": "...", "tool_calls": [{"name": "...", "arguments": ...}]}` |
+| `POST /control/hold` | Body: `{"count": 1}` — holds the next `count` non-check requests until release |
+| `POST /control/release` | Releases all held requests and clears remaining hold count |
+| `POST /control/reset` | Clears scripted rules, request logs, checks, holds, and counters |
 
 ```bash
 # Replay (CI, local, compose): no key, no network.

@@ -74,7 +74,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "auth": {"_core", "storage"},
     "llm": {"_core", "_llm_replay", "telemetry"},
     "delivery": {"_core", "_runner", "_schema_gate", "config"},
-    "testkit": set(),
+    "testkit": {"_llm_replay"},
 }
 
 EXPECTED_EXTRAS = frozenset(
