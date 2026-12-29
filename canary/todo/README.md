@@ -36,7 +36,7 @@ step (`COMPONENT_STEPS`).
 | Component | What the user does | Steps of the journey |
 |---|---|---|
 | PostgreSQL | register; add, list, move to another day, complete, delete a task; see only their own | `register`, `create`, `list`, `mine`, `move`, `update`, `delete_todo`, `todo_gone` |
-| Redis | sign in and out; keep the chosen view; read everyone's list from the feed | `login`, `session_start`, `session_view`, `session_end`, `logout` |
+| Redis | sign in and out; change the password; sign out everywhere; be refused after too many wrong passwords; keep the chosen view; read everyone's list from the feed | `login`, `session_start`, `session_view`, `session_end`, `change_password`, `sign_out_everywhere`, `sign_in_limit`, `logout` |
 | S3 | upload an avatar, download it through the App, open its signed URL, compare, delete | `avatar_upload`, `avatar_download`, `avatar_link`, `avatar_delete`, `avatar_gone` |
 | LLM | ask for the weekly report over the demo | `seed`, `summary` (`--summary`) |
 | Prefect | "remind me in ten seconds"; the page shows the message | `remind`, `reminder` |
@@ -58,15 +58,16 @@ remind, the weekly report (over their own todos) and the avatar. Only the author
 another user gets 403. A title is one line of at most 200 characters, since everyone reads it, and
 one account holds at most 200 todos (409 after that): the list is read in full. A
 todo from before the accounts has no author and stays as it is. The
-accounts are those of [`infra2_sdk.auth`](../../docs/auth.md): email and password, no mail, no
-rate limit, so put one in front before the App is open to the internet. The login wall of the
+accounts are those of [`infra2_sdk.auth`](../../docs/auth.md): email and password, no mail, and
+limits on sign-in and sign-up. Behind a proxy, name the caller for those limits
+([Limits on attempts](../../docs/auth.md#limits-on-attempts)). The login wall of the
 platform (`GET /api/auth/me`) is separate and unchanged. The row `sso` of the runtime hooks reads
 that wall on `POST /api/users/register` too: the App's own 401 would hide a missing wall on the
 other routes. An App that is meant to be open to the public drops that row's register check.
 
-The weekly report takes 5 requests a minute from one account and 30 from all together. Before the
-App is opened to the public, also: a rate limit for register and sign-in (many accounts share the
-30). The limit of 200 todos is per account, so without it many accounts make a long list.
+The weekly report takes 5 requests a minute from one account and 30 from all together. The limit
+of 200 todos is per account, so many accounts make a long list: before the App is opened to the
+public, consider `registration="first"` or `"closed"`.
 
 The feed: each change bumps a version in Redis, and a read that finds no list of that version
 builds it from PostgreSQL (`feed.py`). It lives 15 seconds at most. Without Redis the list comes

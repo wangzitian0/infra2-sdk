@@ -5,7 +5,15 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 ## Unreleased
 
 - **New module `auth`** (extra `auth`): accounts with an email and a password, by FastAPI Users on
-  the App's Postgres and Redis. Public names `auth.Auth` and `auth.AuthUser` (`docs/auth.md`).
+  the App's Postgres and Redis. Public names `auth.Auth` and `auth.AuthUser` (`docs/auth.md`):
+  register, sign in, change the password, sign out here or everywhere, delete the account; limits
+  on attempts, a sign-up policy, hooks, and `python -m infra2_sdk.auth` for the operator. The
+  extra needs SQLAlchemy 2.0.
+- **Incompatible**: an App with `init_service` refuses a request body over 1 MiB (413). Set
+  `FastAPI(max_body_size=...)` or a route's `max_body_size` for larger uploads. The extras
+  `fastapi` and `auth` need `fastapi>=0.164`.
+- **Canary Todo**: change the password and sign out everywhere on the page. `journey.py` takes
+  both and sends wrong passwords until one is refused with 429.
 - **Incompatible for a caller of the Canary Todo**: a request that writes, the weekly report
   included, needs a signed-in user; only the author changes a todo. The list stays readable
   without signing in.
