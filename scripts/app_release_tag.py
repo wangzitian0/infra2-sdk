@@ -19,13 +19,17 @@ Then, in this order:
 4. the git tag is created at the commit through the API, and an existing tag fails the run.
 
 The images come first, so a run that stops leaves no git tag without images. The next run
-resumes: it finds the commit whose images already carry the version and finishes it. If GitHub
-refuses to create a tag with HTTP 403 requiring the `workflows` permission (because
-`.github/workflows` on that commit differs from `main` tip), that commit and version are
-skipped without failing the run, and the next free patch version is tried for the remaining
-eligible commits newest-first. If no eligible commit can be tagged, the run exits 0 with no
-action. A tag pushed with the `GITHUB_TOKEN` of a workflow starts no workflow that runs on a
-tag push, so the rename of the images cannot be left to one.
+resumes: it finds the commit whose images already carry the version and finishes it. GitHub
+sends `X-Accepted-Github-Permissions: contents=write; contents=write,workflows=write` on every
+403 from `POST /repos/{repo}/git/refs`, so a skip is allowed only when `.github/workflows` on
+the commit actually differs from `origin/<branch>`. For a non-resumed commit whose workflows
+differ, the commit is skipped before any image is promoted and the version is kept for the next
+candidate. For a resumed commit whose workflows differ and that hits HTTP 403 with `workflows`
+in the permission header, that commit and version are skipped and the next free patch version is
+tried for the remaining eligible commits newest-first. A 403 when `.github/workflows` does not
+differ from `origin/<branch>` fails the run with exit code 1. If no eligible commit can be
+tagged, the run exits 0 with no action. A tag pushed with the `GITHUB_TOKEN` of a workflow
+starts no workflow that runs on a tag push, so the rename of the images cannot be left to one.
 
 The verdict is read from the fields `schema`, `env`, `phase`, `verdict`, `subject`, `units` and
 `finished_at` of a stage record and from the `head_branch` and `records` of its run; infra2
@@ -205,6 +209,38 @@ def _is_ancestor(checkout: Path, sha: str, base: str) -> bool:
     return result.returncode == 0
 
 
+def _workflows_differ_from_branch_tip(checkout: Path, sha: str, branch: str) -> bool:
+    """Return True if `.github/workflows` on `sha` differs from `origin/<branch>`."""
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(checkout),
+                "diff",
+                "--quiet",
+                sha,
+                f"origin/{branch}",
+                "--",
+                ".github/workflows",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise StepError(
+            f"git diff --quiet {sha} origin/{branch} -- .github/workflows: timed out"
+        ) from exc
+    if result.returncode not in (0, 1):
+        raise StepError(
+            f"git diff --quiet {sha} origin/{branch} -- .github/workflows: "
+            f"{result.stderr.strip()[:300]}"
+        )
+    return result.returncode == 1
+
+
 def commits_after(checkout: Path, branch: str, base: str) -> list[str]:
     """The commits on the first-parent line of `origin/<branch>` after `base`, newest first.
 
@@ -371,19 +407,32 @@ def run(
             "images": [f"{image}:{version}" for image in images],
         }
     # A stopped run left images with this version: finish that commit before a newer one.
-    # If GitHub refuses a commit with HTTP 403 requiring `workflows` permission, skip that
-    # commit and leave its image tag intact, then try the next free patch version on the
-    # remaining eligible commits newest-first (#455).
+    # GitHub sends `X-Accepted-Github-Permissions: ... workflows=write` on every git-refs 403,
+    # so only skip a commit when `.github/workflows` actually differs from `origin/<branch>`.
+    # Skip non-resumed commits before promoting images to avoid orphan GHCR tags (#455).
     remaining = list(waiting)
     skipped: list[dict[str, str]] = []
     while remaining:
-        sha = resume_commit(remaining, images, source_prefix, version, digest_of) or remaining[0]
+        resumed = resume_commit(remaining, images, source_prefix, version, digest_of)
+        sha = resumed or remaining[0]
+        if resumed is None and _workflows_differ_from_branch_tip(checkout, sha, branch):
+            skipped.append(
+                {
+                    "tag": "(not promoted)",
+                    "commit": sha,
+                    "reason": f".github/workflows differs from origin/{branch}",
+                }
+            )
+            remaining.remove(sha)
+            continue
         if tag_exists_remote(version):
             raise StepError(f"{version} exists in the repository now; a run or a person cut it")
         promoted = promote(images, source_prefix, sha[:7], version, digest_of, retag)
         try:
             create_tag(version, sha)
-        except WorkflowPermissionTagError:
+        except WorkflowPermissionTagError as exc:
+            if not _workflows_differ_from_branch_tip(checkout, sha, branch):
+                raise StepError(str(exc)) from exc
             skipped.append(
                 {
                     "tag": version,
@@ -406,7 +455,7 @@ def run(
         "base": base_tag,
         "reason": (
             f"no eligible commit after {base_tag} could be tagged "
-            f"(all {len(skipped)} hit HTTP 403 requiring `workflows` permission)"
+            f"(all {len(skipped)} skipped because `.github/workflows` differs from origin/{branch})"
         ),
         "skipped": skipped,
     }
@@ -671,20 +720,23 @@ def _api_create_tag(repo: str, token: str) -> CreateTag:
 
 
 def _forbidden_tag_message(tag: str, sha: str) -> str:
-    """The one message for a 403 on tag creation (#445).
+    """The one message for a 403 on tag creation whose header mentions `workflows` (#445, #455).
 
-    The response header `X-Accepted-Github-Permissions` asks for `workflows=write` when the
-    commit lies after a commit that edits `.github/workflows`; the token of an Actions run
-    cannot hold that permission. A 403 without that header (a caller without `contents: write`,
-    a rate limit) keeps the generic message. The images already carry the tag, so a person
-    creates the ref and the next run goes on from there.
+    GitHub sends `X-Accepted-Github-Permissions: contents=write; contents=write,workflows=write`
+    on every 403 from `POST /repos/{repo}/git/refs`, including non-workflow permission errors.
+    The caller must verify that `.github/workflows` on `sha` actually differs from the branch
+    tip before treating this error as a workflow-permission skip; otherwise it re-raises as a
+    plain `StepError` and fails the run. A 403 without `workflows` in that header keeps the
+    generic message. When the images already carry the tag, a person creates the ref and the
+    next run goes on from there.
     """
     return (
         f"create tag {tag} at {sha}: HTTP 403 (Resource not accessible by integration). "
-        "GitHub asks for the `workflows` permission to create this ref, and the token of an "
-        "Actions run cannot hold it. The images already carry "
-        f"{tag}. Recovery: a person with write access creates the tag at this commit "
-        f"(`git tag {tag} {sha} && git push origin {tag}`); the next run continues from it. "
+        "GitHub returned a header listing the `workflows` permission (sent on every git-refs 403; "
+        "skip only when `.github/workflows` differs from the branch tip). The images already carry "
+        f"{tag}. Recovery: if workflows differ, a person with write access creates the tag at this "
+        f"commit (`git tag {tag} {sha} && git push origin {tag}`) and the next run continues from "
+        "it; otherwise check the token permissions. "
         "See docs/app-release-tag.md of infra2-sdk, section `A run that stays red`."
     )
 
@@ -725,7 +777,7 @@ def _format_summary(result: Mapping[str, Any]) -> str:
     skipped = result.get("skipped") or []
     if skipped:
         lines.append("")
-        lines.append("Skipped un-taggable commit(s) (HTTP 403 requiring `workflows` permission):")
+        lines.append("Skipped un-taggable commit(s) (`.github/workflows` differs from branch tip):")
         for item in skipped:
             lines.append(f"- `{item['tag']}` at `{item['commit']}`: {item['reason']}")
     lines.append("")

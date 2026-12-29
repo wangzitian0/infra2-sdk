@@ -38,6 +38,16 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   and extra `nightly_verdicts` (treating `ok: null` as a failure, not a pass, and validating
   non-list `nightly_verdicts` such as `"unknown"` cleanly) (#454).
 
+### Fixed
+
+- **`app-release-tag`**: verify that `.github/workflows` on a candidate commit actually differs
+  from `origin/<branch>` (`git diff --quiet <sha> origin/<branch> -- .github/workflows`) before
+  skipping on HTTP 403 or advancing the version, because GitHub sends
+  `X-Accepted-Github-Permissions: contents=write; contents=write,workflows=write` on every
+  `POST /repos/{repo}/git/refs` 403 (#455). Non-resumed commits with differing workflows are
+  skipped before `promote()` so no orphan GHCR `vX.Y.Z` image tags are created; HTTP 403 when
+  workflows do not differ now fails immediately with exit code 1.
+
 ## [4.19.1] - 2026-12-29
 
 ### Added
