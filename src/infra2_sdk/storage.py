@@ -12,8 +12,8 @@ import secrets
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any, NoReturn, Self
 from urllib.parse import urlsplit
 
@@ -36,21 +36,47 @@ from infra2_sdk._core import (
 )
 
 _DEFAULT_CONNECT_TIMEOUT = 5.0
+_DEFAULT_STATEMENT_TIMEOUT = 30.0
+_DEFAULT_LOCK_TIMEOUT = 15.0
+_DEFAULT_IDLE_IN_TX_TIMEOUT = 60.0
+_DEFAULT_ASYNC_POOL_SIZE = 15
 _PROBE_TABLE_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 _ACTIVE_POOLS_LOCK = threading.Lock()
 _ACTIVE_POOLS: dict[tuple[Any, ...], Any] = {}
+# Pooled SQLAlchemy async engines keyed by (key_prefix, loop_id) -> (loop_ref, engine, factory)
+_ACTIVE_ASYNC_ENGINES: dict[tuple[Any, ...], tuple[weakref.ref[Any] | None, Any, Any]] = {}
+# Per-thread NullPool async engines keyed by (key_prefix, thread_ident) -> (engine, factory)
+_ACTIVE_THREAD_ASYNC_ENGINES: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+
+
+def _dispose_async_engine_sync(engine: Any) -> None:
+    sync_engine = getattr(engine, "sync_engine", None)
+    dispose_sync = getattr(sync_engine, "dispose", None)
+    if callable(dispose_sync):
+        with contextlib.suppress(Exception):
+            dispose_sync()
+        return
+    _close_async_client(engine)
 
 
 def _close_all_postgres_pools() -> None:
-    """Close all cached ``Postgres`` connection pools cleanly."""
+    """Close all cached ``Postgres`` connection pools and dispose async engines cleanly."""
     with _ACTIVE_POOLS_LOCK:
         pools = list(_ACTIVE_POOLS.values())
         _ACTIVE_POOLS.clear()
+        async_entries = list(_ACTIVE_ASYNC_ENGINES.values())
+        _ACTIVE_ASYNC_ENGINES.clear()
+        thread_entries = list(_ACTIVE_THREAD_ASYNC_ENGINES.values())
+        _ACTIVE_THREAD_ASYNC_ENGINES.clear()
     for pool in pools:
         close_fn = getattr(pool, "close", None)
         if callable(close_fn):
             with contextlib.suppress(Exception):
                 close_fn()
+    for _loop_ref, engine, _factory in async_entries:
+        _dispose_async_engine_sync(engine)
+    for engine, _factory in thread_entries:
+        _dispose_async_engine_sync(engine)
 
 
 atexit.register(_close_all_postgres_pools)
@@ -135,8 +161,11 @@ class Postgres(ContractModel):
     url: str = Field(repr=False)
     connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT
     statement_timeout: float | None = None
+    lock_timeout: float | None = None
+    idle_in_transaction_session_timeout: float | None = None
     pool_min_size: int = 0
     pool_max_size: int = 8
+    pool_size: int | None = None
     pool_timeout: float | None = None
 
     @field_validator("url")
@@ -156,6 +185,36 @@ class Postgres(ContractModel):
         if value is None:
             return None
         return validate_positive_float(value, label="statement_timeout")
+
+    @field_validator("lock_timeout")
+    @classmethod
+    def _validate_lock_timeout(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        return validate_positive_float(value, label="lock_timeout")
+
+    @field_validator("idle_in_transaction_session_timeout")
+    @classmethod
+    def _validate_idle_in_tx_timeout(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        return validate_positive_float(value, label="idle_in_transaction_session_timeout")
+
+    @field_validator("pool_size", mode="before")
+    @classmethod
+    def _validate_pool_size(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("pool_size must be an integer >= 1")
+        return int(value)
+
+    @field_validator("pool_size", mode="after")
+    @classmethod
+    def _validate_pool_size_min(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValueError("pool_size must be an integer >= 1")
+        return value
 
     @field_validator("pool_min_size", mode="before")
     @classmethod
@@ -218,8 +277,11 @@ class Postgres(ContractModel):
         env_var: str = "",
         connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
         statement_timeout: float | None = None,
+        lock_timeout: float | None = None,
+        idle_in_transaction_session_timeout: float | None = None,
         pool_min_size: int = 0,
         pool_max_size: int = 8,
+        pool_size: int | None = None,
         pool_timeout: float | None = None,
     ) -> Self:
         env = os.environ if environ is None else environ
@@ -231,8 +293,11 @@ class Postgres(ContractModel):
             url=raw,
             connect_timeout=connect_timeout,
             statement_timeout=statement_timeout,
+            lock_timeout=lock_timeout,
+            idle_in_transaction_session_timeout=idle_in_transaction_session_timeout,
             pool_min_size=pool_min_size,
             pool_max_size=pool_max_size,
+            pool_size=pool_size,
             pool_timeout=pool_timeout,
         )
 
@@ -243,10 +308,169 @@ class Postgres(ContractModel):
             self.dsn,
             timeout_arg,
             self.statement_timeout,
+            self.lock_timeout,
+            self.idle_in_transaction_session_timeout,
             self.pool_min_size,
             self.pool_max_size,
             eff_pool_timeout,
         )
+
+    def _effective_async_limits(self) -> tuple[int, int, int, int, int, float]:
+        timeout_arg = ceil_min_one(self.connect_timeout)
+        eff_stmt = (
+            _DEFAULT_STATEMENT_TIMEOUT if self.statement_timeout is None else self.statement_timeout
+        )
+        eff_lock = _DEFAULT_LOCK_TIMEOUT if self.lock_timeout is None else self.lock_timeout
+        eff_idle = (
+            _DEFAULT_IDLE_IN_TX_TIMEOUT
+            if self.idle_in_transaction_session_timeout is None
+            else self.idle_in_transaction_session_timeout
+        )
+        eff_pool_size = _DEFAULT_ASYNC_POOL_SIZE if self.pool_size is None else self.pool_size
+        eff_pool_timeout = float(timeout_arg) if self.pool_timeout is None else self.pool_timeout
+        return (
+            timeout_arg,
+            ceil_min_one(eff_stmt * 1000),
+            ceil_min_one(eff_lock * 1000),
+            ceil_min_one(eff_idle * 1000),
+            eff_pool_size,
+            eff_pool_timeout,
+        )
+
+    def _async_key_prefix(self) -> tuple[Any, ...]:
+        return (self.dsn, *self._effective_async_limits())
+
+    def _async_engine_target(self) -> tuple[Any, dict[str, Any], tuple[Any, ...]]:
+        sql = require_optional("sqlalchemy", extra="postgres")
+        sql_errors = require_optional("sqlalchemy.exc", extra="postgres")
+        require_optional("psycopg", extra="postgres")
+        timeout_arg, stmt_ms, lock_ms, idle_ms, eff_pool_size, eff_pool_timeout = (
+            self._effective_async_limits()
+        )
+        dsn, merged_opts = merge_postgres_options(
+            self.dsn,
+            f"-c statement_timeout={stmt_ms}",
+            f"-c lock_timeout={lock_ms}",
+            f"-c idle_in_transaction_session_timeout={idle_ms}",
+        )
+        connect_args: dict[str, Any] = {
+            "connect_timeout": timeout_arg,
+            "options": merged_opts,
+        }
+        try:
+            sa_url = sql.make_url(dsn).set(drivername="postgresql+psycopg")
+        except (ValueError, sql_errors.ArgumentError) as exc:
+            detail = redact_value(exc, extra_secrets=(self.url, self.dsn))
+            raise ValueError(f"invalid PostgreSQL URL: {detail}") from None
+        key_prefix = (
+            self.dsn,
+            timeout_arg,
+            stmt_ms,
+            lock_ms,
+            idle_ms,
+            eff_pool_size,
+            eff_pool_timeout,
+        )
+        return sa_url, connect_args, key_prefix
+
+    def async_engine(self) -> Any:
+        """Return a loop-scoped pooled SQLAlchemy ``AsyncEngine`` (``postgresql+psycopg://``).
+
+        Defaults to ``statement_timeout=30s``, ``lock_timeout=15s``,
+        ``idle_in_transaction_session_timeout=60s``, and ``pool_size=15``.
+        """
+        aio = require_optional("sqlalchemy.ext.asyncio", extra="postgres")
+        sa_url, connect_args, key_prefix = self._async_engine_target()
+        _, _, _, _, eff_pool_size, eff_pool_timeout = self._effective_async_limits()
+        factory = aio.create_async_engine
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None and running_loop.is_closed():
+            running_loop = None
+        loop_key = id(running_loop) if running_loop is not None else None
+        cache_key = (*key_prefix, loop_key)
+        stale_engines: list[Any] = []
+        with _ACTIVE_POOLS_LOCK:
+            dead_keys = [
+                k
+                for k, (ref, _eng, _fac) in _ACTIVE_ASYNC_ENGINES.items()
+                if k != cache_key and ref is not None and ref() is None
+            ]
+            for dk in dead_keys:
+                _, dead_eng, _ = _ACTIVE_ASYNC_ENGINES.pop(dk)
+                stale_engines.append(dead_eng)
+            entry = _ACTIVE_ASYNC_ENGINES.get(cache_key)
+            if entry is not None:
+                ref, cached_engine, cached_factory = entry
+                same_loop = (ref is None and running_loop is None) or (
+                    ref is not None and ref() is running_loop
+                )
+                if same_loop and cached_factory == factory:
+                    return cached_engine
+                _ACTIVE_ASYNC_ENGINES.pop(cache_key, None)
+                stale_engines.append(cached_engine)
+            new_ref = weakref.ref(running_loop) if running_loop is not None else None
+            created = factory(
+                sa_url,
+                pool_size=eff_pool_size,
+                max_overflow=0,
+                pool_timeout=eff_pool_timeout,
+                pool_pre_ping=True,
+                connect_args=connect_args,
+                isolation_level="READ COMMITTED",
+                hide_parameters=True,
+            )
+            _ACTIVE_ASYNC_ENGINES[cache_key] = (new_ref, created, factory)
+        for stale in stale_engines:
+            _dispose_async_engine_sync(stale)
+        return created
+
+    def thread_async_engine(self) -> Any:
+        """Return a per-thread unpooled (``NullPool``) SQLAlchemy ``AsyncEngine``.
+
+        Use this for worker threads running their own event loop so no engine or asyncio lock
+        is ever shared across two concurrent event loops.
+        """
+        aio = require_optional("sqlalchemy.ext.asyncio", extra="postgres")
+        sa_pool = require_optional("sqlalchemy.pool", extra="postgres")
+        sa_url, connect_args, key_prefix = self._async_engine_target()
+        factory = aio.create_async_engine
+        cache_key = (*key_prefix, threading.get_ident())
+        stale_engine: Any | None = None
+        with _ACTIVE_POOLS_LOCK:
+            entry = _ACTIVE_THREAD_ASYNC_ENGINES.get(cache_key)
+            if entry is not None:
+                cached_engine, cached_factory = entry
+                if cached_factory == factory:
+                    return cached_engine
+                _ACTIVE_THREAD_ASYNC_ENGINES.pop(cache_key, None)
+                stale_engine = cached_engine
+            created = factory(
+                sa_url,
+                poolclass=sa_pool.NullPool,
+                connect_args=connect_args,
+                isolation_level="READ COMMITTED",
+                hide_parameters=True,
+            )
+            _ACTIVE_THREAD_ASYNC_ENGINES[cache_key] = (created, factory)
+        if stale_engine is not None:
+            _dispose_async_engine_sync(stale_engine)
+        return created
+
+    def async_session_factory(self, *, unpooled: bool = False) -> Any:
+        """Return an ``async_sessionmaker`` bound to the pooled or per-thread engine."""
+        aio = require_optional("sqlalchemy.ext.asyncio", extra="postgres")
+        engine = self.thread_async_engine() if unpooled else self.async_engine()
+        return aio.async_sessionmaker(engine, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def async_session(self, *, unpooled: bool = False) -> AsyncIterator[Any]:
+        """Yield a SQLAlchemy ``AsyncSession`` from the pooled or per-thread engine."""
+        factory = self.async_session_factory(unpooled=unpooled)
+        async with factory() as session:
+            yield session
 
     def pool(self, *, row_factory: Any = None) -> Any:
         """Return a thread-safe cached ``psycopg_pool.ConnectionPool`` for this configuration."""
@@ -278,23 +502,68 @@ class Postgres(ContractModel):
             return created
 
     def close(self) -> None:
-        """Close cached pools matching this ``Postgres`` configuration."""
+        """Close cached pools and dispose cached async engines matching this configuration."""
         prefix = self._pool_key_prefix()
+        async_prefix = self._async_key_prefix()
         to_close: list[Any] = []
+        to_dispose: list[Any] = []
         with _ACTIVE_POOLS_LOCK:
             matching = [key for key in _ACTIVE_POOLS if key[: len(prefix)] == prefix]
             for key in matching:
                 to_close.append(_ACTIVE_POOLS.pop(key))
+            matching_async = [
+                key for key in _ACTIVE_ASYNC_ENGINES if key[: len(async_prefix)] == async_prefix
+            ]
+            for key in matching_async:
+                _, engine, _ = _ACTIVE_ASYNC_ENGINES.pop(key)
+                to_dispose.append(engine)
+            matching_thread = [
+                key
+                for key in _ACTIVE_THREAD_ASYNC_ENGINES
+                if key[: len(async_prefix)] == async_prefix
+            ]
+            for key in matching_thread:
+                engine, _ = _ACTIVE_THREAD_ASYNC_ENGINES.pop(key)
+                to_dispose.append(engine)
         for pool in to_close:
             close_fn = getattr(pool, "close", None)
             if callable(close_fn):
                 with contextlib.suppress(Exception):
                     close_fn()
+        for engine in to_dispose:
+            _dispose_async_engine_sync(engine)
 
     @classmethod
     def close_pools(cls) -> None:
-        """Close all cached ``Postgres`` connection pools across the process."""
+        """Close all cached ``Postgres`` connection pools and async engines across the process."""
         _close_all_postgres_pools()
+
+    @classmethod
+    async def aclose_engines(cls) -> None:
+        """Asynchronously dispose all cached SQLAlchemy async engines across the process."""
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        with _ACTIVE_POOLS_LOCK:
+            pooled_entries = list(_ACTIVE_ASYNC_ENGINES.values())
+            _ACTIVE_ASYNC_ENGINES.clear()
+            thread_entries = list(_ACTIVE_THREAD_ASYNC_ENGINES.values())
+            _ACTIVE_THREAD_ASYNC_ENGINES.clear()
+        for loop_ref, engine, _factory in pooled_entries:
+            owner = loop_ref() if loop_ref is not None else None
+            if (owner is None and loop_ref is None) or owner is running_loop:
+                dispose = getattr(engine, "dispose", None)
+                if callable(dispose):
+                    with contextlib.suppress(Exception):
+                        await dispose()
+            else:
+                _dispose_async_engine_sync(engine)
+        for engine, _factory in thread_entries:
+            dispose = getattr(engine, "dispose", None)
+            if callable(dispose):
+                with contextlib.suppress(Exception):
+                    await dispose()
 
     def __enter__(self) -> Self:
         return self
@@ -309,10 +578,20 @@ class Postgres(ContractModel):
         timeout_arg = ceil_min_one(self.connect_timeout)
         connect_kw.setdefault("connect_timeout", timeout_arg)
         dsn = self.dsn
-        if self.statement_timeout is not None and "options" not in connect_kw:
-            stmt_ms = ceil_min_one(self.statement_timeout * 1000)
-            dsn, merged_opts = merge_postgres_options(dsn, f"-c statement_timeout={stmt_ms}")
-            connect_kw["options"] = merged_opts
+        if "options" not in connect_kw:
+            extra_opts: list[str] = []
+            if self.statement_timeout is not None:
+                stmt_ms = ceil_min_one(self.statement_timeout * 1000)
+                extra_opts.append(f"-c statement_timeout={stmt_ms}")
+            if self.lock_timeout is not None:
+                lock_ms = ceil_min_one(self.lock_timeout * 1000)
+                extra_opts.append(f"-c lock_timeout={lock_ms}")
+            if self.idle_in_transaction_session_timeout is not None:
+                idle_ms = ceil_min_one(self.idle_in_transaction_session_timeout * 1000)
+                extra_opts.append(f"-c idle_in_transaction_session_timeout={idle_ms}")
+            if extra_opts:
+                dsn, merged_opts = merge_postgres_options(dsn, *extra_opts)
+                connect_kw["options"] = merged_opts
         return dsn, connect_kw
 
     def connect(self, **kwargs: Any) -> Any:
