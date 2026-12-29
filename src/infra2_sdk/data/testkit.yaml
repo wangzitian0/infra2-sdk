@@ -133,7 +133,7 @@ services:
       TESTKIT_OPENPANEL_CLIENT_ID: ${TESTKIT_OPENPANEL_CLIENT_ID:-testkit-client}
       TESTKIT_STARTED_DIR: /started
     volumes:
-      - testkit-started:/started
+      - openpanel-started:/started
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_OPENPANEL_PORT:-24400}", target: 4400}
     healthcheck:
@@ -150,7 +150,7 @@ services:
       TESTKIT_LLM_API_KEY: ${TESTKIT_LLM_API_KEY:-testkit-llm-key}
       TESTKIT_STARTED_DIR: /started
     volumes:
-      - testkit-started:/started
+      - llm-started:/started
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_LLM_PORT:-28081}", target: 8081}
     healthcheck:
@@ -164,11 +164,11 @@ services:
     command:
       - sh
       - -c
-      - "chmod 1777 /started && : >/started/prefect && exec prefect server start --host 0.0.0.0"
+      - ": >/started/started && exec prefect server start --host 0.0.0.0"
     environment:
       PREFECT_SERVER_ANALYTICS_ENABLED: "false"
     volumes:
-      - testkit-started:/started
+      - prefect-started:/started
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_PREFECT_PORT:-24200}", target: 4200}
     healthcheck:
@@ -181,4 +181,6 @@ volumes:
   redis-data:
   s3-data:
   otlp-data:
-  testkit-started:
+  openpanel-started:
+  llm-started:
+  prefect-started:

@@ -27,6 +27,6 @@ RUN set -eu; \
     rm -rf /tmp/dist; \
     cp "$(python -c 'import infra2_sdk.testkit as t; print(t.__file__)')" /testkit.py; \
     mkdir -p /started; \
-    chmod 1777 /started
+    chown 65532:65532 /started
 
 USER 65532:65532

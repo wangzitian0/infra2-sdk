@@ -48,7 +48,9 @@ services:
       # Each stand-in is a neighbour: a proxy of the Docker client is not for them.
       NO_PROXY: "*"
     volumes:
-      - testkit-started:/started:ro
+      - openpanel-started:/started/openpanel:ro
+      - llm-started:/started/llm:ro
+      - prefect-started:/started/prefect:ro
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

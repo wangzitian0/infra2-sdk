@@ -132,7 +132,7 @@ def _standin_requested(name: str) -> bool:
     raw = os.environ.get(env_key, "").strip()
     started_dir = os.environ.get("TESTKIT_STARTED_DIR", "").strip()
     if not started_dir:
-        return bool(raw)
+        return True
     if not raw or raw != default_url:
         return True
     profiles = {
@@ -140,7 +140,7 @@ def _standin_requested(name: str) -> bool:
     }
     if name in profiles or "*" in profiles:
         return True
-    return (Path(started_dir) / name).exists()
+    return (Path(started_dir) / name / "started").exists()
 
 
 def _main() -> int:
