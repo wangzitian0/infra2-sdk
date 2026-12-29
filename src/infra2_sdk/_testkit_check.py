@@ -125,32 +125,35 @@ _OPTIONAL_URLS: dict[str, tuple[str, str]] = {
 def _standin_present(name: str) -> bool:
     """True for the four default stand-ins, and for an optional stand-in that is up or
     pointed at an explicit host. Inside Compose, an inactive profile leaves its default
-    service name unresolved in container DNS."""
+    service name unresolved in container DNS (EAI_NONAME)."""
     spec = _OPTIONAL_URLS.get(name)
     if spec is None:
         return True
     env_key, service_host = spec
     raw = os.environ.get(env_key, "").strip()
     if not raw:
-        return False
+        return True
     parsed = urllib.parse.urlsplit(raw)
     host = parsed.hostname
-    if not host:
-        return False
-    if host != service_host:
+    if not host or host != service_host:
         return True
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
         socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror:
+        # Both EAI_NONAME and EAI_AGAIN occur for an inactive single-label Compose service name.
         return False
     return True
 
 
 def _main() -> int:
-    active = [(name, check) for name, check in _CHECKS.items() if _standin_present(name)]
+    ran = 0
     failed = []
-    for name, check in active:
+    for name, check in _CHECKS.items():
+        if not _standin_present(name):
+            print(f"skip {name}: not started", flush=True)
+            continue
+        ran += 1
         started = time.perf_counter()
         try:
             line, did = "ok  ", check()
@@ -158,7 +161,7 @@ def _main() -> int:
             failed.append(name)
             line, did = "FAIL", " ".join(redact(exc).split())  # one line for each
         print(f"{line} {name} ({time.perf_counter() - started:.2f}s): {did}", flush=True)
-    verdict = f"FAILED: {', '.join(failed)}" if failed else f"passed: {len(active)} components"
+    verdict = f"FAILED: {', '.join(failed)}" if failed else f"passed: {ran} components"
     print(f"testkit check {verdict}", flush=True)
     return 1 if failed else 0
 

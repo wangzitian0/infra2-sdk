@@ -319,11 +319,13 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> Non
     )
     lines = [line.split()[:2] for line in run.stdout.splitlines()]
     assert run.returncode == 1, run.stderr
-    assert lines[:5] == [
+    assert lines[:7] == [
         ["FAIL", "postgres"],
         ["FAIL", "redis"],
         ["FAIL", "s3"],
         ["FAIL", "otlp"],
+        ["skip", "openpanel:"],
+        ["skip", "llm:"],
         ["FAIL", "prefect"],
     ], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout
