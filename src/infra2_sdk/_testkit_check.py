@@ -6,8 +6,10 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import socket
 import sys
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from typing import Any
@@ -113,11 +115,42 @@ _CHECKS: dict[str, Callable[[], str]] = {
     "llm": _llm,
     "prefect": _prefect,
 }
+_OPTIONAL_URLS: dict[str, tuple[str, str]] = {
+    "openpanel": ("OPENPANEL_API_URL", "openpanel"),
+    "llm": ("LLM_BASE_URL", "llm"),
+    "prefect": ("PREFECT_API_URL", "prefect"),
+}
+
+
+def _standin_present(name: str) -> bool:
+    """True for the four default stand-ins, and for an optional stand-in that is up or
+    pointed at an explicit host. Inside Compose, an inactive profile leaves its default
+    service name unresolved in container DNS."""
+    spec = _OPTIONAL_URLS.get(name)
+    if spec is None:
+        return True
+    env_key, service_host = spec
+    raw = os.environ.get(env_key, "").strip()
+    if not raw:
+        return False
+    parsed = urllib.parse.urlsplit(raw)
+    host = parsed.hostname
+    if not host:
+        return False
+    if host != service_host:
+        return True
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False
+    return True
 
 
 def _main() -> int:
+    active = [(name, check) for name, check in _CHECKS.items() if _standin_present(name)]
     failed = []
-    for name, check in _CHECKS.items():
+    for name, check in active:
         started = time.perf_counter()
         try:
             line, did = "ok  ", check()
@@ -125,7 +158,7 @@ def _main() -> int:
             failed.append(name)
             line, did = "FAIL", " ".join(redact(exc).split())  # one line for each
         print(f"{line} {name} ({time.perf_counter() - started:.2f}s): {did}", flush=True)
-    verdict = f"FAILED: {', '.join(failed)}" if failed else f"passed: {len(_CHECKS)} components"
+    verdict = f"FAILED: {', '.join(failed)}" if failed else f"passed: {len(active)} components"
     print(f"testkit check {verdict}", flush=True)
     return 1 if failed else 0
 

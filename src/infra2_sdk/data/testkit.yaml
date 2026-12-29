@@ -126,6 +126,8 @@ services:
 
   openpanel:
     <<: *receiver
+    # On demand, like llm and prefect: a new App starts postgres, redis, s3 and otlp only.
+    profiles: [openpanel]
     command: ["python", "/testkit.py", "serve", "openpanel", "--host", "0.0.0.0", "--port", "4400"]
     environment:
       TESTKIT_OPENPANEL_CLIENT_ID: ${TESTKIT_OPENPANEL_CLIENT_ID:-testkit-client}
@@ -137,6 +139,7 @@ services:
 
   llm:
     <<: *receiver
+    profiles: [llm]
     command: ["python", "/testkit.py", "serve", "llm", "--host", "0.0.0.0", "--port", "8081"]
     environment:
       # The text of each answer; for a request with a tool, the arguments of the tool call.

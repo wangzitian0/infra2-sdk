@@ -18,9 +18,12 @@ include:
 docker compose up --build --wait
 ```
 
-It builds `.`, so the folder holds the App and its `Dockerfile`; then it starts the seven
-stand-ins below, runs one check of them, and starts the App. No Python or SDK is needed on the
-machine. It is tested with Docker Compose 2.38 and 5.8.
+It builds `.`, so the folder holds the App and its `Dockerfile`; then it starts the four
+default stand-ins (`postgres`, `redis`, `s3`, `otlp`), runs one check of each running stand-in,
+and starts the App. `openpanel`, `llm` and `prefect` are on demand by Compose profile: set
+`COMPOSE_PROFILES=openpanel,llm,prefect` (or the subset you need) in `.env` next to
+`compose.yaml` or in your shell. No Python or SDK is needed on the machine. It is tested with
+Docker Compose 2.38 and 5.8.
 
 - **The App** listens on port 8000 and answers `GET /health` with 200 and a JSON object whose
   `status` is `"healthy"` (as `service.init_service` does when every check passes; `init_service`
@@ -147,8 +150,9 @@ docker compose up --wait web
 ```
 
 `docker compose up web` starts `web` and what it depends on. A plain `docker compose up` starts
-each stand-in but `prefect`; a compose file that needs it in a plain `up` resets its profile in
-an override of the `include` (`profiles: !reset []`, as the App template does).
+the four default stand-ins (`postgres`, `redis`, `s3`, `otlp` with `otlp-signals`); `openpanel`,
+`llm` and `prefect` each have a Compose profile of their own name (`COMPOSE_PROFILES=openpanel,llm,prefect`,
+as `canary/todo/.env` sets).
 For the collector, depend on `otlp-signals`: the collector image
 has no shell, so that service carries its health. Values such as `TESTKIT_LLM_ANSWER` come from
 the shell, or from the `env_file` of the `include`

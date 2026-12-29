@@ -96,6 +96,12 @@ TESTKIT_S3_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.
 export TESTKIT_S3_PORT
 compose up --build --wait || fail "up --build --wait failed"
 compose logs --no-log-prefix check
+running_services="$(compose ps --services)"
+for optional in openpanel llm prefect; do
+  if printf '%s\n' "$running_services" | grep -qx "$optional"; then
+    fail "default up started optional stand-in '$optional'"
+  fi
+done
 port="$(compose port app 8000)"
 port="${port##*:}"
 [ -n "$port" ] || fail "no host port for the App container"
