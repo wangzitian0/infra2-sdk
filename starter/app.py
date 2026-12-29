@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from infra2_sdk.config import EnvironmentManifest, assert_env
@@ -25,7 +26,15 @@ def _probe_postgres() -> ProbeResult:
     return get_db().probe(pooled=True)
 
 
-app = FastAPI(title="starter-app")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        await Postgres.aclose_engines()
+
+
+app = FastAPI(title="starter-app", lifespan=_lifespan)
 init_service(app, "starter-app", manifest=MANIFEST, checks={"postgres": _probe_postgres})
 
 

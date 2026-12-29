@@ -946,7 +946,7 @@ def test_a_row_of_the_app_can_be_added_while_the_password_is_written(client, sto
 
 
 def test_app_and_auth_share_one_pool_and_handle_20_concurrent_sign_ins_and_queries(
-    stores: Stores, monkeypatch: pytest.MonkeyPatch
+    stores: Stores, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """#505: one pooled engine in the process; 20 concurrent sign-ins and App queries succeed."""
     import sqlalchemy.pool
@@ -977,36 +977,40 @@ def test_app_and_auth_share_one_pool_and_handle_20_concurrent_sign_ins_and_queri
             row = (await session.execute(sqlalchemy.text("SELECT id, title FROM items"))).one()
         return {"id": row[0], "title": row[1]}
 
-    with _browser(app) as setup_client:
-        assert _register(setup_client).status_code == 201
+    with caplog.at_level(logging.ERROR):
+        with _browser(app) as setup_client:
+            assert _register(setup_client).status_code == 201
 
-    async def run() -> tuple[list[int], int]:
-        nonlocal pooled_created
-        # Reset count after setup_client's TestClient event loop exited.
-        await Postgres.aclose_engines()
-        pooled_created = 0
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as client:
-            form = {"username": ACCOUNT["email"], "password": ACCOUNT["password"]}
-            tasks = [
-                client.post("/api/users/login", data=form)
-                if i % 2 == 0
-                else client.get("/api/items")
-                for i in range(20)
-            ]
-            responses = await asyncio.gather(*tasks)
-            app_engine_id = id(db.async_engine())
-            return [r.status_code for r in responses], app_engine_id
+        async def run() -> tuple[list[int], int]:
+            nonlocal pooled_created
+            # Reset count after setup_client's TestClient event loop exited.
+            await Postgres.aclose_engines()
+            pooled_created = 0
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="https://testserver"
+            ) as client:
+                form = {"username": ACCOUNT["email"], "password": ACCOUNT["password"]}
+                tasks = [
+                    client.post("/api/users/login", data=form)
+                    if i % 2 == 0
+                    else client.get("/api/items")
+                    for i in range(20)
+                ]
+                responses = await asyncio.gather(*tasks)
+                app_engine_id = id(db.async_engine())
+                return [r.status_code for r in responses], app_engine_id
 
-    Postgres.close_pools()
-    try:
-        statuses, app_engine_id = asyncio.run(asyncio.wait_for(run(), 60))
-        expected = [204 if i % 2 == 0 else 200 for i in range(20)]
-        assert statuses == expected
-        assert set(engines_seen) == {app_engine_id}
-        assert pooled_created == 1
-    finally:
         Postgres.close_pools()
+        try:
+            statuses, app_engine_id = asyncio.run(asyncio.wait_for(run(), 60))
+            expected = [204 if i % 2 == 0 else 200 for i in range(20)]
+            assert statuses == expected
+            assert set(engines_seen) == {app_engine_id}
+            assert pooled_created == 1
+        finally:
+            Postgres.close_pools()
+    assert "MissingGreenlet" not in caplog.text
 
 
 @pytest.mark.skipif(not REAL_DATABASE, reason="requires live PostgreSQL")

@@ -1108,7 +1108,8 @@ def test_postgres_async_engine_url_limits_pool_and_thread_isolation(
         def __init__(self, tag: str) -> None:
             self._tag = tag
 
-        def dispose(self) -> None:
+        def dispose(self, *, close: bool = True) -> None:
+            assert close is False
             disposed_sync.append(self._tag)
 
     class _FakeAsyncEngine:
@@ -1131,14 +1132,22 @@ def test_postgres_async_engine_url_limits_pool_and_thread_isolation(
         pg_a = Postgres(url="postgresql://app:pwsecret505@db.internal:5432/appdb")
         pg_b = Postgres(url="postgresql://app:pwsecret505@db.internal:5432/appdb")
 
+        # async_engine() refuses calls outside a running event loop;
+        # async_session_factory() resolves lazily on call.
+        with pytest.raises(RuntimeError, match="requires a running event loop"):
+            pg_a.async_engine()
+        lazy_factory = pg_a.async_session_factory()
+        assert callable(lazy_factory)
+
         async def _check_same_loop() -> tuple[Any, Any, Any]:
             e1 = pg_a.async_engine()
             e2 = pg_b.async_engine()
-            factory = pg_a.async_session_factory()
-            assert factory.kw.get("expire_on_commit") is False
-            return e1, e2, factory
+            session = lazy_factory()
+            assert session.bind is e1
+            assert session.sync_session.expire_on_commit is False
+            return e1, e2, session
 
-        e1, e2, _factory = asyncio.run(_check_same_loop())
+        e1, e2, _session = asyncio.run(_check_same_loop())
         assert e1 is e2, "Matching Postgres configs on the same loop must share one pooled engine"
         url0, kw0, _ = created[0]
         assert url0.drivername == "postgresql+psycopg"
@@ -1167,7 +1176,11 @@ def test_postgres_async_engine_url_limits_pool_and_thread_isolation(
             pool_size=6,
             pool_timeout=3.0,
         )
-        pg_opts.async_engine()
+
+        async def _create_opts() -> Any:
+            return pg_opts.async_engine()
+
+        asyncio.run(_create_opts())
         url_opts, kw_opts, _ = created[-1]
         assert url_opts.drivername == "postgresql+psycopg"
         assert url_opts.query.get("sslmode") == "require"
@@ -1179,10 +1192,16 @@ def test_postgres_async_engine_url_limits_pool_and_thread_isolation(
             "-c lock_timeout=1200 -c idle_in_transaction_session_timeout=4000"
         )
 
-        # Per-thread NullPool engines are reused on the same thread and isolated across threads.
+        # Per-thread NullPool engines ignore pool_size/pool_timeout and isolate across threads.
+        pg_pool_variant = Postgres(
+            url="postgresql://app:pwsecret505@db.internal:5432/appdb",
+            pool_size=4,
+            pool_timeout=2.0,
+        )
         t_main_1 = pg_a.thread_async_engine()
         t_main_2 = pg_b.thread_async_engine()
-        assert t_main_1 is t_main_2
+        t_main_3 = pg_pool_variant.thread_async_engine()
+        assert t_main_1 is t_main_2 is t_main_3
         assert created[-1][1]["poolclass"] is sqlalchemy.pool.NullPool
         assert "pool_size" not in created[-1][1]
 
@@ -1195,7 +1214,42 @@ def test_postgres_async_engine_url_limits_pool_and_thread_isolation(
         assert len(other_thread_engines) == 1
         assert other_thread_engines[0] is not t_main_1
 
-        # Postgres.from_env().close() disposes matching engines; aclose_engines disposes the rest.
+        # Calling thread_async_engine() sweeps and disposes dead worker threads.
+        dead_tag = other_thread_engines[0]._tag
+        assert pg_a.thread_async_engine() is t_main_1
+        assert dead_tag in disposed_sync
+
+        # Closing synchronously while an engine's owning loop is live disposes asynchronously on it.
+        loop_ready = threading.Event()
+        stop_loop = threading.Event()
+        bg_loop_holder: list[asyncio.AbstractEventLoop] = []
+        bg_eng_holder: list[Any] = []
+
+        def _bg_loop_runner() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            bg_loop_holder.append(loop)
+
+            async def _hold() -> None:
+                bg_eng_holder.append(pg_a.async_engine())
+                loop_ready.set()
+                while not stop_loop.is_set():
+                    await asyncio.sleep(0.01)
+
+            try:
+                loop.run_until_complete(_hold())
+            finally:
+                loop.close()
+
+        bg = threading.Thread(target=_bg_loop_runner)
+        bg.start()
+        assert loop_ready.wait(timeout=5.0)
+        pg_a.close()
+        stop_loop.set()
+        bg.join(timeout=5.0)
+        assert bg_eng_holder[0]._tag in disposed_async
+
+        # Postgres.close() disposes matching engines; aclose_engines disposes the rest.
         pg_opts.close()
         assert any(tag in disposed_sync for tag in [c[2]._tag for c in created])
 
@@ -1212,7 +1266,7 @@ def test_postgres_async_engine_url_limits_pool_and_thread_isolation(
             lambda _dsn: (_ for _ in ()).throw(ValueError("bad url pwsecret505")),
         )
         with pytest.raises(ValueError, match="invalid PostgreSQL URL") as bad_exc:
-            pg_a.async_engine()
+            asyncio.run(_check_same_loop())
         assert "pwsecret505" not in str(bad_exc.value)
     finally:
         Postgres.close_pools()
