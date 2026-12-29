@@ -30,10 +30,13 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
   URLs all work). When not explicitly overridden, the async engines default to
   `statement_timeout=30s`, `lock_timeout=15s`, `idle_in_transaction_session_timeout=60s`, and
   `pool_size=15` (`max_overflow=0`, `pool_pre_ping=True`, `isolation_level="READ COMMITTED"`,
-  `hide_parameters=True`). `Postgres.thread_async_engine()` returns a per-thread unpooled
+  `hide_parameters=True`). `async_engine()` requires a running event loop.
+  `Postgres.thread_async_engine()` returns a per-thread unpooled
   (`NullPool`) `AsyncEngine` so worker threads with their own event loop never share a pooled
-  engine or asyncio lock across concurrent event loops. `async_session_factory(unpooled=False)`
-  and `async with db.async_session(unpooled=False) as session:` hand out `AsyncSession` instances
+  engine or asyncio lock across concurrent event loops; dead-thread entries are swept and disposed
+  on access. `async_session_factory(unpooled=False)` returns a lazy factory that resolves the
+  active loop's or thread's engine on call, and
+  `async with db.async_session(unpooled=False) as session:` hands out `AsyncSession` instances
   with `expire_on_commit=False`. Because cached engines are keyed by configuration and event loop
   (or thread), an App and `infra2_sdk.auth` with matching defaults share one connection pool.
 - `with Postgres.from_env() as db:` and `db.close()` close cached pools and dispose cached async

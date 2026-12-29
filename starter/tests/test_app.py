@@ -32,10 +32,17 @@ def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
         async def execute(self, _stmt: object) -> SimpleNamespace:
             return SimpleNamespace(all=lambda: [(1, "hello")])
 
+    closed = False
+
     class _Postgres:
         @classmethod
         def from_env(cls) -> _Postgres:
             return cls()
+
+        @classmethod
+        async def aclose_engines(cls) -> None:
+            nonlocal closed
+            closed = True
 
         def probe(self, *, pooled: bool = False) -> ProbeResult:
             assert pooled is True
@@ -47,14 +54,15 @@ def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
     starter_app.get_db.cache_clear()
     monkeypatch.setattr(starter_app, "Postgres", _Postgres)
     try:
-        client = TestClient(starter_app.app)
-        for route in ("/health", "/api/health"):
-            resp = client.get(route)
-            assert resp.status_code == 200, route
-            assert resp.json()["status"] == "healthy"
-        items = client.get("/api/items")
-        assert items.status_code == 200
-        assert items.json() == [{"id": 1, "title": "hello"}]
+        with TestClient(starter_app.app) as client:
+            for route in ("/health", "/api/health"):
+                resp = client.get(route)
+                assert resp.status_code == 200, route
+                assert resp.json()["status"] == "healthy"
+            items = client.get("/api/items")
+            assert items.status_code == 200
+            assert items.json() == [{"id": 1, "title": "hello"}]
+        assert closed is True
     finally:
         starter_app.get_db.cache_clear()
 

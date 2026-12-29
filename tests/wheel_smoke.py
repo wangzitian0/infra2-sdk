@@ -208,13 +208,16 @@ def _check_fastapi() -> None:
 
 
 def _check_postgres() -> None:
+    import greenlet  # noqa: F401
     import psycopg  # noqa: F401
     import psycopg_pool  # noqa: F401
+    import sqlalchemy.ext.asyncio  # noqa: F401
 
     from infra2_sdk.storage import Postgres
 
     with Postgres(url="postgresql+asyncpg://user:pass@127.0.0.1:5432/appdb") as pg:
         assert pg.dsn == "postgresql://user:pass@127.0.0.1:5432/appdb"
+        assert callable(pg.async_engine)
     Postgres.close_pools()
 
 

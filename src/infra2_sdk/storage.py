@@ -44,19 +44,76 @@ _PROBE_TABLE_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 _ACTIVE_POOLS_LOCK = threading.Lock()
 _ACTIVE_POOLS: dict[tuple[Any, ...], Any] = {}
 # Pooled SQLAlchemy async engines keyed by (key_prefix, loop_id) -> (loop_ref, engine, factory)
-_ACTIVE_ASYNC_ENGINES: dict[tuple[Any, ...], tuple[weakref.ref[Any] | None, Any, Any]] = {}
-# Per-thread NullPool async engines keyed by (key_prefix, thread_ident) -> (engine, factory)
-_ACTIVE_THREAD_ASYNC_ENGINES: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+_ACTIVE_ASYNC_ENGINES: dict[
+    tuple[Any, ...], tuple[weakref.ref[asyncio.AbstractEventLoop], Any, Any]
+] = {}
+# Per-thread NullPool async engines keyed by (thread_key_prefix, thread_ident)
+# -> (thread_ref, engine, factory)
+_ACTIVE_THREAD_ASYNC_ENGINES: dict[
+    tuple[Any, ...], tuple[weakref.ref[threading.Thread], Any, Any]
+] = {}
 
 
-def _dispose_async_engine_sync(engine: Any) -> None:
+def _is_thread_dead(ref: weakref.ref[threading.Thread]) -> bool:
+    thread = ref()
+    return thread is None or not thread.is_alive()
+
+
+def _dispose_async_engine_sync(
+    engine: Any,
+    loop_ref: weakref.ref[asyncio.AbstractEventLoop] | None = None,
+) -> None:
+    """Dispose an ``AsyncEngine`` without triggering ``MissingGreenlet`` errors."""
+    dispose_async = getattr(engine, "dispose", None)
+    owner = loop_ref() if loop_ref is not None else None
+    if (
+        owner is not None
+        and not owner.is_closed()
+        and owner.is_running()
+        and callable(dispose_async)
+    ):
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is owner:
+            with contextlib.suppress(Exception):
+                coro = dispose_async()
+                if inspect.isawaitable(coro):
+                    task = owner.create_task(coro)
+                    _PENDING_ASYNC_CLOSES.add(task)
+                    task.add_done_callback(_PENDING_ASYNC_CLOSES.discard)
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(dispose_async(), owner)
+            fut.result(timeout=5.0)
+            return
+        except Exception:  # noqa: BLE001
+            pass
     sync_engine = getattr(engine, "sync_engine", None)
     dispose_sync = getattr(sync_engine, "dispose", None)
     if callable(dispose_sync):
         with contextlib.suppress(Exception):
-            dispose_sync()
+            dispose_sync(close=False)
         return
     _close_async_client(engine)
+
+
+class _AsyncSessionFactory:
+    """Lazy session factory resolving the active loop's or thread's engine on call."""
+
+    def __init__(self, postgres: Postgres, *, unpooled: bool) -> None:
+        self._postgres = postgres
+        self._unpooled = unpooled
+
+    def __call__(self, **kwargs: Any) -> Any:
+        aio = require_optional("sqlalchemy.ext.asyncio", extra="postgres")
+        engine = (
+            self._postgres.thread_async_engine()
+            if self._unpooled
+            else self._postgres.async_engine()
+        )
+        return aio.async_sessionmaker(engine, expire_on_commit=False)(**kwargs)
 
 
 def _close_all_postgres_pools() -> None:
@@ -73,9 +130,9 @@ def _close_all_postgres_pools() -> None:
         if callable(close_fn):
             with contextlib.suppress(Exception):
                 close_fn()
-    for _loop_ref, engine, _factory in async_entries:
-        _dispose_async_engine_sync(engine)
-    for engine, _factory in thread_entries:
+    for loop_ref, engine, _factory in async_entries:
+        _dispose_async_engine_sync(engine, loop_ref)
+    for _thread_ref, engine, _factory in thread_entries:
         _dispose_async_engine_sync(engine)
 
 
@@ -340,6 +397,12 @@ class Postgres(ContractModel):
     def _async_key_prefix(self) -> tuple[Any, ...]:
         return (self.dsn, *self._effective_async_limits())
 
+    def _thread_async_key_prefix(self) -> tuple[Any, ...]:
+        timeout_arg, stmt_ms, lock_ms, idle_ms, _eff_pool_size, _eff_pool_timeout = (
+            self._effective_async_limits()
+        )
+        return (self.dsn, timeout_arg, stmt_ms, lock_ms, idle_ms)
+
     def _async_engine_target(self) -> tuple[Any, dict[str, Any], tuple[Any, ...]]:
         sql = require_optional("sqlalchemy", extra="postgres")
         sql_errors = require_optional("sqlalchemy.exc", extra="postgres")
@@ -378,40 +441,44 @@ class Postgres(ContractModel):
 
         Defaults to ``statement_timeout=30s``, ``lock_timeout=15s``,
         ``idle_in_transaction_session_timeout=60s``, and ``pool_size=15``.
+        Requires a running event loop; use ``async_session_factory()`` or ``async_session()``
+        when setting up outside an active loop.
         """
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            raise RuntimeError(
+                "Postgres.async_engine() requires a running event loop; "
+                "use async_session_factory() or async_session() from async code"
+            ) from None
+        if running_loop.is_closed():
+            raise RuntimeError(
+                "Postgres.async_engine() requires a running event loop; "
+                "use async_session_factory() or async_session() from async code"
+            )
         aio = require_optional("sqlalchemy.ext.asyncio", extra="postgres")
         sa_url, connect_args, key_prefix = self._async_engine_target()
         _, _, _, _, eff_pool_size, eff_pool_timeout = self._effective_async_limits()
         factory = aio.create_async_engine
-        try:
-            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-        if running_loop is not None and running_loop.is_closed():
-            running_loop = None
-        loop_key = id(running_loop) if running_loop is not None else None
-        cache_key = (*key_prefix, loop_key)
-        stale_engines: list[Any] = []
+        cache_key = (*key_prefix, id(running_loop))
+        stale_engines: list[tuple[weakref.ref[asyncio.AbstractEventLoop] | None, Any]] = []
         with _ACTIVE_POOLS_LOCK:
             dead_keys = [
                 k
                 for k, (ref, _eng, _fac) in _ACTIVE_ASYNC_ENGINES.items()
-                if k != cache_key and ref is not None and ref() is None
+                if k != cache_key and ref() is None
             ]
             for dk in dead_keys:
-                _, dead_eng, _ = _ACTIVE_ASYNC_ENGINES.pop(dk)
-                stale_engines.append(dead_eng)
+                dead_ref, dead_eng, _ = _ACTIVE_ASYNC_ENGINES.pop(dk)
+                stale_engines.append((dead_ref, dead_eng))
             entry = _ACTIVE_ASYNC_ENGINES.get(cache_key)
             if entry is not None:
                 ref, cached_engine, cached_factory = entry
-                same_loop = (ref is None and running_loop is None) or (
-                    ref is not None and ref() is running_loop
-                )
-                if same_loop and cached_factory == factory:
+                if ref() is running_loop and cached_factory == factory:
                     return cached_engine
                 _ACTIVE_ASYNC_ENGINES.pop(cache_key, None)
-                stale_engines.append(cached_engine)
-            new_ref = weakref.ref(running_loop) if running_loop is not None else None
+                stale_engines.append((ref, cached_engine))
+            new_ref = weakref.ref(running_loop)
             created = factory(
                 sa_url,
                 pool_size=eff_pool_size,
@@ -423,30 +490,43 @@ class Postgres(ContractModel):
                 hide_parameters=True,
             )
             _ACTIVE_ASYNC_ENGINES[cache_key] = (new_ref, created, factory)
-        for stale in stale_engines:
-            _dispose_async_engine_sync(stale)
+        for stale_ref, stale in stale_engines:
+            _dispose_async_engine_sync(stale, stale_ref)
         return created
 
     def thread_async_engine(self) -> Any:
         """Return a per-thread unpooled (``NullPool``) SQLAlchemy ``AsyncEngine``.
 
         Use this for worker threads running their own event loop so no engine or asyncio lock
-        is ever shared across two concurrent event loops.
+        is ever shared across two concurrent event loops. Dead-thread entries are swept and
+        disposed on access.
         """
         aio = require_optional("sqlalchemy.ext.asyncio", extra="postgres")
         sa_pool = require_optional("sqlalchemy.pool", extra="postgres")
-        sa_url, connect_args, key_prefix = self._async_engine_target()
+        sa_url, connect_args, _key_prefix = self._async_engine_target()
+        thread_key_prefix = self._thread_async_key_prefix()
         factory = aio.create_async_engine
-        cache_key = (*key_prefix, threading.get_ident())
-        stale_engine: Any | None = None
+        current_thread = threading.current_thread()
+        cache_key = (*thread_key_prefix, current_thread.ident)
+        stale_engines: list[Any] = []
         with _ACTIVE_POOLS_LOCK:
+            dead_keys = [
+                k
+                for k, (t_ref, _eng, _fac) in _ACTIVE_THREAD_ASYNC_ENGINES.items()
+                if k != cache_key and _is_thread_dead(t_ref)
+            ]
+            for dk in dead_keys:
+                _, dead_eng, _ = _ACTIVE_THREAD_ASYNC_ENGINES.pop(dk)
+                stale_engines.append(dead_eng)
             entry = _ACTIVE_THREAD_ASYNC_ENGINES.get(cache_key)
             if entry is not None:
-                cached_engine, cached_factory = entry
-                if cached_factory == factory:
+                t_ref, cached_engine, cached_factory = entry
+                if t_ref() is current_thread and cached_factory == factory:
+                    for stale in stale_engines:
+                        _dispose_async_engine_sync(stale)
                     return cached_engine
                 _ACTIVE_THREAD_ASYNC_ENGINES.pop(cache_key, None)
-                stale_engine = cached_engine
+                stale_engines.append(cached_engine)
             created = factory(
                 sa_url,
                 poolclass=sa_pool.NullPool,
@@ -454,16 +534,19 @@ class Postgres(ContractModel):
                 isolation_level="READ COMMITTED",
                 hide_parameters=True,
             )
-            _ACTIVE_THREAD_ASYNC_ENGINES[cache_key] = (created, factory)
-        if stale_engine is not None:
-            _dispose_async_engine_sync(stale_engine)
+            _ACTIVE_THREAD_ASYNC_ENGINES[cache_key] = (
+                weakref.ref(current_thread),
+                created,
+                factory,
+            )
+        for stale in stale_engines:
+            _dispose_async_engine_sync(stale)
         return created
 
     def async_session_factory(self, *, unpooled: bool = False) -> Any:
-        """Return an ``async_sessionmaker`` bound to the pooled or per-thread engine."""
-        aio = require_optional("sqlalchemy.ext.asyncio", extra="postgres")
-        engine = self.thread_async_engine() if unpooled else self.async_engine()
-        return aio.async_sessionmaker(engine, expire_on_commit=False)
+        """Return a lazy session factory bound to the active loop's or thread's engine."""
+        require_optional("sqlalchemy.ext.asyncio", extra="postgres")
+        return _AsyncSessionFactory(self, unpooled=unpooled)
 
     @asynccontextmanager
     async def async_session(self, *, unpooled: bool = False) -> AsyncIterator[Any]:
@@ -505,8 +588,9 @@ class Postgres(ContractModel):
         """Close cached pools and dispose cached async engines matching this configuration."""
         prefix = self._pool_key_prefix()
         async_prefix = self._async_key_prefix()
+        thread_prefix = self._thread_async_key_prefix()
         to_close: list[Any] = []
-        to_dispose: list[Any] = []
+        to_dispose: list[tuple[weakref.ref[asyncio.AbstractEventLoop] | None, Any]] = []
         with _ACTIVE_POOLS_LOCK:
             matching = [key for key in _ACTIVE_POOLS if key[: len(prefix)] == prefix]
             for key in matching:
@@ -515,23 +599,23 @@ class Postgres(ContractModel):
                 key for key in _ACTIVE_ASYNC_ENGINES if key[: len(async_prefix)] == async_prefix
             ]
             for key in matching_async:
-                _, engine, _ = _ACTIVE_ASYNC_ENGINES.pop(key)
-                to_dispose.append(engine)
+                loop_ref, engine, _ = _ACTIVE_ASYNC_ENGINES.pop(key)
+                to_dispose.append((loop_ref, engine))
             matching_thread = [
                 key
                 for key in _ACTIVE_THREAD_ASYNC_ENGINES
-                if key[: len(async_prefix)] == async_prefix
+                if key[: len(thread_prefix)] == thread_prefix
             ]
             for key in matching_thread:
-                engine, _ = _ACTIVE_THREAD_ASYNC_ENGINES.pop(key)
-                to_dispose.append(engine)
+                _thread_ref, engine, _ = _ACTIVE_THREAD_ASYNC_ENGINES.pop(key)
+                to_dispose.append((None, engine))
         for pool in to_close:
             close_fn = getattr(pool, "close", None)
             if callable(close_fn):
                 with contextlib.suppress(Exception):
                     close_fn()
-        for engine in to_dispose:
-            _dispose_async_engine_sync(engine)
+        for loop_ref, engine in to_dispose:
+            _dispose_async_engine_sync(engine, loop_ref)
 
     @classmethod
     def close_pools(cls) -> None:
@@ -551,15 +635,15 @@ class Postgres(ContractModel):
             thread_entries = list(_ACTIVE_THREAD_ASYNC_ENGINES.values())
             _ACTIVE_THREAD_ASYNC_ENGINES.clear()
         for loop_ref, engine, _factory in pooled_entries:
-            owner = loop_ref() if loop_ref is not None else None
-            if (owner is None and loop_ref is None) or owner is running_loop:
+            owner = loop_ref()
+            if owner is running_loop and running_loop is not None:
                 dispose = getattr(engine, "dispose", None)
                 if callable(dispose):
                     with contextlib.suppress(Exception):
                         await dispose()
             else:
-                _dispose_async_engine_sync(engine)
-        for engine, _factory in thread_entries:
+                _dispose_async_engine_sync(engine, loop_ref)
+        for _thread_ref, engine, _factory in thread_entries:
             dispose = getattr(engine, "dispose", None)
             if callable(dispose):
                 with contextlib.suppress(Exception):
