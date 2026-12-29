@@ -30,6 +30,13 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   tag (kept in sync by `scripts/bump_version.sh`), with the inline `publish-image` registry script
   removed (#523).
 
+### Fixed
+
+- **`devenv`**: installed `libatomic1` (required by Playwright's bundled driver) and Chromium
+  system libraries via `npx --yes playwright@1.66.1 install-deps chromium` as `root` in
+  `devenv.Dockerfile` without baking browser binaries into the image, and added a `CI/devenv`
+  step that installs Playwright + Chromium as `dev` and asserts a headless Chromium launch (#497).
+
 ## [4.19.1] - 2026-12-29
 
 ### Added
