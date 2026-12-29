@@ -913,9 +913,11 @@ def _url_redaction_spans(
         parts = urlsplit(stripped)
         _ = parts.port
     except ValueError:
-        for match in re.finditer(r"://([^/@\s]+)@", stripped):
+        for match in re.finditer(r"://([^\s/]+)@", stripped):
             spans.append((base_offset + match.start(1), base_offset + match.end(1), "[REDACTED]"))
-        for match in re.finditer(r"([?&](?:[^=&\s]+)=)([^&#\s]+)", stripped):
+        hash_pos = stripped.find("#")
+        q_limit = hash_pos if hash_pos >= 0 else len(stripped)
+        for match in re.finditer(r"([?&](?:[^=&\s]+)=)([^&#\s]+)", stripped[:q_limit]):
             if _SENSITIVE_QUERY_RE.search(unquote(match.group(1)[1:-1])):
                 spans.append((base_offset + match.start(2), base_offset + match.end(2), "REDACTED"))
         for match in _SECRET_VAL_RE.finditer(stripped):
@@ -932,10 +934,11 @@ def _url_redaction_spans(
     else:
         netloc_end = 0
 
-    q_start = stripped.find("?", netloc_end)
+    hash_pos = stripped.find("#", netloc_end)
+    q_limit = hash_pos if hash_pos >= 0 else len(stripped)
+    q_start = stripped.find("?", netloc_end, q_limit)
     if q_start >= 0:
-        hash_pos = stripped.find("#", q_start)
-        q_end = hash_pos if hash_pos >= 0 else len(stripped)
+        q_end = q_limit
         if q_start < q_end:
             cursor = q_start + 1
             for seg in stripped[q_start + 1 : q_end].split("&"):
@@ -958,7 +961,7 @@ def redact_url(url: str) -> str:
         parts = urlsplit(stripped)
         _ = parts.port
     except ValueError:
-        scrubbed_fb = re.sub(r"://[^/@\s]+@", "://[REDACTED]@", stripped)
+        scrubbed_fb = re.sub(r"://[^\s/]+@", "://[REDACTED]@", stripped)
         scrubbed_fb = re.sub(
             r"([?&](?:[^=&\s]+)=)([^&#\s]+)",
             lambda m: (
@@ -1002,23 +1005,38 @@ def _sub_random_token(match: re.Match[str]) -> str:
 _PatternEntry = tuple[int, int, str, tuple[int, int] | None]
 
 
+def _enclosing_url_span(
+    start: int, end: int, url_spans: list[tuple[int, int]]
+) -> tuple[int, int] | None:
+    for u_start, u_end in url_spans:
+        if u_start <= start and end <= u_end:
+            return (u_start, u_end)
+        if u_start > start:
+            break
+    return None
+
+
 def _scrub_pattern_entries(text: str) -> list[_PatternEntry]:
     """Raw-text spans for the four credential pattern passes (excluding random token and email).
 
     Each entry is ``(start, end, replacement, enclosing_url_span_or_none)``.
     """
     entries: list[_PatternEntry] = []
+    url_spans_all: list[tuple[int, int]] = []
     for match in _PRIVATE_KEY_BLOCK_RE.finditer(text):
         entries.append((match.start(), match.end(), "[REDACTED]", None))
     for match in _INLINE_CRED_URL_RE.finditer(text):
         url_spans, url_span = _url_redaction_spans(match.group(0), match.start())
+        url_spans_all.append(url_span)
         for start, end, rep in url_spans:
             entries.append((start, end, rep, url_span))
     for match in _SECRET_VAL_RE.finditer(text):
-        entries.append((match.start(), match.end(), "[REDACTED]", None))
+        s, e = match.start(), match.end()
+        entries.append((s, e, "[REDACTED]", _enclosing_url_span(s, e, url_spans_all)))
     for match in _SECRET_KV_RE.finditer(text):
         group = 2 if match.group(2) is not None else 3 if match.group(3) is not None else 4
-        entries.append((match.start(group), match.end(group), "[REDACTED]", None))
+        s, e = match.start(group), match.end(group)
+        entries.append((s, e, "[REDACTED]", _enclosing_url_span(s, e, url_spans_all)))
     return entries
 
 
@@ -1063,40 +1081,57 @@ def _merge_pattern_spans(spans: list[tuple[int, int, str]]) -> list[tuple[int, i
     return merged
 
 
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping ``(start, end)`` intervals into sorted disjoint intervals."""
+    if not intervals:
+        return []
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(intervals):
+        if merged and start < merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def _apply_spans_with_secret_union(
     text: str, entries: list[_PatternEntry], secret_values: Iterable[str]
 ) -> str:
-    """Apply raw-text pattern spans, widening any rule span that splits a secret value."""
+    """Apply raw-text pattern spans, widening any rule span that splits a secret value.
+
+    Pre-merges secret occurrences into disjoint sorted intervals and sweeps in
+    ``O((n + m) log(n + m))`` time.
+    """
     if not entries:
         return text
-    occ = _secret_occurrences(text, secret_values)
-    # Keep track of widened spans; loop to fixed point so cascading overlaps merge cleanly.
-    active: list[tuple[int, int, str, tuple[int, int] | None]] = list(entries)
-    if occ:
-        changed = True
-        while changed:
-            changed = False
-            next_active: list[tuple[int, int, str, tuple[int, int] | None]] = []
-            for start, end, rep, url_span in active:
-                new_start, new_end, new_rep, new_url = start, end, rep, url_span
-                for v_start, v_end in occ:
-                    if not (new_start < v_end and v_start < new_end):
-                        continue
-                    # Preserve whole-URL scrubbing when the secret IS the entire URL so
-                    # ``config_tier=False`` spans can still keep the host/path while
-                    # ``config_tier=True`` replaces the scrubbed URL via ``_scrubbed_form``.
-                    if new_url is not None and v_start <= new_url[0] and new_url[1] <= v_end:
-                        continue
-                    if v_start < new_start or v_end > new_end:
-                        new_start = min(new_start, v_start)
-                        new_end = max(new_end, v_end)
-                        new_rep = "[REDACTED]"
-                        new_url = None
-                        changed = True
-                next_active.append((new_start, new_end, new_rep, new_url))
-            active = next_active
-
-    merged = _merge_pattern_spans([(s, e, r) for s, e, r, _ in active])
+    merged_occ = _merge_intervals(_secret_occurrences(text, secret_values))
+    if merged_occ:
+        widened: list[tuple[int, int, str]] = []
+        j = 0
+        n_occ = len(merged_occ)
+        for start, end, rep, url_span in sorted(entries):
+            while j < n_occ and merged_occ[j][1] <= start:
+                j += 1
+            new_start, new_end, new_rep = start, end, rep
+            k = j
+            while k < n_occ and merged_occ[k][0] < new_end:
+                v_start, v_end = merged_occ[k]
+                # Preserve whole-URL scrubbing when the secret IS the entire URL so
+                # ``config_tier=False`` spans can still keep the host/path while
+                # ``config_tier=True`` replaces the scrubbed URL via ``_scrubbed_form``.
+                if url_span is not None and (v_start, v_end) == url_span:
+                    k += 1
+                    continue
+                if v_start < new_start or v_end > new_end:
+                    new_start = min(new_start, v_start)
+                    new_end = max(new_end, v_end)
+                    new_rep = "[REDACTED]"
+                k += 1
+            widened.append((new_start, new_end, new_rep))
+        merged = _merge_pattern_spans(widened)
+    else:
+        merged = _merge_pattern_spans([(s, e, r) for s, e, r, _ in entries])
     parts: list[str] = []
     last = 0
     for start, end, rep in merged:
