@@ -1,0 +1,66 @@
+# Optional Next.js Frontend (`starter/web/`)
+
+A minimal Next.js (App Router, TypeScript) frontend for Apps started from `starter/`.
+It is **completely optional**: deleting `web/` leaves `starter/` as the smallest App with no
+Node.js and no Redis dependency.
+
+## What is included
+
+- **Same-origin `/api/*` proxy** (`src/app/api/[...path]/route.ts`, `proxy.ts`): forwards
+  `/api/*` to `${API_URL}` (default `http://app:8000`). Preserves `Sec-Fetch-Site`, `Origin`,
+  `Cookie`, `Authorization`, `Content-Type`, and `Set-Cookie`. Strips hop-by-hop headers and
+  **strips client-supplied `X-Forwarded-For`** (and `X-Forwarded-Host`, `X-Forwarded-Proto`,
+  `X-Real-IP`, `Forwarded`) because Next.js preserves an incoming `X-Forwarded-For` header.
+  See [docs/auth.md](../../docs/auth.md) for the proxy trust rule.
+- **Generated OpenAPI types** (`src/lib/api/schema.ts`, `src/lib/api/client.ts`): generated
+  from the backend's OpenAPI JSON with `openapi-typescript`, with a drift check script.
+- **Minimal pages**: `/` lists and adds items (`/api/items`); `/login`, `/register`, and the
+  sign-out button call `/api/auth/*` and degrade cleanly when `auth` is not mounted.
+- **Container files**: multi-stage standalone Node 22 `Dockerfile` and optional
+  `compose.yaml` overlay.
+
+## Run locally with Compose
+
+From the App root (where `compose.yaml` lives):
+
+```bash
+docker compose -f compose.yaml -f web/compose.yaml up --build --wait
+```
+
+The frontend listens on `http://127.0.0.1:3000` (override with `WEB_PORT`).
+
+## Install, typecheck, test, build
+
+```bash
+cd web
+npm ci
+npm run types:check
+npm run typecheck
+npm run lint
+npm test
+npm run build
+```
+
+## Regenerate OpenAPI types
+
+Whenever a backend route or schema changes:
+
+```bash
+cd web
+npm run types
+```
+
+`npm run types:check` exits non-zero when `src/lib/api/schema.ts` is out of date with `app.py`.
+Set `OPENAPI_PYTHON` if your backend virtualenv is not at `../.venv/bin/python`.
+
+When you mount `infra2_sdk.auth` at `/api/auth` in `app.py`, running `npm run types` adds the
+`/api/auth/*` routes to `src/lib/api/schema.ts` automatically.
+
+## Remove `web/` if not needed
+
+```bash
+rm -rf web
+```
+
+`compose.yaml`, `pyproject.toml`, and `Dockerfile` in `starter/` do not reference `web/`, Node,
+or Redis.

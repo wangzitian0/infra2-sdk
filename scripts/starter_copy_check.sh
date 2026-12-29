@@ -35,9 +35,10 @@ case "$work" in
   "$repo"/*) echo "::error::the copy must live outside the repository"; exit 1 ;;
 esac
 
-echo "::group::copy starter/ and point its SDK dependency at $(basename "$wheel")"
+echo "::group::copy starter/ (without optional web/) and point its SDK dependency at $(basename "$wheel")"
 mkdir -p "$app/vendor"
 cp -R "$repo/starter/." "$app/"
+rm -rf "$app/web"
 find "$app" -name __pycache__ -prune -exec rm -rf {} +
 cp "$wheel" "$app/vendor/"
 python3 - "$app" "$(basename "$wheel")" <<'PY'

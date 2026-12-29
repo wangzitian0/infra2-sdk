@@ -34,4 +34,5 @@ replace the three placeholder names of step 2.
 5. Push `main` and tag `v0.1.0` on `main`. For `infra2` deploy wiring, see `docs/onboarding/07.new-service-sop.md`.
 
 For a complete platform-probe reference App rather than a clean Starter, see [canary/todo/README.md](../canary/todo/README.md).
-For Next.js frontends, see [docs/frontend.md](../docs/frontend.md).
+For the optional minimal Next.js frontend (no Node or Redis needed if you delete `web/`), see
+[web/README.md](web/README.md) and [docs/frontend.md](../docs/frontend.md).

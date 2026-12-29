@@ -1,0 +1,39 @@
+{
+  "name": "starter-web",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build && cp -r .next/static .next/standalone/.next/static",
+    "start": "node .next/standalone/server.js",
+    "typecheck": "next typegen && tsc --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "types": "sh scripts/check_types.sh --write",
+    "types:check": "sh scripts/check_types.sh --check",
+    "test": "node --test tests/proxy.test.mjs"
+  },
+  "overrides": {
+    "sharp": "$sharp"
+  },
+  "dependencies": {
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@next/eslint-plugin-next": "^16.5.3",
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "eslint": "^10.17.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "openapi-typescript": "^7.13.0",
+    "sharp": "file:./no-sharp",
+    "typescript": "~5.9",
+    "typescript-eslint": "^8.79.0"
+  }
+}

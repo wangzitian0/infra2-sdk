@@ -124,6 +124,21 @@ everyone together. Either tell uvicorn to trust the proxy (set `FORWARDED_ALLOW_
 addresses of the proxy), or pass a `client_address` that reads a header which the proxy sets and a
 caller cannot.
 
+**Do not trust a client-supplied `X-Forwarded-For`.** Next.js keeps an incoming
+`X-Forwarded-For` header (`x-forwarded-for ??=` in `request-origin.ts`). If you pass requests
+through a Next.js `/api/*` proxy, either:
+
+- **Replace at the edge proxy:** terminate client traffic at a reverse proxy that unconditionally
+  overwrites (never appends to) `X-Forwarded-For`, and restrict `FORWARDED_ALLOW_IPS` or
+  `client_address` to that proxy's address; or
+- **Strip in Next.js and do not trust it in the API:** delete `X-Forwarded-For` (along with
+  `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, and `Forwarded`) before forwarding, as
+  `starter/web/src/app/api/[...path]/proxy.ts` does, and leave the API trusting only the peer
+  address or a header overwritten by a trusted edge proxy.
+
+Never append a client's `X-Forwarded-For` or forward it untouched: a caller could send a new value
+on each request to bypass `login_limit` and `register_limit`.
+
 These limits do not stop one caller that tries a few passwords on many emails. A limit for each
 address at the proxy does.
 

@@ -625,7 +625,7 @@ jobs:
           printf '%s\n' "$inspect" | grep -q 'linux/arm64'
 
   app-images-publish:
-    needs: [changes, test, package, extras-smoke, canary-todo, testkit, devenv, starter-copy, app-images]
+    needs: [changes, test, package, extras-smoke, canary-todo, testkit, devenv, starter-copy, starter-web, app-images]
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
     permissions:
       contents: read
@@ -662,3 +662,37 @@ jobs:
         run: scripts/starter_copy_check.sh "$(find dist -name 'infra2_sdk-*-py3-none-any.whl' -print -quit)"
       - name: Copy starter/ out and verify image build and /api/items with its pinned release
         run: scripts/starter_pinned_check.sh
+
+  # Verify optional starter/web/ end-to-end (#522): OpenAPI drift counter-example, Playwright
+  # register/login/items/logout journey on real stand-ins with Auth+Redis, and forged
+  # X-Forwarded-For rate-limit enforcement (HTTP 429).
+  starter-web:
+    needs: [changes, package]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: The wheel of the package job
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package
+          path: dist
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: starter/web/package-lock.json
+      - name: Install Playwright (pinned 1.66.1) and Chromium
+        run: |
+          uv venv "$RUNNER_TEMP/pw"
+          uv pip install --python "$RUNNER_TEMP/pw/bin/python" "playwright==1.66.1"
+          "$RUNNER_TEMP/pw/bin/playwright" install --with-deps chromium
+      - name: Run starter/web E2E, OpenAPI drift, and forged X-Forwarded-For checks
+        env:
+          PLAYWRIGHT_PYTHON: ${{ runner.temp }}/pw/bin/python
+        run: scripts/starter_web_check.sh "$(find dist -name 'infra2_sdk-*-py3-none-any.whl' -print -quit)"
