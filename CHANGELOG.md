@@ -2,6 +2,11 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+- **New module `auth`** (extra `auth`): accounts with an email and a password, by FastAPI Users on
+  the App's Postgres and Redis. Public names `auth.Auth` and `auth.AuthUser` (`docs/auth.md`).
+
 ## [4.18.10] - 2026-12-29
 
 - **`starter/` and `canary/todo` use the `testkit` App template**: `starter/compose.yaml` includes
