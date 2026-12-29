@@ -1,91 +1,126 @@
-"""`infra2_sdk.auth` through its routes, with a SQLite table for Postgres and a fake Redis."""
+"""`infra2_sdk.auth` through its routes: on SQLite and a fake Redis, or on real stores."""
 
 import asyncio
+import contextlib
+import os
 import sqlite3
 import threading
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlsplit, urlunsplit
 
 import fakeredis
 import httpx
 import psycopg
 import pytest
+import redis
 import redis.asyncio
+import sqlalchemy.event
+import sqlalchemy.ext.asyncio
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from fastapi_users.password import PasswordHelper
 
 from infra2_sdk.auth import Auth, AuthUser
 
-sqlite3.register_adapter(uuid.UUID, str)
+# With both set, each test runs on real stores, on a database of its own that it drops after:
+#   AUTH_TEST_DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit
+#   AUTH_TEST_REDIS_URL=redis://:testkit-redis@127.0.0.1:26379/0
+REAL_DATABASE = os.environ.get("AUTH_TEST_DATABASE_URL", "")
+REAL_REDIS = os.environ.get("AUTH_TEST_REDIS_URL", "")
+# Nothing listens on port 1: a store at this address does not answer.
+DEAD_DATABASE = "postgresql://app:secret@127.0.0.1:1/app"
+DEAD_REDIS = "redis://:secret@127.0.0.1:1/0"
 
 USERS = (
-    "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL, hashed_password TEXT NOT NULL,"
-    " is_active INTEGER NOT NULL, is_superuser INTEGER NOT NULL, is_verified INTEGER NOT NULL,"
-    " display_name TEXT NOT NULL)"
+    "CREATE TABLE users (id {uuid} PRIMARY KEY, email TEXT NOT NULL, hashed_password TEXT NOT NULL,"
+    " is_active BOOLEAN NOT NULL, is_superuser BOOLEAN NOT NULL, is_verified BOOLEAN NOT NULL,"
+    " display_name TEXT NOT NULL)",
+    "CREATE UNIQUE INDEX users_email ON users (lower(email))",
 )
 
 
-class Database:
-    """``psycopg.connect`` on SQLite: the SQL of the SDK runs as written, with `%s` as `?`."""
-
-    def __init__(self) -> None:
-        self.db = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
-        self.db.execute(USERS)
-        self.db.execute("CREATE UNIQUE INDEX users_email ON users (lower(email))")
-        self.down = False
-
-    def connect(self, *_a: Any, **_k: Any) -> "Database":
-        if self.down:
-            raise psycopg.OperationalError("connection refused")
-        return self
-
-    def __enter__(self) -> "Database":
-        return self
-
-    def __exit__(self, *_a: object) -> bool:
-        return False
-
-    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
-        if any(isinstance(value, str) and "\x00" in value for value in params):
-            raise psycopg.DataError("a text holds no NUL byte")  # as Postgres does
-        try:
-            rows = self.db.execute(sql.replace("%s", "?"), params).fetchall()
-        except sqlite3.IntegrityError as exc:
-            raise psycopg.errors.UniqueViolation(str(exc)) from None
-        return type("Cursor", (), {"fetchone": lambda _self: rows[0] if rows else None})()
-
-
 class Stores:
-    def __init__(self) -> None:
-        self.database = Database()
-        self.redis = fakeredis.FakeServer()
-        self.database_url = "postgresql://app:secret@db:5432/app"
-        self.redis_url = "redis://redis:6379/0"
+    """The database and the Redis of one test."""
 
-    def keys(self) -> list[str]:
-        client = fakeredis.FakeStrictRedis(server=self.redis, decode_responses=True)
-        return sorted(client.keys("*"))
+    def __init__(self, tmp_path: Path) -> None:
+        self.prefix = f"test-{uuid.uuid4().hex}:"
+        self.redis = fakeredis.FakeServer()
+        if REAL_DATABASE:
+            self.name = f"auth_test_{uuid.uuid4().hex}"
+            with psycopg.connect(REAL_DATABASE, autocommit=True) as conn:
+                conn.execute(f"CREATE DATABASE {self.name}")
+            self.database_url = urlunsplit(urlsplit(REAL_DATABASE)._replace(path=f"/{self.name}"))
+        else:
+            self.file = tmp_path / "users.db"
+            self.database_url = "postgresql://app:secret@db:5432/app"
+        self.redis_url = REAL_REDIS or "redis://redis:6379/0"
+        for statement in USERS:
+            self.rows(statement.format(uuid="UUID" if REAL_DATABASE else "CHAR(36)"))
+
+    def rows(self, sql: str) -> list[tuple[Any, ...]]:
+        if REAL_DATABASE:
+            with psycopg.connect(self.database_url, autocommit=True) as conn:
+                cursor = conn.execute(sql)
+                return cursor.fetchall() if cursor.description else []
+        with contextlib.closing(sqlite3.connect(self.file, isolation_level=None)) as db:
+            return db.execute(sql).fetchall()
+
+    def keys(self, part: str = "") -> list[str]:
+        client = (
+            redis.Redis.from_url(REAL_REDIS, decode_responses=True)
+            if REAL_REDIS
+            else fakeredis.FakeStrictRedis(server=self.redis, decode_responses=True)
+        )
+        return sorted(client.scan_iter(f"{self.prefix}{part}*"))
+
+    def close(self) -> None:
+        if REAL_DATABASE:
+            with psycopg.connect(REAL_DATABASE, autocommit=True) as conn:
+                conn.execute(f"DROP DATABASE {self.name} WITH (FORCE)")
+        if REAL_REDIS:
+            for key in self.keys():
+                redis.Redis.from_url(REAL_REDIS).delete(key)
+
+
+def _refuse_to_connect(*_a: Any) -> None:
+    raise sqlite3.OperationalError("connection refused to app:secret")
 
 
 @pytest.fixture
-def stores(monkeypatch: pytest.MonkeyPatch) -> Stores:
-    state = Stores()
-    monkeypatch.setattr(psycopg, "connect", state.database.connect)
-    monkeypatch.setattr(
-        redis.asyncio.Redis,
-        "from_url",
-        lambda _url, **_k: fakeredis.FakeAsyncRedis(server=state.redis),
-    )
-    return state
+def stores(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Stores]:
+    state = Stores(tmp_path)
+    if not REAL_DATABASE:
+        create = sqlalchemy.ext.asyncio.create_async_engine
+
+        def on_sqlite(url: Any, **options: Any) -> Any:
+            engine = create(f"sqlite+aiosqlite:///{state.file}", poolclass=options["poolclass"])
+            if url.port == 1:
+                sqlalchemy.event.listen(engine.sync_engine, "do_connect", _refuse_to_connect)
+            return engine
+
+        monkeypatch.setattr(sqlalchemy.ext.asyncio, "create_async_engine", on_sqlite)
+    if not REAL_REDIS:
+        dead = fakeredis.FakeServer()
+        dead.connected = False
+        monkeypatch.setattr(
+            redis.asyncio.Redis,
+            "from_url",
+            lambda url, **_k: fakeredis.FakeAsyncRedis(
+                server=dead if url == DEAD_REDIS else state.redis
+            ),
+        )
+    yield state
+    state.close()
 
 
 def _app(stores: Stores) -> FastAPI:
     auth = Auth(
         database_url=lambda: stores.database_url,
         redis_url=lambda: stores.redis_url,
-        key_prefix=lambda: "app:auth:",
+        key_prefix=lambda: stores.prefix,
         session_seconds=600,
     )
     app = FastAPI()
@@ -128,7 +163,7 @@ def test_an_account_registers_signs_in_and_signs_out(client, stores) -> None:
     for flag in ("session=", "httponly", "secure", "samesite=lax", "max-age=600"):
         assert flag in cookie
     (key,) = stores.keys()
-    assert key.startswith("app:auth:session:")
+    assert key.startswith(f"{stores.prefix}session:")
     assert client.get("/api/private").json() == {"name": "Ada"}
     assert client.get("/api/users/me").json()["email"] == "ada@example.com"
 
@@ -142,7 +177,7 @@ def test_an_account_registers_signs_in_and_signs_out(client, stores) -> None:
 
 def test_the_password_is_stored_as_a_hash(client, stores) -> None:
     _register(client)
-    (stored,) = stores.database.db.execute("SELECT hashed_password FROM users").fetchone()
+    ((stored,),) = stores.rows("SELECT hashed_password FROM users")
     assert stored.startswith("$argon2") and ACCOUNT["password"] not in stored
 
 
@@ -164,7 +199,7 @@ def test_a_wrong_password_and_an_unknown_email_answer_alike(client) -> None:
 )
 def test_a_weak_password_makes_no_account(client, stores, changes) -> None:
     assert _register(client, **changes).status_code == 400
-    assert stores.database.db.execute("SELECT count(*) FROM users").fetchone() == (0,)
+    assert stores.rows("SELECT count(*) FROM users") == [(0,)]
 
 
 @pytest.mark.parametrize("name", ["", "   ", "x" * 41, "a\nb"])
@@ -183,10 +218,7 @@ def test_nobody_grants_themselves_a_role(client, stores) -> None:
     assert made.status_code == 201
     _login(client)
     client.patch("/api/users/me", json={"is_superuser": True, "is_verified": True})
-    row = stores.database.db.execute(
-        "SELECT is_active, is_superuser, is_verified FROM users"
-    ).fetchone()
-    assert row == (1, 0, 0)
+    assert stores.rows("SELECT is_active, is_superuser, is_verified FROM users") == [(1, 0, 0)]
 
 
 def test_a_user_renames(client) -> None:
@@ -210,11 +242,9 @@ def test_a_session_changes_no_password_and_no_email(client, stores, changes) -> 
     """A stolen session must not become a taken account."""
     _register(client)
     _login(client)
-    before = stores.database.db.execute("SELECT email, hashed_password FROM users").fetchone()
+    before = stores.rows("SELECT email, hashed_password FROM users")
     assert client.patch("/api/users/me", json=changes).status_code == 422
-    assert stores.database.db.execute("SELECT email, hashed_password FROM users").fetchone() == (
-        before
-    )
+    assert stores.rows("SELECT email, hashed_password FROM users") == before
 
 
 def test_a_password_check_does_not_stop_the_other_requests(stores, monkeypatch) -> None:
@@ -284,13 +314,37 @@ def test_without_an_address_accounts_answer_503(stores, store) -> None:
     assert (answer.status_code, answer.json()["detail"]) == (503, "Account store unavailable")
 
 
-def test_a_store_that_does_not_answer_is_503_and_names_no_password(client, stores, caplog) -> None:
-    _register(client)
-    _login(client)
-    stores.database.down = True
-    assert client.get("/api/private").status_code == 503
+@pytest.mark.parametrize("store", ["database_url", "redis_url"])
+def test_a_store_that_does_not_answer_is_503_and_names_no_password(stores, caplog, store) -> None:
+    with TestClient(_app(stores), base_url="https://testserver") as client:
+        assert _register(client).status_code == 201
+        assert _login(client).status_code == 204
+        setattr(stores, store, DEAD_DATABASE if store == "database_url" else DEAD_REDIS)
+        assert client.get("/api/private").status_code == 503
+        assert _login(client).status_code == 503
     assert "secret" not in caplog.text
-    stores.database.down = False
-    stores.redis.connected = False
-    assert client.get("/api/private").status_code == 503
-    assert _login(client).status_code == 503
+
+
+def test_many_requests_at_once_on_a_fresh_database_are_all_answered(stores) -> None:
+    """The first connections open from the loop of the requests and from the hashing threads."""
+
+    async def run() -> list[int]:
+        transport = httpx.ASGITransport(app=_app(stores))
+        async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as made:
+            accounts = [ACCOUNT | {"email": f"user{number}@example.com"} for number in range(6)]
+            registered = await asyncio.gather(
+                *(made.post("/api/users/register", json=account) for account in accounts)
+            )
+            signed_in = await asyncio.gather(
+                *(
+                    made.post(
+                        "/api/users/login",
+                        data={"username": account["email"], "password": account["password"]},
+                    )
+                    for account in accounts
+                )
+            )
+            answers = await asyncio.gather(*(made.get("/api/private") for _ in range(12)))
+            return [response.status_code for response in [*registered, *signed_in, *answers]]
+
+    assert asyncio.run(asyncio.wait_for(run(), 60)) == [201] * 6 + [204] * 6 + [200] * 12
