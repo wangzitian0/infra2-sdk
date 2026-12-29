@@ -30,9 +30,14 @@ init_service(app, "starter-app", manifest=MANIFEST, checks={"postgres": _probe_p
 
 
 @app.get("/api/items")
-def list_items() -> list[dict[str, object]]:
-    with get_db().connection() as conn:
-        rows = conn.execute("SELECT id, title FROM items ORDER BY id").fetchall()
+async def list_items() -> list[dict[str, object]]:
+    from sqlalchemy import select
+
+    from schema import ITEMS
+
+    async with get_db().async_session() as session:
+        result = await session.execute(select(ITEMS.c.id, ITEMS.c.title).order_by(ITEMS.c.id))
+        rows = result.all()
     return [{"id": row[0], "title": row[1]} for row in rows]
 
 

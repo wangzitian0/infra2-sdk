@@ -3,7 +3,12 @@
 An App lets people register and sign in with an email and a password. [FastAPI Users](https://fastapi-users.github.io/fastapi-users/)
 does the passwords (argon2), the sessions, the routes and, with its SQLAlchemy adapter, the table;
 this module connects it to the App's Postgres and Redis. Install the extra `auth`. It needs
-SQLAlchemy 2.0: the adapter does not take 2.1.
+SQLAlchemy 2.0 (`<2.1`): the adapter does not take 2.1.
+
+Database sessions come from `infra2_sdk.storage.Postgres`: request handlers share its pooled
+SQLAlchemy `AsyncEngine` (and its default timeouts: `statement_timeout=30s`, `lock_timeout=15s`,
+`idle_in_transaction_session_timeout=60s`, `pool_size=15`), and password-hashing worker threads
+use its per-thread `NullPool` `AsyncEngine`.
 
 This module adds what the library does not have: a change of the password that asks for the old
 one, the end of every session of an account, the deletion of one's own account, limits on

@@ -22,15 +22,15 @@ import app as starter_app  # noqa: E402
 
 
 def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
-    class _Conn:
-        def __enter__(self) -> _Conn:
+    class _Session:
+        async def __aenter__(self) -> _Session:
             return self
 
-        def __exit__(self, *_exc: object) -> bool:
+        async def __aexit__(self, *_exc: object) -> bool:
             return False
 
-        def execute(self, _sql: str) -> SimpleNamespace:
-            return SimpleNamespace(fetchall=lambda: [(1, "hello")])
+        async def execute(self, _stmt: object) -> SimpleNamespace:
+            return SimpleNamespace(all=lambda: [(1, "hello")])
 
     class _Postgres:
         @classmethod
@@ -41,8 +41,8 @@ def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
             assert pooled is True
             return ProbeResult(name="postgres", ok=True, detail="ok")
 
-        def connection(self) -> _Conn:
-            return _Conn()
+        def async_session(self) -> _Session:
+            return _Session()
 
     starter_app.get_db.cache_clear()
     monkeypatch.setattr(starter_app, "Postgres", _Postgres)

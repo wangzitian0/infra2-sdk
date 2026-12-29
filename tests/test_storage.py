@@ -1057,3 +1057,162 @@ def test_s3_put_and_get_bytes_sync_async_not_found_and_redaction(
             asyncio.run(offline_s3.aget_bytes("reports/offline.bin"))
         assert access_key not in str(offline_get.value)
         assert secret_key not in str(offline_get.value)
+
+
+def test_postgres_async_engine_url_limits_pool_and_thread_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+
+    import sqlalchemy.ext.asyncio
+    import sqlalchemy.pool
+
+    # Validation for new optional limits.
+    with pytest.raises(ValueError, match="lock_timeout"):
+        Postgres(url="postgresql://u:p@db:5432/app", lock_timeout=0)
+    with pytest.raises(ValueError, match="idle_in_transaction_session_timeout"):
+        Postgres(url="postgresql://u:p@db:5432/app", idle_in_transaction_session_timeout=-1)
+    with pytest.raises(ValueError, match="pool_size"):
+        Postgres(url="postgresql://u:p@db:5432/app", pool_size=0)
+    with pytest.raises(ValueError, match="pool_size"):
+        Postgres(url="postgresql://u:p@db:5432/app", pool_size=True)
+
+    # Sync _connect_target includes new timeouts only when explicitly configured.
+    connect_calls: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        psycopg,
+        "connect",
+        lambda dsn, **kw: (connect_calls.append((dsn, kw)), nullcontext(object()))[1],
+    )
+    pg_explicit = Postgres(
+        url="postgresql://u:p@db:5432/app",
+        statement_timeout=2.5,
+        lock_timeout=1.2,
+        idle_in_transaction_session_timeout=4.0,
+        pool_size=6,
+        pool_timeout=3.0,
+    )
+    with pg_explicit.connect():
+        pass
+    assert connect_calls[0][1]["options"] == (
+        "-c statement_timeout=2500 -c lock_timeout=1200 -c idle_in_transaction_session_timeout=4000"
+    )
+
+    # Fake create_async_engine to verify driver conversion, options, pool vs NullPool, and dispose.
+    created: list[tuple[Any, dict[str, Any], Any]] = []
+    disposed_sync: list[str] = []
+    disposed_async: list[str] = []
+
+    class _FakeSyncEngine:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        def dispose(self) -> None:
+            disposed_sync.append(self._tag)
+
+    class _FakeAsyncEngine:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+            self.sync_engine = _FakeSyncEngine(tag)
+
+        async def dispose(self) -> None:
+            disposed_async.append(self._tag)
+
+    def _fake_create_engine(url: Any, **kw: Any) -> _FakeAsyncEngine:
+        eng = _FakeAsyncEngine(f"eng-{len(created)}")
+        created.append((url, kw, eng))
+        return eng
+
+    Postgres.close_pools()
+    monkeypatch.setattr(sqlalchemy.ext.asyncio, "create_async_engine", _fake_create_engine)
+    try:
+        # Plain postgresql:// URL maps to postgresql+psycopg:// and applies App defaults.
+        pg_a = Postgres(url="postgresql://app:pwsecret505@db.internal:5432/appdb")
+        pg_b = Postgres(url="postgresql://app:pwsecret505@db.internal:5432/appdb")
+
+        async def _check_same_loop() -> tuple[Any, Any, Any]:
+            e1 = pg_a.async_engine()
+            e2 = pg_b.async_engine()
+            factory = pg_a.async_session_factory()
+            assert factory.kw.get("expire_on_commit") is False
+            return e1, e2, factory
+
+        e1, e2, _factory = asyncio.run(_check_same_loop())
+        assert e1 is e2, "Matching Postgres configs on the same loop must share one pooled engine"
+        url0, kw0, _ = created[0]
+        assert url0.drivername == "postgresql+psycopg"
+        assert "poolclass" not in kw0
+        assert kw0["pool_size"] == 15
+        assert kw0["max_overflow"] == 0
+        assert kw0["pool_timeout"] == 5.0
+        assert kw0["pool_pre_ping"] is True
+        assert kw0["isolation_level"] == "READ COMMITTED"
+        assert kw0["hide_parameters"] is True
+        assert kw0["connect_args"]["options"] == (
+            "-c statement_timeout=30000 -c lock_timeout=15000 "
+            "-c idle_in_transaction_session_timeout=60000"
+        )
+
+        # A separate event loop gets its own pooled engine (no cross-loop Queue error).
+        e_other_loop = asyncio.run(_check_same_loop())[0]
+        assert e_other_loop is not e1
+
+        # Custom limits + URL options merge cleanly.
+        pg_opts = Postgres(
+            url="postgresql+asyncpg://u:p@db.internal:5432/appdb?sslmode=require&options=-c%20search_path%3Dtenant",
+            statement_timeout=2.5,
+            lock_timeout=1.2,
+            idle_in_transaction_session_timeout=4.0,
+            pool_size=6,
+            pool_timeout=3.0,
+        )
+        pg_opts.async_engine()
+        url_opts, kw_opts, _ = created[-1]
+        assert url_opts.drivername == "postgresql+psycopg"
+        assert url_opts.query.get("sslmode") == "require"
+        assert "options" not in url_opts.query
+        assert kw_opts["pool_size"] == 6
+        assert kw_opts["pool_timeout"] == 3.0
+        assert kw_opts["connect_args"]["options"] == (
+            "-c search_path=tenant -c statement_timeout=2500 "
+            "-c lock_timeout=1200 -c idle_in_transaction_session_timeout=4000"
+        )
+
+        # Per-thread NullPool engines are reused on the same thread and isolated across threads.
+        t_main_1 = pg_a.thread_async_engine()
+        t_main_2 = pg_b.thread_async_engine()
+        assert t_main_1 is t_main_2
+        assert created[-1][1]["poolclass"] is sqlalchemy.pool.NullPool
+        assert "pool_size" not in created[-1][1]
+
+        other_thread_engines: list[Any] = []
+        worker = threading.Thread(
+            target=lambda: other_thread_engines.append(pg_a.thread_async_engine())
+        )
+        worker.start()
+        worker.join()
+        assert len(other_thread_engines) == 1
+        assert other_thread_engines[0] is not t_main_1
+
+        # Postgres.from_env().close() disposes matching engines; aclose_engines disposes the rest.
+        pg_opts.close()
+        assert any(tag in disposed_sync for tag in [c[2]._tag for c in created])
+
+        async def _aclose() -> None:
+            await Postgres.aclose_engines()
+
+        asyncio.run(_aclose())
+        assert len(disposed_async) + len(disposed_sync) >= len(created)
+
+        # Invalid URL passed to make_url raises redacted ValueError.
+        monkeypatch.setattr(
+            sqlalchemy,
+            "make_url",
+            lambda _dsn: (_ for _ in ()).throw(ValueError("bad url pwsecret505")),
+        )
+        with pytest.raises(ValueError, match="invalid PostgreSQL URL") as bad_exc:
+            pg_a.async_engine()
+        assert "pwsecret505" not in str(bad_exc.value)
+    finally:
+        Postgres.close_pools()

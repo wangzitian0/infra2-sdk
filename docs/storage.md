@@ -9,7 +9,7 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 
 | Name | Reads | Gives |
 |---|---|---|
-| `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a direct `psycopg` connection; `.pool(row_factory=None)`: cached `psycopg_pool.ConnectionPool`; `.connection(row_factory=None, timeout=None, direct=False)`: pooled transaction context manager; `.read_connection(row_factory=None, timeout=None, direct=False)`: pooled autocommit context manager; `.close()` / `Postgres.close_pools()`; `.probe(write=False, pooled=False)` |
+| `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a direct `psycopg` connection; `.pool(row_factory=None)`: cached `psycopg_pool.ConnectionPool`; `.connection(row_factory=None, timeout=None, direct=False)`: pooled transaction context manager; `.read_connection(row_factory=None, timeout=None, direct=False)`: pooled autocommit context manager; `.async_engine()`: loop-scoped pooled SQLAlchemy `AsyncEngine` (`postgresql+psycopg://`); `.thread_async_engine()`: per-thread `NullPool` `AsyncEngine`; `.async_session_factory(unpooled=False)`; `.async_session(unpooled=False)`; `.close()` / `Postgres.close_pools()` / `await Postgres.aclose_engines()`; `.probe(write=False, pooled=False)` |
 | `Redis` | `REDIS_URL` | `.client(**kwargs)`: cached `redis.Redis` (uncached on overrides); `.async_client(**kwargs)` (loop-scoped cache); `.close()` / context manager; `.probe(write=False, pooled=True)` |
 | `S3` | `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION`, `S3_USE_PATH_STYLE` | `.client(public=False, **kwargs)`: a `boto3` client; `.put_bytes(key, data, content_type="application/octet-stream")`; `.get_bytes(key)`; `.aput_bytes(key, data, content_type="application/octet-stream")`; `.aget_bytes(key)`; `.ensure_bucket()`; `.presign_get(key, expires_in=3600, public=True)`; `.probe(write=False)` |
 | `S3NotFoundError` | — | `LookupError` raised by `put_bytes`/`get_bytes` (and their async variants) on a missing object or bucket (`404`, `NoSuchKey`, `NoSuchBucket`, `NotFound`) |
@@ -23,9 +23,23 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
   resolves to `None` so `boto3` uses the standard AWS S3 endpoint), while `S3.from_env()` still
   requires `S3_ENDPOINT`.
 - The default connect timeout is 5 s; `S3` reads for 10 s at most. `Postgres` accepts
-  `statement_timeout`, `pool_min_size` (0), `pool_max_size` (8), and `pool_timeout`.
-- `with Postgres.from_env() as db:` and `db.close()` close cached pools for that `Postgres`
-  configuration; `Postgres.close_pools()` closes all cached pools across the process.
+  `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `pool_min_size` (0),
+  `pool_max_size` (8), `pool_size`, and `pool_timeout`.
+- `Postgres.async_engine()` returns a loop-scoped pooled SQLAlchemy `AsyncEngine` using driver
+  `postgresql+psycopg://` (plain `postgresql://`, `postgres://`, and `postgresql+<driver>://`
+  URLs all work). When not explicitly overridden, the async engines default to
+  `statement_timeout=30s`, `lock_timeout=15s`, `idle_in_transaction_session_timeout=60s`, and
+  `pool_size=15` (`max_overflow=0`, `pool_pre_ping=True`, `isolation_level="READ COMMITTED"`,
+  `hide_parameters=True`). `Postgres.thread_async_engine()` returns a per-thread unpooled
+  (`NullPool`) `AsyncEngine` so worker threads with their own event loop never share a pooled
+  engine or asyncio lock across concurrent event loops. `async_session_factory(unpooled=False)`
+  and `async with db.async_session(unpooled=False) as session:` hand out `AsyncSession` instances
+  with `expire_on_commit=False`. Because cached engines are keyed by configuration and event loop
+  (or thread), an App and `infra2_sdk.auth` with matching defaults share one connection pool.
+- `with Postgres.from_env() as db:` and `db.close()` close cached pools and dispose cached async
+  engines for that `Postgres` configuration; `Postgres.close_pools()` closes all cached pools and
+  disposes all cached async engines across the process; `await Postgres.aclose_engines()`
+  asynchronously disposes all cached async engines on shutdown.
   `db.connection()` yields a pooled transactional connection, and `db.read_connection()` yields a
   pooled autocommit (non-transactional) connection (both falling back to `.connect()` when
   `direct=True` or `psycopg.connect` is monkeypatched).

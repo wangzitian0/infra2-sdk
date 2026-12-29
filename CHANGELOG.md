@@ -6,6 +6,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Added
 
+- **`storage` / `auth`**: added `Postgres.async_engine()`, `Postgres.thread_async_engine()`,
+  `Postgres.async_session_factory()`, `Postgres.async_session()`, and `Postgres.aclose_engines()`
+  (driver `postgresql+psycopg://`, defaulting to `statement_timeout=30s`, `lock_timeout=15s`,
+  `idle_in_transaction_session_timeout=60s`, `pool_size=15`, `max_overflow=0`,
+  `hide_parameters=True`), and switched `infra2_sdk.auth` to reuse `Postgres` instead of building
+  its own SQLAlchemy engine with a hardcoded 5 s timeout. Capped SQLAlchemy to `<2.1` in `postgres`,
+  `auth`, `all`, `dev`, and `starter/pyproject.toml`, and updated `starter/app.py` to read items
+  through `Postgres.async_session()` (#505).
 - **`service`**: added optional `critical: bool = False` on `CheckDetail`, exported
   `CheckDetail` and `HealthResponse` (with `critical_failures()`), and added optional
   `critical_checks` to `init_service` so Apps can mark health verdicts critical while old health

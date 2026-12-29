@@ -108,11 +108,10 @@ def stores(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Stores]:
         create = sqlalchemy.ext.asyncio.create_async_engine
 
         def on_sqlite(url: Any, **options: Any) -> Any:
-            engine = create(
-                f"sqlite+aiosqlite:///{state.file}",
-                poolclass=options["poolclass"],
-                hide_parameters=options["hide_parameters"],
-            )
+            kwargs: dict[str, Any] = {"hide_parameters": options["hide_parameters"]}
+            if "poolclass" in options:
+                kwargs["poolclass"] = options["poolclass"]
+            engine = create(f"sqlite+aiosqlite:///{state.file}", **kwargs)
             sqlalchemy.event.listen(engine.sync_engine, "connect", _enforce_references)
             if url.port == 1:
                 sqlalchemy.event.listen(engine.sync_engine, "do_connect", _refuse_to_connect)
@@ -944,3 +943,82 @@ def test_a_row_of_the_app_can_be_added_while_the_password_is_written(client, sto
     with psycopg.connect(stores.database_url) as other:  # an open transaction of the App
         other.execute("INSERT INTO notes SELECT id FROM users")
         assert _change(client, ACCOUNT["password"], "a longer secret").status_code == 204
+
+
+def test_app_and_auth_share_one_pool_and_handle_20_concurrent_sign_ins_and_queries(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#505: one pooled engine in the process; 20 concurrent sign-ins and App queries succeed."""
+    import sqlalchemy.pool
+
+    from infra2_sdk.storage import Postgres
+
+    stores.rows("CREATE TABLE items (id INT PRIMARY KEY, title TEXT NOT NULL)")
+    stores.rows("INSERT INTO items (id, title) VALUES (1, 'one')")
+    db = Postgres(url=stores.database_url)
+    auth = _auth(stores)
+    app = _app(stores, auth)
+    engines_seen: list[int] = []
+    pooled_created = 0
+    real_create = sqlalchemy.ext.asyncio.create_async_engine
+
+    def _counting_create(url: Any, **options: Any) -> Any:
+        nonlocal pooled_created
+        if options.get("poolclass") is not sqlalchemy.pool.NullPool:
+            pooled_created += 1
+        return real_create(url, **options)
+
+    monkeypatch.setattr(sqlalchemy.ext.asyncio, "create_async_engine", _counting_create)
+
+    @app.get("/api/items")
+    async def list_items() -> dict[str, Any]:
+        engines_seen.append(id(db.async_engine()))
+        async with db.async_session() as session:
+            row = (await session.execute(sqlalchemy.text("SELECT id, title FROM items"))).one()
+        return {"id": row[0], "title": row[1]}
+
+    with _browser(app) as setup_client:
+        assert _register(setup_client).status_code == 201
+
+    async def run() -> tuple[list[int], int]:
+        nonlocal pooled_created
+        # Reset count after setup_client's TestClient event loop exited.
+        await Postgres.aclose_engines()
+        pooled_created = 0
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as client:
+            form = {"username": ACCOUNT["email"], "password": ACCOUNT["password"]}
+            tasks = [
+                client.post("/api/users/login", data=form)
+                if i % 2 == 0
+                else client.get("/api/items")
+                for i in range(20)
+            ]
+            responses = await asyncio.gather(*tasks)
+            app_engine_id = id(db.async_engine())
+            return [r.status_code for r in responses], app_engine_id
+
+    Postgres.close_pools()
+    try:
+        statuses, app_engine_id = asyncio.run(asyncio.wait_for(run(), 60))
+        expected = [204 if i % 2 == 0 else 200 for i in range(20)]
+        assert statuses == expected
+        assert set(engines_seen) == {app_engine_id}
+        assert pooled_created == 1
+    finally:
+        Postgres.close_pools()
+
+
+@pytest.mark.skipif(not REAL_DATABASE, reason="requires live PostgreSQL")
+def test_auth_uses_postgres_default_statement_timeout_not_5s(stores: Stores) -> None:
+    """#505: auth takes Postgres's engine (30s statement_timeout), not a hardcoded 5s timeout."""
+    from infra2_sdk.storage import Postgres
+
+    async def run() -> str:
+        db = Postgres(url=stores.database_url)
+        async with db.async_session() as session:
+            val = await session.scalar(sqlalchemy.text("SHOW statement_timeout"))
+        await Postgres.aclose_engines()
+        return str(val)
+
+    assert asyncio.run(run()) == "30s"

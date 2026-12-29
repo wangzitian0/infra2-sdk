@@ -19,7 +19,6 @@ import logging
 import math
 import secrets
 import sys
-import threading
 import time
 import uuid
 import weakref
@@ -188,8 +187,6 @@ def _build(
     sql = require_optional("sqlalchemy", extra="auth")
     sql_errors = require_optional("sqlalchemy.exc", extra="auth")
     orm_errors = require_optional("sqlalchemy.orm.exc", extra="auth")
-    aio = require_optional("sqlalchemy.ext.asyncio", extra="auth")
-    pool = require_optional("sqlalchemy.pool", extra="auth")
     require_optional("psycopg", extra="auth")
     redis_errors = require_optional("redis.exceptions", extra="auth")
     windows = require_optional("limits.aio.strategies", extra="auth")
@@ -225,35 +222,18 @@ def _build(
     # FastAPI Users hashes on the event loop, where one login would stop every other request.
     hashing = ThreadPoolExecutor(max_workers=_HASH_THREADS, thread_name_prefix="auth-password")
 
-    # A password is checked on a thread with an event loop of its own. A connection belongs to
-    # the loop that opened it, so none is kept (NullPool). The first connection of an engine takes
-    # an asyncio lock, which two loops cannot share (the second waits for ever), so each thread
-    # has an engine of its own.
-    engines: dict[tuple[str, int], Any] = {}
-
-    def database() -> Any:
+    # Request handlers share the pooled SQLAlchemy engine from ``Postgres``. Worker threads
+    # run their own event loop and get a per-thread ``NullPool`` engine from ``Postgres`` so no
+    # engine or asyncio lock is ever shared across two concurrent event loops.
+    def database(*, unpooled: bool = False) -> Any:
         url = database_url().strip()
         if not url:
             raise unavailable("no database address")
-        key = (url, threading.get_ident())
-        made = engines.get(key)
-        if made is None:
-            try:
-                postgres = Postgres(url=url, connect_timeout=5.0, statement_timeout=5.0)
-                dsn, connect_args = postgres._connect_target({})
-                engine = aio.create_async_engine(
-                    sql.make_url(dsn).set(drivername="postgresql+psycopg"),
-                    poolclass=pool.NullPool,
-                    connect_args=connect_args,
-                    # A query after a lock sees what the other holder of the lock committed.
-                    isolation_level="READ COMMITTED",
-                    # An error text names no value: it goes to the log.
-                    hide_parameters=True,
-                )
-            except (ValueError, sql_errors.ArgumentError) as exc:
-                raise unavailable(exc, url) from None
-            made = engines[key] = aio.async_sessionmaker(engine, expire_on_commit=False)
-        return made
+        try:
+            postgres = Postgres(url=url)
+            return postgres.async_session_factory(unpooled=unpooled)
+        except (ValueError, sql_errors.ArgumentError) as exc:
+            raise unavailable(exc, url) from None
 
     # One adapter for each address: it keeps one client for each event loop.
     adapters: dict[str, Redis] = {}
@@ -379,7 +359,7 @@ def _build(
         """Run ``work`` on a thread, with a manager and a database session of its own."""
 
         async def run() -> Any:
-            async with database()() as session:
+            async with database(unpooled=True)() as session:
                 table = Table(session, Account)
                 return await work(Manager(table, worker=True, first_only=first_only))
 
