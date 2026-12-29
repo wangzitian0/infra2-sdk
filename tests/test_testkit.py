@@ -320,9 +320,10 @@ def test_app_template_healthcheck_requires_healthy_status_body(
         sock.close()
 
 
-def test_the_check_skips_absent_optional_standins_and_fails_broken_ones(tmp_path: Path) -> None:
-    """Optional stand-ins are skipped only when not requested by profile, marker, or explicit
-    URL; a started stand-in that stops or a profile-requested one fails the check (#498, #543)."""
+def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> None:
+    """Optional stand-ins are skipped when not requested by profile, running DNS, or explicit
+    URL; a profile-requested stand-in that stops fails, and turning the profile off skips it
+    again (#498, #543, #548)."""
     nowhere = "127.0.0.1:1"
     base_env = os.environ | {
         "DATABASE_URL": f"postgresql://u:p@{nowhere}/d",
@@ -339,7 +340,7 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones(tmp_path
         "LLM_BASE_URL": "http://llm:8081/v1",
         "LLM_API_KEY": "testkit-llm-key",
         "PREFECT_API_URL": f"http://{nowhere}/api",
-        "TESTKIT_STARTED_DIR": str(tmp_path),
+        "TESTKIT_APP_TEMPLATE": "1",
         "COMPOSE_PROFILES": "",
         "NO_PROXY": "*",
     }
@@ -369,23 +370,21 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones(tmp_path
     ], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout
 
-    # 2. A stand-in started earlier (marker present) and then stopped fails even with default URL.
-    marker = tmp_path / "prefect" / "started"
-    marker.parent.mkdir()
-    marker.write_bytes(b"")
-    run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api")
+    # 2. A stand-in requested by COMPOSE_PROFILES fails even when stopped / unresolved (#543).
+    run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api", COMPOSE_PROFILES="prefect")
     assert run.returncode == 1, run.stderr
     assert lines[4:7] == [["skip", "openpanel:"], ["skip", "llm:"], ["FAIL", "prefect"]], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout
 
-    # 3. A stand-in requested by COMPOSE_PROFILES fails even without a marker file.
-    marker.unlink()
-    run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api", COMPOSE_PROFILES="openpanel")
+    # 3. Turning the profile off again skips prefect with no marker volume to remove (#548).
+    run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api", COMPOSE_PROFILES="")
     assert run.returncode == 1, run.stderr
-    assert lines[4:7] == [["FAIL", "openpanel"], ["skip", "llm:"], ["skip", "prefect:"]], run.stdout
-    assert "testkit check FAILED: postgres, redis, s3, otlp, openpanel" in run.stdout
+    assert lines[4:7] == [["skip", "openpanel:"], ["skip", "llm:"], ["skip", "prefect:"]], (
+        run.stdout
+    )
+    assert "testkit check FAILED: postgres, redis, s3, otlp" in run.stdout
 
-    # 4. Without TESTKIT_STARTED_DIR, even an empty URL is not skipped.
-    run, lines = run_check(TESTKIT_STARTED_DIR="", OPENPANEL_API_URL="")
+    # 4. Without TESTKIT_APP_TEMPLATE, even an empty URL is not skipped.
+    run, lines = run_check(TESTKIT_APP_TEMPLATE="", OPENPANEL_API_URL="")
     assert run.returncode == 1, run.stderr
     assert lines[4:7] == [["FAIL", "openpanel"], ["FAIL", "llm"], ["FAIL", "prefect"]], run.stdout

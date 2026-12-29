@@ -27,8 +27,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   thousands of URLs stay linear (#535).
 - **`testkit` App template**: a plain `compose up` now starts `postgres`, `redis`, `s3` and `otlp`
   only; `openpanel`, `llm` and `prefect` each live in a Compose profile of their own name
-  (`COMPOSE_PROFILES=...`), and `check` records requested/started optional stand-ins so a started
-  stand-in that stops fails `check` instead of being skipped (#498, #543).
+  (`COMPOSE_PROFILES=...`), and `check` checks optional stand-ins requested by
+  `COMPOSE_PROFILES`, running on the Compose network, or given an explicit URL — with no
+  persistent marker volume that could block a later start after a profile is turned off
+  (#498, #543, #548).
 - **`testkit` App template**: the local Compose `app` healthcheck parses `/health` JSON and
   requires `status == "healthy"` instead of accepting any HTTP 200 response (#528).
 - **`testkit`**: removed spaces from the App template `python -c` health check and qualified
