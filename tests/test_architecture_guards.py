@@ -31,6 +31,7 @@ EXPECTED_MODULES = (
     "storage",
     "auth",
     "llm",
+    "jobs",
     "delivery",
     "testkit",
 )
@@ -73,12 +74,13 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "storage": {"_core"},
     "auth": {"_core", "http", "storage"},
     "llm": {"_core", "_llm_replay", "telemetry"},
+    "jobs": {"_core", "telemetry"},
     "delivery": {"_core", "_runner", "_schema_gate", "config"},
     "testkit": {"_llm_replay"},
 }
 
 EXPECTED_EXTRAS = frozenset(
-    {"telemetry", "http", "fastapi", "postgres", "redis", "s3", "auth", "llm", "all"}
+    {"telemetry", "http", "fastapi", "postgres", "redis", "s3", "auth", "llm", "jobs", "all"}
 )
 
 

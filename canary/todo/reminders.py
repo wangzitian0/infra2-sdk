@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""The reminder of the Canary Todo: a Prefect flow that delivers one message at the time asked.
+"""The reminder worker of the Canary Todo, backed by ``infra2_sdk.jobs``.
 
-    python reminders.py               # serve the flow (needs PREFECT_API_URL), in the image
-    python reminders.py --registered  # exit 0 when the Prefect server knows the deployment
+    python reminders.py               # run the jobs worker (needs PREFECT_API_URL), in the image
+    python reminders.py --registered  # exit 0 when the Prefect server knows the queue deployment
 
-The App schedules a run of the flow (`POST /api/todos/{id}/remind`). The run marks the todo, and
-the page shows the message. The run continues the trace of the request that asked for it.
+The App queues a reminder job (``POST /api/todos/{id}/remind``). The worker marks the todo, and
+the page shows the message. The job continues the trace of the request that asked for it.
 """
 
 from __future__ import annotations
@@ -20,11 +20,10 @@ from pathlib import Path
 from opentelemetry import metrics as otel_metrics
 from opentelemetry import trace as otel_trace
 from opentelemetry.propagate import extract
-from prefect import flow
-from prefect.client.orchestration import get_client
 
 from infra2_sdk.analytics import flush_analytics, track_event
-from infra2_sdk.config import EnvironmentManifest, assert_env
+from infra2_sdk.config import EnvironmentManifest, RuntimeEnvKey, assert_env
+from infra2_sdk.jobs import Jobs, JobSchedule
 from infra2_sdk.storage import Postgres, Redis
 from infra2_sdk.telemetry import Telemetry
 
@@ -49,6 +48,22 @@ except ImportError:
     )
 
 LOGGER = logging.getLogger("platform-todo-reminder")
+REMINDER_SWEEP_KIND = "reminder-sweep"
+REMINDER_SWEEP_SCHEDULE = JobSchedule(
+    kind=REMINDER_SWEEP_KIND,
+    cron="0 * * * *",
+    timezone="UTC",
+)
+
+
+def jobs_client(cfg: CanarySettings) -> Jobs:
+    """Build the ``Jobs`` adapter for this Canary slot.
+
+    Uses ``JOBS_QUEUE`` when set, otherwise falls back to the slot's ``canary_service_name``
+    so callers that have not yet injected ``JOBS_QUEUE`` keep working.
+    """
+    queue = os.environ.get(RuntimeEnvKey.JOBS_QUEUE.value, "").strip() or cfg.canary_service_name
+    return Jobs(queue=queue, api_url=cfg.prefect_api_url)
 
 
 def mark_delivered(todo_id: int, remind_at: datetime, database_url: str) -> bool:
@@ -98,25 +113,39 @@ def deliver(todo_id: int, remind_at: datetime, traceparent: str = "") -> bool:
     return delivered
 
 
-@flow(name=REMINDER_FLOW, log_prints=False)
-def remind(todo_id: int, remind_at: str, traceparent: str = "") -> bool:
-    # Built-in types only: the runner validates them in a child process, where an annotation that
-    # names an import of this script does not resolve, and every run fails.
-    return deliver(todo_id, datetime.fromisoformat(remind_at), traceparent)
+def handle_reminder(payload: dict[str, str]) -> bool:
+    """Job handler for queued reminder deliveries."""
+    return deliver(
+        int(payload["todo_id"]),
+        datetime.fromisoformat(payload["remind_at"]),
+        payload.get("traceparent", ""),
+    )
+
+
+def handle_reminder_sweep(_payload: dict[str, str]) -> int:
+    """Scheduled sweep that logs the count of overdue undelivered reminders."""
+    cfg = CanarySettings.from_environ(os.environ)
+    postgres = Postgres(url=cfg.database_url, connect_timeout=5.0, statement_timeout=5.0)
+    with postgres.connection() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM todos WHERE remind_at <= now() AND reminded_at IS NULL"
+        ).fetchone()
+    overdue = int(row[0]) if row else 0
+    LOGGER.info("reminder sweep overdue=%d", overdue)
+    return overdue
 
 
 def registered(service: str) -> bool:
-    """True when the Prefect server holds the deployment that the App asks for."""
-    with get_client(sync_client=True) as client:
-        try:
-            client.read_deployment_by_name(f"{REMINDER_FLOW}/{service}")
-        except Exception:  # noqa: BLE001 - not there, or no server: the answer is "not yet"
-            return False
-    return True
+    """True when the Prefect server holds the queue deployment that the App asks for."""
+    cfg = CanarySettings.from_environ(os.environ)
+    if not cfg.prefect_api_url:
+        return False
+    queue = os.environ.get(RuntimeEnvKey.JOBS_QUEUE.value, "").strip() or service
+    return Jobs(queue=queue, api_url=cfg.prefect_api_url).registered()
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Serve the reminder flow of the Canary Todo")
+    parser = argparse.ArgumentParser(description="Run the reminder worker of the Canary Todo")
     parser.add_argument("--registered", action="store_true", help="only ask the Prefect server")
     args = parser.parse_args(argv)
     cfg = CanarySettings.from_environ(os.environ)
@@ -124,10 +153,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if registered(cfg.canary_service_name) else 1
     if not cfg.prefect_api_url:
         parser.error("PREFECT_API_URL is not set")
-    assert_env(
-        EnvironmentManifest.from_model(CanarySettings, source="canary/todo"), environ=os.environ
+    manifest = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
+    assert_env(manifest, environ=os.environ)
+    jobs = jobs_client(cfg)
+    jobs.run(
+        {
+            REMINDER_FLOW: handle_reminder,
+            REMINDER_SWEEP_KIND: handle_reminder_sweep,
+        },
+        schedules=(REMINDER_SWEEP_SCHEDULE,),
+        timeouts={
+            REMINDER_FLOW: 60.0,
+            REMINDER_SWEEP_KIND: 60.0,
+        },
+        service_name=f"{cfg.canary_service_name}-reminder",
+        manifest=manifest,
     )
-    remind.serve(name=cfg.canary_service_name, print_starting_message=False)
     return 0
 
 

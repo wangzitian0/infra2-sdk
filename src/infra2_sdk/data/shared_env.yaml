@@ -84,3 +84,8 @@ groups:
       sensitive: false
     - name: LLM_MULTIMODAL_MODEL
       sensitive: false
+  jobs:
+    - name: PREFECT_API_URL
+      sensitive: false
+    - name: JOBS_QUEUE
+      sensitive: false

@@ -24,6 +24,8 @@
     "http.create_async_http_client",
     "http.create_http_client",
     "http.request_with_retry",
+    "jobs.JobSchedule",
+    "jobs.Jobs",
     "llm.DecodingSpec",
     "llm.LlmReplayServer",
     "llm.LlmSettings",

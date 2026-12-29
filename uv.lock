@@ -1247,6 +1247,7 @@ all = [
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-instrumentation-logging" },
     { name = "opentelemetry-sdk" },
+    { name = "prefect-client", marker = "python_full_version < '3.15'" },
     { name = "psycopg", extra = ["binary"] },
     { name = "psycopg-pool" },
     { name = "pydantic-ai-slim", extra = ["openai", "openrouter", "zai"] },
@@ -1274,6 +1275,9 @@ fastapi = [
 ]
 http = [
     { name = "httpx" },
+]
+jobs = [
+    { name = "prefect-client", marker = "python_full_version < '3.15'" },
 ]
 llm = [
     { name = "opentelemetry-api" },
@@ -1303,7 +1307,6 @@ telemetry = [
 [package.dev-dependencies]
 canary = [
     { name = "alembic" },
-    { name = "prefect-client", marker = "python_full_version < '3.15'" },
 ]
 dev = [
     { name = "aiosqlite" },
@@ -1364,6 +1367,8 @@ requires-dist = [
     { name = "opentelemetry-sdk", marker = "extra == 'fastapi'", specifier = ">=1.24,<2" },
     { name = "opentelemetry-sdk", marker = "extra == 'llm'", specifier = ">=1.24,<2" },
     { name = "opentelemetry-sdk", marker = "extra == 'telemetry'", specifier = ">=1.24,<2" },
+    { name = "prefect-client", marker = "python_full_version < '3.15' and extra == 'all'", specifier = ">=3.9.9,<3.10" },
+    { name = "prefect-client", marker = "python_full_version < '3.15' and extra == 'jobs'", specifier = ">=3.9.9,<3.10" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'all'", specifier = ">=3.2,<4" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'auth'", specifier = ">=3.2,<4" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2,<4" },
@@ -1383,13 +1388,10 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'all'", specifier = ">=0.28,<1" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'fastapi'", specifier = ">=0.28,<1" },
 ]
-provides-extras = ["telemetry", "http", "fastapi", "postgres", "redis", "s3", "auth", "llm", "all"]
+provides-extras = ["telemetry", "http", "fastapi", "postgres", "redis", "s3", "auth", "llm", "jobs", "all"]
 
 [package.metadata.requires-dev]
-canary = [
-    { name = "alembic", specifier = ">=1.13,<2" },
-    { name = "prefect-client", marker = "python_full_version < '3.15'", specifier = ">=3.9.9,<3.10" },
-]
+canary = [{ name = "alembic", specifier = ">=1.13,<2" }]
 dev = [
     { name = "aiosqlite", specifier = ">=0.20,<1" },
     { name = "alembic", specifier = ">=1.13,<2" },

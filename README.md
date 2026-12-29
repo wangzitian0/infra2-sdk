@@ -44,6 +44,7 @@ Pin the wheel of one GitHub release, and only the extras that the App calls:
 | `s3` | `boto3` | `storage.S3` |
 | `auth` | `fastapi-users[redis,sqlalchemy]`, SQLAlchemy 2.0, `limits`, `fastapi`, the `postgres` and `redis` packages | `auth` |
 | `llm` | `pydantic-ai-slim[openai,openrouter,zai]`, the `telemetry` packages | `llm` |
+| `jobs` | `prefect-client` | `jobs` |
 | `all` | each extra above | — |
 
 ## Quick start
@@ -118,6 +119,7 @@ Each module has one document: its public names, how it behaves, and its commands
 | Data stores | `storage` | connect to PostgreSQL, Redis and S3, and check them | `postgres`, `redis`, `s3` | [docs/storage.md](docs/storage.md) |
 | Accounts of its users | `auth` | let people register and sign in with an email and a password | `auth` | [docs/auth.md](docs/auth.md) |
 | LLM calls | `llm` | call an LLM through `pydantic_ai`, with safe errors and retries | `llm` | [docs/llm.md](docs/llm.md) |
+| Background and scheduled jobs | `jobs` | queue background jobs, schedule cron jobs, and run a worker on Prefect | `jobs` | [docs/jobs.md](docs/jobs.md) |
 | Checks before and after a deploy | `delivery` | run the checks of each stage with one command, and check its database schema before a deploy | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
 | Stand-ins for tests | `testkit` | start PostgreSQL, Redis, S3, OTLP, OpenPanel, model and Prefect stand-ins for its tests | none, and Docker | [docs/testkit.md](docs/testkit.md) |
 

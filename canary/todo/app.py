@@ -1344,22 +1344,23 @@ def fastapi_delete_todo(todo_id: int, user: AuthUser = Depends(AUTH.current_user
 
 
 def _schedule_reminder(todo_id: int, at: datetime, service: str) -> None:
-    """One run of the reminder flow at ``at`` (`reminders.py` serves it). The trace of this
+    """Queue one reminder job for ``at`` (``reminders.py`` runs it). The trace of this
     request goes with it, so the delivery is part of the same trace."""
-    from prefect.deployments import run_deployment
+    from infra2_sdk.config import RuntimeEnvKey
+    from infra2_sdk.jobs import Jobs
 
+    cfg = _settings()
+    queue = os.environ.get(RuntimeEnvKey.JOBS_QUEUE.value, "").strip() or service
     carrier: dict[str, str] = {}
     inject(carrier)
-    run_deployment(
-        f"{REMINDER_FLOW}/{service}",
-        parameters={
-            "todo_id": todo_id,
+    Jobs(queue=queue, api_url=cfg.prefect_api_url).enqueue_sync(
+        REMINDER_FLOW,
+        {
+            "todo_id": str(todo_id),
             "remind_at": at.isoformat(),
             "traceparent": carrier.get("traceparent", ""),
         },
-        scheduled_time=at,
-        timeout=0,
-        as_subflow=False,
+        at=at,
     )
 
 
