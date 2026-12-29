@@ -28,8 +28,8 @@ avatar (the App adds its own column).
 | `session_seconds` | 7 days | how long a session lasts |
 | `cookie_name` | `session` | the session cookie |
 | `registration` | `open` | who may sign up: `open` anyone; `first` only while there is no account; `closed` nobody, and there is no `/register` |
-| `login_limit` | `10/5minutes` | attempts for one email from one client address |
-| `register_limit` | `20/hour` | sign-ups from one client address |
+| `login_limit` | `10/5minutes` | attempts for one email from one client address; one rate |
+| `register_limit` | `20/hour` | sign-ups from one client address; one rate |
 | `client_address` | the peer of the connection | a function of the request that names the caller |
 | `hooks` | none | a class with methods of the library's `UserManager` |
 
@@ -65,13 +65,15 @@ App's job: put `owner_id = user.id` in the `WHERE` of each change.
 | `GET /me` | — | the account |
 | `PATCH /me` | JSON `display_name`, nothing else | the account; 422 for any other field |
 | `POST /me/password` | JSON `old_password`, `new_password` | 204 and a new session cookie; every other session is gone; 400 for a wrong old password or a weak new one |
-| `DELETE /me` | — | 204; the account and its sessions are gone |
+| `DELETE /me` | JSON `password` | 204; the account and its sessions are gone; 400 for a wrong password; 409 while a row of the App names the account |
 
-`/register`, `/login` and `/me/password` answer 429 with `Retry-After` after too many attempts.
+`/register`, `/login`, `/me/password` and `DELETE /me` answer 429 with `Retry-After` after too
+many attempts.
 
 A password is 8 to 128 characters and not the email. A `display_name` is 1 to 40 printable
-characters. No route makes a superuser, verifies an address or changes an email: a stolen session
-cannot take the account over, since a new password needs the old one.
+characters. No route makes a superuser, verifies an address or changes an email, and a new
+password or the deletion of the account needs the old password: a stolen session alone does
+neither.
 
 ## The table
 
@@ -91,12 +93,18 @@ CREATE TABLE users (
 CREATE UNIQUE INDEX ix_users_email_lower ON users (lower(email));
 ```
 
+A table of the App that names an account declares `REFERENCES users (id) ON DELETE CASCADE`, or
+the App removes its rows in `on_before_delete`. Otherwise `DELETE /me` answers 409 and the account
+stays, after `on_before_delete` has run.
+
 ## Limits on attempts
 
 A sliding window in Redis (the [`limits`](https://limits.readthedocs.io/) package), one for all
 replicas. An attempt is counted before the password is read, so guesses sent at once count too.
-The right password clears the count of that email and caller. The old password of a change counts
-as a sign-in. A key holds a digest of the email and the address, not the values.
+The right password of an account that is not disabled clears the count of that email and caller.
+The password that a change or a deletion asks for counts as a sign-in. The email is lowered as the
+database does for its lookup, so each spelling that finds an account shares its count. A key holds
+a digest of the email and the address, not the values.
 
 **Behind a proxy, name the caller.** The peer of the connection is then the proxy, so all callers
 share one address: someone else can use up the attempts for an email, and the sign-up limit counts
@@ -109,9 +117,14 @@ address at the proxy does.
 
 ## Sessions and safety
 
-- A session is a random token in Redis, `<key_prefix>session:<token>` with the user's id, for
-  `session_seconds`. `<key_prefix>sessions:<user id>` lists them, so that all can end. The cookie
-  is `Secure`, `HttpOnly` and `SameSite=Lax`, so a browser needs HTTPS (or `localhost`).
+- A session is a random token in Redis, `<key_prefix>session:<token>` with the user's id and a
+  mark of the password it was opened with, for `session_seconds`. The cookie is `Secure`,
+  `HttpOnly` and `SameSite=Lax`, so a browser needs HTTPS (or `localhost`).
+- A new password ends every earlier session, however it was set, also one that was being opened
+  at that moment. So does a newer hash of the same password, which the library writes at a sign-in
+  after an upgrade strengthens its hashing. `<key_prefix>sessions:<user id>` lists the sessions of
+  an account, for the end of all of them without a new password.
+- A password is written only over the one that was read: of two changes at once, one is refused.
 - A request that changes data and has an `Origin` of another host gets 403: the account routes, and
   each route with `current_user`. A proxy in front of the App must keep the `Host` header.
 - A deleted or inactive account is refused at once, whatever its sessions.
@@ -132,7 +145,9 @@ address at the proxy does.
 `hooks` is a plain class with methods of the library's
 [`UserManager`](https://fastapi-users.github.io/fastapi-users/latest/configuration/user-manager/),
 such as `on_after_register`, `on_after_login`, `on_before_delete` and `on_after_delete`. `self` is
-the manager of one request, so a value can pass from one hook to the next:
+the manager of one request, so a value can pass from one hook to the next. `validate_password` is
+the exception: it also runs on a hashing thread, on another manager with an event loop of its own,
+so it keeps nothing in `self` for other hooks and uses no connection of the request.
 
 ```python
 class Hooks:
@@ -166,7 +181,8 @@ python -m infra2_sdk.auth app:AUTH create --email someone@example.com --name Som
 ```
 
 The actions are `create`, `password`, `disable` and `enable`. The password comes from the
-terminal or the first line of a pipe, never from an argument. `password` and `disable` end every
-session of the account. The `registration` policy does not bind the operator.
+terminal or the first line of a pipe, never from an argument. `password`, `disable` and `enable`
+end every session of the account. When Redis does not answer, `password` and `enable` change
+nothing and `disable` still disables. The `registration` policy does not bind the operator.
 
 FastAPI Users is in maintenance mode: it gets security and dependency updates, no new features.

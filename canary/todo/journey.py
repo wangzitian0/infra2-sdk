@@ -512,7 +512,8 @@ def run(
         # Sign in only where no session is left: each sign-in is one more session in the store.
         if send("GET", base + "/api/users/me", opener=opener)[0] != 200:
             account(address, opener=opener)
-        call("DELETE", "/api/users/me", status=204, opener=opener)
+        proof = {"password": password_of.get(address, password)}
+        call("DELETE", "/api/users/me", status=204, json_body=proof, opener=opener)
         got, _ = send("GET", base + "/api/users/me", opener=opener)
         _check(got == 401, f"HTTP {got}: the deleted account still answers")
 

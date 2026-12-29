@@ -397,7 +397,8 @@ def test_a_deleted_account_leaves_no_todo_and_no_picture(slot) -> None:
     token = ada.cookies["todo_login"]
     assert len(stranger.get("/api/todos").json()) == 2  # now in the feed
 
-    assert ada.delete("/api/users/me").status_code == 204
+    proof = {"password": "correct horse"}
+    assert ada.request("DELETE", "/api/users/me", json=proof).status_code == 204
     assert [row["title"] for row in stranger.get("/api/todos").json()] == ["his"]
     assert FakeS3.objects == {}
     ada.cookies.set("todo_login", token)

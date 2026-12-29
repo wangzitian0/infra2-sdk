@@ -163,16 +163,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <span>
           <label class="button">Change avatar<input id="avatarInput" type="file" accept="image/png,image/jpeg,image/webp" hidden></label>
           <button onclick="rename()">Rename</button>
-          <button onclick="togglePassword()">Change password</button>
+          <button onclick="toggleForm('passwordForm')">Change password</button>
           <button onclick="signOut()">Sign out</button>
           <button onclick="signOutEverywhere()">Sign out everywhere</button>
-          <button onclick="deleteAccount()">Delete account</button>
+          <button onclick="toggleForm('deleteForm')">Delete account</button>
         </span>
       </div>
       <form id="passwordForm" class="row" onsubmit="changePassword(event)" style="display:none;flex-wrap:wrap">
         <input id="oldPasswordInput" type="password" placeholder="Current password" autocomplete="current-password" maxlength="128" required style="flex:1">
         <input id="newPasswordInput" type="password" placeholder="New password (8 or more)" autocomplete="new-password" minlength="8" maxlength="128" required style="flex:1">
         <button type="submit">Save</button>
+      </form>
+      <form id="deleteForm" class="row" onsubmit="deleteAccount(event)" style="display:none;flex-wrap:wrap">
+        <input id="deletePasswordInput" type="password" placeholder="Your password: deletes the account and all your todos" autocomplete="current-password" maxlength="128" required style="flex:1">
+        <button type="submit">Delete for good</button>
       </form>
     </div>
   </div>
@@ -252,8 +256,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       $('guestHint').style.display = me ? 'none' : 'block';
       $('summaryBtn').style.display = me ? '' : 'none';
       $('tabMine').style.display = me ? '' : 'none';
-      $('passwordForm').reset();
-      $('passwordForm').style.display = 'none';
+      closeForms();
       if (!me) { waiting.clear(); $('todoSummaryBox').style.display = 'none'; if (tab === 'mine') return chooseTab('all'); }
       else $('me').innerHTML = `${face(me.avatar, me.display_name)} <strong>${esc(me.display_name)}</strong>`;
       return loadTodos();
@@ -293,17 +296,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (!res.ok) return notify('Not signed out: ' + await errorText(res));
       await showAccount(null);
     }
-    function togglePassword() {
-      const form = $('passwordForm');
-      form.reset();
-      form.style.display = form.style.display === 'none' ? 'flex' : 'none';
+    function closeForms() {
+      for (const id of ['passwordForm', 'deleteForm']) { $(id).reset(); $(id).style.display = 'none'; }
+    }
+    function toggleForm(id) {
+      const open = $(id).style.display === 'none';
+      closeForms();
+      if (open) $(id).style.display = 'flex';
     }
     async function changePassword(e) {
       e.preventDefault();
       const body = {old_password: $('oldPasswordInput').value, new_password: $('newPasswordInput').value};
       const res = await api('/api/users/me/password', 'POST', body);
       if (!res.ok) return notify('Password not changed: ' + await errorText(res));
-      togglePassword();
+      closeForms();
       notify('Password changed. Your other devices are signed out.');
     }
     async function rename() {
@@ -313,9 +319,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (!res.ok) return notify('Not renamed: ' + await errorText(res));
       await loadAccount();
     }
-    async function deleteAccount() {
+    async function deleteAccount(e) {
+      e.preventDefault();
       if (!confirm('Delete your account and all your todos? This cannot be undone.')) return;
-      const res = await api('/api/users/me', 'DELETE');
+      const res = await api('/api/users/me', 'DELETE', {password: $('deletePasswordInput').value});
       if (!res.ok) return notify('Not deleted: ' + await errorText(res));
       await showAccount(null);
     }
