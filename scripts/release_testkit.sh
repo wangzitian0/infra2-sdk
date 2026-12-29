@@ -32,10 +32,38 @@ existing="$(scripts/registry_tag_digest.sh "$template" "$tag")"
 if [ -n "$existing" ]; then
   echo "testkit template: $template@$existing (the registry holds $tag; no publish)" |
     tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
-  exit 0
+else
+  file="$(mktemp --suffix=.yaml)"
+  trap 'rm -f "$file"' EXIT
+  scripts/testkit_template.sh src/infra2_sdk/data/testkit.yaml "$image@$digest" >"$file"
+  docker compose --project-name testkit-template --file "$file" publish --yes --with-env "$template:$tag"
+  echo "testkit template: oci://$template:$tag" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 fi
-file="$(mktemp --suffix=.yaml)"
-trap 'rm -f "$file"' EXIT
-scripts/testkit_template.sh src/infra2_sdk/data/testkit.yaml "$image@$digest" >"$file"
-docker compose --project-name testkit-template --file "$file" publish --yes --with-env "$template:$tag"
-echo "testkit template: oci://$template:$tag" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+if [ -f devenv.Dockerfile ]; then
+  devenv="ghcr.io/$owner/infra2-devenv"
+  devenv_digest="$(scripts/registry_tag_digest.sh "$devenv" "$tag")"
+  if [ -z "$devenv_digest" ]; then
+    devenv_short_digest="$(scripts/registry_tag_digest.sh "$devenv" "$short_sha")"
+    if [ -z "$devenv_short_digest" ]; then
+      echo "::error::missing source short-SHA image $devenv:$short_sha; CI must push it before a release" >&2
+      exit 1
+    fi
+    docker buildx imagetools create --tag "$devenv:$tag" "$devenv@$devenv_short_digest"
+    devenv_digest="$(scripts/registry_tag_digest.sh "$devenv" "$tag")"
+    if [ -z "$devenv_digest" ]; then
+      echo "::error::promoted tag $devenv:$tag not found in the registry" >&2
+      exit 1
+    fi
+  fi
+  inspect="$(docker buildx imagetools inspect "$devenv:$tag")"
+  printf '%s\n' "$inspect" | grep -q 'linux/amd64' || {
+    echo "::error::$devenv:$tag is missing linux/amd64" >&2
+    exit 1
+  }
+  printf '%s\n' "$inspect" | grep -q 'linux/arm64' || {
+    echo "::error::$devenv:$tag is missing linux/arm64" >&2
+    exit 1
+  }
+  echo "devenv image: $devenv:$tag@$devenv_digest" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+fi

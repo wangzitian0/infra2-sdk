@@ -10,6 +10,11 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `S3NotFoundError` (`LookupError`) and `S3UnavailableError` (`RuntimeError`) with credential
   redaction so Apps and `canary/todo` can store and read bytes from sync or async code without
   per-App `boto3` wrappers (#520).
+- **`devenv`**: added `devenv.Dockerfile` (multi-arch `linux/amd64` + `linux/arm64` image
+  `ghcr.io/wangzitian0/infra2-devenv:vX.Y.Z` with Python 3.12, `uv`, Node 22/`npm`, `bun`,
+  `ruff`, `actionlint`, `gitleaks`, and Docker CLI/Compose), `starter/.devcontainer/`, and
+  `canary/todo/.devcontainer/`; CI job `devenv` builds and verifies both devcontainers, and
+  `scripts/release_testkit.sh` promotes the multi-arch tag on release (#497).
 - **`testkit`**: added `testkit.standin_env` and `testkit.test_database` plus the auto-loaded
   `pytest11` plugin `infra2_testkit` (`testkit_env`, `testkit_migration_command`,
   `migrated_database`, `database`) so Apps get per-test isolated, migrated PostgreSQL databases

@@ -28,6 +28,9 @@ replace the three placeholder names of step 2.
    `compose.yaml` includes the App template of the testkit
    ([docs/testkit.md](../docs/testkit.md)): it starts the stand-ins, checks them, and builds and
    starts the App with its migrations. Settings of the App go into `compose.override.yaml`.
+   To develop inside one container beside the stand-ins (using `ghcr.io/wangzitian0/infra2-devenv`),
+   use `.devcontainer/` with `devcontainer up --workspace-folder .` and
+   `devcontainer exec --workspace-folder . uv run pytest`.
 5. Push `main` and tag `v0.1.0` on `main`. For `infra2` deploy wiring, see `docs/onboarding/07.new-service-sop.md`.
 
 For a complete platform-probe reference App rather than a clean Starter, see [canary/todo/README.md](../canary/todo/README.md).
