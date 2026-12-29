@@ -5,7 +5,7 @@ services:
       S3_PUBLIC_ENDPOINT: http://s3:9000
 
   dev:
-    image: ${TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v4.19.0}
+    image: ${TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v4.19.1}
     command: ["sleep", "infinity"]
     init: true
     # Share app's network namespace so journeys hitting http://127.0.0.1:8000 reach app directly
