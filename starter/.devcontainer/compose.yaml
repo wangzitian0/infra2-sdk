@@ -1,0 +1,30 @@
+services:
+  dev:
+    image: ${TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v4.19.0}
+    command: ["sleep", "infinity"]
+    init: true
+    volumes:
+      # Relative to the first file in dockerComposeFile (starter/compose.yaml).
+      - .:/workspace:cached
+    environment:
+      ENVIRONMENT: local_test
+      DATABASE_URL: postgresql://testkit:testkit-postgres@postgres:5432/testkit
+      REDIS_URL: redis://:testkit-redis@redis:6379/0
+      S3_ENDPOINT: http://s3:9000
+      S3_PUBLIC_ENDPOINT: http://127.0.0.1:${TESTKIT_S3_PORT:-29000}
+      S3_BUCKET: testkit
+      S3_ACCESS_KEY: testkit-s3
+      S3_SECRET_KEY: testkit-s3-secret
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
+      OPENPANEL_API_URL: http://openpanel:4400
+      OPENPANEL_CLIENT_ID: ${TESTKIT_OPENPANEL_CLIENT_ID:-testkit-client}
+      LLM_PROVIDER: openai-compatible
+      LLM_BASE_URL: http://llm:8081/v1
+      LLM_API_KEY: ${TESTKIT_LLM_API_KEY:-testkit-llm-key}
+      LLM_LARGE_MODEL: testkit
+      LLM_SMALL_MODEL: testkit
+      PREFECT_API_URL: http://prefect:4200/api
+      NO_PROXY: "*"
+    depends_on:
+      check:
+        condition: service_completed_successfully

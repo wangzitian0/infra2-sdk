@@ -243,6 +243,13 @@ def test_readme_and_module_documents_match_the_code() -> None:
     services = yaml.safe_load(testkit)["services"]
     for name in ("otlp-signals", "openpanel", "llm"):
         assert services[name]["image"] == image, name
+    devenv_image = f"${{TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v{version}}}"
+    assert devenv_image in (ROOT / "starter" / ".devcontainer" / "compose.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert devenv_image in (ROOT / "canary" / "todo" / ".devcontainer" / "compose.yaml").read_text(
+        encoding="utf-8"
+    )
     assert "## Versions" in readme
     for extra in pyproject["project"]["optional-dependencies"]:
         assert f"| `{extra}` |" in readme, f"README.md misses the extra {extra}"

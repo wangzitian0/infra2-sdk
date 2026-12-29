@@ -1,0 +1,9 @@
+{
+  "name": "canary-todo",
+  "dockerComposeFile": ["../compose.yaml", "compose.yaml"],
+  "service": "dev",
+  "runServices": ["dev", "reminders"],
+  "workspaceFolder": "/workspace/canary/todo",
+  "remoteUser": "dev",
+  "postCreateCommand": "uv sync --project /workspace --locked --group dev"
+}

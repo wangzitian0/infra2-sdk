@@ -213,6 +213,37 @@ In a sandbox with no container runtime, unit tests (including the `standin_env` 
 non-stand-in refusal tests) run without Docker; tests using `migrated_database` / `database`
 need the PostgreSQL stand-in (`python -m infra2_sdk.testkit up postgres`).
 
+## Development container (`infra2-devenv`)
+
+`devenv.Dockerfile` builds the shared multi-arch (`linux/amd64`, `linux/arm64`) development
+container image published as `ghcr.io/wangzitian0/infra2-devenv:vX.Y.Z` on every release. It
+contains Python 3.12, `uv`, Node 22 with `npm`/`npx`, `bun`/`bunx`, `ruff`, `actionlint`,
+`gitleaks`, and Docker CLI with Compose — and no platform credentials or editor settings. It is
+not a base image for deployment.
+
+Apps join the devcontainer as one more Compose service beside the stand-ins (no Docker inside
+Docker), with stand-in environment variables preset:
+
+- [`starter/.devcontainer/`](../starter/.devcontainer/devcontainer.json): overlays
+  `starter/compose.yaml` (`oci://ghcr.io/wangzitian0/infra2-testkit-app:vX.Y.Z`). Run
+  `devcontainer up --workspace-folder starter` and
+  `devcontainer exec --workspace-folder starter uv run pytest`. Override the dev image with
+  `TESTKIT_DEVENV_IMAGE`.
+- [`canary/todo/.devcontainer/`](../canary/todo/.devcontainer/devcontainer.json): overlays
+  `canary/todo/compose.yaml`, shares `app`'s network namespace so `http://127.0.0.1:8000` reaches
+  `app`, and sets `S3_PUBLIC_ENDPOINT=http://s3:9000` so `journey.py` opens presigned URLs from
+  inside the container. No platform variable is required.
+
+In a sandbox with no container runtime, only tests that need no stand-in run:
+
+- SDK unit and guard suites: `tests/test_architecture_guards.py`, `tests/test_readme_examples.py`,
+  `tests/test_release_workflow.py`, and the non-DB tests in `tests/test_testkit.py` (including
+  `standin_env` and non-stand-in URL refusal tests).
+- `starter/tests/test_app.py` (uses a mocked `Postgres` and `TestClient`).
+- Tests that require a container runtime: `tests/test_testkit_fixtures.py`, Postgres/Redis-backed
+  cases in `tests/test_auth.py`, `canary/todo/journeys/`, `canary/todo/stack_check.py`,
+  `scripts/starter_copy_check.sh`, and `devcontainer up` / `devcontainer exec`.
+
 ## In CI
 
 ```yaml

@@ -429,8 +429,184 @@ jobs:
         --junitxml="$JOURNEY_JUNIT"
       publish: true
 
+  # The shared development container image (#497): Python 3.12, uv, Node/npm, bun, ruff,
+  # actionlint, gitleaks, docker CLI and Compose. Exercises starter/ and canary/todo devcontainers.
+  devenv:
+    needs: [changes, package]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: The wheel of the package job
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package
+          path: dist
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the devenv image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: devenv.Dockerfile
+          load: true
+          tags: infra2-devenv:local
+          cache-from: type=gha,scope=devenv
+          cache-to: type=gha,scope=devenv,mode=max
+      - name: Verify tools in the devenv image
+        run: >-
+          docker run --rm infra2-devenv:local sh -c
+          'uv --version && node --version && npm --version && bun --version &&
+          ruff --version && actionlint -version && gitleaks version &&
+          docker --version && docker compose version'
+      - name: Build the testkit image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: testkit.Dockerfile
+          load: true
+          tags: infra2-testkit:local
+          cache-from: type=gha,scope=testkit
+          cache-to: type=gha,scope=testkit,mode=max
+      - name: Install @devcontainers/cli
+        run: npm install -g @devcontainers/cli@0.93.0
+      # Copy starter/ out of the tree and point it at this PR's wheel + local OCI App template so
+      # version-bump / release PRs never deadlock waiting for unpublished vX.Y.Z artifacts, while
+      # still exercising @devcontainers/cli with a real oci:// Compose include.
+      - name: Starter devcontainer up and pytest
+        env:
+          TESTKIT_DEVENV_IMAGE: infra2-devenv:local
+          COMPOSE_PROJECT_NAME: starter-devenv
+        run: |
+          set -euo pipefail
+          wheel="$(find "$PWD/dist" -name 'infra2_sdk-*-py3-none-any.whl' -print -quit)"
+          test -f "$wheel"
+          certs="$RUNNER_TEMP/certs"
+          mkdir -p "$certs"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext 'subjectAltName=DNS:localhost' -keyout "$certs/key.pem" -out "$certs/cert.pem"
+          sudo cp "$certs/cert.pem" /usr/local/share/ca-certificates/testkit-registry.crt
+          sudo update-ca-certificates
+          docker run --detach --name registry --publish 127.0.0.1:5000:5000 \
+            --volume "$certs:/certs:ro" \
+            --env REGISTRY_HTTP_TLS_CERTIFICATE=/certs/cert.pem \
+            --env REGISTRY_HTTP_TLS_KEY=/certs/key.pem registry:2
+          curl --fail --silent --retry 10 --retry-connrefused --retry-delay 1 https://localhost:5000/v2/
+          scripts/testkit_template.sh src/infra2_sdk/data/testkit.yaml infra2-testkit:local \
+            > "$RUNNER_TEMP/template.yaml"
+          docker compose --project-name testkit-template --file "$RUNNER_TEMP/template.yaml" \
+            publish --yes --with-env localhost:5000/infra2-testkit-app:ci
+          app="$RUNNER_TEMP/starter-devenv"
+          rm -rf "$app"
+          mkdir -p "$app/vendor"
+          cp -R starter/. "$app/"
+          cp "$wheel" "$app/vendor/"
+          python3 - "$app" "$(basename "$wheel")" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          app, wheel = Path(sys.argv[1]), sys.argv[2]
+          pyproject = app / "pyproject.toml"
+          text = pyproject.read_text(encoding="utf-8")
+          pattern = r'"infra2-sdk\[([^\]]*)\] @ [^"]+"'
+          assert len(re.findall(pattern, text)) == 1, "starter/pyproject.toml: one infra2-sdk URL"
+          text = re.sub(pattern, r'"infra2-sdk[\1]"', text)
+          pyproject.write_text(
+              text + f'\n[tool.uv.sources]\ninfra2-sdk = {{ path = "vendor/{wheel}" }}\n',
+              encoding="utf-8",
+          )
+          compose = app / "compose.yaml"
+          compose_pattern = r"oci://ghcr\.io/wangzitian0/infra2-testkit-app:v[0-9.]+"
+          updated, found = re.subn(
+              compose_pattern,
+              "oci://localhost:5000/infra2-testkit-app:ci",
+              compose.read_text(encoding="utf-8"),
+          )
+          assert found == 1, "starter/compose.yaml: one include of the published App template"
+          compose.write_text(updated, encoding="utf-8")
+          PY
+          devcontainer up --workspace-folder "$app"
+          devcontainer exec --workspace-folder "$app" uv run pytest
+      - name: Tear down starter devcontainer
+        if: always()
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/starter-devenv"
+          docker compose --project-name starter-devenv \
+            --profile openpanel --profile llm --profile prefect \
+            down --volumes --remove-orphans || true
+          ids="$(docker ps -aq --filter "label=devcontainer.local_folder=$app"; docker ps -aq --filter "label=com.docker.compose.project=starter-devenv")"
+          if [ -n "$ids" ]; then
+            docker rm -f $ids >/dev/null 2>&1 || true
+          fi
+          docker rm -f registry >/dev/null 2>&1 || true
+          rm -rf "$app"
+      - name: Canary Todo devcontainer up and journey
+        env:
+          TESTKIT_DEVENV_IMAGE: infra2-devenv:local
+          TESTKIT_IMAGE: infra2-testkit:local
+        run: |
+          set -euo pipefail
+          docker compose -f canary/todo/compose.yaml -f canary/todo/.devcontainer/compose.yaml \
+            build check app
+          devcontainer up --workspace-folder canary/todo
+          docker compose -f canary/todo/compose.yaml -f canary/todo/.devcontainer/compose.yaml \
+            up -d --no-build --wait app reminders
+          devcontainer exec --workspace-folder canary/todo \
+            uv run --project /workspace --no-sync pytest journeys -q
+      - name: Print Canary Todo devcontainer logs on failure
+        if: failure()
+        run: |
+          docker compose -f canary/todo/compose.yaml -f canary/todo/.devcontainer/compose.yaml ps || true
+          docker compose -f canary/todo/compose.yaml -f canary/todo/.devcontainer/compose.yaml logs --tail 60 || true
+      - name: Tear down Canary Todo devcontainer
+        if: always()
+        run: |
+          set -euo pipefail
+          docker compose -f canary/todo/compose.yaml -f canary/todo/.devcontainer/compose.yaml \
+            --profile openpanel --profile llm --profile prefect \
+            down --volumes --remove-orphans || true
+          ids="$(docker ps -aq --filter "label=devcontainer.local_folder=$GITHUB_WORKSPACE/canary/todo")"
+          if [ -n "$ids" ]; then
+            docker rm -f $ids >/dev/null 2>&1 || true
+          fi
+      - name: Log in to GHCR
+        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push short SHA devenv image
+        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/infra2-devenv
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo_lc="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          short_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
+          existing_digest="$(scripts/registry_tag_digest.sh "$repo_lc" "$short_sha")"
+          if [ -n "$existing_digest" ]; then
+            echo "devenv sha image: ${repo_lc}@${existing_digest} (the registry holds ${short_sha}; no push)" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            docker buildx build --platform linux/amd64,linux/arm64 --file devenv.Dockerfile \
+              --cache-from type=gha,scope=devenv \
+              --tag "${repo_lc}:${short_sha}" --push .
+            echo "devenv sha image: ${repo_lc}:${short_sha}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          inspect="$(docker buildx imagetools inspect "${repo_lc}:${short_sha}")"
+          printf '%s\n' "$inspect" | grep -q 'linux/amd64'
+          printf '%s\n' "$inspect" | grep -q 'linux/arm64'
+
   app-images-publish:
-    needs: [changes, test, package, extras-smoke, canary-todo, testkit, starter-copy, app-images]
+    needs: [changes, test, package, extras-smoke, canary-todo, testkit, devenv, starter-copy, app-images]
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
     permissions:
       contents: read
