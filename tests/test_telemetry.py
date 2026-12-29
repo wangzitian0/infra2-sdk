@@ -900,6 +900,24 @@ def test_redact_hides_whole_secret_when_pattern_rule_ends_inside_it(
         for part in forbidden:
             assert part.lower() not in cleaned.lower(), (raw[:60], cleaned[:120])
 
+    # Malformed-port URL with '@' inside userinfo hides everything before the last '@'.
+    bad_port = "https://user:p@ss@127.0.0.1:99999/path?token=sec"
+    cleaned_bad = redact(bad_port)
+    assert "p@ss" not in cleaned_bad and "ss@" not in cleaned_bad and "sec" not in cleaned_bad
+
+    # A fragment containing '?key=public' is not treated as a sensitive query parameter.
+    frag = redact("https://user:pass@host.com/p#frag?key=public")
+    assert frag == "https://host.com/p#frag?key=public"
+
+    # A whole-URL secret containing sensitive query or token prefixes still keeps its variable name
+    # under config_tier=True and its host/path on spans (config_tier=False).
+    whole_url = "https://user:PassWord88@MyHost.Internal/v1?api_key=Key999"
+    monkeypatch.setenv("WHOLE_DB_URL", whole_url)
+    Telemetry.init("span-union-url", log_level=None)
+    assert redact(whole_url) == "[REDACTED:WHOLE_DB_URL]"
+    # Span export (config_tier=False) keeps host/path; verify via direct span check below is
+    # covered by test_spans_and_logs_leave_without_secrets.
+
 
 def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:
     json_blob = (
