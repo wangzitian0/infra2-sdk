@@ -9,11 +9,13 @@ service to its GHCR repository; the image of a commit is `<repository>:<sha7>`.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
@@ -148,6 +150,38 @@ def plan(args: argparse.Namespace) -> None:
         fh.write(f"GIT_COMMIT_SHA={args.sha}\n")
 
 
+def _has_oci_include(compose: Path) -> bool:
+    """Whether `compose` references an `oci://` include that `buildx bake` cannot open."""
+    return any(
+        "oci://" in line.split("#", 1)[0] for line in compose.read_text("utf-8").splitlines()
+    )
+
+
+def _resolve_compose(compose: Path, out: Path) -> Path:
+    """Write a standalone compose file with `oci://` includes resolved by Compose."""
+    # COMPOSE_PROFILES: include profiled services so bake can build any service in --images.
+    env = {**os.environ, "COMPOSE_PROFILES": "*"}
+    result = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            compose.name,
+            "config",
+            "--no-interpolate",
+            "--no-normalize",
+        ],
+        cwd=compose.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise ReleaseError(f"docker compose config failed: {result.stderr.strip()}")
+    out.write_text(result.stdout, encoding="utf-8")
+    return out
+
+
 def build(args: argparse.Namespace) -> None:
     """Build with bake: load the images, or (`--cache-write`) only write `:buildcache`."""
     images = _images(args.images)
@@ -156,25 +190,33 @@ def build(args: argparse.Namespace) -> None:
     for service, repository in images.items():
         cache = f"type=registry,ref={repository}:buildcache"
         sets.append(f"{service}.tags={_ref(repository, args.sha)}")
+        sets.append(f"{service}.args.GIT_COMMIT_SHA={args.sha}")
         if args.cache_read or args.cache_write:
             sets.append(f"{service}.cache-from={cache}")
         if args.cache_write:
             sets.append(f"{service}.cache-to={cache},mode=max")
     if args.cache_write:
         sets.append("*.output=type=cacheonly")
-    command = ["docker", "buildx", "bake", "-f", compose.name]
-    if not args.cache_write:
-        command.append("--load")
-    # Single-manifest images: an older docker host cannot pull an index with attestations.
-    command += ["--provenance=false", "--sbom=false"]
-    # A context above the compose directory needs this. The checkout only: nothing else of
-    # the runner, its registry login included, can enter a build.
-    command.append(f"--allow=fs.read={Path.cwd()}")
-    for value in sets:
-        command += ["--set", value]
-    # bake resolves a relative build context against the working directory.
-    if subprocess.run([*command, *images], cwd=compose.parent).returncode != 0:
-        raise ReleaseError("the image build failed")
+    with contextlib.ExitStack() as stack:
+        bake_file = compose.name
+        if compose.is_file() and _has_oci_include(compose):
+            temp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            bake_file = str(_resolve_compose(compose, temp_dir / "compose.resolved.yaml"))
+        command = ["docker", "buildx", "bake", "-f", bake_file]
+        if not args.cache_write:
+            command.append("--load")
+        # Single-manifest images: an older docker host cannot pull an index with attestations.
+        command += ["--provenance=false", "--sbom=false"]
+        # A context above the compose directory needs this. The checkout only: nothing else of
+        # the runner, its registry login included, can enter a build.
+        command.append(f"--allow=fs.read={Path.cwd()}")
+        for value in sets:
+            command += ["--set", value]
+        # Compose-YAML bake -f resolves relative build contexts against dirname(-f);
+        # _resolve_compose omits --no-path-resolution so contexts resolve to absolute paths
+        # anchored at compose.parent.
+        if subprocess.run([*command, *images], cwd=compose.parent).returncode != 0:
+            raise ReleaseError("the image build failed")
     if not args.cache_write:
         # The IDs of this step: what the stack runs and publish pushes is compared with them.
         _output("images", _local_ids([_ref(repo, args.sha) for repo in images.values()]))

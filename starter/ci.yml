@@ -1,11 +1,12 @@
-# Copy this file to .github/workflows/ci.yml in the new App repository and set IMAGE_NAME.
+# Copy this file to .github/workflows/ci.yml in the new App repository and replace
+# ghcr.io/OWNER/starter-app with the image repository of the App.
 name: CI
 
 on:
   pull_request:
+  workflow_dispatch:
   push:
     branches: [main]
-    tags: ["v*.*.*"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
@@ -35,110 +36,90 @@ jobs:
           path: ci-pre.json
           if-no-files-found: ignore
 
-  publish-image:
+  images:
     needs: ci-pre
+    permissions:
+      contents: read
+      packages: write # for the cache job; the journey job itself gets packages: read
+    uses: wangzitian0/infra2-sdk/.github/workflows/app-images-verify.yml@v4.19.1
+    with:
+      images: '{"app": "ghcr.io/OWNER/starter-app"}'
+      compose_file: compose.yaml
+      start_command: docker compose up -d --wait --no-build app
+      journey_command: |
+        python3 - <<'PY'
+        import json, os, sys, urllib.request, xml.etree.ElementTree as ET
+
+        checks = [
+            ("/health", lambda data: isinstance(data, dict) and data.get("status") == "healthy"),
+            ("/api/health", lambda data: isinstance(data, dict) and data.get("status") == "healthy"),
+            ("/api/items", lambda data: isinstance(data, list)),
+        ]
+        suite = ET.Element("testsuite", name="starter-smoke", tests=str(len(checks)))
+        failed = 0
+        for path, predicate in checks:
+            case = ET.SubElement(suite, "testcase", name=f"GET {path}")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:8000{path}", timeout=5) as resp:
+                    if resp.status != 200:
+                        raise AssertionError(f"HTTP {resp.status}")
+                    body = json.loads(resp.read().decode("utf-8"))
+                if not predicate(body):
+                    raise AssertionError(f"unexpected body: {body!r}")
+            except Exception as exc:
+                failed += 1
+                ET.SubElement(case, "failure", message=str(exc)).text = str(exc)
+        suite.set("failures", str(failed))
+        root = ET.Element("testsuites")
+        root.append(suite)
+        ET.ElementTree(root).write(
+            os.environ["JOURNEY_JUNIT"], encoding="utf-8", xml_declaration=True
+        )
+        sys.exit(1 if failed else 0)
+        PY
+      publish: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      write_cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+  verdict:
+    needs: [ci-pre, images]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    steps:
+      # `always()` runs the job after a red one, so the job itself must fail then.
+      - if: >-
+          contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+          || contains(needs.*.result, 'skipped')
+        run: exit 1
+
+  publish:
+    needs: [images, verdict]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       packages: write
-    env:
-      IMAGE_NAME: ghcr.io/OWNER/starter-app
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Verify the tagged commit is on main
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin main
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-      - uses: docker/setup-buildx-action@v3
-      - if: github.event_name == 'push'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Check registry tags (write-once)
-        if: github.event_name == 'push'
-        id: meta
-        env:
-          REGISTRY_USER: ${{ github.actor }}
-          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          repo_lc="$(printf '%s' "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
-          registry="${repo_lc%%/*}"
-          repository="${repo_lc#*/}"
-          short_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
+    uses: wangzitian0/infra2-sdk/.github/workflows/app-images-publish.yml@v4.19.1
+    with:
+      images: '{"app": "ghcr.io/OWNER/starter-app"}'
+      verdict: ${{ needs.verdict.result }}
+      verified: ${{ needs.images.outputs.verified }}
 
-          tag_digest() {
-            local tag="$1" token status headers digest
-            token="$(printf 'user = "%s:%s"\n' "$REGISTRY_USER" "$REGISTRY_TOKEN" \
-              | curl -sf --max-time 30 --config - "https://${registry}/token?service=${registry}&scope=repository:${repository}:pull" \
-              | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')"
-            headers="$(mktemp)"
-            status="$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
-              | curl -sS --max-time 30 --config - --head \
-                --header "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
-                --output /dev/null --dump-header "$headers" --write-out '%{http_code}' \
-                "https://${registry}/v2/${repository}/manifests/${tag}")"
-            if [ "$status" = "200" ]; then
-              digest="$(tr -d '\r' <"$headers" | awk 'tolower($1) == "docker-content-digest:" {print $2}' | head -n 1)"
-              rm -f "$headers"
-              test -n "$digest"
-              printf '%s\n' "$digest"
-            elif [ "$status" = "404" ]; then
-              rm -f "$headers"
-            else
-              rm -f "$headers"
-              echo "::error::${registry} answered HTTP ${status} for ${repo_lc}:${tag}" >&2
-              return 1
-            fi
-          }
-
-          short_digest="$(tag_digest "$short_sha")"
-          tags=""
-          promote_digest=""
-          if [ -z "$short_digest" ]; then
-            tags="${repo_lc}:${short_sha}"
-          fi
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            ref_digest="$(tag_digest "$GITHUB_REF_NAME")"
-            if [ -n "$ref_digest" ]; then
-              :
-            elif [ -n "$short_digest" ]; then
-              promote_digest="$short_digest"
-            else
-              tags="${tags:+${tags},}${repo_lc}:${GITHUB_REF_NAME}"
-            fi
-          fi
-          echo "repo_lc=${repo_lc}" >> "$GITHUB_OUTPUT"
-          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
-          echo "promote_digest=${promote_digest}" >> "$GITHUB_OUTPUT"
-      - name: Build (pull request) or build and push (main, tag)
-        if: github.event_name != 'push' || steps.meta.outputs.tags != ''
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: ${{ github.event_name == 'push' }}
-          load: ${{ github.event_name != 'push' }}
-          build-args: GIT_COMMIT_SHA=${{ github.sha }}
-          tags: ${{ github.event_name == 'push' && steps.meta.outputs.tags || 'starter-app:pr-check' }}
-          provenance: false
-          sbom: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Verify baked GIT_COMMIT_SHA on PR image
-        if: github.event_name != 'push'
-        run: |
-          set -euo pipefail
-          sha="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' starter-app:pr-check | awk -F= '$1 == "GIT_COMMIT_SHA" {print $2}')"
-          test "$sha" = "$GITHUB_SHA" && printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$'
-      - name: Promote existing short-SHA image to release tag
-        if: github.event_name == 'push' && steps.meta.outputs.promote_digest != ''
-        run: |
-          set -euo pipefail
-          docker buildx imagetools create -t "${{ steps.meta.outputs.repo_lc }}:${GITHUB_REF_NAME}" "${{ steps.meta.outputs.repo_lc }}@${{ steps.meta.outputs.promote_digest }}"
+  # With `evidence: ci`, this job checks completed `push` runs of `ci.yml` on `main`. While it runs
+  # inside `ci.yml`, the current commit's run is still in progress, so it tags the newest earlier
+  # green commit. For immediate tagging after each merge, move this job into a separate
+  # `workflow_run` workflow (docs/app-release-tag.md).
+  release-tag:
+    needs: [verdict, publish]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main'
+      && needs.verdict.result == 'success'
+      && ((github.event_name == 'push' && needs.publish.result == 'success')
+      || (github.event_name == 'workflow_dispatch' && needs.publish.result == 'skipped')) }}
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+    uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@v4.19.1
+    with:
+      images: '["ghcr.io/OWNER/starter-app"]'
+      ci_workflow: ci.yml

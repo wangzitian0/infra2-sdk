@@ -336,6 +336,13 @@ jobs:
           docker compose logs --no-log-prefix check
           docker compose logs --no-log-prefix check | grep -Fx 'testkit check passed: 4 components'
           test "$code" -eq 0
+          # Slice 0 (#523): the shared image build resolves an oci:// include without rewriting it.
+          before="$(sha256sum compose.yaml)"
+          GITHUB_OUTPUT="$RUNNER_TEMP/app-images.out" python3 -I "$GITHUB_WORKSPACE/scripts/app_images.py" \
+            build --images '{"app":"ghcr.io/wangzitian0/infra2-testkit-oci-check"}' \
+            --sha "$GITHUB_SHA" --compose-file compose.yaml
+          test "$(sha256sum compose.yaml)" = "$before"
+          grep -q "ghcr.io/wangzitian0/infra2-testkit-oci-check:${GITHUB_SHA:0:7}" "$RUNNER_TEMP/app-images.out"
           curl --fail --silent http://127.0.0.1:8000/health
           running="$(docker compose ps --services)"
           for optional in openpanel llm prefect; do

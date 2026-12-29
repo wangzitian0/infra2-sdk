@@ -20,6 +20,16 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   bodies without `critical` keep parsing as `critical=False`; `canary/todo` marks `postgres`
   critical (#454).
 
+### Changed
+
+- **`app-images` / `starter`**: `scripts/app_images.py build` now resolves `oci://` Compose
+  includes via `docker compose -f <file> config --no-interpolate --no-normalize` into a temporary
+  file before invoking `docker buildx bake`, without modifying the Compose file, and passes
+  `args.GIT_COMMIT_SHA=<sha>` for each built service (#523). `starter/ci.yml` now calls
+  `app-images-verify.yml`, `app-images-publish.yml`, and `app-release-tag.yml` at the pinned SDK
+  tag (kept in sync by `scripts/bump_version.sh`), with the inline `publish-image` registry script
+  removed (#523).
+
 ## [4.19.1] - 2026-12-29
 
 ### Added
