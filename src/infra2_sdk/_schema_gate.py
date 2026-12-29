@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -691,7 +694,7 @@ def classify_rollback(
     additive_breaks_rollback: Sequence[str] = (),
     migrations_pending: bool = False,
     migrations_managed: bool = False,
-    target_supports_start_schema: bool = True,
+    target_supports_start_schema: bool = False,
 ) -> tuple[Literal["A", "C"], str]:
     """Return the rollback class and the reason that blocks the deploy ("" for none).
 
@@ -706,8 +709,9 @@ def classify_rollback(
       ``extra`` blocks with class C. ``missing_enums`` blocks.
     - A pending migration: ``extra`` and additive ``NOT NULL`` columns without
       ``server_default`` block with class C; if ``target_supports_start_schema`` is false,
-      automatic rollback is blocked with class C because the older release cannot start on
-      an unknown revision. The migration adds the rest.
+      return class C with an empty ``blocking_reason`` (exit 0) so safe additive deploys
+      proceed while ``infra2`` refuses automatic rollback to an older release without
+      ``start-schema``. The migration adds the rest.
     - No pending migration: nothing is removed, so a table or an optional column in
       ``extra`` is a report only. ``extra_breaks_code``, ``missing_tables``,
       ``missing_columns`` and ``missing_enums`` block.
@@ -728,11 +732,7 @@ def classify_rollback(
                 f"{_name_list(additive_breaks_rollback)}",
             )
         if not target_supports_start_schema:
-            return (
-                ROLLBACK_CLASS_C,
-                "a pending migration advances alembic_version past what the older release "
-                "knows, and the older release lacks start-schema",
-            )
+            return ROLLBACK_CLASS_C, ""
         return ROLLBACK_CLASS_A, ""
     drift = [*missing_tables, *missing_enums, *missing_columns, *extra_breaks_code]
     if drift:
@@ -802,7 +802,7 @@ def check_schema(
     default_schema: str = "public",
     connect_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
     ignore_tables: Collection[tuple[str, str]] = (),
-    target_supports_start_schema: bool = True,
+    target_supports_start_schema: bool = False,
     assume_no_pending_migration: bool = False,
 ) -> SchemaDiffReport:
     """Compare the code and the older release (``against``) with the database."""
@@ -1122,10 +1122,10 @@ def run_check_schema_cli(
     parser.add_argument(
         "--target-supports-start-schema",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help=(
-            "Whether the older release runs start-schema (default: true). "
-            "Pass --no-target-supports-start-schema to refuse automatic Class A rollback "
+            "Whether the older release runs start-schema (default: false; fail-closed). "
+            "Pass --target-supports-start-schema to allow automatic Class A rollback "
             "when a migration is pending."
         ),
     )
@@ -1269,12 +1269,27 @@ def run_start_schema_cli(
             rc = int(run_upgrade(alembic_config, args.database_url))
         else:
             env = {**os.environ, "DATABASE_URL": args.database_url}
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [sys.executable, "-m", "alembic", "-c", alembic_config, "upgrade", "head"],
                 env=env,
-                check=False,
             )
-            rc = proc.returncode
+            previous_handlers: dict[int, Any] = {}
+            if threading.current_thread() is threading.main_thread():
+
+                def _forward_signal(signum: int, _frame: Any) -> None:
+                    if proc.poll() is None:
+                        with contextlib.suppress(OSError):
+                            proc.send_signal(signum)
+
+                for sig in (signal.SIGTERM, signal.SIGHUP):
+                    previous_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _forward_signal)
+            try:
+                raw_rc = proc.wait()
+            finally:
+                for sig, handler in previous_handlers.items():
+                    signal.signal(sig, handler)
+            rc = 128 + (-raw_rc) if raw_rc < 0 else raw_rc
         if args.as_json:
             print(
                 json.dumps(
@@ -1299,6 +1314,11 @@ def run_start_schema_cli(
                 "--metadata is required to verify schema compatibility"
             )
         metadata = _load_metadata_spec(import_modules, metadata_spec)
+        if not getattr(metadata, "tables", None):
+            raise GateNotEvaluated(
+                f"unknown Alembic revision(s) {', '.join(unknown_revs)}; "
+                "--metadata defines no tables to verify schema compatibility"
+            )
         report = check_schema(
             args.database_url,
             metadata=metadata,
@@ -1320,6 +1340,11 @@ def run_start_schema_cli(
 
     unknown_label = ", ".join(unknown_revs)
     if report.is_blocking:
+        blocking_reason = report.blocking_reason
+        if blocking_reason.startswith("no migration is pending and "):
+            blocking_reason = f"unknown Alembic revision(s) {unknown_label} and " + (
+                blocking_reason.removeprefix("no migration is pending and ")
+            )
         if args.as_json:
             print(
                 json.dumps(
@@ -1328,7 +1353,7 @@ def run_start_schema_cli(
                         "exit_code": EXIT_BLOCKED,
                         "current_revisions": list(current_revs),
                         "unknown_revisions": list(unknown_revs),
-                        "blocking_reason": report.blocking_reason,
+                        "blocking_reason": blocking_reason,
                         "report": report.to_dict(),
                     },
                     sort_keys=True,
@@ -1336,7 +1361,7 @@ def run_start_schema_cli(
             )
         print(
             f"BLOCKED: unknown Alembic revision(s) {unknown_label} incompatible with image "
-            f"schema: {report.blocking_reason}",
+            f"schema: {blocking_reason}",
             file=sys.stderr,
         )
         return EXIT_BLOCKED

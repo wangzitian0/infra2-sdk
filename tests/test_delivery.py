@@ -1634,6 +1634,7 @@ def test_schema_gate_cli_scoping_alembic_and_redaction(
             "postgresql://u:p@127.0.0.1:5432/db",
             "--alembic-config",
             str(alembic_ini),
+            "--target-supports-start-schema",
             "--json",
         ],
     )
@@ -1924,7 +1925,7 @@ def test_schema_gate_decision_rules(
 
     seen = [check(unmanaged)]
     state["heads"] = ["rev-2"]
-    seen.append(check(pending, "--alembic-config", alembic_ini))
+    seen.append(check(pending, "--alembic-config", alembic_ini, "--target-supports-start-schema"))
     state["heads"] = ["rev-1"]
     seen.append(check(settled, "--alembic-config", alembic_ini))
 
@@ -2761,6 +2762,7 @@ def test_check_schema_manifest_defaults_and_additive_not_null_rollback_c(
             str(manifest_path),
             "--metadata",
             "sa_meta:SAFE_DEFAULT",
+            "--target-supports-start-schema",
             "--json",
         ],
     )
@@ -2868,6 +2870,7 @@ def test_schema_gate_hooks_manifest_and_n_minus_1_not_null_column(
                 str(hooks_file),
                 "--metadata",
                 f"sa_hooks_meta:{safe_attr}",
+                "--target-supports-start-schema",
                 "--json",
             ],
         )
@@ -3980,11 +3983,27 @@ def _install_start_schema_db(
 
     calls: list[tuple[list[str], str]] = []
 
-    def _fake_run(argv: list[str], *, env: Mapping[str, str], check: bool = False) -> Any:
+    def _fake_popen(argv: list[str], *, env: Mapping[str, str]) -> Any:
         calls.append((list(argv), env.get("DATABASE_URL", "")))
-        return type("_Proc", (), {"returncode": state.get("upgrade_rc", 0)})()
+        rc = int(state.get("upgrade_rc", 0))
 
-    monkeypatch.setattr(sp, "run", _fake_run)
+        class _Proc:
+            def __init__(self) -> None:
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self) -> int:
+                self.returncode = rc
+                return rc
+
+            def send_signal(self, _signum: int) -> None:
+                return None
+
+        return _Proc()
+
+    monkeypatch.setattr(sp, "Popen", _fake_popen)
     return calls
 
 
@@ -4158,15 +4177,24 @@ def test_check_schema_refuses_automatic_rollback_without_start_schema(
         "--json",
     ]
 
-    # Pending migration + older release lacks start-schema -> Class C, blocked.
+    # Pending migration + flag omitted (fail-closed default) -> exit 0, Class C (no auto-rollback).
+    capsys.readouterr()
+    rc_default = _run_delivery_cli(monkeypatch, base)
+    report_default = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc_default == 0
+    assert report_default["migrations_pending"] is True
+    assert report_default["rollback_class"] == "C"
+    assert report_default["blocking_reason"] == ""
+
+    # Pending migration + older release lacks start-schema -> exit 0, Class C (no auto-rollback).
     capsys.readouterr()
     rc = _run_delivery_cli(monkeypatch, [*base, "--no-target-supports-start-schema"])
     captured = capsys.readouterr()
     report = json.loads(captured.out.strip().splitlines()[-1])
-    assert rc == 1
+    assert rc == 0
     assert report["migrations_pending"] is True
     assert report["rollback_class"] == "C"
-    assert "start-schema" in report["blocking_reason"]
+    assert report["blocking_reason"] == ""
 
     # Pending migration + older release supports start-schema -> Class A, exit 0.
     rc_ok = _run_delivery_cli(monkeypatch, [*base, "--target-supports-start-schema"])
@@ -4180,3 +4208,71 @@ def test_check_schema_refuses_automatic_rollback_without_start_schema(
     report_settled = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert rc_settled == 0
     assert report_settled["rollback_class"] == "A"
+
+
+def test_start_schema_edge_cases_empty_metadata_signal_and_blocked_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
+    empty_meta = tmp_path / "empty_meta.py"
+    empty_meta.write_text("from sqlalchemy import MetaData\nEMPTY = MetaData()\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    # (a) Empty MetaData on unknown revision -> EXIT_NOT_EVALUATED (3).
+    state: dict[str, Any] = {
+        "has_ver_table": True,
+        "revs": ["0002_future"],
+        "columns": list(_TODOS),
+        "enums": {("public", "todo_kind"): ["a", "b"]},
+    }
+    calls = _install_start_schema_db(monkeypatch, state)
+    capsys.readouterr()
+    rc_empty = _run_delivery_cli(
+        monkeypatch,
+        [
+            "start-schema",
+            "--database-url",
+            _GATE_URL,
+            "--alembic-config",
+            alembic_ini,
+            "--metadata",
+            "empty_meta:EMPTY",
+        ],
+    )
+    assert rc_empty == 3
+    assert "defines no tables" in capsys.readouterr().err
+    assert calls == []
+
+    # (b) Child killed by SIGTERM (-15) -> POSIX exit code 143.
+    state["revs"] = ["0001_init"]
+    state["upgrade_rc"] = -15
+    rc_sig = _run_delivery_cli(
+        monkeypatch,
+        ["start-schema", "--database-url", _GATE_URL, "--alembic-config", alembic_ini, "--json"],
+    )
+    sig_out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc_sig == 143
+    assert sig_out["action"] == "upgrade_failed"
+    assert sig_out["exit_code"] == 143
+
+    # (c) Blocked start-schema JSON blocking_reason names unknown Alembic revision(s),
+    #     not "no migration is pending".
+    state["revs"] = ["0002_future"]
+    state["columns"] = [row for row in _TODOS if row[2] != "title"]
+    capsys.readouterr()
+    rc_blk = _run_delivery_cli(
+        monkeypatch,
+        [
+            "start-schema",
+            "--database-url",
+            _GATE_URL,
+            "--alembic-config",
+            alembic_ini,
+            *_GATE_META,
+            "--json",
+        ],
+    )
+    blk_out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc_blk == 1
+    assert "unknown Alembic revision(s) 0002_future" in blk_out["blocking_reason"]
+    assert "no migration is pending" not in blk_out["blocking_reason"]
