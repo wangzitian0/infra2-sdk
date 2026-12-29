@@ -13,7 +13,7 @@ retries, and provider errors without provider text. Install the `llm` extra.
 | `DecodingSpec` | `decoding_version`, `thinking`, `temperature`, `top_p`, `seed`, `max_tokens`, `timeout` |
 | `create_llm_agent(call_site, *, role="small", settings=None, model=None, decoding=None, max_attempts=3, model_settings=None, capabilities=(), **agent_kwargs)` | A `pydantic_ai.Agent` |
 | `LlmReplayServer(recordings=None, *, upstream_url=None, upstream_api_key=None, rewrite=False, ignore_fields=(), ignore_patterns=(), answer=None, api_key=None, host="127.0.0.1", port=0, environ=None)` | One local OpenAI-compatible stand-in with three modes (fixed answer, recordings, scripted replies): `base_url`, `port`, `served`, `recorded`, `missed`, `held`, `received`, `requests`, `checks`, `unused()`, `says(...)`, `hold(count=1)`, `release()`, `reset()`, `start()`, `serve_forever()`, `close()` |
-| `stream_text(agent, prompt, *, usage_limits=None, usage_out=None, **run_kwargs)` | An async iterator of each text delta when it arrives |
+| `stream_text(agent, prompt, *, usage_limits=None, usage_out=None, part_separator="", **run_kwargs)` | An async iterator of each text delta when it arrives, across tool calls |
 
 ## Settings
 
@@ -56,9 +56,12 @@ retries, and provider errors without provider text. Install the `llm` extra.
 
 ## Streams
 
-`stream_text()` gives each delta when it arrives; one task owns the run, so another task can
-read or close the iterator. Pass it to `service.sse_response()`: a failure before the first
-delta is an HTTP 503 answer with no stream.
+`stream_text()` streams each text delta through `agent.run_stream_events()` when it arrives,
+including text emitted before and after multi-turn tool calls. Pass `part_separator` (default
+`""`) to insert a separator before the first non-empty text of each subsequent text part (for
+example `"\n\n"`). One task owns the run, so another task can read or close the iterator. Pass
+it to `service.sse_response()`: a failure before the first delta is an HTTP 503 answer with no
+stream.
 
 ## Unit tests without HTTP (`TestModel`)
 
