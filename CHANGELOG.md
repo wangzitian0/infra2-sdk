@@ -18,6 +18,13 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   with 403) before falling back to `Origin` vs `Host` on write requests, matching Go's
   `http.CrossOriginProtection`, so a reverse proxy that rewrites `Host` does not break the App's
   own writes; `X-Forwarded-Host` is not trusted (#532).
+- **`app-release-tag`**: when creating a tag fails with HTTP 403 whose
+  `X-Accepted-Github-Permissions` header asks for `workflows` (because `.github/workflows` on an
+  older commit differs from `main` tip), skip that commit and leave its existing `vX.Y.Z` image
+  tags untouched, advance to the next free patch version (`vX.Y.(Z+1)`), and try remaining eligible
+  commits newest-first (#455). Every skipped version and commit is named in stdout JSON, a
+  `::warning::` annotation, and `GITHUB_STEP_SUMMARY`. If no eligible commit can be tagged, exit
+  `0` with `action: none` and the reason. Any other HTTP 403 still fails non-zero immediately.
 - **`redact` / `delivery run`**: pattern rules and secret values are now hidden by the union of
   their raw-text spans (sharing the regexes in `_core`, with no 512-character limit), and
   `redact_url` preserves original host case and leaves unmodified query strings untouched (#438).

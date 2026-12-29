@@ -19,9 +19,13 @@ Then, in this order:
 4. the git tag is created at the commit through the API, and an existing tag fails the run.
 
 The images come first, so a run that stops leaves no git tag without images. The next run
-resumes: it finds the commit whose images already carry the version and finishes it. A tag
-pushed with the `GITHUB_TOKEN` of a workflow starts no workflow that runs on a tag push, so the
-rename of the images cannot be left to one.
+resumes: it finds the commit whose images already carry the version and finishes it. If GitHub
+refuses to create a tag with HTTP 403 requiring the `workflows` permission (because
+`.github/workflows` on that commit differs from `main` tip), that commit and version are
+skipped without failing the run, and the next free patch version is tried for the remaining
+eligible commits newest-first. If no eligible commit can be tagged, the run exits 0 with no
+action. A tag pushed with the `GITHUB_TOKEN` of a workflow starts no workflow that runs on a
+tag push, so the rename of the images cannot be left to one.
 
 The verdict is read from the fields `schema`, `env`, `phase`, `verdict`, `subject`, `units` and
 `finished_at` of a stage record and from the `head_branch` and `records` of its run; infra2
@@ -78,6 +82,10 @@ class EvidenceError(Exception):
 
 class StepError(Exception):
     """A step of the promotion failed."""
+
+
+class WorkflowPermissionTagError(StepError):
+    """GitHub refused tag creation with HTTP 403 requiring the `workflows` permission."""
 
 
 def parse_tag(tag: str) -> tuple[int, int, int] | None:
@@ -363,14 +371,45 @@ def run(
             "images": [f"{image}:{version}" for image in images],
         }
     # A stopped run left images with this version: finish that commit before a newer one.
-    sha = resume_commit(waiting, images, source_prefix, version, digest_of) or waiting[0]
-    if tag_exists_remote(version):
-        raise StepError(f"{version} exists in the repository now; a run or a person cut it")
-    result = {"base": base_tag, "tag": version, "commit": sha}
-    result["images"] = promote(images, source_prefix, sha[:7], version, digest_of, retag)
-    create_tag(version, sha)
-    result["action"] = "tagged"
-    return result
+    # If GitHub refuses a commit with HTTP 403 requiring `workflows` permission, skip that
+    # commit and leave its image tag intact, then try the next free patch version on the
+    # remaining eligible commits newest-first (#455).
+    remaining = list(waiting)
+    skipped: list[dict[str, str]] = []
+    while remaining:
+        sha = resume_commit(remaining, images, source_prefix, version, digest_of) or remaining[0]
+        if tag_exists_remote(version):
+            raise StepError(f"{version} exists in the repository now; a run or a person cut it")
+        promoted = promote(images, source_prefix, sha[:7], version, digest_of, retag)
+        try:
+            create_tag(version, sha)
+        except WorkflowPermissionTagError:
+            skipped.append(
+                {
+                    "tag": version,
+                    "commit": sha,
+                    "reason": (
+                        f"HTTP 403 requiring `workflows` permission; images already carry {version}"
+                    ),
+                }
+            )
+            remaining.remove(sha)
+            version = bump_version(version, "patch")
+            continue
+        result = {"base": base_tag, "tag": version, "commit": sha, "images": promoted}
+        if skipped:
+            result["skipped"] = skipped
+        result["action"] = "tagged"
+        return result
+    return {
+        "action": "none",
+        "base": base_tag,
+        "reason": (
+            f"no eligible commit after {base_tag} could be tagged "
+            f"(all {len(skipped)} hit HTTP 403 requiring `workflows` permission)"
+        ),
+        "skipped": skipped,
+    }
 
 
 def _months(now: datetime) -> list[str]:
@@ -624,8 +663,8 @@ def _api_create_tag(repo: str, token: str) -> CreateTag:
             accepted = str(
                 exc.headers.get("X-Accepted-Github-Permissions", "") if exc.headers else ""
             )
-            if exc.code == 403 and "workflows" in accepted:
-                raise StepError(_forbidden_tag_message(tag, sha)) from exc
+            if exc.code == 403 and "workflows" in accepted.lower():
+                raise WorkflowPermissionTagError(_forbidden_tag_message(tag, sha)) from exc
             raise StepError(f"create tag {tag}: HTTP {exc.code} {exc.read()[:200]!r}") from exc
 
     return create_tag
@@ -671,6 +710,26 @@ def image_arg(value: str) -> str:
     if not IMAGE_RE.match(value):
         raise argparse.ArgumentTypeError(f"{value!r} is not a lowercase ghcr.io repository")
     return value
+
+
+def _format_summary(result: Mapping[str, Any]) -> str:
+    """Format a concise markdown summary for `GITHUB_STEP_SUMMARY`."""
+    lines = ["### App release tag", ""]
+    action = result.get("action")
+    if action == "tagged":
+        lines.append(f"- Action: `tagged` `{result['tag']}` at `{result['commit']}`")
+    elif action == "dry-run":
+        lines.append(f"- Action: `dry-run` (would tag `{result['tag']}` at `{result['commit']}`)")
+    else:
+        lines.append(f"- Action: `none` — {result.get('reason', 'nothing to tag')}")
+    skipped = result.get("skipped") or []
+    if skipped:
+        lines.append("")
+        lines.append("Skipped un-taggable commit(s) (HTTP 403 requiring `workflows` permission):")
+        for item in skipped:
+            lines.append(f"- `{item['tag']}` at `{item['commit']}`: {item['reason']}")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -755,7 +814,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_STEP
     if result.get("warning"):
         print(f"::warning::app_release_tag: {result['warning']}", file=sys.stderr)
+    for item in result.get("skipped") or []:
+        print(
+            f"::warning::app_release_tag: skipped {item['tag']} at {item['commit']}: "
+            f"{item['reason']}",
+            file=sys.stderr,
+        )
     print(json.dumps(result, indent=2, sort_keys=True))
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(_format_summary(result))
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a", encoding="utf-8") as handle:
