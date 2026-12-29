@@ -41,7 +41,7 @@ jobs:
     permissions:
       contents: read
       packages: write # for the cache job; the journey job itself gets packages: read
-    uses: wangzitian0/infra2-sdk/.github/workflows/app-images-verify.yml@v4.19.1
+    uses: wangzitian0/infra2-sdk/.github/workflows/app-images-verify.yml@v4.19.2
     with:
       images: '{"app": "ghcr.io/OWNER/starter-app"}'
       compose_file: compose.yaml
@@ -98,7 +98,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: wangzitian0/infra2-sdk/.github/workflows/app-images-publish.yml@v4.19.1
+    uses: wangzitian0/infra2-sdk/.github/workflows/app-images-publish.yml@v4.19.2
     with:
       images: '{"app": "ghcr.io/OWNER/starter-app"}'
       verdict: ${{ needs.verdict.result }}
@@ -119,7 +119,7 @@ jobs:
       contents: write
       packages: write
       actions: read
-    uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@v4.19.1
+    uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@v4.19.2
     with:
       images: '["ghcr.io/OWNER/starter-app"]'
       ci_workflow: ci.yml

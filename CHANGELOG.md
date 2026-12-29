@@ -2,7 +2,7 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.19.2] - 2026-12-29
 
 ### Added
 
@@ -37,9 +37,6 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   updated `HealthResponse.critical_failures()` to include failing critical entries from `verdicts`
   and extra `nightly_verdicts` (treating `ok: null` as a failure, not a pass, and validating
   non-list `nightly_verdicts` such as `"unknown"` cleanly) (#454).
-
-### Fixed
-
 - **`app-release-tag`**: verify that `.github/workflows` on a candidate commit actually differs
   from `origin/<branch>` (`git diff --quiet <sha> origin/<branch> -- .github/workflows`) before
   skipping on HTTP 403 or advancing the version, because GitHub sends
@@ -47,9 +44,6 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `POST /repos/{repo}/git/refs` 403 (#455). Non-resumed commits with differing workflows are
   skipped before `promote()` so no orphan GHCR `vX.Y.Z` image tags are created; HTTP 403 when
   workflows do not differ now fails immediately with exit code 1.
-
-### Fixed
-
 - **`auth` / `canary/todo` / `starter`**: `Auth` now accepts an optional `postgres=` adapter or
   factory (taking precedence over `database_url=`, which is now optional; passing neither raises
   `ValueError`) so `auth` shares the App's single pooled SQLAlchemy engine and inherits custom
@@ -57,13 +51,25 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `postgres=_auth_postgres` to `Auth` and reads avatar keys asynchronously via
   `Postgres.async_session()`; `starter/app.py` adds `POST /api/items` using `Postgres.async_session()`
   and `starter/tests/test_app.py` adds a stand-in PostgreSQL migration/write/read test (#505).
-
-### Fixed
-
 - **`devenv`**: installed `libatomic1` (required by Playwright's bundled driver) and Chromium
   system libraries via `npx --yes playwright@1.66.1 install-deps chromium` as `root` in
   `devenv.Dockerfile` without baking browser binaries into the image, and added a `CI/devenv`
   step that installs Playwright + Chromium as `dev` and asserts a headless Chromium launch (#497).
+- **`llm`**: `stream_text()` now streams through `agent.run_stream_events()` so text emitted
+  before a tool call does not end the stream before the follow-up answer, and adds optional
+  `part_separator: str = ""` to separate consecutive text parts (#559).
+- **`storage`**: only a missing object key on `S3.get_bytes` / `S3.aget_bytes` (`NoSuchKey`, or
+  HTTP `404` with code `404` or `NotFound`) raises `S3NotFoundError`. A missing bucket
+  (`NoSuchBucket`) and every caught error on `S3.put_bytes` / `S3.aput_bytes` now raise redacted
+  `S3UnavailableError` so a wrong `S3_BUCKET` returns HTTP `503` `s3_unavailable` instead of `500`
+  on upload or `404` on read; `S3.ensure_bucket()` keeps checking missing buckets with
+  `_is_s3_bucket_missing` (#520).
+- **`testkit`**: pass `TESTKIT_LLM_RECORDINGS` through `data/testkit.yaml` (without adding a host
+  bind mount, preserving `docker compose publish`) and have `python -m infra2_sdk.testkit up llm`
+  bind-mount the resolved directory read-only at `/recordings` via a temporary Compose override
+  (cleaned up after `compose up`, exiting 2 without invoking Compose when the directory does not
+  exist) so recordings mode reaches the container instead of falling back to `TESTKIT_LLM_ANSWER`
+  (#507).
 
 ## [4.19.1] - 2026-12-29
 
