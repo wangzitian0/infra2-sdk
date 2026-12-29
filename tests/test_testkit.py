@@ -201,5 +201,16 @@ def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> 
     other = tmp_path / "other" / tmp_path.name
     other.mkdir(parents=True)
     assert run("down", cwd=other).split()[2] not in (project, "infra2-testkit")
+    # `up` names the images that it builds after the project, so the name is one that Docker takes.
+    image_name = re.compile(r"[a-z0-9]+(?:(?:_|__|-+)[a-z0-9]+)*")
+    for folder in ("_temp", "my_-app.", "a___b", "__init__"):
+        (tmp_path / folder).mkdir()
+        name = run("down", cwd=tmp_path / folder).split()[2]
+        assert image_name.fullmatch(name), (folder, name)
+    # A name that was valid stays: `down` finds the stand-ins of an earlier SDK.
+    (tmp_path / "my_app__x").mkdir()
+    assert (
+        run("down", cwd=tmp_path / "my_app__x").split()[2].startswith("infra2-testkit-my_app__x-")
+    )
     refused = subprocess.run([*CLI, "up", "mysql"], capture_output=True, text=True, check=False)
     assert refused.returncode == 2 and "mysql" in refused.stderr

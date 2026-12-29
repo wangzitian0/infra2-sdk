@@ -208,6 +208,12 @@ def _compose(*args: str) -> int:
     here = Path.cwd().resolve()
     directory = re.sub(r"[^a-z0-9_-]", "-", here.name.lower())
     name = f"infra2-testkit-{directory}-{hashlib.sha256(bytes(here)).hexdigest()[:8]}"
+    # The project name also names the images that `up` builds, and an image name takes between
+    # two letters or digits only `_`, `__` or `-`s. Any other run becomes one `-`; a name that
+    # was valid stays, so `down` still finds what an earlier SDK started here.
+    name = re.sub(
+        r"[_-]{2,}", lambda run: run[0] if run[0] == "__" or "_" not in run[0] else "-", name
+    )
     project = ["--project-name", name, "--file", str(_compose_file())]
     return subprocess.run([runtime, "compose", *project, *args], check=False).returncode
 
