@@ -322,7 +322,7 @@ jobs:
           cd "$RUNNER_TEMP/new-app"
           cat > Dockerfile <<'DOCKERFILE'
           FROM python:3.12-slim
-          RUN mkdir /srv/app && echo ok > /srv/app/health
+          RUN mkdir /srv/app && printf '%s\n' '{"status":"healthy"}' > /srv/app/health
           CMD ["python", "-m", "http.server", "8000", "--directory", "/srv/app"]
           DOCKERFILE
           cat > compose.yaml <<'YAML'
@@ -335,6 +335,16 @@ jobs:
           docker compose logs --no-log-prefix check
           test "$code" -eq 0
           curl --fail --silent http://127.0.0.1:8000/health
+          cat > Dockerfile <<'DOCKERFILE'
+          FROM python:3.12-slim
+          RUN mkdir /srv/app && printf '%s\n' '{"status":"degraded"}' > /srv/app/health
+          CMD ["python", "-m", "http.server", "8000", "--directory", "/srv/app"]
+          DOCKERFILE
+          degraded_code=0
+          docker compose up --build --wait --wait-timeout 5 || degraded_code=$?
+          test "$degraded_code" -ne 0
+          app_cid="$(docker compose ps -q app)"
+          test "$(docker inspect --format '{{.State.Health.Status}}' "$app_cid")" != healthy
           docker compose down --volumes
       - name: Log in to GHCR
         if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'

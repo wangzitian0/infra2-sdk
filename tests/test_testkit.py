@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
@@ -217,3 +220,66 @@ def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> 
     assert run("down", cwd=other).split()[2] not in (project, "infra2-testkit")
     refused = subprocess.run([*CLI, "up", "mysql"], capture_output=True, text=True, check=False)
     assert refused.returncode == 2 and "mysql" in refused.stderr
+
+
+def test_app_template_healthcheck_requires_healthy_status_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 200 with ``status: degraded`` must fail the template healthcheck (#528)."""
+    import uvicorn
+    from fastapi import FastAPI
+
+    from infra2_sdk.service import init_service
+
+    monkeypatch.setenv("ENVIRONMENT", "local_dev")
+    for key in list(os.environ):
+        if key.startswith("OTEL_"):
+            monkeypatch.delenv(key, raising=False)
+
+    class _ComposeLoader(yaml.SafeLoader):
+        pass
+
+    _ComposeLoader.add_constructor("!reset", lambda loader, node: loader.construct_sequence(node))
+
+    root = Path(__file__).resolve().parents[1]
+    template = yaml.load(
+        (root / "src/infra2_sdk/data/testkit_app.yaml").read_text(encoding="utf-8"),
+        Loader=_ComposeLoader,
+    )
+    raw_cmd = template["services"]["app"]["healthcheck"]["test"]
+    assert raw_cmd[0] == "CMD"
+
+    ok = [False]
+    app = FastAPI()
+    init_service(
+        app,
+        "healthcheck-test",
+        checks={"postgres": lambda: (ok[0], "ok" if ok[0] else "down")},
+        cache_seconds=0.0,
+        log_level=None,
+    )
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    config = uvicorn.Config(app, log_level="critical")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server.started
+        cmd = [
+            sys.executable if i == 1 and part == "python" else part.replace("8000", str(port))
+            for i, part in enumerate(raw_cmd)
+        ][1:]
+        degraded = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        assert degraded.returncode != 0, degraded.stdout + degraded.stderr
+        ok[0] = True
+        healthy = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        assert healthy.returncode == 0, healthy.stdout + healthy.stderr
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        sock.close()
