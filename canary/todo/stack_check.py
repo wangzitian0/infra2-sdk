@@ -12,7 +12,8 @@ From the repository root:
    command runs the migrations). With `SKIP_COMPOSE_BUILD=1` and both images built
    (`infra2-canary-todo:local`, `infra2-testkit:local`), it does not build; else it builds the
    wheel (`uv build --wheel`) and both images from it.
-2. Check the App: the status verdict and the health routes with the service key, Todo CRUD,
+2. Check the App: the status verdict and the health routes with the service key, a sign-in,
+   Todo CRUD,
    the LLM summary and its SSE stream, `journey.py --read-only` in the image, the worker,
    `alembic check`, `delivery check-schema`, and what the stand-ins received: OTLP signals by
    service name, OpenPanel events, model calls.
@@ -27,12 +28,14 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -41,6 +44,7 @@ from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHook
 from infra2_sdk.llm import LlmReplayServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from journey import _app_opener  # noqa: E402
 from operations import EVERY_OPERATION, OPERATION_METRIC  # noqa: E402
 
 APP = "http://127.0.0.1:8000"
@@ -71,6 +75,10 @@ def _runtime() -> tuple[str, list[str]]:
     raise SystemExit("stack: neither a running docker daemon nor podman is available")
 
 
+# One browser: it keeps the session cookie, `Secure` as it is, on this plain-HTTP stack too.
+_BROWSER = _app_opener()
+
+
 def _call(
     method: str, path: str, payload: object = None, headers: dict | None = None
 ) -> tuple[int, object]:
@@ -80,12 +88,27 @@ def _call(
     for key, value in (headers or {}).items():
         req.add_header(key, value)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _BROWSER.open(req, timeout=30) as resp:
             text = resp.read().decode("utf-8")
             return resp.status, (json.loads(text) if text.startswith(("{", "[")) else text)
     except urllib.error.HTTPError as err:
         text = err.read().decode("utf-8", "replace")
         return err.code, (json.loads(text) if text.startswith(("{", "[")) else text)
+
+
+def _sign_in() -> None:
+    """An anonymous write is refused; then this browser registers and signs in."""
+    code, body = _call("POST", "/api/todos", {"title": "nobody"})
+    assert code == 401, (code, body)
+    email, password = f"stack-{secrets.token_hex(4)}@example.com", secrets.token_urlsafe(18)
+    account = {"email": email, "password": password, "display_name": "Stack check"}
+    code, made = _call("POST", "/api/users/register", account)
+    assert code == 201, (code, made)
+    form = urllib.parse.urlencode({"username": email, "password": password}).encode()
+    request = urllib.request.Request(f"{APP}/api/users/login", data=form, method="POST")
+    request.add_header("Content-Type", "application/x-www-form-urlencoded")
+    with _BROWSER.open(request, timeout=30) as resp:
+        assert resp.status == 204, resp.status
 
 
 def _wait(what: str, ready: Callable[[], bool], tries: int, pause: float) -> None:
@@ -177,6 +200,7 @@ def check_app(compose: list[str]) -> None:
         assert body["infra_service_id"] == service, body  # type: ignore[index]
     print(f"stack: /health and /api/health healthy; service key {service}")
 
+    _sign_in()
     code, created = _call("POST", "/api/todos", {"title": "stack-crud", "capability": "redis"})
     assert code == 201 and created["capability"] == "redis", (code, created)  # type: ignore[index]
     tid = created["id"]  # type: ignore[index]

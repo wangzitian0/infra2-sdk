@@ -136,7 +136,7 @@ jobs:
             return "$rc"
           }
           pids=()
-          for extra in core telemetry http fastapi postgres redis s3 llm all; do
+          for extra in core telemetry http fastapi postgres redis s3 auth llm all; do
             run_extra "$extra" &
             pids+=("$!")
             if [ "${#pids[@]}" -ge 3 ]; then

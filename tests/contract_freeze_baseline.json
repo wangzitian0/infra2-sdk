@@ -2,6 +2,8 @@
   "public_surface_names": [
     "analytics.flush_analytics",
     "analytics.track_event",
+    "auth.Auth",
+    "auth.AuthUser",
     "config.EnvironmentManifest",
     "config.EnvironmentTier",
     "config.RuntimeEnvKey",

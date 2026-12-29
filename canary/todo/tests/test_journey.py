@@ -1,6 +1,6 @@
-"""`journey.py` against the served App, and the upload routes that it uses.
+"""`journey.py` against the served App.
 
-PostgreSQL is the fake of `conftest.py`; S3 is a dictionary with a GET server for its
+PostgreSQL and Redis are the fakes of `conftest.py`; S3 is a dictionary with a GET server for its
 presigned URLs.
 """
 
@@ -24,8 +24,9 @@ import reminders
 import uvicorn
 import yaml
 from botocore.exceptions import ClientError
-from conftest import FakeRedis, load_todo_module, wire_fake_todo_pg
+from conftest import load_todo_module, signed_in, wire_fake_redis, wire_fake_todo_pg
 from demo_data import TASKS
+from fastapi.routing import iter_route_contexts
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -40,20 +41,25 @@ FULL_JOURNEY = [
     "session_view",
     "create",
     "list",
+    "rename",
+    "mine",
+    "not_mine",
     "move",
     "update",
     "remind",
-    "upload",
-    "attach",
-    "presign",
-    "download",
-    "delete_file",
+    "avatar_upload",
+    "avatar_download",
+    "avatar_link",
+    "avatar_delete",
     "reminder",
     "delete_todo",
-    "file_gone",
+    "avatar_gone",
     "todo_gone",
     "session_end",
+    "logout",
+    "account_delete",
 ]
+FULL_JOURNEY[1:1] = ["register", "login"]
 
 
 @pytest.fixture
@@ -63,7 +69,6 @@ def stack(monkeypatch) -> Iterator[SimpleNamespace]:
         module=todo_mod,
         app=todo_mod.fastapi_app,
         todos=wire_fake_todo_pg(monkeypatch),
-        redis=FakeRedis(),
         events=[],  # (name, properties) of each product event
         scheduled=[],  # (todo id, traceparent) of each reminder run that the App asked for
         objects={},
@@ -109,7 +114,7 @@ def stack(monkeypatch) -> Iterator[SimpleNamespace]:
             return self
 
         def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:
-            assert (Bucket, ContentType) == ("canary", "text/plain")
+            assert (Bucket, ContentType) == ("canary", "image/png")
             state.objects[Key] = Body
 
         def delete_object(self, *, Bucket: str, Key: str) -> None:
@@ -125,7 +130,8 @@ def stack(monkeypatch) -> Iterator[SimpleNamespace]:
             return f"http://127.0.0.1:{files.server_address[1]}/{key}?X-Amz-Signature=secret"
 
     monkeypatch.setattr(todo_mod, "S3", FakeS3)
-    monkeypatch.setattr(todo_mod, "_get_redis", lambda _url: state.redis)
+    state.redis = wire_fake_redis(monkeypatch, todo_mod)
+    monkeypatch.setattr(reminders, "Redis", lambda **_k: state.redis)
     monkeypatch.setattr(
         todo_mod, "track_event", lambda name, props=None: state.events.append((name, props))
     )
@@ -176,6 +182,15 @@ def _served(app: Any, seen: list[tuple[str, str, str]]) -> Iterator[str]:
         thread.join(10)  # each request is done, so each of its spans has ended
 
 
+def _accounts(stack: SimpleNamespace) -> int:
+    return stack.todos.db.execute("SELECT count(*) FROM users").fetchone()[0]
+
+
+def _signed_in_client(stack: SimpleNamespace) -> TestClient:
+    signed_in(stack.module, stack.todos)
+    return TestClient(stack.app)
+
+
 def _run(capsys, url: str, *flags: str) -> tuple[int, dict[str, Any]]:
     code = journey.main([url, *flags])
     (line,) = capsys.readouterr().out.splitlines()
@@ -197,7 +212,11 @@ def test_the_journey_passes_and_the_server_spans_carry_its_trace_id(
     assert code == 0 and report["ok"] is True, report
     assert list(report) == ["trace_id", "started_at", "finished_at", "ok", "steps"]
     assert [step["name"] for step in report["steps"]] == FULL_JOURNEY
-    assert stack.objects == {} and stack.todos.rows == [] and stack.redis.values == {}
+    assert stack.objects == {} and stack.todos.rows == [] and _accounts(stack) == 0
+    assert stack.redis.keys("*probe:session:*") == []  # the view session ended
+    # One sign-in session for each of the two accounts stays until it expires: the one that
+    # deleted the account. It opens nothing. Every other one was signed out or used again.
+    assert len(stack.redis.keys("*auth:session:*")) == 2
     assert len(stack.scheduled) == 1
     trace_id = report["trace_id"]
     parents = [parent for _, _, parent in seen] + stack.downloads
@@ -210,9 +229,9 @@ def test_the_journey_passes_and_the_server_spans_carry_its_trace_id(
     # Each request but the health route (no telemetry for probes) has its server span.
     assert len(servers) == len([path for _, path, _ in seen if path != "/api/health"])
     routes = {(s.attributes["http.request.method"], s.attributes["http.route"]) for s in servers}
-    assert ("PUT", "/api/attachments/{name}") in routes
-    assert ("DELETE", "/api/attachments") in routes
-    assert ("GET", "/api/attachments/download") in routes
+    assert ("POST", "/api/users/login") in routes
+    assert ("PUT", "/api/users/me/avatar") in routes
+    assert ("GET", "/api/users/{user_id}/avatar") in routes
 
 
 def test_a_wrong_download_fails_the_run_and_the_cleanup_still_runs(stack, capsys) -> None:
@@ -221,8 +240,28 @@ def test_a_wrong_download_fails_the_run_and_the_cleanup_still_runs(stack, capsys
         code, report = _run(capsys, url)
 
     failed = {step["name"] for step in report["steps"] if not step["ok"]}
-    assert (code, report["ok"], failed) == (1, False, {"presign", "download"}), report
+    wrong = {"avatar_download", "avatar_link"}
+    assert (code, report["ok"], failed) == (1, False, wrong), report
     assert stack.objects == {} and stack.todos.rows == []
+
+
+def test_an_account_that_cannot_be_deleted_does_not_keep_the_other(stack, capsys) -> None:
+    refused: list[bool] = []
+
+    async def first_delete_fails(scope: Any, receive: Any, send: Any) -> None:
+        wanted = (scope.get("method"), scope.get("path")) == ("DELETE", "/api/users/me")
+        if wanted and not refused:
+            refused.append(True)
+            await send({"type": "http.response.start", "status": 500, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        await stack.app(scope, receive, send)
+
+    with _served(first_delete_fails, []) as url:
+        code, report = _run(capsys, url)
+
+    failed = {step["name"] for step in report["steps"] if not step["ok"]}
+    assert (code, failed, _accounts(stack)) == (1, {"account_delete"}, 1), report
 
 
 def test_without_the_signed_url_a_wrong_byte_through_the_app_still_fails(stack, capsys) -> None:
@@ -231,7 +270,7 @@ def test_without_the_signed_url_a_wrong_byte_through_the_app_still_fails(stack, 
         code, report = _run(capsys, url, "--no-presigned-fetch")
 
     failed = {step["name"] for step in report["steps"] if not step["ok"]}
-    assert (code, failed, stack.downloads) == (1, {"download"}, []), report
+    assert (code, failed, stack.downloads) == (1, {"avatar_download"}, []), report
 
 
 def test_the_gate_headers_reach_the_app_and_never_the_object_store(
@@ -274,23 +313,6 @@ def test_a_header_that_cannot_be_sent_is_refused_without_showing_it(
     assert "open-sesame" not in str(refused.value) + capsys.readouterr().out
 
 
-def test_the_download_route_answers_with_a_file_that_the_browser_saves(stack) -> None:
-    client = TestClient(stack.app)
-    text = {"Content-Type": "text/plain; charset=utf-8"}
-    key = client.put("/api/attachments/a.txt", content=b"one", headers=text).json()["key"]
-    got = client.get("/api/attachments/download", params={"key": key})
-    assert (got.status_code, got.content) == (200, b"one")
-    assert got.headers["content-disposition"] == f'attachment; filename="{key.split("/")[-1]}"'
-    assert got.headers["x-content-type-options"] == "nosniff"
-
-
-def test_the_download_route_reaches_uploads_only(stack) -> None:
-    client = TestClient(stack.app)
-    assert client.get("/api/attachments/download", params={"key": "other.txt"}).status_code == 400
-    missing = client.get("/api/attachments/download", params={"key": "uploads/none.txt"})
-    assert missing.status_code == 404
-
-
 def test_without_s3_the_file_steps_fail_and_the_todo_is_still_deleted(
     stack, monkeypatch, capsys
 ) -> None:
@@ -299,14 +321,13 @@ def test_without_s3_the_file_steps_fail_and_the_todo_is_still_deleted(
         code, report = _run(capsys, url)
 
     steps = {step["name"]: step for step in report["steps"]}
-    assert code == 1 and "HTTP 503" in steps["upload"]["detail"], report
+    assert code == 1 and "HTTP 503" in steps["avatar_upload"]["detail"], report
     assert {name for name, step in steps.items() if not step["ok"]} == {
-        "upload",
-        "attach",
-        "presign",
-        "download",
-        "delete_file",
-        "file_gone",
+        "avatar_upload",
+        "avatar_download",
+        "avatar_link",
+        "avatar_delete",
+        "avatar_gone",
     }, report
     assert stack.todos.rows == []
 
@@ -329,40 +350,6 @@ def test_an_app_that_does_not_answer_gives_one_line_and_exit_1(capsys) -> None:
 
     assert (code, report["ok"]) == (1, False)
     assert all("URLError" in step["detail"] for step in report["steps"]), report
-
-
-def test_upload_and_delete_stay_inside_the_uploads_prefix(stack, monkeypatch) -> None:
-    client = TestClient(stack.app)
-    text = {"Content-Type": "text/plain; charset=utf-8"}
-
-    def put(name: str, body: bytes = b"x", headers: dict[str, str] = text) -> Any:
-        return client.put(f"/api/attachments/{name}", content=body, headers=headers)
-
-    first, second = put("a.txt", b"one"), put("a.txt", b"x" * 65536)
-    assert (first.status_code, second.status_code) == (201, 201)
-    key = first.json()["key"]
-    assert key.startswith("uploads/") and key.endswith("-a.txt") and key != second.json()["key"]
-    assert stack.objects[f"canary/{key}"] == b"one"
-
-    assert put("a.txt", b"x" * 65537).status_code == 413
-    assert put("a.txt", headers={"Content-Type": "application/json"}).status_code == 415
-    assert put("a.txt", headers={}).status_code == 415
-    for name in ("a%20b.txt", "x" * 129):
-        assert put(name).status_code == 400, name
-    assert len(stack.objects) == 2
-
-    stack.objects["canary/probe.txt"] = b"not an upload"
-    for outside in ("probe.txt", "uploads/../probe.txt", "/uploads/x", "canary/uploads/x", ""):
-        refused = client.delete("/api/attachments", params={"key": outside})
-        assert refused.status_code == 400, outside
-    assert len(stack.objects) == 3
-    assert client.delete("/api/attachments", params={"key": key}).status_code == 200
-    assert f"canary/{key}" not in stack.objects
-
-    monkeypatch.delenv("S3_BUCKET")
-    assert put("a.txt").json()["detail"] == "s3_unconfigured"
-    gone = client.delete("/api/attachments", params={"key": key})
-    assert gone.status_code == 503 and gone.json()["detail"] == "s3_unconfigured"
 
 
 def test_a_reminder_that_nothing_delivers_fails_the_run(stack, monkeypatch, capsys) -> None:
@@ -431,15 +418,20 @@ def test_the_journey_takes_every_action_of_a_user(stack, monkeypatch, capsys) ->
     assert {props["trace_id"] for _, props in stack.events} == {journey_report["trace_id"]}
 
 
-def test_the_demo_is_made_once_and_its_report_is_the_same_on_a_later_day(stack, capsys) -> None:
+def test_the_demo_is_made_once_and_its_report_is_the_same_on_a_later_day(
+    stack, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("JOURNEY_EMAIL", "demo@example.com")
+    monkeypatch.setenv("JOURNEY_PASSWORD", "a demo password")
     with _served(stack.app, []) as url:
         first_code, first = _run(capsys, url, "--seed")
         second_code, second = _run(capsys, url, "--seed")
 
     assert first_code == second_code == 0, (first, second)
-    assert [step["name"] for step in first["steps"]] == ["health", "seed"]
-    assert first["steps"][1]["detail"] == f"{len(TASKS)} demo task(s) made"
-    assert second["steps"][1]["detail"].startswith(f"{len(TASKS)} demo task(s), as of ")
+    assert [step["name"] for step in first["steps"]] == ["health", "login", "seed"]
+    assert first["steps"][2]["detail"] == f"{len(TASKS)} demo task(s) made"
+    assert second["steps"][2]["detail"].startswith(f"{len(TASKS)} demo task(s), as of ")
+    assert _accounts(stack) == 1  # the kept account
     assert len(stack.todos.rows) == len(TASKS)
 
 
@@ -462,20 +454,29 @@ def test_a_wrong_request_is_rejected_and_sends_no_product_event(stack, caplog) -
 
 def test_each_route_that_does_something_has_a_name_in_the_table(stack) -> None:
     """A new route is added to `OPERATIONS`, or this fails: its metric, log line and event."""
-    # To read the list, the status, the login and the health is no action of a user.
-    reads = {"/api/todos", "/api/canary/status", "/api/auth/me", "/api/health"}
+    # To read a list, a picture, an account, the status and the health is no action of a user.
+    reads = {
+        "/api/todos",
+        "/api/todos/mine",
+        "/api/canary/status",
+        "/api/auth/me",
+        "/api/health",
+        "/api/users/me",
+        "/api/users/me/avatar",
+        "/api/users/{user_id}/avatar",
+    }
     routes = {
         (method, route.path)
-        for route in stack.app.routes
-        if getattr(route, "path", "").startswith("/api/")
-        for method in getattr(route, "methods", ()) or ()
-        if method != "HEAD" and not (method == "GET" and route.path in reads)
+        for route in iter_route_contexts(stack.app.routes)  # also a route left out of the schema
+        if route.path.startswith("/api/")
+        for method in route.methods - {"HEAD"}
+        if not (method == "GET" and route.path in reads)
     }
     assert routes == set(OPERATIONS)
 
 
 def test_a_report_that_no_model_made_sends_no_product_event(stack, monkeypatch) -> None:
-    client = TestClient(stack.app)
+    client = _signed_in_client(stack)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     answer = client.post("/api/todos/summary", json={})
 
@@ -495,7 +496,7 @@ def test_a_stream_that_breaks_after_its_first_words_sends_no_product_event(
 
     prepared = (1, "prompt", "sha", "model", None, None)
     monkeypatch.setattr(stack.module, "_prepare_todo_summary", lambda **_k: prepared)
-    client = TestClient(stack.app)
+    client = _signed_in_client(stack)
 
     monkeypatch.setattr(stack.module, "stream_text", breaks)
     broken = client.post("/api/todos/summary", json={"stream": True})
@@ -508,7 +509,7 @@ def test_a_stream_that_breaks_after_its_first_words_sends_no_product_event(
 
 
 def test_a_date_that_cannot_be_read_back_is_refused(stack) -> None:
-    client = TestClient(stack.app)
+    client = _signed_in_client(stack)
     far = {"title": "t", "due_at": "0999-01-01T12:00:00Z"}
 
     assert client.post("/api/todos", json=far).status_code == 400
@@ -516,7 +517,7 @@ def test_a_date_that_cannot_be_read_back_is_refused(stack) -> None:
 
 
 def test_completing_a_done_task_again_keeps_its_day(stack) -> None:
-    client = TestClient(stack.app)
+    client = _signed_in_client(stack)
     done = {"title": "t", "completed": True, "completed_at": "2026-01-01T09:00:00Z"}
     todo_id = client.post("/api/todos", json=done).json()["id"]
 

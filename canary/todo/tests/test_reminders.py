@@ -12,7 +12,7 @@ from typing import Any
 import cloudpickle
 import pytest
 import reminders
-from conftest import load_todo_module, wire_fake_todo_pg
+from conftest import load_todo_module, signed_in, wire_fake_redis, wire_fake_todo_pg
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -26,6 +26,9 @@ TRACE = "0af7651916cd43dd8448eb211c80319c"
 def app(monkeypatch) -> tuple[Any, Any, TestClient]:
     module = load_todo_module("todo_app_reminders")
     store = wire_fake_todo_pg(monkeypatch)
+    signed_in(module, store)
+    fake = wire_fake_redis(monkeypatch, module)
+    monkeypatch.setattr(reminders, "Redis", lambda **_k: fake)
     monkeypatch.setenv("PREFECT_API_URL", "http://prefect:4200/api")
     return module, store, TestClient(module.fastapi_app)
 
@@ -73,6 +76,7 @@ def test_a_reminder_is_delivered_once_in_the_trace_of_its_request(app, monkeypat
     monkeypatch.setattr(module, "_schedule_reminder", lambda _id, at, _s: asked.append(at))
     assert client.post(f"/api/todos/{todo_id}/remind").status_code == 202
 
+    assert client.get("/api/todos").json()[0]["reminded_at"] is None  # now in the feed
     events: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(reminders, "track_event", lambda name, props: events.append((name, props)))
     exporter = InMemorySpanExporter()
@@ -94,6 +98,7 @@ def test_a_reminder_is_delivered_once_in_the_trace_of_its_request(app, monkeypat
     delivery = [s for s in spans if s.name == "canary.reminder.deliver"]
     outcomes = [s.attributes["canary.reminder.outcome"] for s in delivery]
     assert outcomes == ["ok", "nothing_to_deliver"]
+    assert client.get("/api/todos").json()[0]["reminded_at"] is not None, "the feed is stale"
 
 
 def test_the_latest_request_says_when_the_reminder_comes(app, monkeypatch) -> None:

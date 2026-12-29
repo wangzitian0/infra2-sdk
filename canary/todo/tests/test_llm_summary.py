@@ -21,6 +21,9 @@ from conftest import (
     FakeTodoPgStore,
     clear_telemetry_env,
     load_todo_module,
+    sign_in,
+    signed_in,
+    wire_fake_redis,
     wire_fake_todo_pg,
 )
 from demo_data import demo_tasks
@@ -104,6 +107,7 @@ def _sample_summary_json() -> str:
 
 def _seed_store(store: FakeTodoPgStore) -> None:
     store.table_created = True
+    owner = store.add_user()
     for row in SAMPLE_TODOS:
         store.next_id += 1
         store.rows.append(
@@ -114,6 +118,7 @@ def _seed_store(store: FakeTodoPgStore) -> None:
                 "capability": row["capability"],
                 "created_at": datetime(2026, 11, 20, 5, 0, tzinfo=UTC),
                 "completed_at": row.get("completed_at"),
+                "owner_id": owner,
             }
         )
 
@@ -237,6 +242,7 @@ def test_summary_unconfigured_without_api_key_and_status_excludes_llm(
 
     store = wire_fake_todo_pg(monkeypatch)
     _seed_store(store)
+    signed_in(todo_mod, store)
     client = TestClient(todo_mod.fastapi_app)
     resp = client.post("/api/todos/summary", json={"limit": 10})
     assert resp.status_code == 200
@@ -255,7 +261,9 @@ def test_summary_names_a_missing_llm_variable(
     """A key with no provider or model is a red configuration, not an unhandled error."""
     _configure_llm(monkeypatch, "test-zai-key")
     monkeypatch.delenv(missing)
-    client = TestClient(_load_todo_app().fastapi_app, raise_server_exceptions=False)
+    todo_mod = _load_todo_app()
+    signed_in(todo_mod, wire_fake_todo_pg(monkeypatch))
+    client = TestClient(todo_mod.fastapi_app, raise_server_exceptions=False)
     resp = client.post("/api/todos/summary", json={"limit": 5, "stream": stream})
     assert resp.status_code == 503
     assert resp.json()["error"] == "LLM is not configured"
@@ -270,7 +278,9 @@ def test_summary_reports_a_model_that_the_provider_cannot_use_as_configuration(
     _configure_llm(monkeypatch, "test-openrouter-key")
     monkeypatch.setenv("LLM_PROVIDER", "openrouter")
     monkeypatch.setenv("LLM_SMALL_MODEL", "no-vendor-prefix")
-    client = TestClient(_load_todo_app().fastapi_app, raise_server_exceptions=False)
+    todo_mod = _load_todo_app()
+    signed_in(todo_mod, wire_fake_todo_pg(monkeypatch))
+    client = TestClient(todo_mod.fastapi_app, raise_server_exceptions=False)
     resp = client.post("/api/todos/summary", json={"limit": 5, "stream": stream})
     assert resp.status_code == 503
     assert resp.json()["error"] == "LLM is not configured"
@@ -393,6 +403,7 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
     todo_mod = _load_todo_app()
     store = wire_fake_todo_pg(monkeypatch)
     _seed_store(store)
+    signed_in(todo_mod, store)
     client = TestClient(todo_mod.fastapi_app)
 
     async def _raise_limit(**_kwargs: Any) -> Any:
@@ -408,6 +419,7 @@ def test_fastapi_summary_returns_429_on_usage_limit_and_502_scrubs_secrets(
     client = TestClient(todo_mod.fastapi_app)
     store = wire_fake_todo_pg(monkeypatch)
     _seed_store(store)
+    signed_in(todo_mod, store)
 
     leaked_token = "sk-live-secret-99999"
     leaked_param = "zai-secret-88888"
@@ -706,3 +718,37 @@ def test_a_long_section_does_not_read_as_an_empty_week() -> None:
 
     one, _ = build_prompt(done + late, as_of=today, limit=1)
     assert "Overdue:\n- and 1 more" in one
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_weekly_report_reads_only_the_todos_of_the_caller(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    _configure_llm(monkeypatch, "test-zai-stub-key")
+    monkeypatch.setenv("REDIS_URL", "redis://platform-redis:6379/0")  # the sign-in sessions
+    todo_mod = _load_todo_app()
+    wire_fake_todo_pg(monkeypatch)
+    wire_fake_redis(monkeypatch, todo_mod)
+    ada = TestClient(todo_mod.fastapi_app, base_url="https://testserver")
+    bob = TestClient(todo_mod.fastapi_app, base_url="https://testserver")
+    sign_in(ada)
+    sign_in(bob, email="bob@example.com", name="Bob")
+    due = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    for client, title in ((ada, "ada waters the plants"), (bob, "bob paints the fence")):
+        made = client.post("/api/todos", json={"title": title, "due_at": due})
+        assert made.status_code == 201, made.text
+
+    with _zai_llm_stub() as (base_url, seen):
+
+        async def streamed(_agent: Any, prompt: str, **_k: Any) -> Any:
+            seen.append({"prompt": prompt})  # what a streamed report gives the model
+            yield "Last week"
+
+        monkeypatch.setattr(todo_mod, "stream_text", streamed)
+        monkeypatch.setenv("LLM_BASE_URL", base_url)
+        with models.override_allow_model_requests(True):
+            answer = bob.post("/api/todos/summary", json={"stream": stream})
+
+    assert answer.status_code == 200, answer.text
+    sent = json.dumps(seen)  # everything that reached the model
+    assert "bob paints the fence" in sent and "ada waters the plants" not in sent

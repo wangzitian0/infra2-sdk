@@ -2,15 +2,20 @@
 
     python journey.py <base_url> [--read-only | --summary | --seed] [--no-presigned-fetch]
 
-Steps, as one user renovating a flat would take them: health; open a session and keep a view;
-create a task, list it, move its due date, complete it; ask for a reminder in ten seconds; upload
-a quote, attach it to the task, presign it, download it through the App and compare the bytes;
-delete the file; wait for the reminder; delete the task; check that both are gone; end the session.
-A failed step does not stop the later ones, so the cleanup runs. `COMPONENT_STEPS` names the steps
-of each component. `--read-only` sends GETs only (health and list). `--summary` adds the demo data
-(`demo_data.py`) and the weekly report, which calls a model and, behind a login wall, fails.
-`--seed` only makes the demo data. The signed URL is opened too, unless `--no-presigned-fetch`
-says that this machine cannot reach the object store.
+Steps, as one user renovating a flat would take them: health; register and sign in; open a session
+and keep a view; create a task, take a new name and see it on the task; see the task under "mine";
+a second account cannot change or delete it, and nobody signed out can; move its due date, complete
+it; ask for a reminder in ten seconds; upload an avatar, download it through the App, open its
+signed URL, delete it; wait for the reminder; delete the task; check that both are gone; end the
+session; sign out; delete the accounts. A failed step does not stop the later ones, so the cleanup
+runs. `COMPONENT_STEPS` names the steps of each component. `--read-only` sends GETs only (health
+and list) and signs in to nothing. `--summary` adds the demo data (`demo_data.py`) and the weekly
+report, which calls a model and, behind a login wall, fails. `--seed` only makes the demo data,
+for the account of `JOURNEY_EMAIL` and `JOURNEY_PASSWORD`, which it keeps. The signed URL is
+opened too, unless `--no-presigned-fetch` says that this machine cannot reach the object store.
+
+The accounts of a run are new ones, `journey-...@example.com`, with random passwords, and the run
+deletes them: it leaves no task, file or account behind.
 
 Behind an access gate that wants request headers, put them in `JOURNEY_HEADERS` as a JSON object
 of strings. They go to the origin of <base_url> only.
@@ -25,6 +30,7 @@ Prints one JSON line, `{"trace_id", "started_at", "finished_at", "ok",
 from __future__ import annotations
 
 import argparse
+import base64
 import http.cookiejar
 import json
 import os
@@ -49,12 +55,26 @@ except ImportError:
 # The steps that exercise each stand-in of the testkit. The two observers, `otlp` and
 # `openpanel`, watch every step; `stack_check.py` asks them.
 COMPONENT_STEPS = {
-    "postgres": ("create", "list", "move", "update", "delete_todo", "todo_gone"),
-    "redis": ("session_start", "session_view", "session_end"),
-    "s3": ("upload", "attach", "presign", "download", "delete_file", "file_gone"),
+    "postgres": (
+        "register",
+        "create",
+        "list",
+        "mine",
+        "move",
+        "update",
+        "delete_todo",
+        "todo_gone",
+    ),
+    "redis": ("login", "session_start", "session_view", "session_end", "logout"),
+    "s3": ("avatar_upload", "avatar_download", "avatar_link", "avatar_delete", "avatar_gone"),
     "llm": ("summary",),
     "prefect": ("remind", "reminder"),
 }
+# The smallest PNG: one pixel.
+PICTURE = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAC"
+    "hwGA60e6kgAAAABJRU5ErkJggg=="
+)
 REMINDER_SECONDS = 10
 REMINDER_TIMEOUT_SECONDS = 45.0
 # The demo data is made again when it ends less than a week from today.
@@ -116,6 +136,17 @@ def _gate_headers() -> dict[str, str]:
     return value
 
 
+def _app_opener() -> urllib.request.OpenerDirector:
+    """A client with its own cookies. The session cookie of the App is `Secure`, and a run inside
+    the container meets the App on plain HTTP, so the jar sends it there too. This client is for
+    the origin of the App only."""
+    policy = http.cookiejar.DefaultCookiePolicy(secure_protocols=("https", "wss", "http"))
+    jar = http.cookiejar.CookieJar(policy)
+    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
+    opener.jar = jar  # type: ignore[attr-defined]
+    return opener
+
+
 def run(
     base_url: str,
     *,
@@ -127,14 +158,20 @@ def run(
     """Run the journey and return its report."""
     base = base_url.rstrip("/")
     gate = _gate_headers()
+    kept = (os.environ.get("JOURNEY_EMAIL", ""), os.environ.get("JOURNEY_PASSWORD", ""))
+    if seed_only and not all(kept):
+        raise ValueError("--seed needs JOURNEY_EMAIL and JOURNEY_PASSWORD: it keeps the account")
     trace_id = secrets.token_hex(16)
     started_at = _now()
     title = f"journey {trace_id}"
-    content = f"canary journey {trace_id}\n".encode()
     made: dict[str, Any] = {}
     steps: list[dict[str, Any]] = []
-    jar = http.cookiejar.CookieJar()
-    app_opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
+    app_opener, other_opener, stranger = _app_opener(), _app_opener(), _app_opener()
+    # The accounts of this run. `--seed` uses the one that it keeps.
+    email, password = kept if seed_only else (f"journey-{trace_id}@example.com", "")
+    password = password or secrets.token_urlsafe(18)
+    other_email = f"journey-other-{trace_id}@example.com"
+    name = f"Journey {trace_id[:6]}"
 
     def send(
         method: str,
@@ -143,6 +180,7 @@ def run(
         content_type: str = "",
         timeout: float = TIMEOUT_SECONDS,
         extra: Mapping[str, str] | None = None,
+        opener: urllib.request.OpenerDirector | None = None,
     ) -> tuple[int, bytes]:
         # The session cookie and the gate headers go to the App only, not to the object store of a
         # presigned URL. No redirect is followed, so none of them travels on.
@@ -156,7 +194,7 @@ def run(
         if content_type:
             headers["Content-Type"] = content_type
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
-        opener = app_opener if to_app else _OPENER
+        opener = (opener or app_opener) if to_app else _OPENER
         try:
             with opener.open(request, timeout=timeout) as response:
                 return response.status, response.read()
@@ -170,7 +208,24 @@ def run(
             kw |= {"data": json.dumps(json_body).encode(), "content_type": "application/json"}
         got, body = send(method, base + path, **kw)
         _check(got == status, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
-        return json.loads(body)
+        return json.loads(body) if body else None
+
+    def account(email: str, opener: urllib.request.OpenerDirector | None = None) -> None:
+        form = urllib.parse.urlencode({"username": email, "password": password}).encode()
+        call(
+            "POST",
+            "/api/users/login",
+            status=204,
+            data=form,
+            content_type="application/x-www-form-urlencoded",
+            opener=opener,
+        )
+
+    def register(
+        email: str, shown: str, opener: urllib.request.OpenerDirector | None = None
+    ) -> Any:
+        body = {"email": email, "password": password, "display_name": shown}
+        return call("POST", "/api/users/register", status=201, json_body=body, opener=opener)
 
     def need(name: str) -> Any:
         _check(name in made, f"not run: an earlier step made no {name}")
@@ -179,9 +234,21 @@ def run(
     def todo_ids() -> list[int]:
         return [row["id"] for row in call("GET", "/api/todos")]
 
+    def avatar_url() -> str:
+        return f"{base}{need('avatar')}"
+
     def presigned_url() -> str:
-        key = urllib.parse.quote(need("file"))
-        return call("GET", f"/api/attachments/presign?key={key}")["url"]
+        return call("GET", f"/api/users/{need('user')}/avatar/link")["url"]
+
+    def register_account() -> str:
+        made["user"] = register(email, name)["id"]
+        return "registered"
+
+    def login() -> str:
+        need("user")
+        account(email)
+        _check(call("GET", "/api/users/me")["id"] == made["user"], "another user is signed in")
+        return "signed in"
 
     def health() -> str:
         body = call("GET", "/api/health")
@@ -192,6 +259,7 @@ def run(
     def session_start() -> str:
         body = call("GET", "/api/session")
         _check(body["new"] is True, "the App gave an old session to a new client")
+        jar = app_opener.jar  # type: ignore[attr-defined]
         made["session"] = next((c.value for c in jar if c.name == "todo_session"), "")
         _check(bool(made["session"]), "no session cookie")
         return f"view={body['view']}"
@@ -212,6 +280,7 @@ def run(
             data=b'{"view": "all"}',
             content_type="application/json",
             extra=cookie,
+            opener=stranger,
         )
         _check(got == 404, f"HTTP {got}: the ended session still answers")
         return "ended"
@@ -270,9 +339,38 @@ def run(
             )
             time.sleep(1.0)
 
+    def rename() -> str:
+        nonlocal name
+        name = f"{name} (renamed)"
+        call("PATCH", "/api/users/me", json_body={"display_name": name})
+        rows = {row["id"]: row for row in call("GET", "/api/todos")}
+        shown = rows[need("todo")]["author_name"]
+        _check(shown == name, f"the list shows {shown!r} as the author, not {name!r}")
+        return "the list shows the new name"
+
+    def mine() -> str:
+        rows = call("GET", "/api/todos/mine")
+        _check(need("todo") in [row["id"] for row in rows], "the new todo is not mine")
+        others = [row["id"] for row in rows if row["author_id"] != made["user"]]
+        _check(not others, f"mine holds the todos of others: {others}")
+        return f"{len(rows)} todo(s), all mine"
+
+    def not_mine() -> str:
+        path = f"/api/todos/{need('todo')}"
+        register(other_email, "Journey other", opener=other_opener)
+        made["other"] = True
+        account(other_email, opener=other_opener)
+        for method in ("PATCH", "DELETE"):
+            got, _ = send(method, base + path, opener=other_opener)
+            _check(got == 403, f"HTTP {got}: another user could {method} this todo")
+            got, _ = send(method, base + path, opener=stranger)
+            _check(got == 401, f"HTTP {got}: a stranger could {method} this todo")
+        _check(made["todo"] in todo_ids(), "the todo is gone")
+        return "another user gets 403, a stranger 401"
+
     def seed() -> str:
         today = datetime.now(UTC).date()
-        demo = [row for row in call("GET", "/api/todos") if row.get("project") == PROJECT]
+        demo = [row for row in call("GET", "/api/todos/mine") if row.get("project") == PROJECT]
         days = [date.fromisoformat(row["due_at"][:10]) for row in demo if row.get("due_at")]
         if days and max(days) >= today + timedelta(days=DEMO_FRESH_DAYS):
             # The report as of the day the demo was made gives the same prompt on every run.
@@ -285,6 +383,19 @@ def run(
         made["as_of"] = today.isoformat()
         return f"{len(TASKS)} demo task(s) made"
 
+    def keep_account() -> str:
+        got, body = send(
+            "POST",
+            f"{base}/api/users/register",
+            data=json.dumps(
+                {"email": email, "password": password, "display_name": "Demo"}
+            ).encode(),
+            content_type="application/json",
+        )
+        _check(got in (201, 400), f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
+        account(email)
+        return "signed in to the kept account"
+
     def summarise() -> str:
         body = call(
             "POST",
@@ -295,62 +406,85 @@ def run(
         _check(body["status"] == "pass", f"status={body['status']}: {body.get('detail')}")
         return body["summary"]["headline"]
 
-    def upload() -> str:
-        answer = call(
-            "PUT",
-            "/api/attachments/journey.txt",
-            status=201,
-            data=content,
-            content_type="text/plain",
-        )
-        made["file"] = answer["key"]
-        return f"key={made['file']}"
-
-    def attach() -> str:
-        body = call(
-            "PATCH", f"/api/todos/{need('todo')}", json_body={"attachment_key": need("file")}
-        )
-        _check(body["attachment_key"] == made["file"], "the task does not name the file")
-        return "attached"
+    def avatar_upload() -> str:
+        answer = call("PUT", "/api/users/me/avatar", data=PICTURE, content_type="image/png")
+        made["avatar"] = answer["avatar"]
+        return "uploaded"
 
     def fetch_and_compare(url: str) -> str:
         got, body = send("GET", url)
         _check(got == 200, f"HTTP {got}")
-        _check(body == content, f"got {len(body)} bytes that differ from the upload")
+        _check(body == PICTURE, f"got {len(body)} bytes that differ from the upload")
         return f"{len(body)} bytes match"
 
-    def download_url() -> str:
-        return f"{base}/api/attachments/download?key={urllib.parse.quote(need('file'))}"
+    def avatar_download() -> str:
+        return fetch_and_compare(avatar_url())
 
-    def presign() -> str:
-        url = presigned_url()
+    def avatar_link() -> str:
+        need("avatar")
+        made["link"] = presigned_url()
         if not fetch_presigned:
             return "URL issued, not fetched"
-        return f"URL issued, {fetch_and_compare(url)}"
+        return f"URL issued, {fetch_and_compare(made['link'])}"
 
-    def download() -> str:
-        return fetch_and_compare(download_url())
-
-    def delete_file() -> str:
-        call("DELETE", f"/api/attachments?key={urllib.parse.quote(need('file'))}")
+    def avatar_delete() -> str:
+        need("avatar")
+        call("DELETE", "/api/users/me/avatar")
         return "deleted"
+
+    def avatar_gone() -> str:
+        got, _ = send("GET", avatar_url())
+        _check(got == 404, f"HTTP {got}, not 404")
+        if fetch_presigned:  # ask the store too, not only the App
+            got, _ = send("GET", need("link"))
+            _check(got == 404, f"the store answers HTTP {got}, not 404")
+        return "HTTP 404"
 
     def delete_todo() -> str:
         body = call("DELETE", f"/api/todos/{need('todo')}")
         _check(body["deleted_id"] == made["todo"], f"deleted_id={body['deleted_id']}")
         return "deleted"
 
-    def file_gone() -> str:
-        got, _ = send("GET", download_url())
-        _check(got == 404, f"HTTP {got}, not 404")
-        if fetch_presigned:  # ask the store too, not only the App
-            got, _ = send("GET", presigned_url())
-            _check(got == 404, f"the store answers HTTP {got}, not 404")
-        return "HTTP 404"
-
     def todo_gone() -> str:
         _check(need("todo") not in todo_ids(), "the todo is still in the list")
         return "not in the list"
+
+    def logout() -> str:
+        jar = app_opener.jar  # type: ignore[attr-defined]
+        token = next((c.value for c in jar if c.name == "todo_login"), "")
+        _check(bool(token), "no sign-in cookie")
+        call("POST", "/api/users/logout", status=204)
+        cookie = {"Cookie": f"todo_login={token}"}
+        got, _ = send("GET", base + "/api/users/me", extra=cookie, opener=stranger)
+        _check(got == 401, f"HTTP {got}: the signed-out cookie still works")
+        return "signed out"
+
+    def delete_account(address: str, opener: urllib.request.OpenerDirector) -> None:
+        # Sign in only where no session is left: each sign-in is one more session in the store.
+        if send("GET", base + "/api/users/me", opener=opener)[0] != 200:
+            account(address, opener=opener)
+        call("DELETE", "/api/users/me", opener=opener)
+        got, _ = send("GET", base + "/api/users/me", opener=opener)
+        _check(got == 401, f"HTTP {got}: the deleted account still answers")
+
+    def account_delete() -> str:
+        wanted = [
+            (address, opener)
+            for key, address, opener in (
+                ("user", email, app_opener),
+                ("other", other_email, other_opener),
+            )
+            if key in made
+        ]
+        _check(bool(wanted), "not run: no account was made")
+        failed = []
+        for address, opener in wanted:  # one that fails does not keep the other
+            try:
+                delete_account(address, opener)
+            except Exception as exc:  # noqa: BLE001 - reported below, and the next one is tried
+                failed.append(str(exc))
+        _check(not failed, "; ".join(failed))
+        return f"{len(wanted)} account(s) deleted"
 
     def step(name: str, action: Callable[[], str]) -> None:
         try:
@@ -366,28 +500,35 @@ def run(
     if read_only:
         step("list", list_todos)
     elif seed_only:
+        step("login", keep_account)
         step("seed", seed)
     else:
+        step("register", register_account)
+        step("login", login)
         step("session_start", session_start)
         step("session_view", session_view)
         step("create", create_todo)
         step("list", list_todos)
+        step("rename", rename)
+        step("mine", mine)
+        step("not_mine", not_mine)
         step("move", move_todo)
         step("update", update_todo)
         step("remind", remind)
         if summary:
             step("seed", seed)
             step("summary", summarise)
-        step("upload", upload)
-        step("attach", attach)
-        step("presign", presign)
-        step("download", download)
-        step("delete_file", delete_file)
+        step("avatar_upload", avatar_upload)
+        step("avatar_download", avatar_download)
+        step("avatar_link", avatar_link)
+        step("avatar_delete", avatar_delete)
         step("reminder", reminder)
         step("delete_todo", delete_todo)
-        step("file_gone", file_gone)
+        step("avatar_gone", avatar_gone)
         step("todo_gone", todo_gone)
         step("session_end", session_end)
+        step("logout", logout)
+        step("account_delete", account_delete)
 
     return {
         "trace_id": trace_id,

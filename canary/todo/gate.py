@@ -21,9 +21,11 @@ the manifest inherits from the SDK (`delivery poll`) runs first and waits until 
   release gate needs `--version-ref vX.Y.Z`. The release gates pass `APP_VERSION_REF`, and their
   shell stops when it is not set.
 
-The login wall of the LLM route (`POST /api/todos/summary` without a login gets 301, 302, 303,
-307, 308, 401 or 403, never 200) is the row `sso` of the manifest: the SDK check
-`delivery surface --expect-status` reads it and tries again until its deadline.
+The row `sso` of the manifest reads the login wall of the platform: a `POST` without a gate login
+gets 301, 302, 303, 307, 308, 401 or 403 (`delivery surface --expect-status`, which tries again
+until its deadline). `/api/users/register` is the route that shows the wall: the App itself takes
+a registration from anyone (400 for an empty one), and an account may call the model.
+`/api/todos/summary` must refuse too, by the wall or by the App.
 
 The platform checks its own facts (the image digest, the infra2 commit of a deploy) in its own code.
 Exit 0 when each check passes, else 1 with one line for each failed check.

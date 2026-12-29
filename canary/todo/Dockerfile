@@ -10,7 +10,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.7 /uv /usr/local/bin/uv
 WORKDIR /tmp/sdk
 COPY pyproject.toml uv.lock ./
 RUN uv export --locked --no-dev --no-emit-project --no-header --no-annotate --group canary \
-      --extra fastapi --extra postgres --extra redis --extra s3 --extra llm \
+      --extra fastapi --extra postgres --extra redis --extra s3 --extra llm --extra auth \
       --output-file /tmp/requirements.txt
 
 FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
@@ -42,7 +42,7 @@ COPY canary/todo/app.py canary/todo/ui.py canary/todo/canary_settings.py \
      canary/todo/canary_schema.py canary/todo/worker.py canary/todo/gate.py \
      canary/todo/journey.py canary/todo/runtime-hooks.manifest.json canary/todo/alembic.ini /app/
 COPY canary/todo/operations.py canary/todo/report.py canary/todo/demo_data.py \
-     canary/todo/reminders.py /app/
+     canary/todo/reminders.py canary/todo/feed.py /app/
 COPY canary/todo/migrations /app/migrations
 
 ARG GIT_COMMIT_SHA=unknown

@@ -1,4 +1,4 @@
-"""Clean MECE config, telemetry, analytics, HTTP, service, storage, LLM, delivery and testkit."""
+"""Clean MECE config, telemetry, analytics, HTTP, service, storage, auth, LLM, delivery, testkit."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any as _Any
 if _TYPE_CHECKING:
     from infra2_sdk import (
         analytics,
+        auth,
         config,
         delivery,
         http,
@@ -29,6 +30,7 @@ __all__ = (
     "http",
     "service",
     "storage",
+    "auth",
     "llm",
     "delivery",
     "testkit",

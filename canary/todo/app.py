@@ -19,8 +19,10 @@ import secrets
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -28,8 +30,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 
-from botocore.exceptions import ClientError
-from fastapi import Body, FastAPI, Request, Response
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import Body, Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -43,6 +45,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from infra2_sdk import __version__ as _SDK_VERSION
 from infra2_sdk.analytics import flush_analytics, track_event
+from infra2_sdk.auth import Auth, AuthUser
 from infra2_sdk.config import (
     EnvironmentManifest,
     EnvironmentTier,
@@ -60,7 +63,8 @@ from infra2_sdk.telemetry import (
 )
 
 try:
-    from canary_schema import CANARY_CAPABILITY_ENUM_NAME
+    import feed
+    from canary_schema import CANARY_CAPABILITY_ENUM_NAME, CANARY_CAPABILITY_LABELS
     from canary_settings import CanarySettings
     from operations import OPERATION_LOG, OPERATION_METRIC, OPERATIONS, REMINDER_FLOW
     from report import build_prompt
@@ -74,7 +78,8 @@ except ImportError:
     _todo_dir = str(Path(__file__).resolve().parent)
     if _todo_dir not in sys.path:
         sys.path.insert(0, _todo_dir)
-    from canary_schema import CANARY_CAPABILITY_ENUM_NAME
+    import feed
+    from canary_schema import CANARY_CAPABILITY_ENUM_NAME, CANARY_CAPABILITY_LABELS
     from canary_settings import CanarySettings
     from operations import OPERATION_LOG, OPERATION_METRIC, OPERATIONS, REMINDER_FLOW
     from report import build_prompt
@@ -102,15 +107,29 @@ TODO_SUMMARY_DECODING = DecodingSpec(
     timeout=20.0,
 )
 SUMMARY_RATE_LIMIT = RateLimitWindow(max_requests=30, window_seconds=60.0)
-# Uploads live under `<s3_key_prefix>uploads/`; the delete route reaches nothing else.
-UPLOAD_PREFIX = "uploads/"
-UPLOAD_MAX_BYTES = 64 * 1024
-UPLOAD_MAX_NAME = 128
+# Anyone can register, so one account does not get the whole budget of the model.
+SUMMARY_USER_REQUESTS = 5
+_SUMMARY_USER_LIMITS: dict[uuid.UUID, RateLimitWindow] = {}
+# An avatar is a small picture: the page scales it down before it sends it.
+AVATAR_PREFIX = "avatars/"
+AVATAR_MAX_BYTES = 256 * 1024
+# The type that the client names, the bytes that such a file starts with, and its suffix.
+AVATAR_TYPES: dict[str, tuple[bytes, str]] = {
+    "image/png": (b"\x89PNG\r\n\x1a\n", "png"),
+    "image/jpeg": (b"\xff\xd8\xff", "jpg"),
+    "image/webp": (b"RIFF", "webp"),
+}
 # The most todos that one weekly report reads, newest first.
 REPORT_READ_MAX = 500
 TODO_COLUMNS = (
     "id, title, completed, capability, created_at, "
-    "project, due_at, completed_at, attachment_key, remind_at, reminded_at"
+    "project, due_at, completed_at, remind_at, reminded_at, owner_id"
+)
+# The columns of a todo and of its author. No email: everyone reads this.
+TODO_SELECT = (
+    "SELECT "
+    + ", ".join(f"t.{name.strip()}" for name in TODO_COLUMNS.split(","))
+    + ", u.display_name, u.avatar_key FROM todos t LEFT JOIN users u ON u.id = t.owner_id"
 )
 SESSION_COOKIE = "todo_session"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
@@ -133,6 +152,15 @@ class _TodoStoreUnavailable(RuntimeError):
 
 def _settings() -> CanarySettings:
     return CanarySettings.from_environ(os.environ)
+
+
+# The accounts: FastAPI Users on the Postgres and the Redis of this slot.
+AUTH = Auth(
+    database_url=lambda: _settings().database_url,
+    redis_url=lambda: _settings().redis_url,
+    key_prefix=lambda: f"{_settings().redis_key_prefix}auth:",
+    cookie_name="todo_login",
+)
 
 
 def _elapsed_ms(start: float) -> float:
@@ -249,7 +277,14 @@ def _stamp(value: Any) -> str | None:
     return str(value)
 
 
+def _avatar_url(user_id: Any, key: str | None) -> str | None:
+    """The address of an avatar; `v` changes with the picture, so a browser may keep it."""
+    return f"/api/users/{user_id}/avatar?v={key.rsplit('/', 1)[-1]}" if key else None
+
+
 def _row_to_todo(row: tuple[Any, ...]) -> dict[str, Any]:
+    """One row of `TODO_SELECT`."""
+    owner = None if row[10] is None else str(row[10])
     return {
         "id": int(row[0]),
         "title": str(row[1]),
@@ -259,26 +294,66 @@ def _row_to_todo(row: tuple[Any, ...]) -> dict[str, Any]:
         "project": row[5],
         "due_at": _stamp(row[6]),
         "completed_at": _stamp(row[7]),
-        "attachment_key": row[8],
-        "remind_at": _stamp(row[9]),
-        "reminded_at": _stamp(row[10]),
+        "remind_at": _stamp(row[8]),
+        "reminded_at": _stamp(row[9]),
+        "author_id": owner,
+        "author_name": row[11],
+        "author_avatar": _avatar_url(owner, row[12]),
     }
 
 
-def _list_todos_db(limit: int | None = None, project: str | None = None) -> list[dict[str, Any]]:
-    """Each todo, oldest first; with ``limit``, the newest ones first; with ``project``, its own."""
+def _todo_by_id(conn: Any, todo_id: int) -> dict[str, Any] | None:
+    row = conn.execute(f"{TODO_SELECT} WHERE t.id = %s", (todo_id,)).fetchone()
+    return _row_to_todo(row) if row else None
+
+
+def _list_todos_db(
+    limit: int | None = None, project: str | None = None, owner: uuid.UUID | None = None
+) -> list[dict[str, Any]]:
+    """Newest first: each todo, or at most ``limit``, of ``project`` or of ``owner``."""
 
     def _query(conn: Any) -> list[dict[str, Any]]:
-        where = "" if project is None else " WHERE project = %s"
-        params: tuple[Any, ...] = () if project is None else (project,)
-        if limit is None:
-            order = " ORDER BY id ASC"
-        else:
-            order, params = " ORDER BY id DESC LIMIT %s", (*params, limit)
-        rows = conn.execute(f"SELECT {TODO_COLUMNS} FROM todos{where}{order}", params).fetchall()
-        return [_row_to_todo(r) for r in rows]
+        filters = [("t.project = %s", project), ("t.owner_id = %s", owner)]
+        where = " AND ".join(clause for clause, value in filters if value is not None)
+        params = [value for _, value in filters if value is not None]
+        sql = TODO_SELECT + (f" WHERE {where}" if where else "")
+        sql += " ORDER BY t.created_at DESC, t.id DESC"
+        if limit is not None:
+            sql, params = f"{sql} LIMIT %s", [*params, limit]
+        return [_row_to_todo(r) for r in conn.execute(sql, tuple(params)).fetchall()]
 
     return _with_todo_conn(_query)
+
+
+def _feed() -> tuple[Any, str] | None:
+    """The Redis client and key prefix of the feed; None without Redis."""
+    cfg = _settings()
+    if not cfg.redis_url:
+        return None
+    try:
+        return _get_redis(cfg.redis_url).client(), f"{cfg.redis_key_prefix}feed:"
+    except Exception as exc:  # noqa: BLE001 - a wrong address: the list comes from the database
+        LOGGER.warning("feed cache unavailable: %s", redact(exc, extra_secrets=(cfg.redis_url,)))
+        return None
+
+
+def _list_feed() -> list[dict[str, Any]]:
+    if (cache := _feed()) is None:
+        return _list_todos_db()
+    return feed.read(*cache, _list_todos_db)
+
+
+def _feed_changed() -> None:
+    """After a change to a todo or to an author is committed."""
+    if (cache := _feed()) is not None:
+        feed.changed(*cache)
+
+
+def _not_changed(conn: Any, todo_id: int) -> Response:
+    """Why no row of this user matched: another user's todo, or none."""
+    if conn.execute("SELECT id FROM todos WHERE id = %s", (todo_id,)).fetchone():
+        return JSONResponse(status_code=403, content={"error": "Not your todo"})
+    return JSONResponse(status_code=404, content={"error": "Todo not found"})
 
 
 class TodoErrorResponse(BaseModel):
@@ -295,9 +370,12 @@ class TodoItem(BaseModel):
     project: str | None = None
     due_at: str | None = None
     completed_at: str | None = None
-    attachment_key: str | None = None
     remind_at: str | None = None
     reminded_at: str | None = None
+    # Who made it. None for a todo from before the App had accounts: nobody changes such a one.
+    author_id: str | None = None
+    author_name: str | None = None
+    author_avatar: str | None = None
 
 
 def _in_range(value: datetime) -> datetime:
@@ -309,26 +387,48 @@ def _in_range(value: datetime) -> datetime:
 
 TaskDate = Annotated[datetime, AfterValidator(_in_range)]
 
+# Everyone reads every title, so one account must not make the list large for all.
+TITLE_MAX = 200
+# The list is read in full, so one account holds at most this many todos.
+TODOS_PER_ACCOUNT = 200
+
+
+def _one_line(value: str) -> str:
+    if any(unicodedata.category(char) in ("Cc", "Cs") for char in value):
+        raise ValueError("a title or project is one line of text, without control characters")
+    return value
+
+
+TaskTitle = Annotated[StrictStr, Field(max_length=TITLE_MAX), AfterValidator(_one_line)]
+TaskProject = Annotated[StrictStr, Field(max_length=64), AfterValidator(_one_line)]
+
+
+def _known_capability(value: str) -> str:
+    if value not in CANARY_CAPABILITY_LABELS:
+        raise ValueError(f"a capability is one of {', '.join(CANARY_CAPABILITY_LABELS)}")
+    return value
+
+
+TaskCapability = Annotated[StrictStr, AfterValidator(_known_capability)]
+
 
 class TodoCreateRequest(BaseModel):
-    title: StrictStr | None = None
+    title: TaskTitle | None = None
     completed: StrictBool = False
-    capability: StrictStr = "general"
-    project: StrictStr | None = Field(default=None, max_length=64)
+    capability: TaskCapability = "general"
+    project: TaskProject | None = None
     due_at: TaskDate | None = None
     completed_at: TaskDate | None = None
 
 
 class TodoPatchRequest(BaseModel):
-    """A field that is absent stays. `due_at`, `project` and `attachment_key` are cleared with
-    `null`."""
+    """A field that is absent stays. `due_at` and `project` are cleared with `null`."""
 
-    title: StrictStr | None = None
+    title: TaskTitle | None = None
     completed: StrictBool | None = None
-    capability: StrictStr | None = None
-    project: StrictStr | None = Field(default=None, max_length=64)
+    capability: TaskCapability | None = None
+    project: TaskProject | None = None
     due_at: TaskDate | None = None
-    attachment_key: StrictStr | None = None
 
 
 class RemindRequest(BaseModel):
@@ -910,6 +1010,29 @@ class _ObservedRoute(APIRoute):
         return observed
 
 
+async def _observe_account(request: Request) -> AsyncIterator[None]:
+    """`_ObservedRoute` for the account routes of the SDK, which it does not build."""
+    operation = OPERATIONS.get((request.method, request.url.path))
+    if operation is None:
+        yield
+        return
+    try:
+        yield
+    except RequestValidationError:
+        _record_operation(operation, "rejected", {})
+        raise
+    except StarletteHTTPException as exc:
+        _record_operation(operation, _operation_outcome(exc.status_code), {})
+        raise
+    except Exception:
+        _record_operation(operation, "failed", {})
+        raise
+    else:
+        if request.method == "PATCH":  # the list shows the name of an author
+            await asyncio.to_thread(_feed_changed)
+        _record_operation(operation, "ok", {})
+
+
 CANARY_ENV_MANIFEST = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
 fastapi_app = FastAPI(
     title="Canary Todo",
@@ -943,6 +1066,9 @@ init_service(
     check_timeout_seconds=CHECK_DEADLINE_SECONDS,
     health_extra=_todo_health_extra,
 )
+fastapi_app.include_router(
+    AUTH.router, prefix="/api/users", dependencies=[Depends(_observe_account, scope="function")]
+)
 
 
 @fastapi_app.exception_handler(RequestValidationError)
@@ -950,8 +1076,10 @@ async def validation_exception_handler(
     _request: Request, exc: RequestValidationError
 ) -> JSONResponse:
     first = exc.errors()[0] if exc.errors() else {}
+    # The field only: `str(exc)` holds the whole input and a path of this server.
+    where = ".".join(str(part) for part in first.get("loc", ()))
     return JSONResponse(
-        status_code=400, content={"error": first.get("msg", "Invalid request"), "detail": str(exc)}
+        status_code=400, content={"error": first.get("msg", "Invalid request"), "detail": where}
     )
 
 
@@ -1005,7 +1133,20 @@ def fastapi_api_canary_status() -> Response:
 )
 @fastapi_app.head("/api/todos", include_in_schema=False)
 def fastapi_get_todos() -> Response:
-    return _run_todo_db(lambda: JSONResponse(status_code=200, content=_list_todos_db()))
+    """Everyone's todos, newest first, from the Redis feed. No session needed."""
+    return _run_todo_db(lambda: JSONResponse(status_code=200, content=_list_feed()))
+
+
+@fastapi_app.get(
+    "/api/todos/mine",
+    tags=["Todos"],
+    response_model=list[TodoItem],
+    responses={401: {"model": TodoErrorResponse}, 503: {"model": TodoErrorResponse}},
+)
+def fastapi_get_my_todos(user: AuthUser = Depends(AUTH.current_user)) -> Response:
+    return _run_todo_db(
+        lambda: JSONResponse(status_code=200, content=_list_todos_db(owner=user.id))
+    )
 
 
 @fastapi_app.post(
@@ -1013,9 +1154,15 @@ def fastapi_get_todos() -> Response:
     tags=["Todos"],
     status_code=201,
     response_model=TodoItem,
-    responses={400: {"model": TodoErrorResponse}, 503: {"model": TodoErrorResponse}},
+    responses={
+        400: {"model": TodoErrorResponse},
+        409: {"model": TodoErrorResponse},
+        503: {"model": TodoErrorResponse},
+    },
 )
-def fastapi_create_todo(payload: TodoCreateRequest, request: Request) -> Response:
+def fastapi_create_todo(
+    payload: TodoCreateRequest, request: Request, user: AuthUser = Depends(AUTH.current_user)
+) -> Response:
     title = payload.title.strip() if payload.title is not None else f"Todo #{int(time.time())}"
     if not title:
         return JSONResponse(status_code=400, content={"error": "Field 'title' must not be blank"})
@@ -1023,10 +1170,20 @@ def fastapi_create_todo(payload: TodoCreateRequest, request: Request) -> Respons
     completed_at = payload.completed_at or (datetime.now(UTC) if payload.completed else None)
 
     def _do() -> Response:
-        def _insert(conn: Any) -> dict[str, Any]:
+        def _insert(conn: Any) -> dict[str, Any] | Response:
+            # The lock makes the creates of one account wait for each other, so the count holds.
+            locked = conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user.id,))
+            if not locked.fetchone():  # deleted since the session was read
+                return JSONResponse(status_code=401, content={"error": "Unauthorized"})
+            held = conn.execute(
+                "SELECT count(*) FROM todos WHERE owner_id = %s", (user.id,)
+            ).fetchone()
+            if held and held[0] >= TODOS_PER_ACCOUNT:
+                full = f"An account holds at most {TODOS_PER_ACCOUNT} todos; delete one first"
+                return JSONResponse(status_code=409, content={"error": full})
             row = conn.execute(
-                "INSERT INTO todos (title, completed, capability, project, due_at, completed_at) "
-                f"VALUES (%s, %s, %s, %s, %s, %s) RETURNING {TODO_COLUMNS}",
+                "INSERT INTO todos (title, completed, capability, project, due_at, completed_at, "
+                "owner_id) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
                 (
                     title,
                     bool(payload.completed),
@@ -1034,13 +1191,18 @@ def fastapi_create_todo(payload: TodoCreateRequest, request: Request) -> Respons
                     payload.project,
                     payload.due_at,
                     completed_at,
+                    user.id,
                 ),
             ).fetchone()
-            if not row:
+            made = _todo_by_id(conn, row[0]) if row else None
+            if made is None:
                 raise _TodoStoreUnavailable("INSERT into todos returned no row")
-            return _row_to_todo(row)
+            return made
 
         created = _with_todo_conn(_insert)
+        if isinstance(created, Response):
+            return created
+        _feed_changed()
         request.state.event_properties = {"capability": created["capability"]}
         return JSONResponse(status_code=201, content=created)
 
@@ -1058,19 +1220,17 @@ def fastapi_create_todo(payload: TodoCreateRequest, request: Request) -> Respons
     },
 )
 def fastapi_update_todo(
-    todo_id: int, payload: TodoPatchRequest | None = Body(default=None)
+    todo_id: int,
+    payload: TodoPatchRequest | None = Body(default=None),
+    user: AuthUser = Depends(AUTH.current_user),
 ) -> Response:
     patch = payload or TodoPatchRequest()
     title = patch.title.strip() if patch.title is not None else None
     if patch.title is not None and not title:
         return JSONResponse(status_code=400, content={"error": "Field 'title' must not be blank"})
 
-    key = patch.attachment_key
-    if key is not None and (_safe_key(key) != key or not key.startswith(UPLOAD_PREFIX)):
-        return _invalid_key_response()
-
     def _do() -> Response:
-        def _update(conn: Any) -> dict[str, Any] | None:
+        def _update(conn: Any) -> dict[str, Any] | Response:
             updates, params = [], []
             for col, val in (
                 ("title", title),
@@ -1086,26 +1246,28 @@ def fastapi_update_todo(
                 )
             elif patch.completed is not None:
                 updates.append("completed_at = NULL")
-            for col in ("project", "due_at", "attachment_key"):
+            for col in ("project", "due_at"):
                 if col in patch.model_fields_set:
                     updates.append(f"{col} = %s")
                     params.append(getattr(patch, col))
             if not updates:
                 updates.append("completed = NOT completed")
                 updates.append("completed_at = CASE WHEN completed THEN NULL ELSE now() END")
-            params.append(todo_id)
+            params += [todo_id, user.id]
             row = conn.execute(
-                f"UPDATE todos SET {', '.join(updates)} WHERE id = %s RETURNING {TODO_COLUMNS}",
+                f"UPDATE todos SET {', '.join(updates)} WHERE id = %s AND owner_id = %s "
+                "RETURNING id",
                 tuple(params),
             ).fetchone()
-            return _row_to_todo(row) if row else None
+            if not row:
+                return _not_changed(conn, todo_id)
+            return _todo_by_id(conn, todo_id) or _not_changed(conn, todo_id)
 
         updated = _with_todo_conn(_update)
-        return (
-            JSONResponse(status_code=200, content=updated)
-            if updated
-            else JSONResponse(status_code=404, content={"error": "Todo not found"})
-        )
+        if isinstance(updated, Response):
+            return updated
+        _feed_changed()
+        return JSONResponse(status_code=200, content=updated)
 
     return _run_todo_db(_do)
 
@@ -1116,22 +1278,22 @@ def fastapi_update_todo(
     response_model=TodoDeleteResponse,
     responses={404: {"model": TodoErrorResponse}, 503: {"model": TodoErrorResponse}},
 )
-def fastapi_delete_todo(todo_id: int) -> Response:
+def fastapi_delete_todo(todo_id: int, user: AuthUser = Depends(AUTH.current_user)) -> Response:
     def _do() -> Response:
-        def _delete(conn: Any) -> dict[str, Any] | None:
+        def _delete(conn: Any) -> dict[str, Any] | Response:
+            before = _todo_by_id(conn, todo_id)
             row = conn.execute(
-                f"DELETE FROM todos WHERE id = %s RETURNING {TODO_COLUMNS}",
-                (todo_id,),
+                "DELETE FROM todos WHERE id = %s AND owner_id = %s RETURNING id",
+                (todo_id, user.id),
             ).fetchone()
-            return _row_to_todo(row) if row else None
+            return before if row and before else _not_changed(conn, todo_id)
 
         removed = _with_todo_conn(_delete)
-        return (
-            JSONResponse(
-                status_code=200, content={"ok": True, "deleted_id": todo_id, "item": removed}
-            )
-            if removed
-            else JSONResponse(status_code=404, content={"error": "Todo not found"})
+        if isinstance(removed, Response):
+            return removed
+        _feed_changed()
+        return JSONResponse(
+            status_code=200, content={"ok": True, "deleted_id": todo_id, "item": removed}
         )
 
     return _run_todo_db(_do)
@@ -1169,7 +1331,9 @@ def _schedule_reminder(todo_id: int, at: datetime, service: str) -> None:
     },
 )
 def fastapi_remind_todo(
-    todo_id: int, payload: RemindRequest | None = Body(default=None)
+    todo_id: int,
+    payload: RemindRequest | None = Body(default=None),
+    user: AuthUser = Depends(AUTH.current_user),
 ) -> Response:
     """Ask for one message about this todo after ``seconds``."""
     cfg = _settings()
@@ -1180,16 +1344,19 @@ def fastapi_remind_todo(
         )
     at = datetime.now(UTC) + timedelta(seconds=(payload or RemindRequest()).seconds)
 
-    def _ask(conn: Any) -> tuple[dict[str, Any], tuple[Any, ...]] | None:
+    def _ask(conn: Any) -> tuple[dict[str, Any], tuple[Any, ...]] | Response:
         before = conn.execute(
-            "SELECT remind_at, reminded_at FROM todos WHERE id = %s FOR UPDATE", (todo_id,)
+            "SELECT remind_at, reminded_at FROM todos WHERE id = %s AND owner_id = %s FOR UPDATE",
+            (todo_id, user.id),
         ).fetchone()
-        row = conn.execute(
-            "UPDATE todos SET remind_at = %s, reminded_at = NULL WHERE id = %s "
-            f"RETURNING {TODO_COLUMNS}",
+        if not before:
+            return _not_changed(conn, todo_id)
+        conn.execute(
+            "UPDATE todos SET remind_at = %s, reminded_at = NULL WHERE id = %s RETURNING id",
             (at, todo_id),
-        ).fetchone()
-        return (_row_to_todo(row), tuple(before)) if row else None
+        )
+        asked = _todo_by_id(conn, todo_id)
+        return (asked, tuple(before)) if asked else _not_changed(conn, todo_id)
 
     def _put_back(before: tuple[Any, ...]) -> None:
         # Only while it still holds what this request wrote: a newer request keeps its own.
@@ -1202,13 +1369,16 @@ def fastapi_remind_todo(
         )
 
     def _do() -> Response:
-        if (asked := _with_todo_conn(_ask)) is None:
-            return JSONResponse(status_code=404, content={"error": "Todo not found"})
+        asked = _with_todo_conn(_ask)
+        if isinstance(asked, Response):
+            return asked
         todo, before = asked
+        _feed_changed()
         try:
             _schedule_reminder(todo_id, at, cfg.canary_service_name)
         except Exception as exc:  # noqa: BLE001 - no run: the todo must not wait for this one
             _put_back(before)
+            _feed_changed()
             detail = redact(exc)
             LOGGER.warning("reminder not scheduled: %s", detail)
             return JSONResponse(
@@ -1449,9 +1619,16 @@ async def summarize_recent_todos(
     },
 )
 async def fastapi_summarize_todos(
-    request: Request, payload: TodoSummaryRequest | None = Body(default=None)
+    request: Request,
+    payload: TodoSummaryRequest | None = Body(default=None),
+    user: AuthUser = Depends(AUTH.current_user),
 ) -> Response:
-    allowed, retry_after = SUMMARY_RATE_LIMIT.acquire()
+    own_limit = _SUMMARY_USER_LIMITS.setdefault(
+        user.id, RateLimitWindow(max_requests=SUMMARY_USER_REQUESTS, window_seconds=60.0)
+    )
+    allowed, retry_after = own_limit.acquire()
+    if allowed:  # a refused account takes nothing from the budget of the others
+        allowed, retry_after = SUMMARY_RATE_LIMIT.acquire()
     if not allowed:
         return JSONResponse(
             status_code=429,
@@ -1463,16 +1640,22 @@ async def fastapi_summarize_todos(
             },
         )
     req = payload or TodoSummaryRequest()
+    own = functools.partial(_list_todos_db, project=req.project, owner=user.id)
     if req.stream:
         return await _stream_todos_summary_sse(
             limit=req.limit,
             project=req.project,
             as_of=req.as_of,
+            todos_loader=own,
             on_failure=lambda: setattr(request.state, "operation_outcome", "failed"),
         )
     try:
         res = await summarize_recent_todos(
-            limit=req.limit, project=req.project, as_of=req.as_of, stream=req.stream
+            limit=req.limit,
+            project=req.project,
+            as_of=req.as_of,
+            stream=req.stream,
+            todos_loader=own,
         )
     except Exception as exc:  # noqa: BLE001
         return _summary_error_response(exc)
@@ -1555,25 +1738,6 @@ async def _stream_todos_summary_sse(
     )
 
 
-def _safe_key(raw: str) -> str | None:
-    """A safe relative object key, or None."""
-    clean = raw.strip()
-    if (
-        not clean
-        or clean.startswith("/")
-        or ".." in clean.split("/")
-        or not re.fullmatch(r"[A-Za-z0-9._/-]+", clean)
-    ):
-        return None
-    return clean
-
-
-def _invalid_key_response() -> JSONResponse:
-    return JSONResponse(
-        status_code=400, content={"error": "Invalid attachment key", "detail": "invalid_key"}
-    )
-
-
 def _s3_unconfigured_response(cfg: CanarySettings) -> JSONResponse | None:
     if cfg.s3_endpoint and cfg.s3_bucket and cfg.s3_access_key and cfg.s3_secret_key:
         return None
@@ -1582,108 +1746,194 @@ def _s3_unconfigured_response(cfg: CanarySettings) -> JSONResponse | None:
     )
 
 
-@fastapi_app.get("/api/attachments/presign", tags=["Storage"])
-def fastapi_presign_attachment(key: str) -> Response:
-    """Issue a short-lived S3 presigned download URL for a safe relative object key."""
-    clean = _safe_key(key)
-    if clean is None:
-        return _invalid_key_response()
-    cfg = _settings()
-    if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
-        return unconfigured
-    full_key = f"{cfg.s3_key_prefix}{clean}"
-    with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
-        url = s3.presign_get(full_key, expires_in=300, public=bool(cfg.s3_public_endpoint))
+def _set_avatar(user_id: uuid.UUID, key: str | None) -> str | None:
+    """Name the new avatar of a user in the table. Returns the key that it replaces."""
+
+    def _update(conn: Any) -> str | None:
+        row = conn.execute(
+            "SELECT avatar_key FROM users WHERE id = %s FOR UPDATE", (user_id,)
+        ).fetchone()
+        conn.execute("UPDATE users SET avatar_key = %s WHERE id = %s RETURNING id", (key, user_id))
+        return row[0] if row else None
+
+    return _with_todo_conn(_update)
+
+
+def _avatar_key(user_id: uuid.UUID) -> str | None:
+    def _query(conn: Any) -> str | None:
+        row = conn.execute("SELECT avatar_key FROM users WHERE id = %s", (user_id,)).fetchone()
+        return row[0] if row else None
+
+    return _with_todo_conn(_query)
+
+
+def _delete_object(cfg: CanarySettings, key: str | None) -> None:
+    """Remove a replaced picture. One that stays costs space only, so a failure is a warning."""
+    if not key or _s3_unconfigured_response(cfg) is not None:
+        return
+    try:
+        with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
+            s3.client().delete_object(Bucket=s3.bucket, Key=f"{cfg.s3_key_prefix}{key}")
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("old avatar not removed: %s", type(exc).__name__)
+
+
+def _s3_unavailable(cfg: CanarySettings, exc: Exception) -> JSONResponse:
+    LOGGER.warning(
+        "Object store unavailable: %s", redact(exc, extra_secrets=(cfg.s3_secret_key or "",))
+    )
     return JSONResponse(
-        status_code=200,
-        content={"key": full_key, "url": url, "expires_in": 300},
+        status_code=503, content={"error": "Object store unavailable", "detail": "s3_unavailable"}
     )
 
 
-@fastapi_app.get("/api/attachments/download", tags=["Storage"])
-def fastapi_download_attachment(key: str) -> Response:
-    """The bytes of one upload, through the App: the object store need not be reachable.
-
-    Reaches `uploads/` only, as the delete route does.
-    """
-    clean = _safe_key(key)
-    if clean is None or not clean.startswith(UPLOAD_PREFIX):
-        return _invalid_key_response()
-    cfg = _settings()
-    if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
-        return unconfigured
-    with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
-        try:
-            stored = s3.client().get_object(Bucket=s3.bucket, Key=f"{cfg.s3_key_prefix}{clean}")
-            body = stored["Body"].read()
-        except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") not in ("NoSuchKey", "404"):
-                raise
-            return JSONResponse(
-                status_code=404, content={"error": "Attachment not found", "detail": "not_found"}
-            )
-    filename = clean.rsplit("/", 1)[-1]  # `_safe_key` allows no quote or line break
-    return Response(
-        content=body,
-        media_type="text/plain",
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+def _avatar_not_found() -> JSONResponse:
+    return JSONResponse(status_code=404, content={"error": "No avatar", "detail": "not_found"})
 
 
-@fastapi_app.put("/api/attachments/{name}", tags=["Storage"], status_code=201)
-async def fastapi_upload_attachment(name: str, request: Request) -> Response:
-    """Store the raw `text/plain` body as a new object under `uploads/`.
-
-    The answered `key` is relative to the slot prefix, as presign and delete take it.
-    """
-    clean = _safe_key(name)
-    if clean is None or len(clean) > UPLOAD_MAX_NAME:
-        return _invalid_key_response()
-    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "text/plain":
+@fastapi_app.put(
+    "/api/users/me/avatar",
+    tags=["Users"],
+    responses={400: {"model": TodoErrorResponse}, 413: {"model": TodoErrorResponse}},
+)
+async def fastapi_put_avatar(
+    request: Request, user: AuthUser = Depends(AUTH.current_user)
+) -> Response:
+    """Keep the raw body, a PNG, JPEG or WebP picture, as the avatar of the signed-in user."""
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type not in AVATAR_TYPES:
         return JSONResponse(
             status_code=415,
-            content={"error": "Only text/plain uploads", "detail": "unsupported_media_type"},
+            content={"error": "Only PNG, JPEG or WebP", "detail": "unsupported_media_type"},
         )
     body = bytearray()
     async for chunk in request.stream():  # stop at the limit, whatever Content-Length says
         body += chunk
-        if len(body) > UPLOAD_MAX_BYTES:
+        if len(body) > AVATAR_MAX_BYTES:
             return JSONResponse(
-                status_code=413, content={"error": "Upload is too large", "detail": "too_large"}
+                status_code=413, content={"error": "Picture is too large", "detail": "too_large"}
             )
+    start, suffix = AVATAR_TYPES[content_type]
+    if not body.startswith(start) or (suffix == "webp" and body[8:12] != b"WEBP"):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Not a picture of that type", "detail": "invalid_image"},
+        )
     cfg = _settings()
     if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
         return unconfigured
-    key = f"{UPLOAD_PREFIX}{secrets.token_hex(8)}-{clean}"
+    key = f"{AVATAR_PREFIX}{user.id}/{secrets.token_hex(8)}.{suffix}"
 
-    def _put() -> None:
+    def _store() -> Response:
+        try:
+            with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
+                s3.client().put_object(
+                    Bucket=s3.bucket,
+                    Key=f"{cfg.s3_key_prefix}{key}",
+                    Body=bytes(body),
+                    ContentType=content_type,
+                )
+        except (BotoCoreError, ClientError) as exc:
+            return _s3_unavailable(cfg, exc)
+        _delete_object(cfg, _set_avatar(user.id, key))
+        _feed_changed()
+        return JSONResponse(status_code=200, content={"avatar": _avatar_url(user.id, key)})
+
+    return await asyncio.to_thread(_run_todo_db, _store)
+
+
+@fastapi_app.get("/api/users/me/avatar", tags=["Users"])
+def fastapi_get_my_avatar(user: AuthUser = Depends(AUTH.current_user)) -> Response:
+    """The address of the avatar of the signed-in user, or null."""
+    return _run_todo_db(
+        lambda: JSONResponse(
+            status_code=200, content={"avatar": _avatar_url(user.id, _avatar_key(user.id))}
+        )
+    )
+
+
+@fastapi_app.delete("/api/users/me/avatar", tags=["Users"])
+def fastapi_delete_avatar(user: AuthUser = Depends(AUTH.current_user)) -> Response:
+    def _do() -> Response:
+        _delete_object(_settings(), _set_avatar(user.id, None))
+        _feed_changed()
+        return JSONResponse(status_code=200, content={"avatar": None})
+
+    return _run_todo_db(_do)
+
+
+@fastapi_app.get("/api/users/{user_id}/avatar", tags=["Users"])
+def fastapi_get_avatar(user_id: uuid.UUID) -> Response:
+    """The avatar of one user, through the App: the object store need not be reachable."""
+    cfg = _settings()
+    if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
+        return unconfigured
+
+    def _do() -> Response:
+        if not (key := _avatar_key(user_id)):
+            return _avatar_not_found()
+        try:
+            with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
+                stored = s3.client().get_object(Bucket=s3.bucket, Key=f"{cfg.s3_key_prefix}{key}")
+                body = stored["Body"].read()
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") not in ("NoSuchKey", "404"):
+                return _s3_unavailable(cfg, exc)
+            return _avatar_not_found()
+        except BotoCoreError as exc:
+            return _s3_unavailable(cfg, exc)
+        suffix = key.rsplit(".", 1)[-1]
+        media = next(media for media, (_, known) in AVATAR_TYPES.items() if known == suffix)
+        return Response(
+            content=body,
+            media_type=media,
+            # The address names the picture (`v`). Five minutes: a removed picture goes soon.
+            headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff"},
+        )
+
+    return _run_todo_db(_do)
+
+
+@fastapi_app.get("/api/users/{user_id}/avatar/link", tags=["Users"])
+def fastapi_link_avatar(
+    user_id: uuid.UUID, _user: AuthUser = Depends(AUTH.current_user)
+) -> Response:
+    """A short-lived signed URL of the object store for one avatar. It names the store's address
+    and access key id, so it is for a signed-in user."""
+    cfg = _settings()
+    if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
+        return unconfigured
+
+    def _do() -> Response:
+        if not (key := _avatar_key(user_id)):
+            return _avatar_not_found()
         with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
-            s3.client().put_object(
-                Bucket=s3.bucket,
-                Key=f"{cfg.s3_key_prefix}{key}",
-                Body=bytes(body),
-                ContentType="text/plain",
+            url = s3.presign_get(
+                f"{cfg.s3_key_prefix}{key}", expires_in=300, public=bool(cfg.s3_public_endpoint)
             )
+        return JSONResponse(status_code=200, content={"url": url, "expires_in": 300})
 
-    await asyncio.to_thread(_put)
-    return JSONResponse(status_code=201, content={"key": key})
+    return _run_todo_db(_do)
 
 
-@fastapi_app.delete("/api/attachments", tags=["Storage"])
-def fastapi_delete_attachment(key: str) -> Response:
-    """Delete one upload. A key outside `uploads/` is refused."""
-    clean = _safe_key(key)
-    if clean is None or not clean.startswith(UPLOAD_PREFIX):
-        return _invalid_key_response()
-    cfg = _settings()
-    if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
-        return unconfigured
-    with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
-        s3.client().delete_object(Bucket=s3.bucket, Key=f"{cfg.s3_key_prefix}{clean}")
-    return JSONResponse(status_code=200, content={"key": clean})
+@fastapi_app.delete("/api/users/me", tags=["Users"])
+def fastapi_delete_account(user: AuthUser = Depends(AUTH.current_user)) -> Response:
+    """Delete the signed-in account, its todos (the table cascades) and its avatar."""
+
+    def _do() -> Response:
+        def _delete(conn: Any) -> str | None:
+            row = conn.execute(
+                "DELETE FROM users WHERE id = %s RETURNING avatar_key", (user.id,)
+            ).fetchone()
+            return row[0] if row else None
+
+        _delete_object(_settings(), _with_todo_conn(_delete))
+        _feed_changed()
+        response = JSONResponse(status_code=200, content={"deleted": True})
+        response.delete_cookie(AUTH.cookie_name)
+        return response
+
+    return _run_todo_db(_do)
 
 
 def _extract_auth_identity(headers: Mapping[str, str]) -> dict[str, Any]:

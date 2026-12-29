@@ -8,8 +8,9 @@ Staging, with a real LLM call, before an App moves to the release.
 
 | File | Shows |
 |---|---|
-| `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; todos with a due date and a project on PostgreSQL (`/api/todos`); a session on Redis (`/api/session`); a text upload and delete on S3, with a download through the App and a presigned URL (`/api/attachments`); a weekly report with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); a reminder on Prefect (`POST /api/todos/{id}/remind`); `/api/canary/status`; the health routes are those of `init_service` |
+| `app.py` | A FastAPI App: `init_service` with checks for PostgreSQL, Redis and S3; accounts with `infra2_sdk.auth` (`/api/users`); todos with an author, a due date and a project on PostgreSQL (`/api/todos`); the list that everyone reads and a view session on Redis (`/api/session`); an avatar on S3, served through the App and by a presigned URL (`/api/users/me/avatar`); a weekly report with `create_llm_agent`, `stream_text` and `sse_response` (`POST /api/todos/summary`); a reminder on Prefect (`POST /api/todos/{id}/remind`); `/api/canary/status`; the health routes are those of `init_service` |
 | `operations.py` | Each thing that a user does, one name for each. A route of this table records a metric, a log line and, when it works, a product event |
+| `feed.py` | The list that everyone reads, kept in Redis, newest first |
 | `report.py` | The input of the weekly report: done in the last 7 days, overdue, due in the next 7, with days relative to `as_of` |
 | `reminders.py` | The process that serves the reminder flow; it is in the image (`python /app/reminders.py`) |
 | `demo_data.py` | The demo: a flat being renovated, eight weeks back and two ahead |
@@ -34,9 +35,9 @@ step (`COMPONENT_STEPS`).
 
 | Component | What the user does | Steps of the journey |
 |---|---|---|
-| PostgreSQL | add, list, move to another day, complete, delete a task | `create`, `list`, `move`, `update`, `delete_todo`, `todo_gone` |
-| Redis | keeps the chosen view in a session cookie; ending the session deletes it | `session_start`, `session_view`, `session_end` |
-| S3 | attach a quote to a task, open its signed URL, download it through the App, compare, delete | `upload`, `attach`, `presign`, `download`, `delete_file`, `file_gone` |
+| PostgreSQL | register; add, list, move to another day, complete, delete a task; see only their own | `register`, `create`, `list`, `mine`, `move`, `update`, `delete_todo`, `todo_gone` |
+| Redis | sign in and out; keep the chosen view; read everyone's list from the feed | `login`, `session_start`, `session_view`, `session_end`, `logout` |
+| S3 | upload an avatar, download it through the App, open its signed URL, compare, delete | `avatar_upload`, `avatar_download`, `avatar_link`, `avatar_delete`, `avatar_gone` |
 | LLM | ask for the weekly report over the demo | `seed`, `summary` (`--summary`) |
 | Prefect | "remind me in ten seconds"; the page shows the message | `remind`, `reminder` |
 | OTLP and OpenPanel | nothing: they watch | `stack_check.py` finds each action of the journey in a product event, a log line and a metric |
@@ -48,6 +49,28 @@ Each action of `operations.py` counts `canary.todo.operations{operation,outcome}
 `todo operation <name> outcome=<outcome>`, where the outcome is `ok`, `rejected` (the request was
 wrong) or `failed`. Only an action that worked sends a product event, with the `trace_id` of its
 request. The reminder is delivered by another process, in the trace of the request that asked.
+
+## Who may do what
+
+Everyone who reaches the App reads the list (`GET /api/todos`, newest first, with the name and
+avatar of each author, never the email). Writing needs a signed-in user: add, change, delete,
+remind, the weekly report (over their own todos) and the avatar. Only the author changes a todo;
+another user gets 403. A title is one line of at most 200 characters, since everyone reads it, and
+one account holds at most 200 todos (409 after that): the list is read in full. A
+todo from before the accounts has no author and stays as it is. The
+accounts are those of [`infra2_sdk.auth`](../../docs/auth.md): email and password, no mail, no
+rate limit, so put one in front before the App is open to the internet. The login wall of the
+platform (`GET /api/auth/me`) is separate and unchanged. The row `sso` of the runtime hooks reads
+that wall on `POST /api/users/register` too: the App's own 401 would hide a missing wall on the
+other routes. An App that is meant to be open to the public drops that row's register check.
+
+The weekly report takes 5 requests a minute from one account and 30 from all together. Before the
+App is opened to the public, also: a rate limit for register and sign-in (many accounts share the
+30). The limit of 200 todos is per account, so without it many accounts make a long list.
+
+The feed: each change bumps a version in Redis, and a read that finds no list of that version
+builds it from PostgreSQL (`feed.py`). It lives 15 seconds at most. Without Redis the list comes
+from PostgreSQL.
 
 ## The journey
 
@@ -62,10 +85,12 @@ reach the object store: the signed URL is then not opened. Behind an access gate
 `JOURNEY_HEADERS` to a JSON object of the headers that the gate wants; they go to the origin of
 `<base_url>` only.
 
-It takes the steps of the table above. The cleanup runs also after a failed step. The demo data
-stays: it is made once and again when it ends less than a week from today. `--read-only` sends
-GETs only. `--summary` adds the demo data and the weekly report; behind a login wall it fails, as
-the journey sends no login. `--seed` only makes the demo data. It prints one JSON line,
+It takes the steps of the table above. Each run registers two accounts with random passwords,
+`journey-...@example.com`, checks that the second one and a stranger cannot change the first
+one's todo, and deletes both at the end, with their todos and files. `--read-only` sends GETs
+only and signs in to nothing. `--summary` adds the demo data and the weekly report; behind a login
+wall it fails, as the journey sends no gate login by itself. `--seed` only makes the demo data, for
+the account of `JOURNEY_EMAIL` and `JOURNEY_PASSWORD`, which it keeps. It prints one JSON line,
 `{"trace_id", "started_at", "finished_at", "ok", "steps": [{"name", "ok", "detail"}]}`, and exits 0
 only when each step passed.
 
@@ -76,17 +101,21 @@ To check the monitoring, search for `trace_id`: each request carries it in a sam
 `traceparent`, and the App continues that trace in its server spans (FastAPI reads the header).
 `/health` and `/api/health` make no span.
 
-The upload routes: `PUT /api/attachments/{name}` takes a raw `text/plain` body of at most 64 KiB
-and answers 201 with `{"key": "uploads/<unique>-<name>"}`; `DELETE /api/attachments?key=...`
-deletes only under `uploads/`. The object is `<S3_KEY_PREFIX><key>`.
-`GET /api/attachments/download?key=...` returns one upload through the App, so the object store
-need not be reachable from the user. `GET /api/attachments/presign?key=...` still issues a signed
-URL; the journey opens it too, so set `S3_PUBLIC_ENDPOINT` when `S3_ENDPOINT` is internal, or run
-it with `--no-presigned-fetch` where the store cannot be reached. The routes have no login of their
-own, as the todo routes have none.
+The avatar routes: `PUT /api/users/me/avatar` takes a raw PNG, JPEG or WebP body of at most
+256 KiB (the page scales a photo to 128 pixels first). The object is
+`<S3_KEY_PREFIX>avatars/<user>/<random>.<suffix>`, and a new one replaces it.
+The old object is removed after the database write; if the store does not answer then, it stays.
+`GET /api/users/{user_id}/avatar` returns it through the App, so the object store need not be
+reachable from the user; `GET /api/users/{user_id}/avatar/link` still issues a signed URL to a
+signed-in user, which the journey opens too, so set `S3_PUBLIC_ENDPOINT` when `S3_ENDPOINT` is internal, or run it with
+`--no-presigned-fetch` where the store cannot be reached.
 
 ## Rules it keeps
 
+- **Going back a release needs a downgrade first.** An image that does not know the newest
+  revision stops at `alembic upgrade head` (`Can't locate revision`). Before the older image
+  starts, run `alembic -c alembic.ini downgrade <its newest revision>` with the newer image. Below
+  `0004_users` this drops the accounts and the author of each todo; the todos stay.
 - **Migrations before the app.** `alembic -c alembic.ini upgrade head` with `DATABASE_URL` makes
   the schema before the app serves (the start command of the image runs it, as in `starter/`).
   Request handlers run no DDL: a request without the `todos` table gets HTTP 503 that names
