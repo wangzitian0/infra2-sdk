@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit, urlunsplit
 
+import bcrypt
 import fakeredis
 import httpx
 import psycopg
@@ -765,16 +766,28 @@ def test_an_account_that_a_row_of_the_app_names_is_not_deleted(client, stores) -
     assert _delete(client).status_code == 204
 
 
-def test_a_rule_of_the_app_on_the_table_is_not_a_used_email(client, stores) -> None:
+def test_a_rule_of_the_app_on_the_table_is_a_fault_that_quotes_no_row(client, stores) -> None:
     if REAL_DATABASE:
         stores.rows("ALTER TABLE users ADD CONSTRAINT named CHECK (display_name <> 'Nobody')")
     else:
-        stores.rows(
-            "CREATE TRIGGER named BEFORE INSERT ON users WHEN NEW.display_name = 'Nobody'"
-            " BEGIN SELECT RAISE(ABORT, 'named'); END"
-        )
-    with pytest.raises(sqlalchemy.exc.IntegrityError):  # a fault of the App: 500, not "used"
-        _register(client, display_name="Nobody")
+        for write in ("INSERT", "UPDATE"):
+            stores.rows(
+                f"CREATE TRIGGER named_{write} BEFORE {write} ON users"
+                " WHEN NEW.display_name = 'Nobody' BEGIN SELECT RAISE(ABORT, 'named'); END"
+            )
+    _register(client, email="bob@example.com")
+    _login(client, email="bob@example.com")
+    for write in (
+        lambda: _register(client, display_name="Nobody"),
+        lambda: client.patch("/api/users/me", json={"display_name": "Nobody"}),
+    ):
+        # A fault of the App: 500, and not "this email is used".
+        with pytest.raises(RuntimeError, match="a rule of the table users") as caught:
+            write()
+        # A log prints this error and nothing behind it, and it quotes no value of the row.
+        assert caught.value.__suppress_context__ and caught.value.__cause__ is None
+        said = str(caught.value)
+        assert "argon2" not in said and "Nobody" not in said and "DETAIL" not in said
 
 
 def test_the_log_of_a_store_that_refuses_a_write_holds_no_value(client, stores, caplog) -> None:
@@ -828,3 +841,61 @@ def test_a_shorter_session_time_leaves_the_earlier_sessions_on_the_list(stores) 
             assert client.ttl(listing) > 500
             assert late.post("/api/users/logout-all").status_code == 204
         assert early.get("/api/private").status_code == 401
+
+
+@pytest.mark.skipif(not REAL_DATABASE, reason="two writers at once need Postgres")
+def test_two_sign_ins_at_once_of_a_hash_to_upgrade_both_hold(stores, monkeypatch) -> None:
+    app = _app(stores)
+    with _browser(app) as client:
+        _register(client)
+    old = bcrypt.hashpw(ACCOUNT["password"].encode(), bcrypt.gensalt(rounds=4)).decode()
+    stores.rows(f"UPDATE users SET hashed_password = '{old}'")
+    verify, both, seen = PasswordHelper.verify_and_update, threading.Barrier(2, timeout=5), []
+
+    def together(self: Any, password: str, held: str) -> Any:
+        checked = verify(self, password, held)
+        seen.append(held)
+        if len(seen) <= 2:
+            both.wait()  # both have read the old hash; neither has written the new one
+        return checked
+
+    monkeypatch.setattr(PasswordHelper, "verify_and_update", together)
+
+    async def run() -> list[int]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as made:
+            form = {"username": ACCOUNT["email"], "password": ACCOUNT["password"]}
+            answers = await asyncio.gather(
+                *(made.post("/api/users/login", data=form) for _ in range(2))
+            )
+            return [answer.status_code for answer in answers]
+
+    assert asyncio.run(run()) == [204, 204]
+    assert stores.rows("SELECT hashed_password FROM users")[0][0].startswith("$argon2")
+
+
+def test_a_refused_attempt_asks_the_database_nothing(stores) -> None:
+    with _browser(_app(stores, login_limit="1/minute")) as client:
+        _register(client)
+        assert _login(client, password="not the password").status_code == 400
+        opened: list[Any] = []
+
+        def note(connection: Any) -> None:
+            opened.append(connection)
+
+        sqlalchemy.event.listen(sqlalchemy.engine.Engine, "engine_connect", note)
+        try:
+            assert _login(client, password="not the password").status_code == 429
+        finally:
+            sqlalchemy.event.remove(sqlalchemy.engine.Engine, "engine_connect", note)
+    assert opened == []
+
+
+@pytest.mark.skipif(not REAL_DATABASE, reason="SQLite locks no row")
+def test_a_row_of_the_app_can_be_added_while_the_password_is_written(client, stores) -> None:
+    _register(client)
+    _login(client)
+    stores.rows("CREATE TABLE notes (owner UUID REFERENCES users (id))")
+    with psycopg.connect(stores.database_url) as other:  # an open transaction of the App
+        other.execute("INSERT INTO notes SELECT id FROM users")
+        assert _change(client, ACCOUNT["password"], "a longer secret").status_code == 204
