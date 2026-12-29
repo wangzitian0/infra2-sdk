@@ -26,6 +26,7 @@ import yaml
 from botocore.exceptions import ClientError
 from conftest import load_todo_module, signed_in, wire_fake_redis, wire_fake_todo_pg
 from demo_data import TASKS
+from fastapi.routing import iter_route_contexts
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -213,6 +214,9 @@ def test_the_journey_passes_and_the_server_spans_carry_its_trace_id(
     assert [step["name"] for step in report["steps"]] == FULL_JOURNEY
     assert stack.objects == {} and stack.todos.rows == [] and _accounts(stack) == 0
     assert stack.redis.keys("*probe:session:*") == []  # the view session ended
+    # One sign-in session for each of the two accounts stays until it expires: the one that
+    # deleted the account. It opens nothing. Every other one was signed out or used again.
+    assert len(stack.redis.keys("*auth:session:*")) == 2
     assert len(stack.scheduled) == 1
     trace_id = report["trace_id"]
     parents = [parent for _, _, parent in seen] + stack.downloads
@@ -239,6 +243,25 @@ def test_a_wrong_download_fails_the_run_and_the_cleanup_still_runs(stack, capsys
     wrong = {"avatar_download", "avatar_link"}
     assert (code, report["ok"], failed) == (1, False, wrong), report
     assert stack.objects == {} and stack.todos.rows == []
+
+
+def test_an_account_that_cannot_be_deleted_does_not_keep_the_other(stack, capsys) -> None:
+    refused: list[bool] = []
+
+    async def first_delete_fails(scope: Any, receive: Any, send: Any) -> None:
+        wanted = (scope.get("method"), scope.get("path")) == ("DELETE", "/api/users/me")
+        if wanted and not refused:
+            refused.append(True)
+            await send({"type": "http.response.start", "status": 500, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        await stack.app(scope, receive, send)
+
+    with _served(first_delete_fails, []) as url:
+        code, report = _run(capsys, url)
+
+    failed = {step["name"] for step in report["steps"] if not step["ok"]}
+    assert (code, failed, _accounts(stack)) == (1, {"account_delete"}, 1), report
 
 
 def test_without_the_signed_url_a_wrong_byte_through_the_app_still_fails(stack, capsys) -> None:
@@ -443,11 +466,11 @@ def test_each_route_that_does_something_has_a_name_in_the_table(stack) -> None:
         "/api/users/{user_id}/avatar",
     }
     routes = {
-        (method.upper(), path)
-        for path, methods in stack.app.openapi()["paths"].items()
-        if path.startswith("/api/")
-        for method in methods
-        if not (method == "get" and path in reads)
+        (method, route.path)
+        for route in iter_route_contexts(stack.app.routes)  # also a route left out of the schema
+        if route.path.startswith("/api/")
+        for method in route.methods - {"HEAD"}
+        if not (method == "GET" and route.path in reads)
     }
     assert routes == set(OPERATIONS)
 

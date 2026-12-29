@@ -91,7 +91,7 @@ def _app(stores: Stores) -> FastAPI:
     app = FastAPI()
     app.include_router(auth.router, prefix="/api/users")
 
-    @app.api_route("/api/private", methods=["GET", "POST"])
+    @app.api_route("/api/private", methods=["GET", "POST", "PUT"])
     def private(user: Annotated[AuthUser, Depends(auth.current_user)]) -> dict[str, str]:
         return {"name": user.display_name}
 
@@ -264,6 +264,7 @@ def test_a_page_of_another_origin_changes_nothing(client, stores, origin) -> Non
     assert client.post("/api/users/login", data=form, headers=headers).status_code == 403
     _login(client)
     assert client.post("/api/private", headers=headers).status_code == 403
+    assert client.put("/api/private", headers=headers).status_code == 403
     assert client.post("/api/users/logout", headers=headers).status_code == 403
     assert client.get("/api/private", headers=headers).status_code == 200
 

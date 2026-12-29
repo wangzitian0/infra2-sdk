@@ -459,20 +459,32 @@ def run(
         _check(got == 401, f"HTTP {got}: the signed-out cookie still works")
         return "signed out"
 
+    def delete_account(address: str, opener: urllib.request.OpenerDirector) -> None:
+        # Sign in only where no session is left: each sign-in is one more session in the store.
+        if send("GET", base + "/api/users/me", opener=opener)[0] != 200:
+            account(address, opener=opener)
+        call("DELETE", "/api/users/me", opener=opener)
+        got, _ = send("GET", base + "/api/users/me", opener=opener)
+        _check(got == 401, f"HTTP {got}: the deleted account still answers")
+
     def account_delete() -> str:
-        deleted = 0
-        for wanted, address, opener in (
-            ("user", email, app_opener),
-            ("other", other_email, other_opener),
-        ):
-            if wanted in made:
-                account(address, opener=opener)
-                call("DELETE", "/api/users/me", opener=opener)
-                got, _ = send("GET", base + "/api/users/me", opener=opener)
-                _check(got == 401, f"HTTP {got}: the deleted account still answers")
-                deleted += 1
-        _check(deleted > 0, "not run: no account was made")
-        return f"{deleted} account(s) deleted"
+        wanted = [
+            (address, opener)
+            for key, address, opener in (
+                ("user", email, app_opener),
+                ("other", other_email, other_opener),
+            )
+            if key in made
+        ]
+        _check(bool(wanted), "not run: no account was made")
+        failed = []
+        for address, opener in wanted:  # one that fails does not keep the other
+            try:
+                delete_account(address, opener)
+            except Exception as exc:  # noqa: BLE001 - reported below, and the next one is tried
+                failed.append(str(exc))
+        _check(not failed, "; ".join(failed))
+        return f"{len(wanted)} account(s) deleted"
 
     def step(name: str, action: Callable[[], str]) -> None:
         try:

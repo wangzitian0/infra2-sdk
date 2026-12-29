@@ -232,7 +232,29 @@ def test_a_page_of_another_origin_writes_nothing(slot) -> None:
     assert ada.post("/api/todos", json={"title": "x"}, headers=evil).status_code == 403
     assert ada.delete(f"/api/todos/{todo_id}", headers=evil).status_code == 403
     assert ada.delete("/api/users/me", headers=evil).status_code == 403
-    assert len(slot.store.rows) == 1
+    picture = {**evil, "Content-Type": "image/png"}
+    assert ada.put("/api/users/me/avatar", content=PNG, headers=picture).status_code == 403
+    assert len(slot.store.rows) == 1 and FakeS3.objects == {}
+
+
+@pytest.mark.parametrize(("endpoint", "public"), [("", False), ("https://files.example", True)])
+def test_a_signed_avatar_link_lasts_five_minutes(slot, monkeypatch, endpoint, public) -> None:
+    asked: list[dict[str, Any]] = []
+
+    def presign_get(_self: FakeS3, _key: str, **kwargs: Any) -> str:
+        asked.append(kwargs)
+        return "https://signed.example"
+
+    monkeypatch.setattr(FakeS3, "presign_get", presign_get, raising=False)
+    monkeypatch.setenv("S3_PUBLIC_ENDPOINT", endpoint)
+    ada, _, _ = _people(slot)
+    picture = {"Content-Type": "image/png"}
+    assert ada.put("/api/users/me/avatar", content=PNG, headers=picture).status_code == 200
+
+    link = ada.get(f"/api/users/{ada.get('/api/users/me').json()['id']}/avatar/link")
+
+    assert link.json() == {"url": "https://signed.example", "expires_in": 300}
+    assert asked == [{"expires_in": 300, "public": public}]
 
 
 def test_the_feed_answers_from_redis_until_a_change(slot, monkeypatch) -> None:

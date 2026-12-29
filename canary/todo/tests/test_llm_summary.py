@@ -21,7 +21,9 @@ from conftest import (
     FakeTodoPgStore,
     clear_telemetry_env,
     load_todo_module,
+    sign_in,
     signed_in,
+    wire_fake_redis,
     wire_fake_todo_pg,
 )
 from demo_data import demo_tasks
@@ -716,3 +718,37 @@ def test_a_long_section_does_not_read_as_an_empty_week() -> None:
 
     one, _ = build_prompt(done + late, as_of=today, limit=1)
     assert "Overdue:\n- and 1 more" in one
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_weekly_report_reads_only_the_todos_of_the_caller(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    _configure_llm(monkeypatch, "test-zai-stub-key")
+    monkeypatch.setenv("REDIS_URL", "redis://platform-redis:6379/0")  # the sign-in sessions
+    todo_mod = _load_todo_app()
+    wire_fake_todo_pg(monkeypatch)
+    wire_fake_redis(monkeypatch, todo_mod)
+    ada = TestClient(todo_mod.fastapi_app, base_url="https://testserver")
+    bob = TestClient(todo_mod.fastapi_app, base_url="https://testserver")
+    sign_in(ada)
+    sign_in(bob, email="bob@example.com", name="Bob")
+    due = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    for client, title in ((ada, "ada waters the plants"), (bob, "bob paints the fence")):
+        made = client.post("/api/todos", json={"title": title, "due_at": due})
+        assert made.status_code == 201, made.text
+
+    with _zai_llm_stub() as (base_url, seen):
+
+        async def streamed(_agent: Any, prompt: str, **_k: Any) -> Any:
+            seen.append({"prompt": prompt})  # what a streamed report gives the model
+            yield "Last week"
+
+        monkeypatch.setattr(todo_mod, "stream_text", streamed)
+        monkeypatch.setenv("LLM_BASE_URL", base_url)
+        with models.override_allow_model_requests(True):
+            answer = bob.post("/api/todos/summary", json={"stream": stream})
+
+    assert answer.status_code == 200, answer.text
+    sent = json.dumps(seen)  # everything that reached the model
+    assert "bob paints the fence" in sent and "ada waters the plants" not in sent
