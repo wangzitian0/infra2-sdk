@@ -26,7 +26,7 @@ work="$(mktemp -d)"
 app="$work/new-app"
 compose() { (cd "$app" && "$runtime" compose --project-name "$name" "$@"); }
 cleanup() {
-  [ ! -f "$work/template.yaml" ] || compose down --volumes >/dev/null 2>&1 || true
+  [ ! -f "$work/template.yaml" ] || compose --profile openpanel --profile llm --profile prefect down --volumes >/dev/null 2>&1 || true
   "$runtime" rmi -f "$name-app" "$name-sdk" >/dev/null 2>&1 || true
   rm -rf "$work"
 }

@@ -343,6 +343,10 @@ jobs:
           COMPOSE_PROFILES=prefect docker compose up --build --wait
           docker compose ps --services | grep -qx prefect
           docker compose logs --no-log-prefix check | grep -E '^ok +prefect '
+          COMPOSE_PROFILES=openpanel,llm,prefect docker compose up --wait openpanel llm
+          COMPOSE_PROFILES=openpanel,llm,prefect docker compose run --rm check | tee "$RUNNER_TEMP/check-all.log"
+          grep -E '^ok +openpanel ' "$RUNNER_TEMP/check-all.log"
+          grep -E '^ok +llm ' "$RUNNER_TEMP/check-all.log"
           cat > Dockerfile <<'DOCKERFILE'
           FROM python:3.12-slim
           RUN mkdir /srv/app && printf '%s\n' '{"status":"degraded"}' > /srv/app/health
