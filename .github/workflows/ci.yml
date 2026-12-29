@@ -340,11 +340,20 @@ jobs:
           RUN mkdir /srv/app && printf '%s\n' '{"status":"degraded"}' > /srv/app/health
           CMD ["python", "-m", "http.server", "8000", "--directory", "/srv/app"]
           DOCKERFILE
+          cat > compose.override.yaml <<'YAML'
+          services:
+            app:
+              init: true
+              healthcheck:
+                retries: 3
+          YAML
           degraded_code=0
-          docker compose up --build --wait --wait-timeout 5 || degraded_code=$?
-          test "$degraded_code" -ne 0
+          docker compose up --build --wait --wait-timeout 30 || degraded_code=$?
           app_cid="$(docker compose ps -q app)"
-          test "$(docker inspect --format '{{.State.Health.Status}}' "$app_cid")" != healthy
+          app_health="$(docker inspect --format '{{.State.Health.Status}}' "$app_cid")"
+          echo "degraded up: exit_code=$degraded_code app_health=$app_health"
+          test "$degraded_code" -ne 0
+          test "$app_health" = unhealthy
           docker compose down --volumes
       - name: Log in to GHCR
         if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
