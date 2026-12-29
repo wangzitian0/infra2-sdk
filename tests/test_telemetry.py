@@ -844,6 +844,7 @@ def test_the_pattern_passes_take_linear_time_on_a_long_unbroken_value() -> None:
         "a-" * 64_000,
         ("ab-" * 42_667)[:128_000],
         "-" * 128_000,
+        "a@b.co-" * 20_000,
     )
     for text in cases:
         started = time.monotonic()
@@ -854,6 +855,10 @@ def test_the_pattern_passes_take_linear_time_on_a_long_unbroken_value() -> None:
     assert redact(("a-" * 64_000) + " user@example.com").endswith(" [EMAIL]")
     assert time.monotonic() - started < 1.0
 
+    started = time.monotonic()
+    assert redact("a@b.co-" * 20_000) == "[EMAIL]-" * 20_000
+    assert time.monotonic() - started < 1.0
+
 
 def test_email_redaction_keeps_punctuation_and_replaces_addresses() -> None:
     cases = (
@@ -862,6 +867,12 @@ def test_email_redaction_keeps_punctuation_and_replaces_addresses() -> None:
         ("mail: -user@example.com, (...admin@a.io)", "mail: -[EMAIL], (...[EMAIL])"),
         ("k9!x@a.bc", "k9![EMAIL]"),
         ("a@b.co/c@d.org", "[EMAIL]/[EMAIL]"),
+        ("a@b.co%2Cd@e.fr", "[EMAIL]%[EMAIL]"),
+        ("GET /invite?emails=ann@x.io%2Cbob@y.io", "GET /invite?emails=[EMAIL]%[EMAIL]"),
+        ("a@b.co+d@e.fr", "[EMAIL]+[EMAIL]"),
+        ("a@b.co.d@e.fr", "[EMAIL].[EMAIL]"),
+        ("a@b.co-d@e.fr-g@h.it", "[EMAIL]-[EMAIL]-[EMAIL]"),
+        ("a@b.co-_d@e.fr", "[EMAIL]-[EMAIL]"),
         ("not-an-email@localhost", "not-an-email@localhost"),
     )
     for raw, expected in cases:
