@@ -113,12 +113,17 @@ signed-in user, which the journey opens too, so set `S3_PUBLIC_ENDPOINT` when `S
 
 ## Rules it keeps
 
-- **Going back a release needs a downgrade first.** An image that does not know the newest
-  revision stops at `alembic upgrade head` (`Can't locate revision`). Before the older image
-  starts, run `alembic -c alembic.ini downgrade <its newest revision>` with the newer image. Below
-  `0004_users` this drops the accounts and the author of each todo; the todos stay.
-- **Migrations before the app.** `alembic -c alembic.ini upgrade head` with `DATABASE_URL` makes
-  the schema before the app serves (the start command of the image runs it, as in `starter/`).
+- **Going back a release requires a compatible schema.** The image starts with
+  `python -m infra2_sdk.delivery start-schema --manifest /app/runtime-hooks.manifest.json`. When
+  `alembic_version` holds a revision the image does not know, it runs the `check-schema`
+  compatibility checks against `canary_schema:METADATA` and skips the upgrade only if nothing the
+  image needs is missing and nothing extra refuses its writes (otherwise it exits non-zero and
+  names the offending table, column, or enum). Older images without `start-schema` stop at
+  `alembic upgrade head` (`Can't locate revision`) and need a downgrade with the newer image first.
+  Below `0004_users` this drops the accounts and the author of each todo; the todos stay.
+- **Migrations before the app.** `start-schema` runs `alembic -c alembic.ini upgrade head` with
+  `DATABASE_URL` when the revision is empty or known to the image, before the app serves (the start
+  command of the image runs it, as in `starter/`).
   Request handlers run no DDL: a request without the `todos` table gets HTTP 503 that names
   the command. The first revision adopts a table that a platform made, with its rows, and has no
   downgrade.

@@ -905,8 +905,8 @@ def test_the_image_runs_as_the_user_of_the_platform_and_migrates_before_the_app(
     assert "\nUSER 65532:65532\n" in dockerfile
     assert "chown" not in dockerfile, "a chown of /app copies the 150 MB venv into a new layer"
     assert (
-        'CMD ["sh", "-c", "alembic -c /app/alembic.ini upgrade head && exec python /app/app.py"]'
-        in (dockerfile)
+        'CMD ["sh", "-c", "python -m infra2_sdk.delivery start-schema '
+        '--manifest /app/runtime-hooks.manifest.json && exec python /app/app.py"]' in dockerfile
     )
 
 

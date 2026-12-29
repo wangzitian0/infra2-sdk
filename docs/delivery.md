@@ -55,8 +55,9 @@ Only `delivery run` honours the key. A runner that reads a manifest by itself co
 | `python -m infra2_sdk.delivery doctor [--cwd .] [--env-manifest env.manifest.json] [--hooks-manifest runtime-hooks.manifest.json] [--json]` | 0 when env & hooks manifests (strict), train slots, stage budgets, and script paths pass; 1 otherwise |
 | `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--expected-sha <hex>] [--expected-digest <digest>] [--timeout-seconds 60] [--interval-seconds 2]` | 0 when HTTP 200 with a healthy body (`status: degraded` does not pass) and all requested identity fields match (exact `==` version, hex-only SHA, digest); 1 at timeout |
 | `python -m infra2_sdk.delivery surface [--url <url>] [--component name=url] [--expected-sha <hex>] [--expected-version <v>] [--expected-digest <digest>] [--expect-status METHOD:/path=CODE[,CODE2]] [--timeout-seconds 80] [--interval-seconds 5] [--json]` | 0 when all health targets, orthogonal 3-axis identity checks, and `--expect-status` assertions pass (`--url` defaults from `$APP_URL`; when `--url` is omitted, `--expected-version` defaults from `$APP_VERSION_REF` if non-empty and not `"local"` and `--expected-sha` defaults from `$APP_COMMIT_SHA`); 1 otherwise |
-| `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--manifest <path> \| --hooks-manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--against <snapshot.json>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
+| `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--manifest <path> \| --hooks-manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--against <snapshot.json>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--target-supports-start-schema \| --no-target-supports-start-schema] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
 | `python -m infra2_sdk.delivery check-schema --write-snapshot <snapshot.json> [--database-url <dsn>] [--timeout 15.0]` | 0 the snapshot is written; 3 not evaluated |
+| `python -m infra2_sdk.delivery start-schema [--database-url <dsn>] [--manifest <path> \| --hooks-manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--timeout 15.0] [--json]` | 0 upgraded or skipped compatible unknown revision; 1 blocked (incompatible); 3 not evaluated (or Alembic exit code on upgrade failure) |
 
 ## `check-schema`
 
@@ -91,6 +92,24 @@ names at run time).
 - Since 4.18.0 there is no `--sql-migrations-dir` and no scan of `.sql` text (argparse refuses the
   option, exit 2). The field `schema_check.sql_migrations_dir` of the hooks manifest is still
   accepted, and `check-schema` does not read it; it goes with manifest version 4 (`#409`).
+- Pass `--no-target-supports-start-schema` when the deployed release lacks `start-schema`: any
+  pending migration then blocks automatic Class `A` rollback as Class `C` (default: true).
+
+## `start-schema`
+
+Container startup migration step that replaces bare `alembic -c <ini> upgrade head` so an image can
+survive rollback or manual pinning against a database that already ran a newer additive migration:
+
+- If `alembic_version` does not exist, is empty, or holds only revisions present in the image's
+  Alembic script directory, it runs `python -m alembic -c <ini> upgrade head` with `DATABASE_URL`.
+- If `alembic_version` holds any revision unknown to the image, it does not blindly skip: it runs
+  the compatibility checks of `check-schema` as if no migration were pending against `--metadata`
+  (missing tables, missing columns, missing enum types/labels, extra enum types/labels, and extra
+  `NOT NULL` columns without default/identity/generated on tables the image uses).
+  - All checks pass: logs the unknown compatible revision(s), skips the upgrade, and exits `0`.
+  - Any check fails: exits `1` without upgrading and names the offending table, column, or enum.
+  - Missing `--metadata`, missing `--alembic-config`, missing `DATABASE_URL`, or connection/import
+    errors fail closed with exit `3`.
 
 - Component targets (`--component name=https://.../version.json`) ending in `.json` are probed directly
   and accept pure version manifests containing expected identity fields (`version`, `git_sha`, `image_digest`)
