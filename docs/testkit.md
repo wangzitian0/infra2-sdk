@@ -22,11 +22,14 @@ It builds `.`, so the folder holds the App and its `Dockerfile`; then it starts 
 stand-ins below, runs one check of them, and starts the App. No Python or SDK is needed on the
 machine. It is tested with Docker Compose 2.38 and 5.8.
 
-- **The App** listens on port 8000 and answers `GET /health` with 200. It is on
-  `http://127.0.0.1:8000` (`TESTKIT_APP_PORT` moves it). It gets the settings of the table below
-  under the service names, `S3_BUCKET=testkit`, `LLM_PROVIDER=openai-compatible`,
-  `LLM_LARGE_MODEL` and `LLM_SMALL_MODEL` of `testkit`, and `ENVIRONMENT=local_test`. Its
-  health check runs `python` in its image; an image without it sets its own.
+- **The App** listens on port 8000 and answers `GET /health` with 200 and a JSON object whose
+  `status` is `"healthy"` (as `service.init_service` does when every check passes; `init_service`
+  has no optional check, so any failing check leaves `status` at `"degraded"` and keeps the App
+  from becoming healthy). It is on `http://127.0.0.1:8000` (`TESTKIT_APP_PORT` moves it). It gets
+  the settings of the table below under the service names, `S3_BUCKET=testkit`,
+  `LLM_PROVIDER=openai-compatible`, `LLM_LARGE_MODEL` and `LLM_SMALL_MODEL` of `testkit`, and
+  `ENVIRONMENT=local_test`. Its health check runs `python` in its image; an image without it sets
+  its own.
 - **The check** is a container of the SDK's image. On each stand-in it writes and reads, and
   deletes where there is something to delete. `docker compose logs check` has one line for each,
   with what it did and how long it took, and names each broken one. `up` fails when one is
