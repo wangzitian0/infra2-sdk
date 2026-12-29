@@ -84,7 +84,7 @@ _RANDOM_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9+/_.=-])[A-Za-z0-9+/]{40,128}={0,2}(?![A-Za-z0-9+/_.=-])"
 )
 _RANDOM_TOKEN_MIN_ENTROPY = 4.5
-_EMAIL_RE = re.compile(r"\b[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(r"(?<![\w.%+-])([.%+-]*+)(\w[\w.%+-]*+@[\w.-]+\.[A-Za-z]{2,}\b)")
 _SECRET_VAL_RE = re.compile(
     # A token prefix starts a word: the character before it is not part of an identifier.
     # A lowercase escape (``\n``, ``\x22``, ``\u003c`` of a JSON encoder) or a percent code
@@ -1013,7 +1013,7 @@ def redact_value(
     if config_tier:
         scrubbed = _sub_values(snapshot.config_re, snapshot.config, scrubbed)
     scrubbed = _RANDOM_TOKEN_RE.sub(_sub_random_token, scrubbed)
-    return _EMAIL_RE.sub("[EMAIL]", scrubbed)
+    return _EMAIL_RE.sub(r"\1[EMAIL]", scrubbed)
 
 
 def sanitize_headers(headers: Mapping[str, Any]) -> dict[str, Any]:
