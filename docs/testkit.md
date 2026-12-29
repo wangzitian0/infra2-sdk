@@ -62,10 +62,18 @@ directory (`infra2-testkit-<directory>-<hash of the path>`), so run `down` from 
 new, so `/signals` and `/received` start empty; PostgreSQL, Redis and S3 keep their data until
 `down`. The module has no Python names to import.
 
-The receivers (`otlp-signals`, `openpanel`, `llm`) run `testkit.py` of the package: `up` builds
-a small image with that file for each of them, and `down` removes it. Nothing is mounted from
-the host, so `up` also works where the client runs in a container, such as a development
-container that uses the Docker daemon of its host.
+## The image of the receivers
+
+The receivers (`otlp-signals`, `openpanel`, `llm`) run in the image of the testkit,
+`ghcr.io/wangzitian0/infra2-testkit:vX.Y.Z` with the version of the SDK, which the release
+publishes. It is the image that the App template uses, so each App runs the same receivers.
+The first `up` of a receiver, also through the compose file of an App, pulls it from ghcr.io;
+it needs no login. `TESTKIT_IMAGE` names another image, for both the compose file and the App
+template: a copy in a mirror of ghcr.io, or an image that `docker load` put on a machine with no
+network.
+
+No stand-in mounts a file of the host, so the Docker daemon need not see the files of the
+client, as with a development container that uses the daemon of its host.
 
 ## The stand-ins
 
@@ -141,10 +149,9 @@ has no shell, so that service carries its health. Values such as `TESTKIT_LLM_AN
 the shell, or from the `env_file` of the `include`
 ([canary/todo/compose.yaml](../canary/todo/compose.yaml) does this).
 
-**`include` needs Compose.** With Podman, `podman compose` must run Compose, not
-`podman-compose`: `podman-compose` (1.6.0) ignores the `env_file` of an `include`, and it reads
-the mounts of the included file from the folder of the App, where the files are not. `up` and
-`down` above work with both.
+**The `env_file` of an `include` needs Compose.** With Podman, `podman compose` that runs
+`podman-compose` (1.6.0) ignores it, so such values come from the shell there. `up` and `down`
+above work with both.
 
 ## In CI
 

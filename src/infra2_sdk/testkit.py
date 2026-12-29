@@ -3,9 +3,10 @@
 ``python -m infra2_sdk.testkit up postgres s3 otlp`` starts them on 127.0.0.1, ``down`` removes
 them, and ``compose-file`` prints the file that an App includes in its own compose file.
 
-``serve`` is the receiver of OpenPanel, of the model, and of the collector's file. The compose
-file runs this file in a plain Python image, so it imports the standard library only. The
-receivers keep what the check of the App template sends apart (``GET /checks``).
+``serve`` is the receiver of OpenPanel, of the model, and of the collector's file. The image of
+the testkit (testkit.Dockerfile) holds this file as ``/testkit.py`` and the compose file runs it
+as a script, so it imports the standard library only. The receivers keep what the check of the
+App template sends apart (``GET /checks``).
 """
 
 from __future__ import annotations
@@ -208,12 +209,6 @@ def _compose(*args: str) -> int:
     here = Path.cwd().resolve()
     directory = re.sub(r"[^a-z0-9_-]", "-", here.name.lower())
     name = f"infra2-testkit-{directory}-{hashlib.sha256(bytes(here)).hexdigest()[:8]}"
-    # The project name also names the images that `up` builds, and an image name takes between
-    # two letters or digits only `_`, `__` or `-`s. Any other run becomes one `-`; a name that
-    # was valid stays, so `down` still finds what an earlier SDK started here.
-    name = re.sub(
-        r"[_-]{2,}", lambda run: run[0] if run[0] == "__" or "_" not in run[0] else "-", name
-    )
     project = ["--project-name", name, "--file", str(_compose_file())]
     return subprocess.run([runtime, "compose", *project, *args], check=False).returncode
 
@@ -242,8 +237,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
         print(_compose_file())
     elif args.command == "down":
         # A service of a profile is removed only when its profile is named.
-        # `up` builds the images of the receivers: `--rmi local` removes them again.
-        return _compose("--profile", "prefect", "down", "--volumes", "--rmi", "local")
+        return _compose("--profile", "prefect", "down", "--volumes")
     else:
         # `otlp-signals` depends on the collector: its health is the health of both.
         services: list[str] = []

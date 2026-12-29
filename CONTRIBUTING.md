@@ -24,7 +24,7 @@
 | `service` | `_core`, `_telemetry_runtime`, `analytics`, `config`, `telemetry` |
 | `delivery` | `_core`, `_runner`, `_schema_gate`, `config` |
 | `_testkit_check` | `analytics`, `llm`, `storage`, `telemetry` |
-| `testkit` | — (its compose file runs it in a plain Python image) |
+| `testkit` | — (the testkit image runs it as the script `/testkit.py`) |
 
 - The core needs `pydantic`, `pyyaml` and `opentelemetry-api` only. A module imports an optional
   package (`httpx`, `fastapi`, `psycopg`, `redis`, `boto3`, `pydantic_ai`, the OpenTelemetry
@@ -50,6 +50,10 @@
   CI runs the full matrix (Python 3.11–3.13), `extras-smoke`, the README examples, the
   `canary-todo` stack, `testkit` (each stand-in started from the wheel) and `starter-copy` (`starter/` copied out, locked and brought up with the App template of this tree;
   `uv build --wheel -o dist && scripts/starter_copy_check.sh dist/infra2_sdk-*.whl` replays it).
+- `testkit.yaml` names the published image of the testkit, so a local run of a change of the
+  receivers builds the image of the tree and names it:
+  `rm -rf dist && uv build --wheel -o dist && docker build -f testkit.Dockerfile -t infra2-testkit:local .`,
+  then `TESTKIT_IMAGE=infra2-testkit:local uv run python -m infra2_sdk.testkit up llm`.
 - A change of behavior shows mutation evidence in its pull request: one edit at a time, and the
   test that fails for it.
 
@@ -64,9 +68,9 @@ trains.
 
 1. **Version** — `scripts/bump_version.sh patch|minor|major`. `pyproject.toml` holds the
    version; the script writes `uv.lock`, the wheel URL of `starter/pyproject.toml`, the template
-   tag of `starter/compose.yaml` and the heading of the `## Unreleased` section. No other file
-   holds it. *Auto*: the guard test (the starter URL and tag), the Canary image build
-   (`uv export --locked`).
+   tag of `starter/compose.yaml`, the image tag of `src/infra2_sdk/data/testkit.yaml` and the
+   heading of the `## Unreleased` section. No other file holds it. *Auto*: the guard test (the
+   starter URL and tag, the testkit image tag), the Canary image build (`uv export --locked`).
 2. **Changes** — the section in `CHANGELOG.md` names each incompatible change
    and what replaces it. For each removed name or parameter, a search of infra2
    and truealpha. *Manual*.

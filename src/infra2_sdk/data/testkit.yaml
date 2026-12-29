@@ -7,17 +7,12 @@
 # Each stand-in is defined here only. testkit_app.yaml adds what the App template needs.
 # An App includes this file in its own compose file, with the path that
 # `python -m infra2_sdk.testkit compose-file` prints.
-# The receivers run testkit.py of this package. Each of them builds a small image that holds that
-# file, and mounts nothing: the client sends the file to the daemon, so `up` also works where the
-# client runs in a container that shares no folder with the daemon.
+# The receivers run the image of the testkit that the release of this SDK version published
+# (testkit.Dockerfile holds testkit.py), so nothing of the host is mounted. TESTKIT_IMAGE names
+# another one: a mirror of ghcr.io, an image loaded on a machine with no network, or the image
+# that CI builds from its tree. scripts/bump_version.sh writes the tag.
 x-receiver: &receiver
-  build:
-    context: ..
-    dockerfile_inline: |
-      FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
-      COPY testkit.py /testkit.py
-  # Built at each `up`, so a new SDK version never runs an image of an older one.
-  pull_policy: build
+  image: ${TESTKIT_IMAGE:-ghcr.io/wangzitian0/infra2-testkit:v4.18.10}
   restart: "no"
   # Python as the first process ignores SIGTERM: without this, `down` waits for the kill.
   init: true

@@ -31,16 +31,10 @@ x-settings: &settings
 services:
   otlp-signals:
     <<: *sdk
-    build: !reset null
-    pull_policy: !reset null
   openpanel:
     <<: *sdk
-    build: !reset null
-    pull_policy: !reset null
   llm:
     <<: *sdk
-    build: !reset null
-    pull_policy: !reset null
   prefect:
     profiles: !reset []
 

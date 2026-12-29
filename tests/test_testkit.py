@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import BaseModel
 from pydantic_ai import models
 
@@ -178,6 +179,19 @@ def test_the_check_names_what_is_broken_and_an_app_test_does_not_see_its_request
             assert len(get(f"{url}/checks")) == 1
 
 
+def test_no_stand_in_mounts_a_path_of_the_host() -> None:
+    """The daemon may not see the files of the client: each volume is a named one of the file."""
+    path = subprocess.check_output([*CLI, "compose-file"], text=True).strip()
+    compose = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    # A named volume with `driver_opts` can be a folder of the host, and so can a file of
+    # `configs` or `secrets`.
+    assert not any(compose["volumes"].values()), compose["volumes"]
+    assert not {"configs", "secrets"} & compose.keys()
+    for name, service in compose["services"].items():
+        for volume in service.get("volumes", []):
+            assert str(volume).split(":")[0] in compose["volumes"], (name, volume)
+
+
 def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> None:
     docker = tmp_path / "docker"
     docker.write_text('#!/bin/sh\necho "$@"\n', encoding="utf-8")
@@ -196,21 +210,10 @@ def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> 
     assert re.fullmatch(r"infra2-testkit-[a-z0-9_-]+-[0-9a-f]{8}", project), project
     prefix = f"compose --project-name {project} --file {compose_file}"
     assert up == f"{prefix} up --detach --wait --force-recreate otlp otlp-signals s3"
-    assert run("down") == f"{prefix} --profile prefect down --volumes --rmi local"
+    assert run("down") == f"{prefix} --profile prefect down --volumes"
     # Another directory is another project, also under the same name.
     other = tmp_path / "other" / tmp_path.name
     other.mkdir(parents=True)
     assert run("down", cwd=other).split()[2] not in (project, "infra2-testkit")
-    # `up` names the images that it builds after the project, so the name is one that Docker takes.
-    image_name = re.compile(r"[a-z0-9]+(?:(?:_|__|-+)[a-z0-9]+)*")
-    for folder in ("_temp", "my_-app.", "a___b", "__init__"):
-        (tmp_path / folder).mkdir()
-        name = run("down", cwd=tmp_path / folder).split()[2]
-        assert image_name.fullmatch(name), (folder, name)
-    # A name that was valid stays: `down` finds the stand-ins of an earlier SDK.
-    (tmp_path / "my_app__x").mkdir()
-    assert (
-        run("down", cwd=tmp_path / "my_app__x").split()[2].startswith("infra2-testkit-my_app__x-")
-    )
     refused = subprocess.run([*CLI, "up", "mysql"], capture_output=True, text=True, check=False)
     assert refused.returncode == 2 and "mysql" in refused.stderr
