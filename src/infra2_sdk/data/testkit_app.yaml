@@ -68,7 +68,8 @@ services:
     depends_on:
       check: {condition: service_completed_successfully}
     healthcheck:
-      test: ["CMD", "python", "-c", "import json,sys,urllib.request;sys.exit(0 if json.load(urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=2)).get('status')=='healthy' else 1)"]
+      # No space in a `python -c` check: podman 4.9 splits its arguments at spaces.
+      test: ["CMD", "python", "-c", "__import__('sys').exit([1,0][__import__('json').load(__import__('urllib.request').request.urlopen('http://127.0.0.1:8000/health',timeout=2)).get('status')=='healthy'])"]
       interval: 1s
       timeout: 3s
       retries: 60

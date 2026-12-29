@@ -224,6 +224,23 @@ def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> 
     refused = subprocess.run([*CLI, "up", "mysql"], capture_output=True, text=True, check=False)
     assert refused.returncode == 2 and "mysql" in refused.stderr
 
+    # With only `podman` on PATH, the CLI calls `podman compose` (#518).
+    podman_dir = tmp_path / "podman-only"
+    podman_dir.mkdir()
+    podman = podman_dir / "podman"
+    podman.write_text('#!/bin/sh\necho "podman:$@"\n', encoding="utf-8")
+    podman.chmod(0o755)
+    podman_env = os.environ | {"PATH": str(podman_dir)}
+    podman_up = subprocess.run(
+        [*CLI, "up", "s3"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=podman_env,
+        cwd=tmp_path,
+    ).stdout.strip()
+    assert podman_up == f"podman:{prefix} up --detach --wait --force-recreate s3"
+
 
 def test_app_template_healthcheck_requires_healthy_status_body(
     monkeypatch: pytest.MonkeyPatch,
@@ -245,10 +262,23 @@ def test_app_template_healthcheck_requires_healthy_status_body(
     _ComposeLoader.add_constructor("!reset", lambda loader, node: loader.construct_sequence(node))
 
     root = Path(__file__).resolve().parents[1]
+    base_compose = yaml.safe_load(
+        (root / "src/infra2_sdk/data/testkit.yaml").read_text(encoding="utf-8")
+    )
     template = yaml.load(
         (root / "src/infra2_sdk/data/testkit_app.yaml").read_text(encoding="utf-8"),
         Loader=_ComposeLoader,
     )
+    # Podman 4.9 splits `python -c` healthchecks at spaces, and default Ubuntu Podman has no
+    # unqualified search registries (#518).
+    for svc_name, svc in base_compose["services"].items():
+        image = svc["image"]
+        assert image.startswith(("docker.io/", "${TESTKIT_")), (svc_name, image)
+    for data in (base_compose, template):
+        for svc_name, svc in data["services"].items():
+            test_cmd = (svc.get("healthcheck") or {}).get("test") or []
+            if len(test_cmd) >= 4 and test_cmd[:3] == ["CMD", "python", "-c"]:
+                assert not any(ch.isspace() for ch in test_cmd[3]), (svc_name, test_cmd[3])
     raw_cmd = template["services"]["app"]["healthcheck"]["test"]
     assert raw_cmd[0] == "CMD"
 

@@ -25,7 +25,7 @@ x-check: &check
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: docker.io/library/postgres:16-alpine
     environment:
       POSTGRES_USER: testkit
       POSTGRES_PASSWORD: testkit-postgres
@@ -42,7 +42,7 @@ services:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "testkit", "-d", "testkit"]
 
   redis:
-    image: redis:7-alpine
+    image: docker.io/library/redis:7-alpine
     command: ["redis-server", "--requirepass", "testkit-redis"]
     volumes:
       - redis-data:/data
@@ -53,7 +53,7 @@ services:
       test: ["CMD-SHELL", "redis-cli -a testkit-redis --no-auth-warning ping | grep -q PONG"]
 
   s3:
-    image: versity/versitygw:v1.12.0
+    image: docker.io/versity/versitygw:v1.12.0
     command: ["--port", ":9000", "--health", "/health", "posix", "/data"]
     environment:
       ROOT_ACCESS_KEY: testkit-s3
@@ -67,7 +67,7 @@ services:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/health"]
 
   otlp:
-    image: otel/opentelemetry-collector:0.167.0
+    image: docker.io/otel/opentelemetry-collector:0.167.0
     # The configuration is a variable, not a mounted file: a published compose file has no files.
     command: ["--config", "env:TESTKIT_OTELCOL"]
     environment:
@@ -152,7 +152,7 @@ services:
       test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:8081/received',timeout=2)"]
 
   prefect:
-    image: ${TESTKIT_PREFECT_IMAGE:-prefecthq/prefect:3.9.9-python3.12}
+    image: ${TESTKIT_PREFECT_IMAGE:-docker.io/prefecthq/prefect:3.9.9-python3.12}
     # Only when it is named: it takes more memory and time than the rest.
     profiles: [prefect]
     command: ["prefect", "server", "start", "--host", "0.0.0.0"]
