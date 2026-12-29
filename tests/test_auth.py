@@ -98,7 +98,7 @@ def _enforce_references(connection: Any, _record: Any) -> None:
 
 
 def _refuse_to_connect(*_a: Any) -> None:
-    raise sqlite3.OperationalError("connection refused to app:secret")
+    raise psycopg.OperationalError("connection failed: connection refused to app:secret")
 
 
 @pytest.fixture
@@ -839,10 +839,65 @@ def test_the_log_of_a_store_that_refuses_a_write_holds_no_value(client, stores, 
         stores.rows(f"ALTER DATABASE {stores.name} SET default_transaction_read_only = on")
     else:
         stores.file.chmod(0o444)
+    # A read-only database is not an unreachable store: it stays 500 and leaks no row values.
+    with pytest.raises(sqlalchemy.exc.DBAPIError) as caught:
+        _register(client, display_name="Very Private Name")
+    said = str(caught.value)
+    assert "Very Private Name" not in said and "argon2id" not in said
+
+
+def test_a_write_when_store_drops_is_503_and_logs_no_value(client, monkeypatch, caplog) -> None:
+    async def drop_write(*_args: Any, **_kwargs: Any) -> Any:
+        raise sqlalchemy.exc.OperationalError(
+            "INSERT INTO users ...",
+            {},
+            psycopg.errors.AdminShutdown(
+                "terminating connection\nDETAIL: Very Private Name argon2id"
+            ),
+        )
+
+    monkeypatch.setattr(sqlalchemy.ext.asyncio.AsyncSession, "commit", drop_write)
     with caplog.at_level(logging.WARNING, logger="infra2_sdk.auth"):
-        assert _register(client, display_name="Very Private Name").status_code == 503
+        answer = _register(client, display_name="Very Private Name")
+    assert (answer.status_code, answer.json()["detail"]) == (503, "Account store unavailable")
     assert "account store unavailable" in caplog.text
     assert "Very Private Name" not in caplog.text and "argon2id" not in caplog.text
+
+
+def test_schema_timeout_deadlock_and_redis_auth_errors_are_not_503(
+    stores, client, monkeypatch
+) -> None:
+    # Missing column on `users` must surface as 500, never 503 "Account store unavailable".
+    if REAL_DATABASE:
+        stores.rows("ALTER TABLE users DROP COLUMN display_name")
+        with pytest.raises(sqlalchemy.exc.ProgrammingError):
+            _register(client)
+    else:
+        stores.rows("ALTER TABLE users DROP COLUMN display_name")
+        with pytest.raises(sqlalchemy.exc.OperationalError, match="display_name"):
+            _register(client)
+
+    # Statement timeout and deadlock wrapped by SQLAlchemy must not become 503.
+    for pg_exc in (
+        psycopg.errors.QueryCanceled("statement timeout"),
+        psycopg.errors.DeadlockDetected("deadlock detected"),
+    ):
+
+        async def fail_pg(*_args: Any, _exc: Exception = pg_exc, **_kwargs: Any) -> Any:
+            raise sqlalchemy.exc.OperationalError("SELECT 1", {}, _exc)
+
+        monkeypatch.setattr(sqlalchemy.ext.asyncio.AsyncSession, "execute", fail_pg)
+        with pytest.raises(sqlalchemy.exc.OperationalError):
+            _login(client)
+
+    # Redis AuthenticationError must not become 503.
+    async def fail_redis(*_args: Any, **_kwargs: Any) -> Any:
+        raise redis.exceptions.AuthenticationError("invalid password")
+
+    monkeypatch.setattr(redis.asyncio.Redis, "get", fail_redis)
+    client.cookies.set("session", "tok")
+    with pytest.raises(redis.exceptions.AuthenticationError):
+        client.get("/api/private")
 
 
 def test_a_disabled_account_counts_each_attempt(stores) -> None:

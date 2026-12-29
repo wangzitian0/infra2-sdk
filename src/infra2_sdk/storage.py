@@ -9,12 +9,13 @@ import inspect
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
-from typing import Any, NoReturn, Self
+from typing import Any, Literal, NoReturn, Self
 from urllib.parse import urlsplit
 
 from opentelemetry import trace
@@ -1106,6 +1107,99 @@ def _is_s3_key_not_found(exc: BaseException) -> bool:
     return code == "NoSuchKey" or (status == 404 and code in {"404", "NotFound"})
 
 
+# PostgreSQL SQLSTATE codes that indicate the server cannot accept or keep a connection:
+# 08xxx connection exceptions, 57P01 admin shutdown, 57P02 crash shutdown,
+# 57P03 cannot connect now, 53300 too many connections.
+# Excludes 57014 (query_canceled / statement timeout), 40P01 (deadlock),
+# 42xxx (schema/syntax errors like undefined_column), and 23xxx (integrity violations).
+_PG_UNAVAILABLE_SQLSTATES = frozenset({"57P01", "57P02", "57P03", "53300"})
+_S3_SERVER_ERROR_CODES = frozenset({"InternalError", "ServiceUnavailable", "SlowDown"})
+
+
+def _is_psycopg_unavailable(exc: BaseException) -> bool:
+    pool_mod = sys.modules.get("psycopg_pool")
+    if pool_mod is not None:
+        pool_timeout = getattr(pool_mod, "PoolTimeout", None)
+        if pool_timeout is not None and isinstance(exc, pool_timeout):
+            return True
+    pg_mod = sys.modules.get("psycopg")
+    if pg_mod is None:
+        return False
+    pg_error = getattr(pg_mod, "Error", None)
+    if pg_error is None or not isinstance(exc, pg_error):
+        return False
+    pg_errors = getattr(pg_mod, "errors", None)
+    conn_timeout = getattr(pg_errors, "ConnectionTimeout", None) if pg_errors is not None else None
+    if conn_timeout is not None and isinstance(exc, conn_timeout):
+        return True
+    sqlstate = getattr(exc, "sqlstate", None)
+    if isinstance(sqlstate, str):
+        return sqlstate.startswith("08") or sqlstate in _PG_UNAVAILABLE_SQLSTATES
+    pg_op_error = getattr(pg_mod, "OperationalError", None)
+    # libpq raises exact psycopg.OperationalError with sqlstate=None for connect/disconnect
+    # failures; subclasses with sqlstate=None (CancellationTimeout, PipelineAborted) are excluded.
+    return pg_op_error is not None and type(exc) is pg_op_error and sqlstate is None
+
+
+def unavailable_store(exc: BaseException) -> Literal["postgres", "redis", "s3"] | None:
+    """Return the store name when ``exc`` means a store is unreachable, lost, or timed out.
+
+    Covers PostgreSQL (``psycopg``, ``psycopg_pool``, and SQLAlchemy ``DBAPIError.orig`` /
+    ``TimeoutError`` / ``DisconnectionError``), Redis (``ConnectionError`` excluding auth
+    failures, and ``TimeoutError``), and S3 (``S3UnavailableError``, botocore connection/timeout
+    errors excluding ``SSLError``, and 5xx ``ClientError``). Schema errors, constraint violations,
+    statement timeouts, deadlocks, missing S3 keys, and auth errors return ``None``.
+    """
+    if isinstance(exc, S3UnavailableError):
+        return "s3"
+    if isinstance(exc, S3NotFoundError):
+        return None
+    sa_exc = sys.modules.get("sqlalchemy.exc")
+    if sa_exc is not None:
+        if isinstance(exc, (sa_exc.TimeoutError, sa_exc.DisconnectionError)):
+            return "postgres"
+        if isinstance(exc, sa_exc.DBAPIError):
+            if getattr(exc, "connection_invalidated", False):
+                return "postgres"
+            orig = getattr(exc, "orig", None)
+            if orig is None:
+                return None
+            if isinstance(orig, (ConnectionError, TimeoutError)):
+                return "postgres"
+            return "postgres" if _is_psycopg_unavailable(orig) else None
+    if _is_psycopg_unavailable(exc):
+        return "postgres"
+    redis_exc = sys.modules.get("redis.exceptions")
+    if redis_exc is not None:
+        auth_errors = tuple(
+            cls
+            for name in ("AuthenticationError", "AuthorizationError")
+            if (cls := getattr(redis_exc, name, None)) is not None
+        )
+        if auth_errors and isinstance(exc, auth_errors):
+            return None
+        if isinstance(exc, (redis_exc.ConnectionError, redis_exc.TimeoutError)):
+            return "redis"
+    botocore_exc = sys.modules.get("botocore.exceptions")
+    if botocore_exc is not None:
+        if isinstance(exc, botocore_exc.ClientError):
+            status = _s3_http_status(exc)
+            if isinstance(status, int):
+                return "s3" if 500 <= status <= 599 else None
+            return "s3" if _s3_error_code(exc) in _S3_SERVER_ERROR_CODES else None
+        if isinstance(exc, botocore_exc.SSLError):
+            return None
+        s3_net_errors = (
+            botocore_exc.ConnectionError,
+            botocore_exc.ConnectionClosedError,
+            botocore_exc.ReadTimeoutError,
+            botocore_exc.IncompleteReadError,
+        )
+        if isinstance(exc, s3_net_errors):
+            return "s3"
+    return None
+
+
 class _S3ClientBox:
     """Lifecycle-isolated container so ``weakref.finalize`` never retains ``S3`` itself."""
 
@@ -1494,4 +1588,5 @@ __all__ = (
     "S3",
     "S3NotFoundError",
     "S3UnavailableError",
+    "unavailable_store",
 )

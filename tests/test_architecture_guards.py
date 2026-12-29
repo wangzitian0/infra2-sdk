@@ -71,7 +71,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "telemetry": {"_core", "_telemetry_runtime", "config"},
     "analytics": {"_core"},
     "http": {"_core", "telemetry"},
-    "service": {"_core", "_telemetry_runtime", "analytics", "config", "telemetry"},
+    "service": {"_core", "_telemetry_runtime", "analytics", "config", "storage", "telemetry"},
     "storage": {"_core"},
     "auth": {"_core", "http", "storage"},
     "llm": {"_core", "_llm_replay", "telemetry"},

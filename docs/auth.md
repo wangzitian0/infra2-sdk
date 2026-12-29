@@ -165,8 +165,10 @@ address at the proxy does.
 - A password hash is slow on purpose. Registration, sign-in and a change of the password hash on
   two threads of their own, so the App answers other requests in the meantime.
 - `POST /register` says when an email has an account, as sign-up without mail must.
-- Without a database or Redis address, or when a store does not answer: 503, `Account store
-  unavailable`.
+- Without a database or Redis address, or when a store is unreachable, loses its connection, or
+  times out (via `storage.unavailable_store`): 503, `Account store unavailable`, with one
+  redacted warning line. Schema errors, constraint violations, statement timeouts, deadlocks, and
+  Redis auth or command errors are not 503.
 - The logger `infra2_sdk.auth` writes `auth event=<name> user=<id or ->` with no email and no
   address: `registered`, `registration_refused`, `signed_in`, `sign_in_failed`, `login_limited`,
   `register_limited`, `password_changed`, `password_reset`, `signed_out_everywhere`,
