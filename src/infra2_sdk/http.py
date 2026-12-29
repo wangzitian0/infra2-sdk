@@ -813,7 +813,7 @@ class KeyedRateLimiter:
             if len(rates) != 1:
                 raise ValueError(f"a limit is one rate, such as 10/5minutes, not {limit!r}")
             self._rate = rates[0]
-            self._max_requests = int(self._rate.amount)
+            self._max_requests = _validate_limit(int(self._rate.amount))
         else:
             if max_requests is None or window_seconds is None:
                 raise ValueError("pass limit or both max_requests and window_seconds")
@@ -846,7 +846,7 @@ class KeyedRateLimiter:
                     self._max_requests, self._window_seconds, clock=self._clock
                 )
                 self._windows[key] = window
-        return window.acquire(cost=cost)
+            return window.acquire(cost=cost)
 
     def allow(self, key: str, *, cost: int = 1) -> bool:
         """Consume ``cost`` units for ``key`` in memory and return whether it was allowed."""

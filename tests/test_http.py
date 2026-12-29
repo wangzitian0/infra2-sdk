@@ -220,7 +220,8 @@ def test_rate_limit_window() -> None:
 async def test_keyed_rate_limiter_memory_mode_without_limits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Block the optional `limits` package completely to prove memory mode needs no extra.
+    # Block optional packages completely to prove memory mode needs no extra.
+    monkeypatch.setitem(sys.modules, "httpx", None)
     monkeypatch.setitem(sys.modules, "limits", None)
     monkeypatch.setitem(sys.modules, "limits.aio.storage", None)
     monkeypatch.setitem(sys.modules, "limits.aio.strategies", None)
@@ -294,9 +295,12 @@ async def test_keyed_rate_limiter_redis_mode_shares_budget_across_instances() ->
         with pytest.raises(RuntimeError, match="async_clear"):
             lim_a.clear("k1")
 
-        # Two instances share the same budget for one key; cost > 1 works.
+        # Two instances share the same budget for one key; cost > 1 leaves exact remaining budget.
         assert await lim_a.async_hit("user:1", cost=2) == (True, 0.0)
         allowed, retry = await lim_b.async_hit("user:1", cost=2)
+        assert allowed is False and 0.0 < retry <= 60.0
+        assert await lim_b.async_hit("user:1", cost=1) == (True, 0.0)
+        allowed, retry = await lim_a.async_hit("user:1", cost=1)
         assert allowed is False and 0.0 < retry <= 60.0
         # A different key keeps its own budget.
         assert await lim_b.async_hit("user:2", cost=3) == (True, 0.0)
@@ -305,6 +309,8 @@ async def test_keyed_rate_limiter_redis_mode_shares_budget_across_instances() ->
         assert await lim_b.async_hit("user:1", cost=3) == (True, 0.0)
 
         # Redis mode validation checks.
+        with pytest.raises(ValueError):
+            KeyedRateLimiter(limit="0/minute", redis_client=client_a)
         with pytest.raises(ValueError, match="cost"):
             await lim_a.async_hit("user:1", cost=4)
         with pytest.raises(ValueError, match="cost"):
