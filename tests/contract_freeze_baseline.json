@@ -30,6 +30,7 @@
     "llm.stream_text",
     "service.CheckDetail",
     "service.HealthResponse",
+    "service.HealthVerdict",
     "service.ProbeResult",
     "service.init_service",
     "service.serve",

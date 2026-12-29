@@ -31,6 +31,13 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   removed (#523).
 - **`testkit`**: documented in `docs/testkit.md` that the `database` / `migrated_database` fixtures require the `postgres` extra (`infra2-sdk[postgres]`) and that a stopped optional stand-in started by service name (without `COMPOSE_PROFILES`) reads `skip <name>: not started` while one enabled in `COMPOSE_PROFILES` fails the check (#563).
 
+### Fixed
+
+- **`service`**: added `HealthVerdict` and `HealthResponse.verdicts` (default empty list), and
+  updated `HealthResponse.critical_failures()` to include failing critical entries from `verdicts`
+  and extra `nightly_verdicts` (treating `ok: null` as a failure, not a pass, and validating
+  non-list `nightly_verdicts` such as `"unknown"` cleanly) (#454).
+
 ## [4.19.1] - 2026-12-29
 
 ### Added

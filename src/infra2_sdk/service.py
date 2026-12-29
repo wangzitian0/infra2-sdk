@@ -24,7 +24,7 @@ from typing import Any
 from uuid import UUID
 
 from opentelemetry import trace
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from infra2_sdk._core import (
     API_HEALTH_PATH,
@@ -347,6 +347,16 @@ class CheckDetail(BaseModel):
     critical: bool = False
 
 
+class HealthVerdict(BaseModel):
+    """One non-probe verdict inside a ``/health`` response body."""
+
+    model_config = ConfigDict(frozen=True, extra="allow")
+
+    name: str
+    ok: bool | None = None
+    critical: bool = False
+
+
 class HealthResponse(BaseModel):
     """Response body of ``/health`` and ``/api/health``."""
 
@@ -358,13 +368,31 @@ class HealthResponse(BaseModel):
     git_sha: str
     image_digest: str | None = None
     checks: dict[str, CheckDetail]
+    verdicts: list[HealthVerdict] = Field(default_factory=list)
     reasons: list[str]
 
     def critical_failures(self) -> tuple[str, ...]:
-        """Sorted names of checks marked ``critical=True`` that failed."""
-        return tuple(
-            sorted(name for name, check in self.checks.items() if check.critical and not check.ok)
+        """Sorted names of critical probe checks, verdicts, and ``nightly_verdicts`` that failed.
+
+        On non-probe verdicts (``verdicts`` and extra ``nightly_verdicts``), ``ok=None`` counts
+        as a failure, not a pass.
+        """
+        failures = {
+            name for name, check in self.checks.items() if check.critical and check.ok is not True
+        }
+        failures.update(
+            verdict.name for verdict in self.verdicts if verdict.critical and verdict.ok is not True
         )
+        nv = (self.__pydantic_extra__ or {}).get("nightly_verdicts")
+        if isinstance(nv, list):
+            for item in nv:
+                if not isinstance(item, Mapping):
+                    continue
+                v_name = str(item.get("check") or item.get("name") or "").strip()
+                is_crit = (item.get("critical") is True) or (item.get("kind") == "critical")
+                if v_name and is_crit and item.get("ok") is not True:
+                    failures.add(v_name)
+        return tuple(sorted(failures))
 
 
 async def _rid_middleware(inner: Any, scope: Any, receive: Any, send: Any) -> None:
@@ -710,6 +738,7 @@ def __dir__() -> list[str]:
 __all__ = (
     "CheckDetail",
     "HealthResponse",
+    "HealthVerdict",
     "ProbeResult",
     "init_service",
     "serve",

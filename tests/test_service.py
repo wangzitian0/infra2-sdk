@@ -20,6 +20,7 @@ from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.service import (
     CheckDetail,
     HealthResponse,
+    HealthVerdict,
     ProbeResult,
     init_service,
     serve,
@@ -935,3 +936,70 @@ def test_critical_health_verdicts_and_backward_compatible_parsing(
         assert parsed.checks["postgres"].critical is True
         assert parsed.checks["redis"].critical is False
         assert parsed.critical_failures() == ()
+
+
+def test_critical_failures_cover_non_probe_verdicts_and_nightly_verdicts() -> None:
+    base_body: dict[str, Any] = {
+        "status": "healthy",
+        "service": "truealpha",
+        "version": "1.0.0",
+        "git_sha": "abc1234",
+        "checks": {
+            "postgres": {"ok": True, "detail": "ok", "duration_ms": 1.0, "critical": True},
+        },
+        "reasons": [],
+    }
+
+    # Exact truealpha 2026-12-17 shape: status healthy, checks ok, failing critical nightly verdict.
+    ta_body = {
+        **base_body,
+        "nightly_verdicts": [
+            {
+                "check": "output_invariants",
+                "ran_at": "2026-12-17T02:00:00+00:00",
+                "ok": False,
+                "summary": "1 invariant failed",
+                "kind": "critical",
+            }
+        ],
+    }
+    parsed_ta = HealthResponse.model_validate(ta_body)
+    assert parsed_ta.status == "healthy"
+    assert parsed_ta.critical_failures() == ("output_invariants",)
+
+    # nightly_verdicts entry with ok=None and kind="critical" counts as failing;
+    # non-critical or passing entries are excluded; critical=True with name key also works.
+    nv_mixed = {
+        **base_body,
+        "nightly_verdicts": [
+            {"check": "unknown_crit", "ok": None, "kind": "critical"},
+            {"name": "bool_crit", "ok": False, "critical": True},
+            {"check": "ok_crit", "ok": True, "kind": "critical"},
+            {"check": "non_crit_fail", "ok": False, "kind": "advisory"},
+            "not-a-mapping",
+        ],
+    }
+    assert HealthResponse.model_validate(nv_mixed).critical_failures() == (
+        "bool_crit",
+        "unknown_crit",
+    )
+
+    # SDK-owned verdicts list: critical+None and critical+False fail;
+    # critical+True and non-critical+False are excluded.
+    verdicts_body = {
+        **base_body,
+        "verdicts": [
+            {"name": "v_null_crit", "ok": None, "critical": True, "summary": "missing run"},
+            {"name": "v_false_crit", "ok": False, "critical": True},
+            {"name": "v_true_crit", "ok": True, "critical": True},
+            {"name": "v_false_noncrit", "ok": False, "critical": False},
+        ],
+    }
+    parsed_verdicts = HealthResponse.model_validate(verdicts_body)
+    assert all(isinstance(v, HealthVerdict) for v in parsed_verdicts.verdicts)
+    assert parsed_verdicts.critical_failures() == ("v_false_crit", "v_null_crit")
+
+    # Non-list nightly_verdicts (e.g., "unknown" when DB is unreachable) validates cleanly.
+    unknown_body = {**base_body, "nightly_verdicts": "unknown"}
+    parsed_unknown = HealthResponse.model_validate(unknown_body)
+    assert parsed_unknown.critical_failures() == ()
