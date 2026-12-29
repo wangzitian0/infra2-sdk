@@ -19,19 +19,23 @@ import os
 import re
 import secrets
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from email import policy as email_policy
+from email.parser import BytesParser
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, parse_qs, urlsplit, urlunsplit
 
-_STANDINS = ("postgres", "redis", "s3", "otlp", "openpanel", "llm", "prefect")
-_PROFILES = ("openpanel", "llm", "prefect")
+_STANDINS = ("postgres", "redis", "s3", "otlp", "openpanel", "llm", "prefect", "mail")
+_PROFILES = ("openpanel", "llm", "prefect", "mail")
 _SIGNALS = (("traces", "resourceSpans"), ("metrics", "resourceMetrics"), ("logs", "resourceLogs"))
 _OPENPANEL_FILES = {
     "/healthcheck": ("application/json", b'{"ok":true}'),
@@ -99,7 +103,189 @@ def _signals(file: Path) -> dict[str, list[str]]:
     return {name: sorted(signals) for name, signals in found.items()}
 
 
-def _serve(kind: str, host: str, port: int, signals_file: Path, recordings: Path | None) -> None:
+def _extract_smtp_addr(arg: str) -> str:
+    _, sep, rest = arg.partition(":")
+    text = (rest if sep else arg).strip()
+    if text.startswith("<") and ">" in text:
+        text = text[1 : text.index(">")]
+    return text.strip().split()[0] if text.strip() else ""
+
+
+def _serve_mail(host: str, smtp_port: int, http_port: int) -> None:
+    lock = threading.Lock()
+    accepted: list[dict[str, Any]] = []
+    messages: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
+    refused: list[dict[str, str]] = []
+
+    class SmtpServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    class SmtpHandler(socketserver.StreamRequestHandler):
+        def _reply(self, line: str) -> None:
+            self.wfile.write(f"{line}\r\n".encode("ascii", errors="replace"))
+            self.wfile.flush()
+
+        def handle(self) -> None:
+            self._reply("220 testkit SMTP ready")
+            mail_from = ""
+            recipients: list[str] = []
+            while raw_line := self.rfile.readline():
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                upper = line.upper()
+                if upper.startswith("EHLO"):
+                    self._reply("250-testkit")
+                    self._reply("250 AUTH PLAIN LOGIN")
+                elif upper.startswith("HELO"):
+                    self._reply("250 testkit")
+                elif upper.startswith("AUTH PLAIN"):
+                    parts = line.split(None, 2)
+                    if len(parts) < 3:
+                        self._reply("334 ")
+                        self.rfile.readline()
+                    self._reply("235 2.7.0 Authentication successful")
+                elif upper.startswith("AUTH LOGIN"):
+                    self._reply("334 VXNlcm5hbWU6")
+                    self.rfile.readline()
+                    self._reply("334 UGFzc3dvcmQ6")
+                    self.rfile.readline()
+                    self._reply("235 2.7.0 Authentication successful")
+                elif upper.startswith("MAIL FROM"):
+                    mail_from = _extract_smtp_addr(line)
+                    recipients = []
+                    self._reply("250 OK")
+                elif upper.startswith("RCPT TO"):
+                    recipients.append(_extract_smtp_addr(line))
+                    self._reply("250 OK")
+                elif upper == "DATA":
+                    self._reply("354 End data with <CR><LF>.<CR><LF>")
+                    data_lines: list[bytes] = []
+                    while chunk := self.rfile.readline():
+                        if chunk in (b".\r\n", b".\n"):
+                            break
+                        if chunk.startswith(b".."):
+                            chunk = chunk[1:]
+                        data_lines.append(chunk)
+                    raw_bytes = b"".join(data_lines)
+                    parsed = BytesParser(policy=email_policy.default).parsebytes(raw_bytes)
+                    subject = str(parsed.get("Subject") or "")
+                    body_part = parsed.get_body(preferencelist=("plain", "html"))
+                    if body_part is not None:
+                        body_text = body_part.get_content()
+                    else:
+                        payload = parsed.get_payload()
+                        body_text = str(payload) if payload is not None else ""
+                    entry = {
+                        "from": mail_from,
+                        "to": list(recipients),
+                        "subject": subject,
+                        "body": body_text,
+                        "raw": raw_bytes.decode("utf-8", errors="replace"),
+                    }
+                    with lock:
+                        if subject == _CHECK:
+                            checks.append({"kind": "smtp", "message": entry})
+                        else:
+                            messages.append(entry)
+                    mail_from = ""
+                    recipients = []
+                    self._reply("250 2.0.0 OK")
+                elif upper == "RSET":
+                    mail_from = ""
+                    recipients = []
+                    self._reply("250 OK")
+                elif upper == "NOOP":
+                    self._reply("250 OK")
+                elif upper == "QUIT":
+                    self._reply("221 Bye")
+                    break
+                else:
+                    self._reply("500 Syntax error")
+
+    class HttpHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def _send(self, status: int, content_type: str, payload: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _json(self, status: int, value: object) -> None:
+            self._send(status, "application/json", json.dumps(value).encode())
+
+        def do_GET(self) -> None:
+            with lock:
+                if self.path == "/received":
+                    self._json(
+                        200,
+                        {
+                            "accepted": list(accepted),
+                            "messages": list(messages),
+                            "refused": list(refused),
+                        },
+                    )
+                elif self.path == "/messages":
+                    self._json(200, list(messages))
+                elif self.path == "/checks":
+                    self._json(200, list(checks))
+                else:
+                    self._json(404, {"error": f"no GET {self.path}"})
+
+        def do_POST(self) -> None:
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if self.path != "/received":
+                with lock:
+                    refused.append({"path": self.path, "why": "messages go to /received"})
+                self._json(404, {"error": {"message": "messages go to /received"}})
+                return
+            try:
+                body = _object(raw)
+            except _Refused as error:
+                with lock:
+                    refused.append({"path": self.path, "why": str(error)})
+                self._json(error.status, {"error": {"message": str(error)}})
+                return
+            record = {"path": self.path, "body": body}
+            with lock:
+                if body.get("title") == _CHECK:
+                    checks.append(record)
+                else:
+                    accepted.append(record)
+            self._send(200, "application/json", b"{}")
+
+    smtp_server = SmtpServer((host, smtp_port), SmtpHandler)
+    http_server = ThreadingHTTPServer((host, http_port), HttpHandler)
+    http_server.daemon_threads = True
+    smtp_thread = threading.Thread(target=smtp_server.serve_forever, daemon=True)
+    smtp_thread.start()
+    print(
+        f"testkit mail on port {smtp_server.server_address[1]} "
+        f"http_port {http_server.server_address[1]}",
+        flush=True,
+    )
+    try:
+        http_server.serve_forever()
+    finally:
+        http_server.server_close()
+        smtp_server.shutdown()
+        smtp_server.server_close()
+
+
+def _serve(
+    kind: str,
+    host: str,
+    port: int,
+    signals_file: Path,
+    recordings: Path | None,
+    http_port: int = 8025,
+) -> None:
+    if kind == "mail":
+        _serve_mail(host, port, http_port)
+        return
     if kind == "llm":
         from infra2_sdk import _llm_replay
 
@@ -201,9 +387,15 @@ def _main(argv: Sequence[str] | None = None) -> int:
     commands.add_parser("down", help="remove the stand-ins and their data")
     commands.add_parser("compose-file", help="print the path of the compose file")
     serve = commands.add_parser("serve", help="run one receiver (the compose file does this)")
-    serve.add_argument("kind", choices=("openpanel", "llm", "otlp"))
+    serve.add_argument("kind", choices=("openpanel", "llm", "otlp", "mail"))
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, required=True, help="0 takes a free port")
+    serve.add_argument(
+        "--http-port",
+        type=int,
+        default=8025,
+        help="HTTP receiver port for mail (0 takes a free port)",
+    )
     serve.add_argument("--signals-file", type=Path, default=Path("/data/signals.jsonl"))
     serve.add_argument(
         "--recordings",
@@ -215,7 +407,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "serve":
         try:
-            _serve(args.kind, args.host, args.port, args.signals_file, args.recordings)
+            _serve(
+                args.kind,
+                args.host,
+                args.port,
+                args.signals_file,
+                args.recordings,
+                http_port=args.http_port,
+            )
         except ValueError as exc:
             parser.error(str(exc))
     elif args.command == "compose-file":

@@ -31,6 +31,7 @@
     "llm.LlmSettings",
     "llm.create_llm_agent",
     "llm.stream_text",
+    "notify.Notify",
     "service.CheckDetail",
     "service.HealthResponse",
     "service.HealthVerdict",

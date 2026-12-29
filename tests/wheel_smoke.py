@@ -23,6 +23,7 @@ _SUPPORTED = (
     "auth",
     "llm",
     "jobs",
+    "notify",
     "all",
 )
 
@@ -308,6 +309,18 @@ def _check_jobs() -> None:
     assert jobs.schedule_deployment_name(sched.kind) == "wheel-smoke-sched-sweep"
 
 
+def _check_notify() -> None:
+    import apprise
+
+    from infra2_sdk.notify import Notify
+
+    notifier = Notify("mail=mailto://user:pass@smtp.example.com:587?from=s@example.com")
+    assert notifier.tags == ("mail",)
+    assert "pass" not in repr(notifier)
+    assert notifier.probe().ok is True
+    assert apprise.Apprise().add("feishu://smoke-token-123456") is True
+
+
 def _check_all() -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -353,6 +366,7 @@ def main(extra: str) -> None:
         "auth": (_check_core, _check_auth),
         "llm": (_check_core, _check_llm),
         "jobs": (_check_core, _check_jobs),
+        "notify": (_check_core, _check_notify),
         "all": (
             _check_core,
             _check_telemetry,
@@ -364,6 +378,7 @@ def main(extra: str) -> None:
             _check_auth,
             _check_llm,
             _check_jobs,
+            _check_notify,
             _check_all,
         ),
     }

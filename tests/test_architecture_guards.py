@@ -32,6 +32,7 @@ EXPECTED_MODULES = (
     "auth",
     "llm",
     "jobs",
+    "notify",
     "delivery",
     "testkit",
 )
@@ -64,7 +65,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "_runner": {"_core"},
     "_schema_gate": {"_core"},
     "_telemetry_runtime": {"_core"},
-    "_testkit_check": {"analytics", "llm", "storage", "telemetry"},
+    "_testkit_check": {"analytics", "llm", "notify", "storage", "telemetry"},
     "_testkit_pytest": {"testkit"},
     "config": {"_core"},
     "telemetry": {"_core", "_telemetry_runtime", "config"},
@@ -75,12 +76,25 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "auth": {"_core", "http", "storage"},
     "llm": {"_core", "_llm_replay", "telemetry"},
     "jobs": {"_core", "telemetry"},
+    "notify": {"_core"},
     "delivery": {"_core", "_runner", "_schema_gate", "config"},
     "testkit": {"_llm_replay"},
 }
 
 EXPECTED_EXTRAS = frozenset(
-    {"telemetry", "http", "fastapi", "postgres", "redis", "s3", "auth", "llm", "jobs", "all"}
+    {
+        "telemetry",
+        "http",
+        "fastapi",
+        "postgres",
+        "redis",
+        "s3",
+        "auth",
+        "llm",
+        "jobs",
+        "notify",
+        "all",
+    }
 )
 
 
@@ -246,7 +260,7 @@ def test_readme_and_module_documents_match_the_code() -> None:
     image = f"${{TESTKIT_IMAGE:-ghcr.io/wangzitian0/infra2-testkit:v{version}}}"
     testkit = (ROOT / "src/infra2_sdk/data/testkit.yaml").read_text(encoding="utf-8")
     services = yaml.safe_load(testkit)["services"]
-    for name in ("otlp-signals", "openpanel", "llm"):
+    for name in ("otlp-signals", "openpanel", "llm", "mail"):
         assert services[name]["image"] == image, name
     devenv_image = f"${{TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v{version}}}"
     assert devenv_image in (ROOT / "starter" / ".devcontainer" / "compose.yaml").read_text(

@@ -17,6 +17,7 @@ from typing import Any
 
 from infra2_sdk.analytics import track_event
 from infra2_sdk.llm import LlmSettings, create_llm_agent
+from infra2_sdk.notify import Notify
 from infra2_sdk.storage import S3, Postgres, ProbeResult, Redis
 from infra2_sdk.telemetry import Telemetry, redact
 
@@ -107,6 +108,18 @@ def _prefect() -> str:
     return "made, read and deleted a variable"
 
 
+def _mail() -> str:
+    mark = f"m-{secrets.token_hex(4)}"
+    notifier = Notify.from_env(os.environ)
+    notifier.send("webhook", _CHECK, mark)
+    notifier.send("mail", _CHECK, mark, recipient="check@example.test")
+    checks_url = os.environ.get("TESTKIT_MAIL_URL", "http://mail:8025").rstrip("/")
+    seen = json.dumps(_call("GET", f"{checks_url}/checks"))
+    if mark not in seen or "check@example.test" not in seen:
+        raise RuntimeError("the mail stand-in did not keep the check messages")
+    return "sent a json and a mail message and read them from the stand-in"
+
+
 _CHECKS: dict[str, Callable[[], str]] = {
     "postgres": _postgres,
     "redis": _redis,
@@ -115,11 +128,13 @@ _CHECKS: dict[str, Callable[[], str]] = {
     "openpanel": _openpanel,
     "llm": _llm,
     "prefect": _prefect,
+    "mail": _mail,
 }
 _OPTIONAL_DEFAULTS: dict[str, tuple[str, str]] = {
     "openpanel": ("OPENPANEL_API_URL", "http://openpanel:4400"),
     "llm": ("LLM_BASE_URL", "http://llm:8081/v1"),
     "prefect": ("PREFECT_API_URL", "http://prefect:4200/api"),
+    "mail": ("TESTKIT_MAIL_URL", "http://mail:8025"),
 }
 
 

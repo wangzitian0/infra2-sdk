@@ -136,7 +136,7 @@ jobs:
             return "$rc"
           }
           pids=()
-          for extra in core telemetry http fastapi postgres redis s3 auth llm jobs all; do
+          for extra in core telemetry http fastapi postgres redis s3 auth llm jobs notify all; do
             run_extra "$extra" &
             pids+=("$!")
             if [ "${#pids[@]}" -ge 3 ]; then
@@ -282,7 +282,7 @@ jobs:
           cd "$RUNNER_TEMP"
           uv venv venv
           uv pip install --python venv/bin/python "$wheel"
-          venv/bin/python -m infra2_sdk.testkit up postgres redis s3 otlp openpanel llm prefect
+          venv/bin/python -m infra2_sdk.testkit up postgres redis s3 otlp openpanel llm prefect mail
           venv/bin/python -m infra2_sdk.testkit down
           mkdir app
           cd app
@@ -347,7 +347,7 @@ jobs:
           grep -q "ghcr.io/wangzitian0/infra2-testkit-oci-check:${GITHUB_SHA:0:7}" "$RUNNER_TEMP/app-images.out"
           curl --fail --silent http://127.0.0.1:8000/health
           running="$(docker compose ps --services)"
-          for optional in openpanel llm prefect; do
+          for optional in openpanel llm prefect mail; do
             ! printf '%s\n' "$running" | grep -qx "$optional"
           done
           docker compose down --volumes
@@ -366,10 +366,11 @@ jobs:
           docker compose up --build --wait
           docker compose logs --no-log-prefix check | grep -Fx 'testkit check passed: 4 components'
           curl --fail --silent http://127.0.0.1:8000/health
-          COMPOSE_PROFILES=openpanel,llm,prefect docker compose up --wait prefect openpanel llm
-          COMPOSE_PROFILES=openpanel,llm,prefect docker compose run --rm check | tee "$RUNNER_TEMP/check-all.log"
+          COMPOSE_PROFILES=openpanel,llm,prefect,mail docker compose up --wait prefect openpanel llm mail
+          COMPOSE_PROFILES=openpanel,llm,prefect,mail docker compose run --rm check | tee "$RUNNER_TEMP/check-all.log"
           grep -E '^ok +openpanel ' "$RUNNER_TEMP/check-all.log"
           grep -E '^ok +llm ' "$RUNNER_TEMP/check-all.log"
+          grep -E '^ok +mail ' "$RUNNER_TEMP/check-all.log"
           cat > Dockerfile <<'DOCKERFILE'
           FROM python:3.12-slim
           RUN mkdir /srv/app && printf '%s\n' '{"status":"degraded"}' > /srv/app/health
@@ -389,7 +390,7 @@ jobs:
           echo "degraded up: exit_code=$degraded_code app_health=$app_health"
           test "$degraded_code" -ne 0
           test "$app_health" = unhealthy
-          COMPOSE_PROFILES=openpanel,llm,prefect docker compose down --volumes
+          COMPOSE_PROFILES=openpanel,llm,prefect,mail docker compose down --volumes
       - name: Log in to GHCR
         if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
@@ -557,7 +558,7 @@ jobs:
           set -euo pipefail
           app="$RUNNER_TEMP/starter-devenv"
           docker compose --project-name starter-devenv \
-            --profile openpanel --profile llm --profile prefect \
+            --profile openpanel --profile llm --profile prefect --profile mail \
             down --volumes --remove-orphans || true
           ids="$(docker ps -aq --filter "label=devcontainer.local_folder=$app"; docker ps -aq --filter "label=com.docker.compose.project=starter-devenv")"
           if [ -n "$ids" ]; then
@@ -588,7 +589,7 @@ jobs:
         run: |
           set -euo pipefail
           docker compose -f canary/todo/compose.yaml -f canary/todo/.devcontainer/compose.yaml \
-            --profile openpanel --profile llm --profile prefect \
+            --profile openpanel --profile llm --profile prefect --profile mail \
             down --volumes --remove-orphans || true
           ids="$(docker ps -aq --filter "label=devcontainer.local_folder=$GITHUB_WORKSPACE/canary/todo")"
           if [ -n "$ids" ]; then

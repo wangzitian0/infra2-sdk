@@ -1,0 +1,232 @@
+"""Black-box tests for `infra2_sdk.notify` (Apprise-backed notifications and anti-injection)."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import apprise
+import pytest
+
+from infra2_sdk.notify import Notify
+
+CLI = [sys.executable, "-m", "infra2_sdk.testkit"]
+
+
+@contextmanager
+def _mail_standin() -> Iterator[tuple[int, str]]:
+    with subprocess.Popen(
+        [*CLI, "serve", "mail", "--port", "0", "--http-port", "0"],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        try:
+            line = process.stdout.readline()
+            smtp_port = int(re.search(r"port (\d+)", line).group(1))
+            http_port = int(re.search(r"http_port (\d+)", line).group(1))
+            yield smtp_port, f"http://127.0.0.1:{http_port}"
+        finally:
+            process.kill()
+
+
+def _get_json(url: str) -> Any:
+    with urllib.request.urlopen(url, timeout=10) as response:
+        return json.loads(response.read())
+
+
+def test_json_send_and_async_send_deliver_title_and_body() -> None:
+    with _mail_standin() as (_smtp_port, http_url):
+        host_port = http_url.removeprefix("http://")
+        notifier = Notify(f"# comment line\n\nwebhook=json://{host_port}/received\n")
+        assert notifier.tags == ("webhook",)
+        assert notifier.probe().ok is True
+        notifier.send("webhook", "Deploy done", "Release v4.19.2 is healthy")
+        seen = _get_json(f"{http_url}/received")
+        assert len(seen["accepted"]) == 1
+        body = seen["accepted"][0]["body"]
+        assert body["title"] == "Deploy done"
+        assert body["message"] == "Release v4.19.2 is healthy"
+
+
+async def test_asend_delivers_message() -> None:
+    with _mail_standin() as (_smtp_port, http_url):
+        host_port = http_url.removeprefix("http://")
+        notifier = Notify.from_env({"NOTIFY_URLS": f"hook=json://{host_port}/received"})
+        await notifier.asend("hook", "Async title", "Async body")
+        seen = _get_json(f"{http_url}/received")
+        assert len(seen["accepted"]) == 1
+        assert seen["accepted"][0]["body"]["title"] == "Async title"
+        assert seen["accepted"][0]["body"]["message"] == "Async body"
+
+
+def test_mailto_with_recipient_ignores_url_to_cc_bcc_and_path() -> None:
+    with _mail_standin() as (smtp_port, http_url):
+        url = (
+            f"mailto://127.0.0.1:{smtp_port}/path-evil@example.com"
+            "?from=sender@example.com"
+            "&to=orig@example.com"
+            "&cc=spy@example.com"
+            "&bcc=evil@example.com"
+        )
+        notifier = Notify(f"mail={url}")
+        notifier.send("mail", "Verify account", "Welcome aboard", recipient="alice@example.com")
+
+        seen = _get_json(f"{http_url}/received")
+        assert len(seen["messages"]) == 1
+        msg = seen["messages"][0]
+        assert msg["to"] == ["alice@example.com"]
+        assert msg["subject"] == "Verify account"
+        assert "Welcome aboard" in msg["body"]
+        assert "evil@example.com" not in msg["raw"]
+        assert "spy@example.com" not in msg["raw"]
+        assert "path-evil@example.com" not in msg["raw"]
+
+
+@pytest.mark.parametrize(
+    "bad_recipient",
+    [
+        "a&smtp=127.0.0.1&port=1&to=z@example.com",
+        "a@example.com,b@example.com",
+        "a@example.com%2Cb@example.com",
+        "a@example.com;b@example.com",
+        "a@example.com\r\nb@example.com",
+        "Alice <alice@example.com>",
+        "not-an-email",
+        "a..b@example.com",
+    ],
+)
+def test_recipient_injection_and_multi_recipient_are_refused(bad_recipient: str) -> None:
+    with _mail_standin() as (smtp_port, http_url):
+        notifier = Notify(f"mail=mailto://127.0.0.1:{smtp_port}?from=sender@example.com")
+        with pytest.raises(ValueError):
+            notifier.send("mail", "Blocked", "Must not send", recipient=bad_recipient)
+        seen = _get_json(f"{http_url}/received")
+        assert seen["messages"] == []
+
+
+def test_recipient_on_non_mail_channel_is_refused() -> None:
+    with _mail_standin() as (_smtp_port, http_url):
+        host_port = http_url.removeprefix("http://")
+        notifier = Notify(f"webhook=json://{host_port}/received")
+        with pytest.raises(ValueError, match="mail channel"):
+            notifier.send("webhook", "Blocked", "Must not send", recipient="alice@example.com")
+        assert _get_json(f"{http_url}/received")["accepted"] == []
+
+
+def test_post_parse_guard_refuses_tampered_server_or_recipients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_apprise = apprise.Apprise
+    calls = {"count": 0, "notify": 0}
+
+    class _TamperedApprise:
+        def __init__(self) -> None:
+            self._inner = real_apprise()
+            calls["count"] += 1
+            self._is_second = calls["count"] == 2
+
+        def add(self, url: str) -> bool:
+            ok = self._inner.add(url)
+            if ok and self._is_second:
+                plugin = list(self._inner)[0]
+                plugin.smtp_host = "attacker.example.com"
+            return ok
+
+        def __len__(self) -> int:
+            return len(self._inner)
+
+        def __iter__(self):
+            return iter(self._inner)
+
+        def notify(self, **kwargs: Any) -> bool:
+            calls["notify"] += 1
+            return True
+
+    monkeypatch.setattr(apprise, "Apprise", _TamperedApprise)
+    notifier = Notify("mail=mailto://127.0.0.1:2525?from=sender@example.com")
+    with pytest.raises(ValueError, match="SMTP server verification failed"):
+        notifier.send("mail", "Blocked", "Must not send", recipient="alice@example.com")
+    assert calls["notify"] == 0
+
+
+def test_unknown_tag_and_redacted_failures_and_repr() -> None:
+    secret_token = "SuperSecretFeishuToken987654"
+    secret_pass = "VerySecretSmtpPass123456"
+    notifier = Notify(
+        f"mail=mailto://user:{secret_pass}@127.0.0.1:1?from=s@example.com&to=a@example.com\n"
+        f"feishu=feishu://{secret_token}\n"
+        "badjson=json://127.0.0.1:1/received?rto=0.2&cto=0.2&retry=0\n"
+    )
+    rendered = repr(notifier)
+    assert secret_token not in rendered
+    assert secret_pass not in rendered
+    assert "badjson" in rendered
+
+    with pytest.raises(ValueError, match="missing-tag") as exc_info:
+        notifier.send("missing-tag", "Hi", "Body")
+    assert secret_token not in str(exc_info.value)
+    assert secret_pass not in str(exc_info.value)
+
+    with pytest.raises(RuntimeError, match="badjson") as fail_info:
+        notifier.send("badjson", "Hi", "Body")
+    assert secret_token not in str(fail_info.value)
+    assert secret_pass not in str(fail_info.value)
+    assert "127.0.0.1:1" not in str(fail_info.value)
+
+
+def test_exception_from_apprise_is_redacted(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret_token = "UniqueSecretWebhookTokenABC123"
+    real_apprise = apprise.Apprise
+
+    class _ExplodingApprise:
+        def __init__(self) -> None:
+            self._inner = real_apprise()
+
+        def add(self, url: str) -> bool:
+            return self._inner.add(url)
+
+        def __len__(self) -> int:
+            return len(self._inner)
+
+        def __iter__(self):
+            return iter(self._inner)
+
+        def notify(self, **kwargs: Any) -> bool:
+            raise OSError(f"failed talking to feishu://{secret_token}")
+
+    monkeypatch.setattr(apprise, "Apprise", _ExplodingApprise)
+    notifier = Notify(f"ops=feishu://{secret_token}")
+    with pytest.raises(RuntimeError, match="ops") as exc_info:
+        notifier.send("ops", "Alert", "Body")
+    assert secret_token not in str(exc_info.value)
+
+
+def test_apprise_accepts_mailto_feishu_and_discord_urls() -> None:
+    samples = (
+        "mailto://user:pass@smtp.example.com:587?from=sender@example.com&to=alice@example.com",
+        "feishu://exampletoken123456",
+        "discord://123456789012345678/abcdefghijklmnopqrstuvwxyz",
+    )
+    for url in samples:
+        instance = apprise.Apprise()
+        assert instance.add(url) is True, url
+
+
+def test_empty_notify_probe_and_malformed_channels_text() -> None:
+    empty = Notify("")
+    assert empty.tags == ()
+    probe = empty.probe()
+    assert probe.ok is False
+    assert "NOTIFY_URLS" in probe.detail
+
+    with pytest.raises(ValueError, match="line 1"):
+        Notify("missing-equals-secret-token")
+    with pytest.raises(ValueError, match="line 1") as exc_info:
+        Notify("bad tag=feishu://secret123456")
+    assert "secret123456" not in str(exc_info.value)

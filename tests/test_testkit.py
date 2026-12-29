@@ -168,7 +168,7 @@ def test_the_check_names_what_is_broken_and_an_app_test_does_not_see_its_request
         )
         lines = [line.split()[:2] for line in run.stdout.splitlines()]
         assert run.returncode == 1, run.stderr
-        assert lines[:7] == [
+        assert lines[:8] == [
             ["FAIL", "postgres"],
             ["FAIL", "redis"],
             ["FAIL", "s3"],
@@ -176,8 +176,9 @@ def test_the_check_names_what_is_broken_and_an_app_test_does_not_see_its_request
             ["ok", "openpanel"],
             ["ok", "llm"],
             ["FAIL", "prefect"],
+            ["FAIL", "mail"],
         ], run.stdout
-        assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout
+        assert "testkit check FAILED: postgres, redis, s3, otlp, prefect, mail" in run.stdout
         for url in (llm, openpanel):
             assert get(f"{url}/received") == {"accepted": [], "refused": []}
             assert len(get(f"{url}/checks")) == 1
@@ -216,7 +217,8 @@ def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> 
     assert up == f"{prefix} up --detach --wait --force-recreate otlp otlp-signals s3"
     assert (
         run("down")
-        == f"{prefix} --profile openpanel --profile llm --profile prefect down --volumes"
+        == f"{prefix} --profile openpanel --profile llm --profile prefect --profile mail"
+        " down --volumes"
     )
     # Another directory is another project, also under the same name.
     other = tmp_path / "other" / tmp_path.name
@@ -388,7 +390,12 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> Non
     # 4. Without TESTKIT_APP_TEMPLATE, even an empty URL is not skipped.
     run, lines = run_check(TESTKIT_APP_TEMPLATE="", OPENPANEL_API_URL="")
     assert run.returncode == 1, run.stderr
-    assert lines[4:7] == [["FAIL", "openpanel"], ["FAIL", "llm"], ["FAIL", "prefect"]], run.stdout
+    assert lines[4:8] == [
+        ["FAIL", "openpanel"],
+        ["FAIL", "llm"],
+        ["FAIL", "prefect"],
+        ["FAIL", "mail"],
+    ], run.stdout
 
 
 def test_only_llm_replay_serves_http_for_the_model() -> None:
@@ -697,5 +704,51 @@ def test_testkit_copied_script_serves_llm_like_dockerfile(tmp_path: Path) -> Non
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.load(resp)
             assert data["choices"][0]["message"]["content"] == "from-script"
+        finally:
+            process.kill()
+
+
+def test_mail_standin_receives_json_and_smtp_and_isolates_checks() -> None:
+    """`serve mail` accepts both `POST /received` JSON messages and SMTP mail."""
+    import smtplib
+
+    with subprocess.Popen(
+        [*CLI, "serve", "mail", "--port", "0", "--http-port", "0"],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        try:
+            line = process.stdout.readline()
+            smtp_port = int(re.search(r"port (\d+)", line).group(1))
+            http_port = int(re.search(r"http_port (\d+)", line).group(1))
+            url = f"http://127.0.0.1:{http_port}"
+
+            payload = json.dumps({"title": "Alert", "message": "disk full"}).encode()
+            assert post(f"{url}/received", payload, {"Content-Type": "application/json"}) == 200
+            check_payload = json.dumps({"title": "testkit-check", "message": "probe"}).encode()
+            assert (
+                post(f"{url}/received", check_payload, {"Content-Type": "application/json"}) == 200
+            )
+            assert post(f"{url}/wrong", payload, {"Content-Type": "application/json"}) == 404
+            assert post(f"{url}/received", b"not-json", {}) == 400
+
+            with smtplib.SMTP("127.0.0.1", smtp_port, timeout=5) as smtp:
+                smtp.sendmail(
+                    "sender@example.com",
+                    ["alice@example.com"],
+                    "From: sender@example.com\r\n"
+                    "To: alice@example.com\r\n"
+                    "Subject: Hello\r\n\r\n"
+                    "Body text\r\n",
+                )
+
+            seen = get(f"{url}/received")
+            assert [item["body"]["title"] for item in seen["accepted"]] == ["Alert"]
+            assert len(seen["messages"]) == 1
+            assert seen["messages"][0]["to"] == ["alice@example.com"]
+            assert seen["messages"][0]["subject"] == "Hello"
+            assert "Body text" in seen["messages"][0]["body"]
+            assert len(seen["refused"]) == 2
+            assert [c["body"]["title"] for c in get(f"{url}/checks")] == ["testkit-check"]
         finally:
             process.kill()
