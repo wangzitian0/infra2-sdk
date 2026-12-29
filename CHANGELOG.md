@@ -30,6 +30,13 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   tag (kept in sync by `scripts/bump_version.sh`), with the inline `publish-image` registry script
   removed (#523).
 
+### Fixed
+
+- **`service`**: added `HealthVerdict` and `HealthResponse.verdicts` (default empty list), and
+  updated `HealthResponse.critical_failures()` to include failing critical entries from `verdicts`
+  and extra `nightly_verdicts` (treating `ok: null` as a failure, not a pass, and validating
+  non-list `nightly_verdicts` such as `"unknown"` cleanly) (#454).
+
 ## [4.19.1] - 2026-12-29
 
 ### Added

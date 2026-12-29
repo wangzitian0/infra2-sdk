@@ -53,7 +53,13 @@ from infra2_sdk.config import (
 )
 from infra2_sdk.http import RateLimitWindow, create_async_http_client
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
-from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
+from infra2_sdk.service import (
+    HealthVerdict,  # noqa: F401
+    ProbeResult,
+    init_service,
+    serve,
+    sse_response,
+)
 from infra2_sdk.storage import S3, Postgres, Redis, S3NotFoundError, S3UnavailableError
 from infra2_sdk.telemetry import (
     bind_log_context,
