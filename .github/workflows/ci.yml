@@ -333,6 +333,7 @@ jobs:
           code=0
           docker compose up --build --wait || code=$?
           docker compose logs --no-log-prefix check
+          docker compose logs --no-log-prefix check | grep -Fx 'testkit check passed: 4 components'
           test "$code" -eq 0
           curl --fail --silent http://127.0.0.1:8000/health
           running="$(docker compose ps --services)"
@@ -343,7 +344,13 @@ jobs:
           COMPOSE_PROFILES=prefect docker compose up --build --wait
           docker compose ps --services | grep -qx prefect
           docker compose logs --no-log-prefix check | grep -E '^ok +prefect '
-          COMPOSE_PROFILES=openpanel,llm,prefect docker compose up --wait openpanel llm
+          docker compose --profile prefect stop prefect
+          stopped_code=0
+          docker compose run --rm --no-deps check > "$RUNNER_TEMP/check-stopped.log" 2>&1 || stopped_code=$?
+          cat "$RUNNER_TEMP/check-stopped.log"
+          test "$stopped_code" -ne 0
+          grep -E '^FAIL +prefect ' "$RUNNER_TEMP/check-stopped.log"
+          COMPOSE_PROFILES=openpanel,llm,prefect docker compose up --wait prefect openpanel llm
           COMPOSE_PROFILES=openpanel,llm,prefect docker compose run --rm check | tee "$RUNNER_TEMP/check-all.log"
           grep -E '^ok +openpanel ' "$RUNNER_TEMP/check-all.log"
           grep -E '^ok +llm ' "$RUNNER_TEMP/check-all.log"

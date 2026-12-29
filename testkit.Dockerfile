@@ -25,6 +25,8 @@ COPY dist/ /tmp/dist/
 RUN set -eu; \
     pip install --no-cache-dir --no-deps /tmp/dist/infra2_sdk-*-py3-none-any.whl; \
     rm -rf /tmp/dist; \
-    cp "$(python -c 'import infra2_sdk.testkit as t; print(t.__file__)')" /testkit.py
+    cp "$(python -c 'import infra2_sdk.testkit as t; print(t.__file__)')" /testkit.py; \
+    mkdir -p /started; \
+    chmod 1777 /started
 
 USER 65532:65532
