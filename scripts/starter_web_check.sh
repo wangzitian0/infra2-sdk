@@ -125,10 +125,10 @@ import sys
 
 app = Path(sys.argv[1])
 app_py = app / "app.py"
-app_py.write_text(
-    app_py.read_text(encoding="utf-8")
-    + """
-
+source = app_py.read_text(encoding="utf-8")
+anchor = "\ndef main() -> None:\n"
+assert source.count(anchor) == 1, "starter/app.py: one def main() anchor"
+auth_block = """
 import os  # noqa: E402
 from infra2_sdk.auth import Auth  # noqa: E402
 
@@ -138,9 +138,9 @@ auth = Auth(
     key_prefix=lambda: "starter-web:auth:",
 )
 app.include_router(auth.router, prefix="/api/auth")
-""",
-    encoding="utf-8",
-)
+"""
+# Insert before `def main()` / `if __name__ == "__main__":` so `python app.py` mounts /api/auth.
+app_py.write_text(source.replace(anchor, auth_block + anchor), encoding="utf-8")
 
 migration = app / "migrations" / "versions" / "0002_users.py"
 migration.write_text(
