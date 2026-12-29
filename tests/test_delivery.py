@@ -3668,6 +3668,51 @@ def test_a_value_that_a_rule_hides_whole_gives_no_name_to_other_marks(
     assert row.stdout_tail == "password=[REDACTED]\n"
 
 
+def test_run_checks_hides_split_secrets_long_values_hosts_and_long_prev_line(
+    tmp_path: Path,
+) -> None:
+    """#438: raw-text span union leaves no fragment of split secrets or mixed-case URL hosts."""
+    long_secret = "1|" + "Q" * 800
+    pem_secret = "-----BEGIN RSA PRIVATE KEY-----\nMIIE_DELIVERY_999\n-----END RSA PRIVATE KEY-----"
+    env = {
+        "PATH": os.environ["PATH"],
+        "API_TOKEN": "1|AbcDefSecret999",
+        "QUERY_SECRET": "Xk2#p9Lm",
+        "PRIV_KEY": pem_secret,
+        "EMAIL_SECRET": "k9!x@a.bc",
+        "LONG_TOKEN": long_secret,
+        "HOST_SECRET": "MySecretHost99",
+    }
+    cases = (
+        ("Authorization: Bearer 1|AbcDefSecret999", ("AbcDefSecret999",)),
+        ("https://example.com/cb?key=Xk2#p9Lm", ("Xk2", "p9Lm")),
+        (f"PRIVATE_KEY={pem_secret}", ("RSA", "MIIE_DELIVERY_999")),
+        ("k9!x@a.bc", ("k9!", "a.bc")),
+        (f"Authorization: Bearer {long_secret}", ("Q" * 20,)),
+        ("https://MySecretHost99.internal/path", ("mysecrethost99",)),
+    )
+    for line, forbidden in cases:
+        code = f"import sys; print({line!r}); print({line!r}, file=sys.stderr); sys.exit(1)"
+        (row,) = _checks(
+            tmp_path,
+            _step(code),
+            env=env,
+            describe=lambda err, out: err.strip(),
+        )
+        shown = row.stdout_tail + row.stderr_tail + row.detail
+        for part in forbidden:
+            assert part.lower() not in shown.lower(), (line[:60], shown[:120])
+
+    # A key at the end of a 3,000-character line immediately before the 8,000-character window
+    # still redacts the value at the start of the window.
+    prev_line_code = (
+        "import sys; print('x' * 3000 + ' password:'); print('  hunter2hunter2'); "
+        "print('o' * 7840); sys.exit(1)"
+    )
+    (row,) = _checks(tmp_path, _step(prev_line_code), describe=lambda err, out: out[:100])
+    assert "hunter2hunter2" not in row.detail
+
+
 _FAILS = [sys.executable, "-c", "raise SystemExit(3)"]
 _PASSES = [sys.executable, "-c", "print('ran')"]
 _WHY = {"reason": "new check, first week"}

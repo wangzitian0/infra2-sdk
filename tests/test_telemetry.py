@@ -868,6 +868,39 @@ def test_email_redaction_keeps_punctuation_and_replaces_addresses() -> None:
         assert redact(raw) == expected, raw
 
 
+def test_redact_hides_whole_secret_when_pattern_rule_ends_inside_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#438: union by raw-text span hides split secrets (> 512 chars too) and keeps host case."""
+    long_secret = "1|" + "Z" * 800
+    pem_secret = (
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIE_BODY_SECRET_999\n-----END RSA PRIVATE KEY-----"
+    )
+    values = {
+        "SPLIT_BEARER_TOKEN": "1|AbcDefSecret999",
+        "SPLIT_QUERY_SECRET": "Xk2#p9Lm",
+        "SPLIT_PEM_KEY": pem_secret,
+        "SPLIT_EMAIL_SECRET": "k9!x@a.bc",
+        "SPLIT_LONG_TOKEN": long_secret,
+        "SPLIT_HOST_SECRET": "MySecretHost99",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    Telemetry.init("span-union", log_level=None)
+    cases = (
+        ("Authorization: Bearer 1|AbcDefSecret999", ("AbcDefSecret999",)),
+        ("https://example.com/cb?key=Xk2#p9Lm", ("Xk2", "p9Lm")),
+        (f"PRIVATE_KEY={pem_secret}", ("RSA", "MIIE_BODY_SECRET_999")),
+        ("k9!x@a.bc", ("k9!", "a.bc")),
+        (f"Authorization: Bearer {long_secret}", ("Z" * 20,)),
+        ("https://MySecretHost99.internal/path", ("mysecrethost99",)),
+    )
+    for raw, forbidden in cases:
+        cleaned = redact(raw)
+        for part in forbidden:
+            assert part.lower() not in cleaned.lower(), (raw[:60], cleaned[:120])
+
+
 def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:
     json_blob = (
         '{"password": "MyS3cret(Pass) with, spaces", '

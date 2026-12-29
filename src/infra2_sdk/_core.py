@@ -902,14 +902,61 @@ def refresh_redaction(
         )
 
 
+def _url_redaction_spans(
+    raw_url: str, base_offset: int
+) -> tuple[list[tuple[int, int, str]], tuple[int, int]]:
+    """Return raw-text redaction spans for one ``_INLINE_CRED_URL_RE`` match and its URL span."""
+    stripped = raw_url.rstrip(".,;:)]}")
+    url_span = (base_offset, base_offset + len(stripped))
+    spans: list[tuple[int, int, str]] = []
+    try:
+        parts = urlsplit(stripped)
+        _ = parts.port
+    except ValueError:
+        for match in re.finditer(r"://([^/@\s]+)@", stripped):
+            spans.append((base_offset + match.start(1), base_offset + match.end(1), "[REDACTED]"))
+        for match in re.finditer(r"([?&](?:[^=&\s]+)=)([^&#\s]+)", stripped):
+            if _SENSITIVE_QUERY_RE.search(unquote(match.group(1)[1:-1])):
+                spans.append((base_offset + match.start(2), base_offset + match.end(2), "REDACTED"))
+        for match in _SECRET_VAL_RE.finditer(stripped):
+            spans.append((base_offset + match.start(), base_offset + match.end(), "[REDACTED]"))
+        return spans, url_span
+
+    scheme_sep = stripped.find("://")
+    if scheme_sep >= 0:
+        netloc_start = scheme_sep + 3
+        netloc_end = netloc_start + len(parts.netloc)
+        if "@" in parts.netloc:
+            at_rel = parts.netloc.rfind("@")
+            spans.append((base_offset + netloc_start, base_offset + netloc_start + at_rel + 1, ""))
+    else:
+        netloc_end = 0
+
+    q_start = stripped.find("?", netloc_end)
+    if q_start >= 0:
+        hash_pos = stripped.find("#", q_start)
+        q_end = hash_pos if hash_pos >= 0 else len(stripped)
+        if q_start < q_end:
+            cursor = q_start + 1
+            for seg in stripped[q_start + 1 : q_end].split("&"):
+                eq_pos = seg.find("=")
+                if eq_pos >= 0:
+                    raw_key = seg[:eq_pos]
+                    val_start = cursor + eq_pos + 1
+                    val_end = cursor + len(seg)
+                    if val_start < val_end and _SENSITIVE_QUERY_RE.search(unquote(raw_key)):
+                        spans.append((base_offset + val_start, base_offset + val_end, "REDACTED"))
+                cursor += len(seg) + 1
+    return spans, url_span
+
+
 def redact_url(url: str) -> str:
     """Strip URL userinfo and redact sensitive query parameter values without raising."""
     stripped = url.rstrip(".,;:)]}")
     suffix = url[len(stripped) :]
     try:
         parts = urlsplit(stripped)
-        host = parts.hostname
-        port = parts.port
+        _ = parts.port
     except ValueError:
         scrubbed_fb = re.sub(r"://[^/@\s]+@", "://[REDACTED]@", stripped)
         scrubbed_fb = re.sub(
@@ -923,50 +970,148 @@ def redact_url(url: str) -> str:
         )
         return _SECRET_VAL_RE.sub("[REDACTED]", scrubbed_fb) + suffix
     netloc = parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
-    if host:
-        fmt_host = f"[{host}]" if ":" in host else host
-        netloc = f"{fmt_host}:{port}" if port is not None else fmt_host
     query = parts.query
     if query:
         pairs = parse_qsl(query, keep_blank_values=True)
-        scrubbed = [(k, "REDACTED" if _SENSITIVE_QUERY_RE.search(k) else v) for k, v in pairs]
-        query = urlencode(scrubbed, doseq=True)
+        if any(_SENSITIVE_QUERY_RE.search(k) for k, _ in pairs):
+            scrubbed = [(k, "REDACTED" if _SENSITIVE_QUERY_RE.search(k) else v) for k, v in pairs]
+            query = urlencode(scrubbed, doseq=True)
     return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment)) + suffix
 
 
-def _sub_secret_kv(match: re.Match[str]) -> str:
-    prefix = match.group(1)
-    if match.group(2) is not None:
-        return f'{prefix}"[REDACTED]"'
-    if match.group(3) is not None:
-        return f"{prefix}'[REDACTED]'"
-    return f"{prefix}[REDACTED]"
-
-
-def _sub_random_token(match: re.Match[str]) -> str:
-    """Hide a random-looking run: upper, lower and digit, at most 2 ``/`` (a path has more), and
-    4.5 bits of entropy for each character. A hex string never has them: 22 symbols give 4.46."""
-    token = match.group(0)
+def _is_random_token(token: str) -> bool:
+    """True for a random-looking run: upper, lower and digit, at most 2 ``/``, and 4.5 bits
+    of entropy per character. A hex string never has them: 22 symbols give 4.46."""
     body = token.rstrip("=")
     if (
         body.count("/") > 2
         or not (any(c.isupper() for c in body) and any(c.islower() for c in body))
         or not any(c.isdigit() for c in body)
     ):
-        return token
+        return False
     counts = collections.Counter(body)
     entropy = -sum(n / len(body) * math.log2(n / len(body)) for n in counts.values())
-    return "[REDACTED]" if entropy >= _RANDOM_TOKEN_MIN_ENTROPY else token
+    return entropy >= _RANDOM_TOKEN_MIN_ENTROPY
+
+
+def _sub_random_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    return "[REDACTED]" if _is_random_token(token) else token
+
+
+_PatternEntry = tuple[int, int, str, tuple[int, int] | None]
+
+
+def _scrub_pattern_entries(text: str) -> list[_PatternEntry]:
+    """Raw-text spans for the four credential pattern passes (excluding random token and email).
+
+    Each entry is ``(start, end, replacement, enclosing_url_span_or_none)``.
+    """
+    entries: list[_PatternEntry] = []
+    for match in _PRIVATE_KEY_BLOCK_RE.finditer(text):
+        entries.append((match.start(), match.end(), "[REDACTED]", None))
+    for match in _INLINE_CRED_URL_RE.finditer(text):
+        url_spans, url_span = _url_redaction_spans(match.group(0), match.start())
+        for start, end, rep in url_spans:
+            entries.append((start, end, rep, url_span))
+    for match in _SECRET_VAL_RE.finditer(text):
+        entries.append((match.start(), match.end(), "[REDACTED]", None))
+    for match in _SECRET_KV_RE.finditer(text):
+        group = 2 if match.group(2) is not None else 3 if match.group(3) is not None else 4
+        entries.append((match.start(group), match.end(group), "[REDACTED]", None))
+    return entries
+
+
+def pattern_redaction_spans(text: str) -> list[tuple[int, int, str]]:
+    """Raw-text spans ``(start, end, replacement)`` for every pattern rule in ``_core``."""
+    spans: list[tuple[int, int, str]] = [
+        (start, end, rep) for start, end, rep, _ in _scrub_pattern_entries(text)
+    ]
+    for match in _RANDOM_TOKEN_RE.finditer(text):
+        if _is_random_token(match.group(0)):
+            spans.append((match.start(), match.end(), "[REDACTED]"))
+    for match in _EMAIL_RE.finditer(text):
+        spans.append((match.start(2), match.end(2), "[EMAIL]"))
+    return spans
+
+
+def _secret_occurrences(text: str, values: Iterable[str]) -> list[tuple[int, int]]:
+    occ: list[tuple[int, int]] = []
+    for value in values:
+        if not value:
+            continue
+        at = text.find(value)
+        while at != -1:
+            occ.append((at, at + len(value)))
+            at = text.find(value, at + 1)
+    return occ
+
+
+def _merge_pattern_spans(spans: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """Merge strictly overlapping spans (and touching non-empty marks)."""
+    merged: list[tuple[int, int, str]] = []
+    for start, end, rep in sorted(spans):
+        if merged and (start < merged[-1][1] or (start == merged[-1][1] and rep and merged[-1][2])):
+            prev_start, prev_end, prev_rep = merged[-1]
+            merged[-1] = (
+                prev_start,
+                max(prev_end, end),
+                prev_rep if prev_rep == rep else "[REDACTED]",
+            )
+        else:
+            merged.append((start, end, rep))
+    return merged
+
+
+def _apply_spans_with_secret_union(
+    text: str, entries: list[_PatternEntry], secret_values: Iterable[str]
+) -> str:
+    """Apply raw-text pattern spans, widening any rule span that splits a secret value."""
+    if not entries:
+        return text
+    occ = _secret_occurrences(text, secret_values)
+    # Keep track of widened spans; loop to fixed point so cascading overlaps merge cleanly.
+    active: list[tuple[int, int, str, tuple[int, int] | None]] = list(entries)
+    if occ:
+        changed = True
+        while changed:
+            changed = False
+            next_active: list[tuple[int, int, str, tuple[int, int] | None]] = []
+            for start, end, rep, url_span in active:
+                new_start, new_end, new_rep, new_url = start, end, rep, url_span
+                for v_start, v_end in occ:
+                    if not (new_start < v_end and v_start < new_end):
+                        continue
+                    # Preserve whole-URL scrubbing when the secret IS the entire URL so
+                    # ``config_tier=False`` spans can still keep the host/path while
+                    # ``config_tier=True`` replaces the scrubbed URL via ``_scrubbed_form``.
+                    if new_url is not None and v_start <= new_url[0] and new_url[1] <= v_end:
+                        continue
+                    if v_start < new_start or v_end > new_end:
+                        new_start = min(new_start, v_start)
+                        new_end = max(new_end, v_end)
+                        new_rep = "[REDACTED]"
+                        new_url = None
+                        changed = True
+                next_active.append((new_start, new_end, new_rep, new_url))
+            active = next_active
+
+    merged = _merge_pattern_spans([(s, e, r) for s, e, r, _ in active])
+    parts: list[str] = []
+    last = 0
+    for start, end, rep in merged:
+        parts.append(text[last:start])
+        parts.append(rep)
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
 
 
 def _scrub_patterns(text: str) -> str:
     """The pattern passes: private keys, URL credentials, token prefixes, ``key=value`` secrets.
     The random-token pass is not one of them: it runs last in ``redact_value``, after each value
     that has a name or a mark, and after ``key=value``, whose value it would cut."""
-    scrubbed = _PRIVATE_KEY_BLOCK_RE.sub("[REDACTED]", text)
-    scrubbed = _INLINE_CRED_URL_RE.sub(lambda m: redact_url(m.group(0)), scrubbed)
-    scrubbed = _SECRET_VAL_RE.sub("[REDACTED]", scrubbed)
-    return _SECRET_KV_RE.sub(_sub_secret_kv, scrubbed)
+    return _apply_spans_with_secret_union(text, _scrub_pattern_entries(text), ())
 
 
 def redact_value(
@@ -983,7 +1128,6 @@ def redact_value(
     only: the labels of spans and metrics keep the values of the other declared variables.
     """
     text = f"{type(value).__name__}: {value}" if isinstance(value, BaseException) else str(value)
-    scrubbed = _scrub_patterns(text)
     with _REDACTION_LOCK:
         snapshot = _snapshot_locked()
         sensitive, declared = set(_REGISTERED_SENSITIVE_KEYS), set(_REGISTERED_DECLARED_KEYS)
@@ -995,12 +1139,17 @@ def redact_value(
             _by_value([*snapshot.secrets.items(), *secrets.items()]),
             _by_value([*snapshot.config.items(), *config.items()]),
         )
-    scrubbed = _sub_secrets(snapshot.secret_res, scrubbed)
     expanded_extra: set[str] = set()
     for raw_sec in extra_secrets:
         if raw_sec:
             expanded_extra.add(raw_sec)
             expanded_extra.update(_extract_url_secrets(raw_sec))
+    scrubbed = _apply_spans_with_secret_union(
+        text,
+        _scrub_pattern_entries(text),
+        (*snapshot.secrets.keys(), *expanded_extra),
+    )
+    scrubbed = _sub_secrets(snapshot.secret_res, scrubbed)
     # One value after the other, the longest first, as for the declared secrets: one regex over
     # all of them takes the leftmost match, and leaves part of a value that overlaps it.
     scrubbed = _sub_secrets(
