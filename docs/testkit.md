@@ -62,6 +62,11 @@ directory (`infra2-testkit-<directory>-<hash of the path>`), so run `down` from 
 new, so `/signals` and `/received` start empty; PostgreSQL, Redis and S3 keep their data until
 `down`. The module has no Python names to import.
 
+The receivers (`otlp-signals`, `openpanel`, `llm`) run `testkit.py` of the package: `up` builds
+a small image with that file for each of them, and `down` removes it. Nothing is mounted from
+the host, so `up` also works where the client runs in a container, such as a development
+container that uses the Docker daemon of its host.
+
 ## The stand-ins
 
 Each address is on `127.0.0.1` after `up`, and under the service name inside a compose project.

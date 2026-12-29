@@ -196,7 +196,7 @@ def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> 
     assert re.fullmatch(r"infra2-testkit-[a-z0-9_-]+-[0-9a-f]{8}", project), project
     prefix = f"compose --project-name {project} --file {compose_file}"
     assert up == f"{prefix} up --detach --wait --force-recreate otlp otlp-signals s3"
-    assert run("down") == f"{prefix} --profile prefect down --volumes"
+    assert run("down") == f"{prefix} --profile prefect down --volumes --rmi local"
     # Another directory is another project, also under the same name.
     other = tmp_path / "other" / tmp_path.name
     other.mkdir(parents=True)

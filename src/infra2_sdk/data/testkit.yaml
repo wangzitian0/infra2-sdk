@@ -7,8 +7,17 @@
 # Each stand-in is defined here only. testkit_app.yaml adds what the App template needs.
 # An App includes this file in its own compose file, with the path that
 # `python -m infra2_sdk.testkit compose-file` prints.
+# The receivers run testkit.py of this package. Each of them builds a small image that holds that
+# file, and mounts nothing: the client sends the file to the daemon, so `up` also works where the
+# client runs in a container that shares no folder with the daemon.
 x-receiver: &receiver
-  image: python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+  build:
+    context: ..
+    dockerfile_inline: |
+      FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+      COPY testkit.py /testkit.py
+  # Built at each `up`, so a new SDK version never runs an image of an older one.
+  pull_policy: build
   restart: "no"
   # Python as the first process ignores SIGTERM: without this, `down` waits for the kill.
   init: true
@@ -107,7 +116,6 @@ services:
     <<: *receiver
     command: ["python", "/testkit.py", "serve", "otlp", "--host", "0.0.0.0", "--port", "4319"]
     volumes:
-      - ../testkit.py:/testkit.py:ro
       - otlp-data:/data:ro
     depends_on:
       - otlp
@@ -126,8 +134,6 @@ services:
     command: ["python", "/testkit.py", "serve", "openpanel", "--host", "0.0.0.0", "--port", "4400"]
     environment:
       TESTKIT_OPENPANEL_CLIENT_ID: ${TESTKIT_OPENPANEL_CLIENT_ID:-testkit-client}
-    volumes:
-      - ../testkit.py:/testkit.py:ro
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_OPENPANEL_PORT:-24400}", target: 4400}
     healthcheck:
@@ -141,8 +147,6 @@ services:
       # The text of each answer; for a request with a tool, the arguments of the tool call.
       TESTKIT_LLM_ANSWER: ${TESTKIT_LLM_ANSWER:-ok}
       TESTKIT_LLM_API_KEY: ${TESTKIT_LLM_API_KEY:-testkit-llm-key}
-    volumes:
-      - ../testkit.py:/testkit.py:ro
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_LLM_PORT:-28081}", target: 8081}
     healthcheck:

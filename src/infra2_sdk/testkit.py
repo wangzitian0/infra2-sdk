@@ -236,7 +236,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
         print(_compose_file())
     elif args.command == "down":
         # A service of a profile is removed only when its profile is named.
-        return _compose("--profile", "prefect", "down", "--volumes")
+        # `up` builds the images of the receivers: `--rmi local` removes them again.
+        return _compose("--profile", "prefect", "down", "--volumes", "--rmi", "local")
     else:
         # `otlp-signals` depends on the collector: its health is the health of both.
         services: list[str] = []

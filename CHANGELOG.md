@@ -2,6 +2,14 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+- **`testkit` mounts no file of the host**: each receiver builds a small image with
+  `testkit.py` instead of mounting it, so `up` works where the client runs in a container
+  that shares no folder with the daemon. Before, `llm`, `openpanel` and `otlp-signals` exited
+  there. `down` removes those images. An App that includes the compose file builds them at
+  each `up`.
+
 ## [4.18.10] - 2026-12-29
 
 - **`starter/` and `canary/todo` use the `testkit` App template**: `starter/compose.yaml` includes
