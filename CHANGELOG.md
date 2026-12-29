@@ -2,6 +2,13 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+- **`starter/` and `canary/todo` use the `testkit` App template**: `starter/compose.yaml` includes
+  the published template; the Canary includes its two files and runs the SDK's check in its
+  stack, with `app` for the service `todo` and the second image `infra2-testkit`. The `python -c`
+  health checks of the testkit have no space, as podman 4.9 split their arguments there.
+
 ## [4.18.9] - 2026-12-28
 
 - **`testkit` App template**: a new App gets its whole local environment from three lines of

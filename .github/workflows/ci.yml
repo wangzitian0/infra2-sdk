@@ -181,11 +181,13 @@ jobs:
           cache-to: type=gha,scope=canary-todo,mode=max
       - name: The image runs the SDK version of this commit
         run: scripts/check_canary_image_sdk.sh infra2-canary-todo:local
-      # A download is no part of a check, nor of its time budget.
+      # A download is no part of a check, nor of its time budget. `check` builds the SDK image of
+      # the stand-ins from the wheel in dist/.
       - name: The images of the stand-ins
-        run: >-
-          docker compose -f canary/todo/compose.yaml pull --quiet
-          postgres redis s3 otlp otlp-signals openpanel llm prefect
+        run: |
+          set -euo pipefail
+          docker compose -f canary/todo/compose.yaml pull --quiet postgres redis s3 otlp prefect
+          docker compose -f canary/todo/compose.yaml build check
       - name: The pipeline of the Canary (delivery run ci.pre)
         env:
           SKIP_COMPOSE_BUILD: "1"
@@ -355,11 +357,12 @@ jobs:
       packages: write
     uses: ./.github/workflows/app-images-verify.yml
     with:
-      images: '{"s3-init": "ghcr.io/wangzitian0/infra2-canary-todo-journey"}'
+      images: '{"app": "ghcr.io/wangzitian0/infra2-canary-todo-journey"}'
       compose_file: canary/todo/compose.yaml
       override_file: canary/todo/compose.images.yaml
       start_command: >-
-        docker compose up -d --no-build --wait todo reminders &&
+        docker compose build check &&
+        docker compose up -d --no-build --wait app reminders &&
         uv run --no-sync python -m infra2_sdk.delivery poll --url http://127.0.0.1:8000/api/health
       journey_command: >-
         uv run --no-sync pytest canary/todo/journeys -q -p no:cacheprovider
@@ -374,7 +377,7 @@ jobs:
       packages: write
     uses: ./.github/workflows/app-images-publish.yml
     with:
-      images: '{"s3-init": "ghcr.io/wangzitian0/infra2-canary-todo-journey"}'
+      images: '{"app": "ghcr.io/wangzitian0/infra2-canary-todo-journey"}'
       verdict: >-
         ${{ github.event_name != 'workflow_dispatch' && 'not-a-manual-run'
         || (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
@@ -382,7 +385,8 @@ jobs:
       verified: ${{ needs.app-images.outputs.verified }}
 
   # A team copies starter/ out of this repository. The job does that with the wheel of this run:
-  # lock, build the image, start it with PostgreSQL, read both health routes, add a revision.
+  # lock, bring it up with its compose.yaml and the App template of this tree, read both health
+  # routes, add a revision.
   starter-copy:
     needs: [changes, package]
     if: needs.changes.outputs.code == 'true'

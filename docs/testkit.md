@@ -45,6 +45,9 @@ App. No Python or SDK is needed on the machine. It is tested with Docker Compose
 **Not here:** recorded model answers (`llm.LlmReplayServer`), deploy compose files (infra2), and
 the App itself or its workers, which are images of the App.
 
+[starter/](../starter/README.md) is such an App. [canary/todo](../canary/todo/compose.yaml)
+includes the two files of the template from this repository, and adds its own services.
+
 ## Commands
 
 ```bash
@@ -127,7 +130,7 @@ docker compose up --wait web
 
 `docker compose up web` starts `web` and what it depends on. A plain `docker compose up` starts
 each stand-in but `prefect`; a compose file that needs it in a plain `up` resets its profile in
-an override of the `include` ([canary/todo/testkit.override.yaml](../canary/todo/testkit.override.yaml)).
+an override of the `include` (`profiles: !reset []`, as the App template does).
 For the collector, depend on `otlp-signals`: the collector image
 has no shell, so that service carries its health. Values such as `TESTKIT_LLM_ANSWER` come from
 the shell, or from the `env_file` of the `include`

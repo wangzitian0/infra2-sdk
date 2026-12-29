@@ -1,5 +1,37 @@
-# The Canary uses every stand-in, the Prefect server too. In the testkit that one has the profile
-# `prefect`, which leaves it out of a plain `up`.
+# On top of the two files of the template, in the `include` of compose.yaml: what the Canary
+# changes in their services. The template has Prefect in a plain `up` already.
 services:
-  prefect:
-    profiles: !reset []
+  # The SDK image of the template, built from this tree.
+  check:
+    build:
+      context: ../..
+      dockerfile: testkit.Dockerfile
+
+  app:
+    build:
+      context: ../..
+      dockerfile: canary/todo/Dockerfile
+    image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
+    pull_policy: ${CANARY_PULL_POLICY:-missing}
+    depends_on:
+      s3-init:
+        condition: service_completed_successfully
+    # On top of the settings of the template.
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      # The service key, as infra2/infra3 sets it in each App container. Defaults to todo/app for
+      # copy-paste local runs; stack_check.py sets it from runtime-hooks.manifest.json.
+      INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:-todo/app}"
+      SERVICE_VERSION: ${SERVICE_VERSION:-local-standalone}
+      S3_BUCKET: ${S3_BUCKET:-canary-todo}
+      OTEL_SERVICE_NAME: platform-todo
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
+      OTEL_METRIC_EXPORT_INTERVAL: "1000"
+      OPENPANEL_HEALTH_URL: http://openpanel:4400/healthcheck
+      OPENPANEL_SCRIPT_URL: http://openpanel:4400/op1.js
+      OPENPANEL_ENVIRONMENT: ${ENVIRONMENT:-staging}
+      NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT: http://otlp:4318
+      NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT: ${ENVIRONMENT:-staging}
+      NEXT_PUBLIC_GIT_SHA: ${SERVICE_VERSION:-local-standalone}
+      LLM_PROVIDER: zai
+      LLM_SMALL_MODEL: glm-4.5-air

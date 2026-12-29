@@ -5,6 +5,8 @@
 set -euo pipefail
 base="$1"
 image="$2"
-docker compose --project-name testkit-template --file "$base" --file "${base%.yaml}_app.yaml" \
+runtime=docker
+command -v docker >/dev/null 2>&1 || runtime=podman
+"$runtime" compose --project-name testkit-template --file "$base" --file "${base%.yaml}_app.yaml" \
   config --no-interpolate --no-path-resolution --no-normalize |
   sed "s|infra2-testkit:local|$image|g"
