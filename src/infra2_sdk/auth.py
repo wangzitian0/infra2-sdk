@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 from pydantic import AfterValidator, ConfigDict, Field
 
 from infra2_sdk._core import ContractModel, redact_value, require_optional
+from infra2_sdk.http import KeyedRateLimiter
 from infra2_sdk.storage import Postgres, Redis
 
 __all__ = ("Auth", "AuthUser")
@@ -194,11 +195,10 @@ def _build(
     orm_errors = require_optional("sqlalchemy.orm.exc", extra="auth")
     require_optional("psycopg", extra="auth")
     redis_errors = require_optional("redis.exceptions", extra="auth")
-    windows = require_optional("limits.aio.strategies", extra="auth")
-    counters = require_optional("limits.aio.storage", extra="auth")
     Depends, HTTPException, Request = fastapi.Depends, fastapi.HTTPException, fastapi.Request
     Account = _account_table()
-    login_rate, register_rate = _rate(login_limit), _rate(register_limit)
+    _rate(login_limit)
+    _rate(register_limit)
 
     class Moved(HTTPException):
         """The password changed since it was read: what was read is not the password now."""
@@ -276,33 +276,36 @@ def _build(
             raise unavailable(exc, url) from None
         return adapter.async_client()
 
-    limiters: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+    limiters: weakref.WeakKeyDictionary[Any, dict[str, KeyedRateLimiter]] = (
+        weakref.WeakKeyDictionary()
+    )
 
-    def limiter() -> Any:
+    def limiter(kind: str, rate: str) -> KeyedRateLimiter:
         client = redis_client()
-        made = limiters.get(client)
+        by_kind = limiters.get(client)
+        if by_kind is None:
+            by_kind = limiters[client] = {}
+        made = by_kind.get(kind)
         if made is None:
-            counted = counters.RedisStorage(
-                "async+redis://",
-                implementation="redispy",
-                connection_pool=client.connection_pool,
+            made = by_kind[kind] = KeyedRateLimiter(
+                limit=rate,
+                redis_client=client,
                 key_prefix=f"{key_prefix()}limit",
             )
-            made = limiters[client] = windows.MovingWindowRateLimiter(counted)
         return made
 
-    async def spend(rate: Any, kind: str, *who: str) -> str:
+    async def spend(rate: str, kind: str, *who: str) -> str:
         """Count one attempt, or answer 429. Returns the name that the attempt is counted on."""
         # A digest: a key holds no email, and a caller cannot make it long.
         name = hashlib.sha256("\0".join(who).encode("utf-8", "surrogatepass")).hexdigest()
         try:
-            if await limiter().hit(rate, kind, name):
-                return name
-            window = await limiter().get_window_stats(rate, kind, name)
+            allowed, retry_after = await limiter(kind, rate).async_hit(f"{kind}/{name}")
         except (redis_errors.RedisError, OSError) as exc:
             raise unavailable(exc) from None
+        if allowed:
+            return name
         _event(f"{kind}_limited")
-        wait = max(1, math.ceil(window.reset_time - time.time()))
+        wait = max(1, math.ceil(retry_after))
         raise HTTPException(429, detail="Too many attempts", headers={"Retry-After": str(wait)})
 
     class Table(library_db.SQLAlchemyUserDatabase):
@@ -462,14 +465,14 @@ def _build(
                     email = email.lower()
                 else:  # on a hashing thread, so that few connections are open for this at once
                     email = await off_loop(lambda on_thread: on_thread.user_db.folded(email))
-                attempt = await spend(login_rate, "login", email, client_address(self.request))
+                attempt = await spend(login_limit, "login", email, client_address(self.request))
             user = await off_loop(lambda on_thread: on_thread.authenticate(credentials))
             if user is None or not user.is_active:  # a disabled account keeps the count
                 _event("sign_in_failed", None if user is None else user.id)
                 return None
             if attempt is not None:  # the right password: earlier mistakes count no more
                 try:
-                    await limiter().clear(login_rate, "login", attempt)
+                    await limiter("login", login_limit).async_clear(f"login/{attempt}")
                 except (redis_errors.RedisError, OSError) as exc:
                     raise unavailable(exc) from None
             return user
@@ -652,7 +655,7 @@ def _build(
     router = fastapi.APIRouter(tags=["Users"], dependencies=[Depends(same_origin)])
 
     async def count_sign_up(request: Request) -> None:
-        await spend(register_rate, "register", client_address(request))
+        await spend(register_limit, "register", client_address(request))
 
     if registration != "closed":
         router.include_router(

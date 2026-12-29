@@ -1145,3 +1145,16 @@ def test_auth_with_shared_postgres_reuses_single_engine_and_applies_limits(
     assert pool_size == 5
     assert auth_timeouts == ["10s"] * 5
     assert set(auth_engine_ids) == {app_engine_id}
+
+
+def test_two_auth_instances_share_login_rate_limit_on_redis(stores: Stores) -> None:
+    app_a = _app(stores, login_limit="3/minute")
+    app_b = _app(stores, login_limit="3/minute")
+    with _browser(app_a) as client_a, _browser(app_b) as client_b:
+        assert _register(client_a).status_code == 201
+        assert _login(client_a, password="wrong horse").status_code == 400
+        assert _login(client_b, password="wrong horse").status_code == 400
+        assert _login(client_a, password="wrong horse").status_code == 400
+        refused = _login(client_b, password="wrong horse")
+        assert refused.status_code == 429
+        assert 0 < int(refused.headers["retry-after"]) <= 60

@@ -19,6 +19,7 @@
     "delivery.TRAIN_SLOT_CELLS",
     "delivery.run_checks",
     "delivery.run_hook_process",
+    "http.KeyedRateLimiter",
     "http.RateLimitWindow",
     "http.create_async_http_client",
     "http.create_http_client",

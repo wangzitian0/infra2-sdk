@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import ssl
+import sys
 import threading
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import fakeredis
 import httpx
 import pytest
+import redis.asyncio
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace import TracerProvider
@@ -18,6 +23,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from infra2_sdk.http import (
+    KeyedRateLimiter,
     RateLimitWindow,
     create_async_http_client,
     create_http_client,
@@ -209,6 +215,117 @@ def test_rate_limit_window() -> None:
     assert win.acquire()[0] is True
     with pytest.raises(ValueError, match="cost"):
         win.acquire(cost=5)
+
+
+async def test_keyed_rate_limiter_memory_mode_without_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Block the optional `limits` package completely to prove memory mode needs no extra.
+    monkeypatch.setitem(sys.modules, "limits", None)
+    monkeypatch.setitem(sys.modules, "limits.aio.storage", None)
+    monkeypatch.setitem(sys.modules, "limits.aio.strategies", None)
+
+    now = {"t": 50.0}
+    lim = KeyedRateLimiter(max_requests=3, window_seconds=10.0, max_keys=2, clock=lambda: now["t"])
+
+    # Two keys do not share a budget; cost > 1 consumes that much budget.
+    assert lim.hit("alice", cost=2) == (True, 0.0)
+    assert lim.allow("alice", cost=1) is True
+    allowed, retry = lim.hit("alice")
+    assert allowed is False and retry == pytest.approx(10.0)
+    assert lim.hit("bob", cost=2) == (True, 0.0)
+
+    # Touching alice makes her most-recently-used; adding carol evicts bob (oldest/LRU).
+    assert lim.hit("alice")[0] is False
+    assert lim.hit("carol", cost=1) == (True, 0.0)
+    # Alice is still in the cache and exhausted; inserting bob again proves bob was evicted.
+    assert lim.hit("alice")[0] is False
+    assert lim.hit("bob", cost=3) == (True, 0.0)
+
+    # Invalid cost does not evict existing keys or consume budget.
+    with pytest.raises(ValueError, match="cost"):
+        lim.hit("dave", cost=4)
+    with pytest.raises(ValueError, match="cost"):
+        lim.hit("dave", cost=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cost"):
+        lim.hit("dave", cost=0)
+    assert lim.hit("bob")[0] is False
+
+    # Advancing the custom clock expires windows deterministically without sleeping.
+    now["t"] = 61.0
+    assert await lim.async_hit("bob", cost=3) == (True, 0.0)
+    assert (await lim.async_hit("bob"))[0] is False
+    await lim.async_clear("bob")
+    assert lim.hit("bob", cost=3) == (True, 0.0)
+
+    # Memory mode validation checks.
+    with pytest.raises(ValueError, match="max_keys"):
+        KeyedRateLimiter(max_requests=1, window_seconds=1.0, max_keys=0)
+    with pytest.raises(ValueError, match="max_keys"):
+        KeyedRateLimiter(max_requests=1, window_seconds=1.0, max_keys=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="redis_client"):
+        KeyedRateLimiter(limit="3/minute")
+    with pytest.raises(ValueError, match="max_requests and window_seconds"):
+        KeyedRateLimiter(max_requests=3)
+
+
+async def test_keyed_rate_limiter_redis_mode_shares_budget_across_instances() -> None:
+    real_redis = os.environ.get("AUTH_TEST_REDIS_URL", "")
+    prefix = f"test-krl-{uuid.uuid4().hex}:limit"
+    if real_redis:
+        client_a = redis.asyncio.Redis.from_url(real_redis)
+        client_b = redis.asyncio.Redis.from_url(real_redis)
+    else:
+        server = fakeredis.FakeServer()
+        client_a = fakeredis.FakeAsyncRedis(server=server)
+        client_b = fakeredis.FakeAsyncRedis(server=server)
+
+    try:
+        lim_a = KeyedRateLimiter(limit="3/minute", redis_client=client_a, key_prefix=prefix)
+        lim_b = KeyedRateLimiter(
+            max_requests=3, window_seconds=60.0, redis_client=client_b, key_prefix=prefix
+        )
+
+        # Sync methods fail loudly on Redis-backed limiters.
+        with pytest.raises(RuntimeError, match="async_hit"):
+            lim_a.hit("k1")
+        with pytest.raises(RuntimeError, match="async_hit"):
+            lim_a.allow("k1")
+        with pytest.raises(RuntimeError, match="async_clear"):
+            lim_a.clear("k1")
+
+        # Two instances share the same budget for one key; cost > 1 works.
+        assert await lim_a.async_hit("user:1", cost=2) == (True, 0.0)
+        allowed, retry = await lim_b.async_hit("user:1", cost=2)
+        assert allowed is False and 0.0 < retry <= 60.0
+        # A different key keeps its own budget.
+        assert await lim_b.async_hit("user:2", cost=3) == (True, 0.0)
+        # Clearing from instance A resets the shared budget seen by instance B.
+        await lim_a.async_clear("user:1")
+        assert await lim_b.async_hit("user:1", cost=3) == (True, 0.0)
+
+        # Redis mode validation checks.
+        with pytest.raises(ValueError, match="cost"):
+            await lim_a.async_hit("user:1", cost=4)
+        with pytest.raises(ValueError, match="cost"):
+            await lim_a.async_hit("user:1", cost=0)
+        with pytest.raises(ValueError, match="clock"):
+            KeyedRateLimiter(limit="3/minute", redis_client=client_a, clock=time.monotonic)
+        with pytest.raises(ValueError, match="not both"):
+            KeyedRateLimiter(
+                max_requests=3, window_seconds=60.0, limit="3/minute", redis_client=client_a
+            )
+        with pytest.raises(ValueError, match="one rate"):
+            KeyedRateLimiter(limit="3/minute;10/hour", redis_client=client_a)
+        with pytest.raises(ValueError, match="whole-second"):
+            KeyedRateLimiter(max_requests=3, window_seconds=1.5, redis_client=client_a)
+    finally:
+        if real_redis:
+            keys = [k async for k in client_a.scan_iter(f"{prefix}*")]
+            if keys:
+                await client_a.delete(*keys)
+        await client_a.aclose()
+        await client_b.aclose()
 
 
 async def test_http_client_proxy_with_retries_and_kwargs_passthrough(
