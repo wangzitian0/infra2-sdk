@@ -198,6 +198,7 @@ jobs:
           set -euo pipefail
           docker compose -f canary/todo/compose.yaml up -d --wait postgres redis
           uv run --no-sync pytest tests/test_auth.py -q
+          DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit uv run --no-sync pytest tests/test_testkit_fixtures.py -x
           docker compose -f canary/todo/compose.yaml down --volumes
       - name: The pipeline of the Canary (delivery run ci.pre)
         env:

@@ -16,14 +16,17 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 _STANDINS = ("postgres", "redis", "s3", "otlp", "openpanel", "llm", "prefect")
 _PROFILES = ("openpanel", "llm", "prefect")
@@ -253,11 +256,172 @@ def _main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def _env_port(env: Mapping[str, str], name: str, default: int) -> str:
+    return env.get(f"TESTKIT_{name}_PORT", "").strip() or str(default)
+
+
+def standin_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return the default settings for the host-exposed stand-ins, overridden by ``environ``.
+
+    Pass an empty mapping (``{}``) for pure defaults ignoring ``os.environ``.
+    """
+    env = os.environ if environ is None else environ
+    s3_endpoint = f"http://127.0.0.1:{_env_port(env, 'S3', 29000)}"
+    values: dict[str, str] = {
+        "ENVIRONMENT": "local_test",
+        "DATABASE_URL": (
+            f"postgresql://testkit:testkit-postgres@127.0.0.1:"
+            f"{_env_port(env, 'POSTGRES', 25432)}/testkit"
+        ),
+        "REDIS_URL": f"redis://:testkit-redis@127.0.0.1:{_env_port(env, 'REDIS', 26379)}/0",
+        "S3_ENDPOINT": s3_endpoint,
+        "S3_PUBLIC_ENDPOINT": s3_endpoint,
+        "S3_BUCKET": "testkit",
+        "S3_ACCESS_KEY": "testkit-s3",
+        "S3_SECRET_KEY": "testkit-s3-secret",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{_env_port(env, 'OTLP', 24318)}",
+        "OPENPANEL_API_URL": f"http://127.0.0.1:{_env_port(env, 'OPENPANEL', 24400)}",
+        "OPENPANEL_CLIENT_ID": env.get("TESTKIT_OPENPANEL_CLIENT_ID", "").strip()
+        or "testkit-client",
+        "LLM_PROVIDER": "openai-compatible",
+        "LLM_BASE_URL": f"http://127.0.0.1:{_env_port(env, 'LLM', 28081)}/v1",
+        "LLM_API_KEY": env.get("TESTKIT_LLM_API_KEY", "").strip() or "testkit-llm-key",
+        "LLM_LARGE_MODEL": "testkit",
+        "LLM_SMALL_MODEL": "testkit",
+        "PREFECT_API_URL": f"http://127.0.0.1:{_env_port(env, 'PREFECT', 24200)}/api",
+    }
+    for key in list(values):
+        if override := env.get(key, "").strip():
+            values[key] = override
+    if env.get("S3_ENDPOINT", "").strip() and not env.get("S3_PUBLIC_ENDPOINT", "").strip():
+        values["S3_PUBLIC_ENDPOINT"] = values["S3_ENDPOINT"]
+    return values
+
+
+def _require_standin_database_url(url: str, env: Mapping[str, str]) -> SplitResult:
+    parsed = urlsplit(url)
+    base_scheme = parsed.scheme.split("+", 1)[0].lower()
+    if base_scheme not in {"postgresql", "postgres"} or not parsed.hostname:
+        raise ValueError("DATABASE_URL must be a PostgreSQL URL")
+    is_compose_standin = parsed.hostname == "postgres" and parsed.port in (None, 5432)
+    is_host_standin = parsed.hostname in {"127.0.0.1", "localhost", "::1"} and parsed.port not in (
+        None,
+        5432,
+    )
+    is_standin = (
+        parsed.username == "testkit"
+        and parsed.password == "testkit-postgres"
+        and (is_compose_standin or is_host_standin)
+    )
+    allowed = env.get("TESTKIT_ALLOW_EXTERNAL_DB", "").strip().lower() in {"1", "true", "yes"}
+    if not is_standin and not allowed:
+        location = f"{parsed.hostname}:{parsed.port or 5432}{parsed.path}"
+        raise RuntimeError(
+            f"refusing non-testkit DATABASE_URL ({location}); "
+            "set TESTKIT_ALLOW_EXTERNAL_DB=1 to allow creating and dropping test databases "
+            "on this server"
+        )
+    return parsed
+
+
+def _close_sdk_pools() -> None:
+    storage = sys.modules.get("infra2_sdk.storage")
+    if storage is not None:
+        storage.Postgres.close_pools()
+
+
+def _terminate_backends(admin: Any, db_name: str) -> None:
+    admin.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+        "WHERE datname = %s AND pid <> pg_backend_pid()",
+        (db_name,),
+    )
+
+
+@contextmanager
+def test_database(
+    database_url: str | None = None,
+    *,
+    template: str | None = None,
+    migrate: Sequence[str] | Callable[[str], object] | None = None,
+    prefix: str = "testkit",
+    name: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    connect_timeout: int = 5,
+) -> Iterator[str]:
+    """Create an isolated PostgreSQL database (optionally from ``template``), migrate it,
+    yield its URL, and drop it ``WITH (FORCE)`` on exit."""
+    env = os.environ if environ is None else environ
+    base_url = (database_url or env.get("DATABASE_URL") or standin_env(env)["DATABASE_URL"]).strip()
+    parsed = _require_standin_database_url(base_url, env)
+
+    import psycopg
+    from psycopg import sql
+
+    admin_dsn = urlunsplit(("postgresql", parsed.netloc, "/postgres", parsed.query, ""))
+    clean_prefix = re.sub(r"[^a-z0-9_]", "_", prefix.lower()).strip("_") or "testkit"
+    db_name = name or f"{clean_prefix}_{os.getpid()}_{secrets.token_hex(6)}"
+    target_url = urlunsplit((parsed.scheme, parsed.netloc, f"/{db_name}", parsed.query, ""))
+
+    admin = psycopg.connect(admin_dsn, connect_timeout=connect_timeout, autocommit=True)
+    # Create is outside the teardown try so DuplicateDatabase never drops a pre-existing DB.
+    try:
+        if template is not None:
+            _close_sdk_pools()
+            tpl_name = urlsplit(template).path.lstrip("/") if "://" in template else template
+            _terminate_backends(admin, tpl_name)
+            admin.execute(
+                sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
+                    sql.Identifier(db_name), sql.Identifier(tpl_name)
+                )
+            )
+        else:
+            admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
+    except BaseException:
+        admin.close()
+        raise
+
+    try:
+        if migrate is not None:
+            if callable(migrate):
+                migrate(target_url)
+            else:
+                completed = subprocess.run(
+                    list(migrate),
+                    env={**dict(env), "DATABASE_URL": target_url},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=180,
+                )
+                if completed.returncode != 0:
+                    output = (completed.stdout + completed.stderr)[-4000:]
+                    raise RuntimeError(
+                        f"migration command {list(migrate)!r} exited "
+                        f"{completed.returncode}:\n{output}"
+                    )
+            _close_sdk_pools()
+            _terminate_backends(admin, db_name)
+        yield target_url
+    finally:
+        _close_sdk_pools()
+        try:
+            admin.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name))
+            )
+        finally:
+            admin.close()
+
+
+# Prevent pytest from collecting this helper when imported in a test_*.py module.
+test_database.__test__ = False  # type: ignore[attr-defined]
+
+
 def __dir__() -> list[str]:
     return sorted(__all__)
 
 
-__all__ = ()
+__all__ = ("standin_env", "test_database")
 
 
 if __name__ == "__main__":

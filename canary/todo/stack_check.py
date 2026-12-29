@@ -42,6 +42,7 @@ from pathlib import Path
 
 from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHooksManifest
 from infra2_sdk.llm import LlmReplayServer
+from infra2_sdk.testkit import standin_env, test_database
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from journey import _app_opener  # noqa: E402
@@ -49,8 +50,9 @@ from operations import EVERY_OPERATION, OPERATION_METRIC  # noqa: E402
 
 APP = "http://127.0.0.1:8000"
 # The default host ports of the testkit.
-LLM = "http://127.0.0.1:28081"
-OPENPANEL = "http://127.0.0.1:24400"
+_DEFAULTS = standin_env({})
+LLM = _DEFAULTS["LLM_BASE_URL"].removesuffix("/v1")
+OPENPANEL = _DEFAULTS["OPENPANEL_API_URL"]
 OTLP_SIGNALS = "http://127.0.0.1:24319"
 # The App and the SDK image of the template.
 IMAGES = ("infra2-canary-todo:local", "infra2-testkit:local")
@@ -330,6 +332,13 @@ def check_app(compose: list[str]) -> None:
     assert report["rollback_class"] == "A", report
     assert report["migrations_managed"] is True and report["migrations_pending"] is False, report
     print("stack: alembic check and delivery check-schema ok (class A)")
+
+    with test_database() as isolated_url:
+        import psycopg
+
+        with psycopg.connect(isolated_url, autocommit=True) as conn:
+            assert conn.execute("SELECT 1").fetchone() == (1,)
+    print("stack: testkit.test_database create/teardown ok")
 
     # The catalog snapshot reads the real catalog: a migration that drops a column is named.
     def schema_cmd(*args: str) -> list[str]:

@@ -41,6 +41,7 @@ EXPECTED_PRIVATE_MODULES = {
     "_schema_gate",
     "_telemetry_runtime",
     "_testkit_check",
+    "_testkit_pytest",
 }
 
 
@@ -63,6 +64,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "_schema_gate": {"_core"},
     "_telemetry_runtime": {"_core"},
     "_testkit_check": {"analytics", "llm", "storage", "telemetry"},
+    "_testkit_pytest": {"testkit"},
     "config": {"_core"},
     "telemetry": {"_core", "_telemetry_runtime", "config"},
     "analytics": {"_core"},
@@ -302,6 +304,7 @@ def test_functional_tests_use_public_surface_only() -> None:
             "infra2_sdk._runner",
             "infra2_sdk._schema_gate",
             "infra2_sdk._telemetry_runtime",
+            "infra2_sdk._testkit_pytest",
         }
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         findings: list[str] = []

@@ -4,6 +4,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+
+- **`testkit`**: added `testkit.standin_env` and `testkit.test_database` plus the auto-loaded
+  `pytest11` plugin `infra2_testkit` (`testkit_env`, `testkit_migration_command`,
+  `migrated_database`, `database`) so Apps get per-test isolated, migrated PostgreSQL databases
+  cloned from one session template, refusing non-testkit URLs unless
+  `TESTKIT_ALLOW_EXTERNAL_DB=1` is set (#519).
+
 ### Fixed
 
 - **`redact` / `delivery run`**: pattern rules and secret values are now hidden by the union of

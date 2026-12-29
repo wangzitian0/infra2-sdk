@@ -38,7 +38,9 @@
     "telemetry.Telemetry",
     "telemetry.bind_log_context",
     "telemetry.current_request_id",
-    "telemetry.redact"
+    "telemetry.redact",
+    "testkit.standin_env",
+    "testkit.test_database"
   ],
   "environment_field_fields": [
     "description",

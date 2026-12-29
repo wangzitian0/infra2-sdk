@@ -105,6 +105,10 @@ def _check_core() -> None:
         compose.parents[1] / "testkit.py",
     )
     assert all(file.is_file() for file in shipped), shipped
+    from infra2_sdk import testkit
+
+    assert callable(testkit.standin_env) and callable(testkit.test_database)
+    assert "DATABASE_URL" in testkit.standin_env({})
     assert CheckRow(id="smoke", argv=("echo", "ok"), needs=("running_service",)).resolve_cells()
 
 

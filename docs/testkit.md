@@ -67,7 +67,8 @@ python -m infra2_sdk.testkit compose-file                               # path o
 directory (`infra2-testkit-<directory>-<hash of the path>`), so run `down` from the directory of
 `up`: a `down` elsewhere does not touch these stand-ins. Each `up` makes the named containers
 new, so `/signals` and `/received` start empty; PostgreSQL, Redis and S3 keep their data until
-`down`. The module has no Python names to import.
+`down`. For Python tests, the module exports `standin_env` and `test_database` and ships
+auto-loaded pytest fixtures (below).
 
 ## The image of the receivers
 
@@ -175,12 +176,38 @@ PODMAN_COMPOSE_PROVIDER=docker-compose podman compose version
 ```
 
 `podman compose` prefers `docker-compose` on `PATH` (or `~/.docker/cli-plugins/docker-compose`)
-automatically unless `containers.conf` sets another `compose_provider`.
+automatically unless the `[engine]` table of `containers.conf` sets `compose_providers`.
 
 All remote Docker Hub images in `testkit.yaml` are qualified with `docker.io/` and `python -c`
 health checks contain no spaces.
 
 No run on macOS was made: CI runs on Linux with Docker.
+
+## Pytest fixtures and isolated databases
+
+Installing `infra2-sdk` registers the `pytest11` plugin `infra2_testkit`, which provides four
+fixtures so Apps do not copy `CREATE DATABASE ... TEMPLATE` / `DROP DATABASE ... WITH (FORCE)`
+code:
+
+- `testkit_env` (session): calls `standin_env()` — defaults for the host-exposed stand-ins,
+  overridden by `os.environ`.
+- `testkit_migration_command` (session): defaults to
+  `(sys.executable, "-m", "alembic", "upgrade", "head")`. Override in `conftest.py` with another
+  command sequence or a callable `migrate(database_url)`.
+- `migrated_database` (session): creates a template database once per pytest process via
+  `test_database(...)`, runs `testkit_migration_command`, terminates lingering sessions so the
+  template is idle for cloning, and drops it `WITH (FORCE)` at teardown.
+- `database` (function): clones an empty migrated database per test from `migrated_database`
+  (`CREATE DATABASE ... TEMPLATE ...`) and drops it `WITH (FORCE)` at teardown.
+
+`test_database` refuses any `DATABASE_URL` that is not a testkit stand-in unless
+`TESTKIT_ALLOW_EXTERNAL_DB=1` is set (the error names the variable and never prints the
+password). It creates the database outside the teardown `try` block, so a duplicate name never
+drops an existing database.
+
+In a sandbox with no container runtime, unit tests (including the `standin_env` and
+non-stand-in refusal tests) run without Docker; tests using `migrated_database` / `database`
+need the PostgreSQL stand-in (`python -m infra2_sdk.testkit up postgres`).
 
 ## In CI
 
