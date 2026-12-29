@@ -43,14 +43,10 @@ services:
     environment:
       <<: *settings
       TESTKIT_OTLP_SIGNALS_URL: http://otlp-signals:4319
-      TESTKIT_STARTED_DIR: /started
+      TESTKIT_APP_TEMPLATE: "1"
       COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
       # Each stand-in is a neighbour: a proxy of the Docker client is not for them.
       NO_PROXY: "*"
-    volumes:
-      - openpanel-started:/started/openpanel:ro
-      - llm-started:/started/llm:ro
-      - prefect-started:/started/prefect:ro
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

@@ -7,11 +7,12 @@ import json
 import os
 import re
 import secrets
+import socket
 import sys
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 from infra2_sdk.analytics import track_event
@@ -123,16 +124,15 @@ _OPTIONAL_DEFAULTS: dict[str, tuple[str, str]] = {
 
 
 def _standin_requested(name: str) -> bool:
-    """True for the four default stand-ins, and for an optional stand-in that was
-    requested by profile, started in this Compose project, or given an explicit URL."""
+    """True for the four default stand-ins, and for an optional stand-in that is
+    requested by COMPOSE_PROFILES, running on the Compose network, or given an explicit URL."""
     spec = _OPTIONAL_DEFAULTS.get(name)
     if spec is None:
         return True
+    if not os.environ.get("TESTKIT_APP_TEMPLATE"):
+        return True
     env_key, default_url = spec
     raw = os.environ.get(env_key, "").strip()
-    started_dir = os.environ.get("TESTKIT_STARTED_DIR", "").strip()
-    if not started_dir:
-        return True
     if not raw or raw != default_url:
         return True
     profiles = {
@@ -140,7 +140,13 @@ def _standin_requested(name: str) -> bool:
     }
     if name in profiles or "*" in profiles:
         return True
-    return (Path(started_dir) / name / "started").exists()
+    parsed = urllib.parse.urlsplit(default_url)
+    assert parsed.hostname and parsed.port
+    try:
+        socket.getaddrinfo(parsed.hostname, parsed.port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False
+    return True
 
 
 def _main() -> int:

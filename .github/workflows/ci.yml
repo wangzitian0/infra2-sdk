@@ -342,15 +342,21 @@ jobs:
             ! printf '%s\n' "$running" | grep -qx "$optional"
           done
           docker compose down --volumes
-          COMPOSE_PROFILES=prefect docker compose up --build --wait
+          printf 'COMPOSE_PROFILES=prefect\n' > .env
+          docker compose up --build --wait
           docker compose ps --services | grep -qx prefect
           docker compose logs --no-log-prefix check | grep -E '^ok +prefect '
-          docker compose --profile prefect stop prefect
+          docker compose stop prefect
           stopped_code=0
           docker compose run --rm --no-deps check > "$RUNNER_TEMP/check-stopped.log" 2>&1 || stopped_code=$?
           cat "$RUNNER_TEMP/check-stopped.log"
           test "$stopped_code" -ne 0
           grep -E '^FAIL +prefect ' "$RUNNER_TEMP/check-stopped.log"
+          docker compose down
+          rm -f .env
+          docker compose up --build --wait
+          docker compose logs --no-log-prefix check | grep -Fx 'testkit check passed: 4 components'
+          curl --fail --silent http://127.0.0.1:8000/health
           COMPOSE_PROFILES=openpanel,llm,prefect docker compose up --wait prefect openpanel llm
           COMPOSE_PROFILES=openpanel,llm,prefect docker compose run --rm check | tee "$RUNNER_TEMP/check-all.log"
           grep -E '^ok +openpanel ' "$RUNNER_TEMP/check-all.log"

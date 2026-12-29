@@ -131,9 +131,6 @@ services:
     command: ["python", "/testkit.py", "serve", "openpanel", "--host", "0.0.0.0", "--port", "4400"]
     environment:
       TESTKIT_OPENPANEL_CLIENT_ID: ${TESTKIT_OPENPANEL_CLIENT_ID:-testkit-client}
-      TESTKIT_STARTED_DIR: /started
-    volumes:
-      - openpanel-started:/started
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_OPENPANEL_PORT:-24400}", target: 4400}
     healthcheck:
@@ -148,9 +145,6 @@ services:
       # The text of each answer; for a request with a tool, the arguments of the tool call.
       TESTKIT_LLM_ANSWER: ${TESTKIT_LLM_ANSWER:-ok}
       TESTKIT_LLM_API_KEY: ${TESTKIT_LLM_API_KEY:-testkit-llm-key}
-      TESTKIT_STARTED_DIR: /started
-    volumes:
-      - llm-started:/started
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_LLM_PORT:-28081}", target: 8081}
     healthcheck:
@@ -161,14 +155,9 @@ services:
     image: ${TESTKIT_PREFECT_IMAGE:-docker.io/prefecthq/prefect:3.9.9-python3.12}
     # Only when it is named: it takes more memory and time than the rest.
     profiles: [prefect]
-    command:
-      - sh
-      - -c
-      - ": >/started/started && exec prefect server start --host 0.0.0.0"
+    command: ["prefect", "server", "start", "--host", "0.0.0.0"]
     environment:
       PREFECT_SERVER_ANALYTICS_ENABLED: "false"
-    volumes:
-      - prefect-started:/started
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_PREFECT_PORT:-24200}", target: 4200}
     healthcheck:
@@ -181,6 +170,3 @@ volumes:
   redis-data:
   s3-data:
   otlp-data:
-  openpanel-started:
-  llm-started:
-  prefect-started:
