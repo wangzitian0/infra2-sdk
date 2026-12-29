@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
@@ -13,7 +12,6 @@ from typing import Any
 
 import feed
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError
 from conftest import (
     FakeRedis,
     FakeTodoPgConnection,
@@ -23,6 +21,8 @@ from conftest import (
     wire_fake_todo_pg,
 )
 from starlette.testclient import TestClient
+
+from infra2_sdk.storage import S3NotFoundError, S3UnavailableError
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 16
 
@@ -44,16 +44,18 @@ class FakeS3:
     def client(self) -> FakeS3:
         return self
 
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:
-        self.objects[Key] = Body
-
     def delete_object(self, *, Bucket: str, Key: str) -> None:
         self.objects.pop(Key, None)
 
-    def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
-        if Key not in self.objects:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        return {"Body": io.BytesIO(self.objects[Key])}
+    async def aput_bytes(
+        self, key: str, data: bytes, *, content_type: str = "application/octet-stream"
+    ) -> None:
+        self.objects[key] = data
+
+    async def aget_bytes(self, key: str) -> bytes:
+        if key not in self.objects:
+            raise S3NotFoundError(key)
+        return self.objects[key]
 
 
 @pytest.fixture
@@ -355,11 +357,11 @@ def test_an_object_store_that_is_down_is_503(slot, monkeypatch) -> None:
     png = {"Content-Type": "image/png"}
     url = ada.put("/api/users/me/avatar", content=PNG, headers=png).json()["avatar"]
 
-    def down(*_a: Any, **_k: Any) -> None:
-        raise EndpointConnectionError(endpoint_url="http://s3:9000")
+    async def down(*_a: Any, **_k: Any) -> Any:
+        raise S3UnavailableError("EndpointConnectionError: http://s3:9000")
 
-    monkeypatch.setattr(FakeS3, "get_object", down)
-    monkeypatch.setattr(FakeS3, "put_object", down)
+    monkeypatch.setattr(FakeS3, "aget_bytes", down)
+    monkeypatch.setattr(FakeS3, "aput_bytes", down)
     assert stranger.get(url).status_code == 503
     assert ada.put("/api/users/me/avatar", content=PNG, headers=png).status_code == 503
 
