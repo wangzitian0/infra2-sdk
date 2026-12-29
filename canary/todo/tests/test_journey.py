@@ -7,7 +7,6 @@ presigned URLs.
 from __future__ import annotations
 
 import contextlib
-import io
 import json
 import os
 import threading
@@ -23,7 +22,6 @@ import pytest
 import reminders
 import uvicorn
 import yaml
-from botocore.exceptions import ClientError
 from conftest import load_todo_module, signed_in, wire_fake_redis, wire_fake_todo_pg
 from demo_data import TASKS
 from fastapi.routing import iter_route_contexts
@@ -33,6 +31,8 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from operations import EVERY_OPERATION, OPERATIONS, REMINDER_DELIVERED
 from starlette.testclient import TestClient
+
+from infra2_sdk.storage import S3NotFoundError
 
 S3_ENV = ("S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY")
 FULL_JOURNEY = [
@@ -116,18 +116,20 @@ def stack(monkeypatch) -> Iterator[SimpleNamespace]:
         def client(self) -> FakeS3:
             return self
 
-        def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:
-            assert (Bucket, ContentType) == ("canary", "image/png")
-            state.objects[Key] = Body
-
         def delete_object(self, *, Bucket: str, Key: str) -> None:
             state.objects.pop(Key, None)
 
-        def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
-            data = state.objects.get(Key)
+        async def aput_bytes(
+            self, key: str, data: bytes, *, content_type: str = "application/octet-stream"
+        ) -> None:
+            assert content_type == "image/png"
+            state.objects[key] = data
+
+        async def aget_bytes(self, key: str) -> bytes:
+            data = state.objects.get(key)
             if data is None:
-                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-            return {"Body": io.BytesIO(b"other bytes" if state.corrupt else data)}
+                raise S3NotFoundError(key)
+            return b"other bytes" if state.corrupt else data
 
         def presign_get(self, key: str, **_k: Any) -> str:
             return f"http://127.0.0.1:{files.server_address[1]}/{key}?X-Amz-Signature=secret"

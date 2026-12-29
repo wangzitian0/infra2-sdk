@@ -19,7 +19,7 @@ from opentelemetry.trace import StatusCode
 
 from infra2_sdk.config import EnvironmentManifest, assert_env
 from infra2_sdk.service import ProbeResult
-from infra2_sdk.storage import S3, Postgres, Redis
+from infra2_sdk.storage import S3, Postgres, Redis, S3NotFoundError, S3UnavailableError
 
 
 def test_postgres_from_env_dsn_connect_and_probe(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -900,3 +900,160 @@ def test_storage_adapter_symmetry_redis_unpooled_loop_and_s3_invalidation(
     assert s3.client() == "s3-v2"
     assert s3_clients == ["v1", "v2"]
     s3.close()
+
+
+def test_s3_put_and_get_bytes_sync_async_not_found_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import socket
+
+    access_key = "ak-super-secret-value-520"
+    secret_key = "sk-top-secret-value-520"
+    objects: dict[tuple[str, str], tuple[bytes, str]] = {}
+    closed_bodies = 0
+
+    class _Body:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def close(self) -> None:
+            nonlocal closed_bodies
+            closed_bodies += 1
+
+    class _FakeBotoClient:
+        def __init__(self) -> None:
+            self.fail_with: BaseException | None = None
+
+        def put_object(
+            self, *, Bucket: str, Key: str, Body: bytes, ContentType: str
+        ) -> dict[str, str]:
+            if self.fail_with is not None:
+                raise self.fail_with
+            objects[(Bucket, Key)] = (Body, ContentType)
+            return {"ETag": '"etag-520"'}
+
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
+            if self.fail_with is not None:
+                raise self.fail_with
+            entry = objects.get((Bucket, Key))
+            if entry is None:
+                raise botocore.exceptions.ClientError(
+                    {"Error": {"Code": "NoSuchKey", "Message": "Missing"}}, "GetObject"
+                )
+            return {"Body": _Body(entry[0])}
+
+        def close(self) -> None:
+            return None
+
+    fake = _FakeBotoClient()
+    monkeypatch.setattr(boto3, "client", lambda *_a, **_k: fake)
+
+    s3 = S3(
+        endpoint_url="http://platform-s3:9000",
+        bucket="bytes-bucket",
+        access_key_id=access_key,
+        secret_access_key=secret_key,
+    )
+    with s3:
+        s3.put_bytes("reports/a.bin", b"\x00\x01hello", content_type="application/octet-stream")
+        assert s3.get_bytes("reports/a.bin") == b"\x00\x01hello"
+        assert objects[("bytes-bucket", "reports/a.bin")][1] == "application/octet-stream"
+        assert closed_bodies == 1
+
+        async def _roundtrip() -> bytes:
+            await s3.aput_bytes("avatars/u1.png", b"png-bytes", content_type="image/png")
+            return await s3.aget_bytes("avatars/u1.png")
+
+        assert asyncio.run(_roundtrip()) == b"png-bytes"
+        assert objects[("bytes-bucket", "avatars/u1.png")][1] == "image/png"
+        assert closed_bodies == 2
+
+        with pytest.raises(ValueError, match="key"):
+            s3.put_bytes("   ", b"x")
+        with pytest.raises(ValueError, match="key"):
+            s3.get_bytes("   ")
+
+        with pytest.raises(S3NotFoundError) as nf_sync:
+            s3.get_bytes("missing/object")
+        assert "missing/object" in str(nf_sync.value)
+        assert access_key not in str(nf_sync.value)
+        assert secret_key not in str(nf_sync.value)
+
+        with pytest.raises(S3NotFoundError):
+            asyncio.run(s3.aget_bytes("missing/async"))
+
+        # Missing bucket (NoSuchBucket / 404 HTTPStatusCode) also maps to S3NotFoundError.
+        fake.fail_with = botocore.exceptions.ClientError(
+            {
+                "Error": {"Code": "NoSuchBucket", "Message": f"bad {secret_key}"},
+                "ResponseMetadata": {"HTTPStatusCode": 404},
+            },
+            "PutObject",
+        )
+        with pytest.raises(S3NotFoundError) as nf_bucket:
+            s3.put_bytes("reports/b.bin", b"data")
+        assert secret_key not in str(nf_bucket.value)
+        assert access_key not in str(nf_bucket.value)
+
+        # NotFound echoes neither key nor secret if a server embeds them in the key/code.
+        fake.fail_with = botocore.exceptions.ClientError(
+            {
+                "Error": {"Code": f"NotFound:{access_key}:{secret_key}", "Message": "gone"},
+                "ResponseMetadata": {"HTTPStatusCode": 404},
+            },
+            "GetObject",
+        )
+        with pytest.raises(S3NotFoundError) as nf_leak:
+            s3.get_bytes(f"dir/{access_key}/{secret_key}")
+        assert access_key not in str(nf_leak.value)
+        assert secret_key not in str(nf_leak.value)
+        assert nf_leak.value.__cause__ is None
+        assert nf_leak.value.__context__ is None or nf_leak.value.__suppress_context__ is True
+
+        # Non-404 ClientError containing credentials raises redacted S3UnavailableError.
+        fake.fail_with = botocore.exceptions.ClientError(
+            {
+                "Error": {
+                    "Code": "InvalidAccessKeyId",
+                    "Message": f"Rejected access_key={access_key} secret={secret_key}",
+                },
+                "ResponseMetadata": {"HTTPStatusCode": 403},
+            },
+            "GetObject",
+        )
+        with pytest.raises(S3UnavailableError) as unavail_err:
+            s3.get_bytes("reports/a.bin")
+        assert access_key not in str(unavail_err.value)
+        assert secret_key not in str(unavail_err.value)
+        assert unavail_err.value.__cause__ is None
+        assert unavail_err.value.__suppress_context__ is True
+
+        fake.fail_with = None
+
+    # Counter-example: real unreachable closed local socket raises S3UnavailableError without keys.
+    monkeypatch.undo()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    with S3(
+        endpoint_url=f"http://127.0.0.1:{closed_port}",
+        bucket="bytes-bucket",
+        access_key_id=access_key,
+        secret_access_key=secret_key,
+        connect_timeout=0.5,
+        read_timeout=0.5,
+    ) as offline_s3:
+        with pytest.raises(S3UnavailableError) as offline_put:
+            offline_s3.put_bytes("reports/offline.bin", b"data")
+        assert access_key not in str(offline_put.value)
+        assert secret_key not in str(offline_put.value)
+
+        with pytest.raises(S3UnavailableError) as offline_get:
+            asyncio.run(offline_s3.aget_bytes("reports/offline.bin"))
+        assert access_key not in str(offline_get.value)
+        assert secret_key not in str(offline_get.value)

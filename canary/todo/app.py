@@ -30,7 +30,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 
-from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import Body, Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -55,7 +54,7 @@ from infra2_sdk.config import (
 from infra2_sdk.http import RateLimitWindow, create_async_http_client
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.service import ProbeResult, init_service, serve, sse_response
-from infra2_sdk.storage import S3, Postgres, Redis
+from infra2_sdk.storage import S3, Postgres, Redis, S3NotFoundError, S3UnavailableError
 from infra2_sdk.telemetry import (
     bind_log_context,
     current_request_id,
@@ -1850,22 +1849,22 @@ async def fastapi_put_avatar(
         return unconfigured
     key = f"{AVATAR_PREFIX}{user.id}/{secrets.token_hex(8)}.{suffix}"
 
-    def _store() -> Response:
-        try:
-            with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
-                s3.client().put_object(
-                    Bucket=s3.bucket,
-                    Key=f"{cfg.s3_key_prefix}{key}",
-                    Body=bytes(body),
-                    ContentType=content_type,
-                )
-        except (BotoCoreError, ClientError) as exc:
-            return _s3_unavailable(cfg, exc)
+    try:
+        with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
+            await s3.aput_bytes(
+                f"{cfg.s3_key_prefix}{key}",
+                bytes(body),
+                content_type=content_type,
+            )
+    except S3UnavailableError as exc:
+        return _s3_unavailable(cfg, exc)
+
+    def _finish() -> Response:
         _delete_object(cfg, _set_avatar(user.id, key))
         _feed_changed()
         return JSONResponse(status_code=200, content={"avatar": _avatar_url(user.id, key)})
 
-    return await asyncio.to_thread(_run_todo_db, _store)
+    return await asyncio.to_thread(_run_todo_db, _finish)
 
 
 @fastapi_app.get("/api/users/me/avatar", tags=["Users"])
@@ -1889,35 +1888,34 @@ def fastapi_delete_avatar(user: AuthUser = Depends(AUTH.current_user)) -> Respon
 
 
 @fastapi_app.get("/api/users/{user_id}/avatar", tags=["Users"])
-def fastapi_get_avatar(user_id: uuid.UUID) -> Response:
+async def fastapi_get_avatar(user_id: uuid.UUID) -> Response:
     """The avatar of one user, through the App: the object store need not be reachable."""
     cfg = _settings()
     if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
         return unconfigured
-
-    def _do() -> Response:
-        if not (key := _avatar_key(user_id)):
-            return _avatar_not_found()
-        try:
-            with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
-                stored = s3.client().get_object(Bucket=s3.bucket, Key=f"{cfg.s3_key_prefix}{key}")
-                body = stored["Body"].read()
-        except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") not in ("NoSuchKey", "404"):
-                return _s3_unavailable(cfg, exc)
-            return _avatar_not_found()
-        except BotoCoreError as exc:
-            return _s3_unavailable(cfg, exc)
-        suffix = key.rsplit(".", 1)[-1]
-        media = next(media for media, (_, known) in AVATAR_TYPES.items() if known == suffix)
-        return Response(
-            content=body,
-            media_type=media,
-            # The address names the picture (`v`). Five minutes: a removed picture goes soon.
-            headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff"},
-        )
-
-    return _run_todo_db(_do)
+    try:
+        key = await asyncio.to_thread(_avatar_key, user_id)
+    except Exception as exc:  # noqa: BLE001
+        if (resp := _db_unavailable_response(exc)) is not None:
+            return resp
+        raise
+    if not key:
+        return _avatar_not_found()
+    try:
+        with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
+            body = await s3.aget_bytes(f"{cfg.s3_key_prefix}{key}")
+    except S3NotFoundError:
+        return _avatar_not_found()
+    except S3UnavailableError as exc:
+        return _s3_unavailable(cfg, exc)
+    suffix = key.rsplit(".", 1)[-1]
+    media = next(media for media, (_, known) in AVATAR_TYPES.items() if known == suffix)
+    return Response(
+        content=body,
+        media_type=media,
+        # The address names the picture (`v`). Five minutes: a removed picture goes soon.
+        headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @fastapi_app.get("/api/users/{user_id}/avatar/link", tags=["Users"])

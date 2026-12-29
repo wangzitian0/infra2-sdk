@@ -14,7 +14,7 @@ import time
 import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any, Self
+from typing import Any, NoReturn, Self
 from urllib.parse import urlsplit
 
 from opentelemetry import trace
@@ -705,12 +705,31 @@ class Redis(ContractModel):
         return _run_probe(name, "redis.probe", {"db.system.name": "redis"}, (self.url,), _check)
 
 
+class S3NotFoundError(LookupError):
+    """Raised when an S3 object or bucket does not exist."""
+
+
+class S3UnavailableError(RuntimeError):
+    """Raised when S3 is unreachable or fails an object operation."""
+
+
+def _s3_error_code(exc: BaseException) -> str:
+    resp = getattr(exc, "response", None)
+    if not isinstance(resp, Mapping):
+        return ""
+    error = resp.get("Error")
+    if not isinstance(error, Mapping):
+        return ""
+    return str(error.get("Code", ""))
+
+
 def _is_s3_not_found(exc: BaseException) -> bool:
     resp = getattr(exc, "response", None)
     if not isinstance(resp, Mapping):
         return False
-    code = str(resp.get("Error", {}).get("Code", ""))
-    status = resp.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    code = _s3_error_code(exc)
+    meta = resp.get("ResponseMetadata")
+    status = meta.get("HTTPStatusCode") if isinstance(meta, Mapping) else None
     return status == 404 or code in {"404", "NoSuchKey", "NoSuchBucket", "NotFound"}
 
 
@@ -903,6 +922,84 @@ class S3(ContractModel):
             raise ValueError("key must not be empty")
         return cleaned
 
+    def _s3_error_types(self) -> tuple[type[BaseException], ...]:
+        botocore_exc = require_optional("botocore.exceptions", extra="s3")
+        return (
+            botocore_exc.BotoCoreError,
+            botocore_exc.ClientError,
+            TimeoutError,
+            ConnectionError,
+        )
+
+    def _translate_s3_error(self, exc: BaseException, *, key: str) -> NoReturn:
+        secrets_to_hide = (self.access_key_id, self.secret_access_key)
+        if _is_s3_not_found(exc):
+            code = redact_value(_s3_error_code(exc) or "NotFound", extra_secrets=secrets_to_hide)
+            safe_bucket = redact_value(self.bucket, extra_secrets=secrets_to_hide)
+            safe_key = redact_value(key, extra_secrets=secrets_to_hide)
+            raise S3NotFoundError(
+                f"S3 object not found (bucket={safe_bucket}, key={safe_key}, code={code})"
+            ) from None
+        detail = redact_value(exc, extra_secrets=secrets_to_hide)
+        raise S3UnavailableError(f"S3 unavailable: {detail}") from None
+
+    def put_bytes(
+        self,
+        key: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+    ) -> None:
+        """Store ``data`` under ``key`` in the configured bucket."""
+        cleaned_key = self._require_key(key)
+        client = self.client()
+        error_types = self._s3_error_types()
+        tracer = trace.get_tracer("infra2_sdk.storage")
+        with tracer.start_as_current_span("s3.put_bytes"):
+            try:
+                client.put_object(
+                    Bucket=self.bucket,
+                    Key=cleaned_key,
+                    Body=data,
+                    ContentType=content_type,
+                )
+            except error_types as exc:
+                self._translate_s3_error(exc, key=cleaned_key)
+
+    def get_bytes(self, key: str) -> bytes:
+        """Read and return object bytes stored under ``key`` in the configured bucket."""
+        cleaned_key = self._require_key(key)
+        client = self.client()
+        error_types = self._s3_error_types()
+        tracer = trace.get_tracer("infra2_sdk.storage")
+        with tracer.start_as_current_span("s3.get_bytes"):
+            try:
+                resp = client.get_object(Bucket=self.bucket, Key=cleaned_key)
+                body = resp["Body"]
+                try:
+                    return bytes(body.read())
+                finally:
+                    close_fn = getattr(body, "close", None)
+                    if callable(close_fn):
+                        with contextlib.suppress(Exception):
+                            close_fn()
+            except error_types as exc:
+                self._translate_s3_error(exc, key=cleaned_key)
+
+    async def aput_bytes(
+        self,
+        key: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+    ) -> None:
+        """Store ``data`` under ``key`` asynchronously via a worker thread."""
+        await asyncio.to_thread(self.put_bytes, key, data, content_type=content_type)
+
+    async def aget_bytes(self, key: str) -> bytes:
+        """Read object bytes stored under ``key`` asynchronously via a worker thread."""
+        return await asyncio.to_thread(self.get_bytes, key)
+
     def ensure_bucket(self, bucket: str | None = None) -> None:
         """Create the configured (or given) bucket idempotently."""
         target = self._resolve_bucket(bucket)
@@ -1020,4 +1117,6 @@ __all__ = (
     "Postgres",
     "Redis",
     "S3",
+    "S3NotFoundError",
+    "S3UnavailableError",
 )

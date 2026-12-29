@@ -6,6 +6,10 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Added
 
+- **`storage`**: added `S3.put_bytes`, `S3.get_bytes`, `S3.aput_bytes`, and `S3.aget_bytes` plus
+  `S3NotFoundError` (`LookupError`) and `S3UnavailableError` (`RuntimeError`) with credential
+  redaction so Apps and `canary/todo` can store and read bytes from sync or async code without
+  per-App `boto3` wrappers (#520).
 - **`testkit`**: added `testkit.standin_env` and `testkit.test_database` plus the auto-loaded
   `pytest11` plugin `infra2_testkit` (`testkit_env`, `testkit_migration_command`,
   `migrated_database`, `database`) so Apps get per-test isolated, migrated PostgreSQL databases
