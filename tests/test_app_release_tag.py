@@ -65,6 +65,29 @@ def commit(cwd: Path, name: str) -> str:
     return git(cwd, "rev-parse", "HEAD")
 
 
+def commit_workflow(cwd: Path, content: str, name: str = "ci.yml") -> str:
+    wf = cwd / ".github" / "workflows" / name
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text(content, encoding="utf-8")
+    git(cwd, "add", str(wf.relative_to(cwd)))
+    git(cwd, "commit", "-q", "-m", f"workflow {name}")
+    return git(cwd, "rev-parse", "HEAD")
+
+
+def _make_workflow_app(tmp_path: Path) -> dict[str, Any]:
+    """Repo where c2 and c3 differ in `.github/workflows` from origin/main (c4)."""
+    repo = tmp_path / "wf-app"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    c1 = commit(repo, "c1")
+    git(repo, "tag", "v0.3.1")
+    c2 = commit_workflow(repo, "name: ci\n# v1\n")
+    c3 = commit_workflow(repo, "name: ci\n# v2\n")
+    c4 = commit_workflow(repo, "name: ci\n# v3\n")
+    git(repo, "update-ref", "refs/remotes/origin/main", c4)
+    return {"path": repo, "c1": c1, "c2": c2, "c3": c3, "c4": c4}
+
+
 @pytest.fixture
 def app(tmp_path: Path) -> dict[str, Any]:
     """An App checkout: c1 tagged v0.3.1, then c2, c3, c4 on main (origin/main = c4)."""
@@ -655,8 +678,9 @@ def test_a_workflows_403_raises_workflow_permission_tag_error(monkeypatch) -> No
 
 
 def test_older_commit_with_workflows_403_is_skipped_and_newer_commit_is_tagged(
-    app, tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys
 ) -> None:
+    app = _make_workflow_app(tmp_path)
     digests = {**sources(app["c2"]), **sources(app["c4"])}
     for image in IMAGES:
         digests[(image, "v0.3.2")] = digests[(image, f"sha-{app['c2'][:7]}")]
@@ -667,7 +691,12 @@ def test_older_commit_with_workflows_403_is_skipped_and_newer_commit_is_tagged(
             body = json.loads(request.data)
             if body["sha"] == app["c2"]:
                 raise _http_error(
-                    403, {"X-Accepted-Github-Permissions": "contents=write,workflows=write"}
+                    403,
+                    {
+                        "X-Accepted-Github-Permissions": (
+                            "contents=write; contents=write,workflows=write"
+                        )
+                    },
                 )
             world.tags.append((body["ref"].removeprefix("refs/tags/"), body["sha"]))
             return _Answer(201)
@@ -729,12 +758,13 @@ def test_older_commit_with_workflows_403_is_skipped_and_newer_commit_is_tagged(
 
 
 def test_resumed_images_for_blocked_commit_advance_to_next_free_patch_on_next_run(
-    app, tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys
 ) -> None:
     """c2 already carries v0.3.2 images and c3 carries v0.3.3; both hit workflows 403.
 
     On the run after c4 becomes eligible, v0.3.2 and v0.3.3 are skipped and c4 gets v0.3.4.
     """
+    app = _make_workflow_app(tmp_path)
     digests = {**sources(app["c2"]), **sources(app["c3"]), **sources(app["c4"])}
     for image in IMAGES:
         digests[(image, "v0.3.2")] = digests[(image, f"sha-{app['c2'][:7]}")]
@@ -791,16 +821,18 @@ def test_resumed_images_for_blocked_commit_advance_to_next_free_patch_on_next_ru
         assert token in summary_text
 
 
-def test_all_eligible_commits_blocked_by_workflows_403_exit_zero_with_reason(
-    app, tmp_path, monkeypatch, capsys
+def test_non_resumed_commits_with_differing_workflows_skip_before_retag(
+    tmp_path, monkeypatch, capsys
 ) -> None:
+    """When origin/main tip has no passing CI yet, older commits whose `.github/workflows`
+    differ from origin/main are skipped before promote/retag so no orphan image tags are created.
+    """
+    app = _make_workflow_app(tmp_path)
     digests = {**sources(app["c2"]), **sources(app["c3"])}
     world = World(digests)
 
-    def fake_urlopen(request, timeout=30):
-        if request.get_method() == "POST":
-            raise _http_error(403, {"X-Accepted-Github-Permissions": "workflows=write"})
-        raise _http_error(404)
+    def fail_if_called(request, timeout=30):
+        raise AssertionError(f"unexpected HTTP call: {request.get_method()} {request.full_url}")
 
     summary = tmp_path / "summary.md"
     output = tmp_path / "output.txt"
@@ -808,7 +840,7 @@ def test_all_eligible_commits_blocked_by_workflows_403_exit_zero_with_reason(
     monkeypatch.setenv("GITHUB_REPOSITORY", "o/app")
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setattr(art.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(art.urllib.request, "urlopen", fail_if_called)
     monkeypatch.setattr(art, "_registry_digest", lambda script: world.digest_of)
     monkeypatch.setattr(art, "_registry_retag", world.retag)
     monkeypatch.setattr(
@@ -837,16 +869,93 @@ def test_all_eligible_commits_blocked_by_workflows_403_exit_zero_with_reason(
     out = json.loads(capsys.readouterr().out)
     assert code == 0
     assert out["action"] == "none"
-    assert "workflows" in out["reason"]
-    assert [(s["tag"], s["commit"]) for s in out["skipped"]] == [
-        ("v0.3.2", app["c3"]),
-        ("v0.3.3", app["c2"]),
+    assert ".github/workflows" in out["reason"]
+    assert out["skipped"] == [
+        {
+            "tag": "(not promoted)",
+            "commit": app["c3"],
+            "reason": ".github/workflows differs from origin/main",
+        },
+        {
+            "tag": "(not promoted)",
+            "commit": app["c2"],
+            "reason": ".github/workflows differs from origin/main",
+        },
     ]
+    assert world.retags == []
     assert world.tags == []
     assert output.read_text() == "action=none\ntag=\ncommit=\n"
     summary_text = summary.read_text()
-    for token in ("none", "workflows", "v0.3.2", app["c3"], "v0.3.3", app["c2"]):
+    for token in ("none", ".github/workflows", "(not promoted)", app["c3"], app["c2"]):
         assert token in summary_text
+
+
+def test_ambiguous_workflows_403_without_workflow_diff_fails_immediately(app, monkeypatch) -> None:
+    """PR #551 counter-example: GitHub sends `contents=write; contents=write,workflows=write`
+    on every git-refs 403. When `.github/workflows` matches origin/main, the run must fail
+    with exit code 1 and must not advance to another commit or version.
+    """
+    digests = {**sources(app["c2"]), **sources(app["c4"])}
+    world = World(digests)
+    attempted: list[str] = []
+
+    def fake_urlopen(request, timeout=30):
+        if request.get_method() == "POST":
+            body = json.loads(request.data)
+            attempted.append(body["sha"])
+            raise _http_error(
+                403,
+                {
+                    "X-Accepted-Github-Permissions": (
+                        "contents=write; contents=write,workflows=write"
+                    )
+                },
+            )
+        raise _http_error(404)
+
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/app")
+    monkeypatch.setattr(art.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(art, "_registry_digest", lambda script: world.digest_of)
+    monkeypatch.setattr(art, "_registry_retag", world.retag)
+    monkeypatch.setattr(
+        art,
+        "read_ci_verdicts_from_api",
+        lambda *args, **kwargs: {
+            app["c2"]: ("2026-12-18T02:00:00Z", "pass"),
+            app["c4"]: ("2026-12-18T04:00:00Z", "pass"),
+        },
+    )
+
+    code = art.main(
+        [
+            "--evidence",
+            "ci",
+            "--image",
+            IMAGES[0],
+            "--image",
+            IMAGES[1],
+            "--source-prefix",
+            "sha-",
+            "--checkout",
+            str(app["path"]),
+        ]
+    )
+    assert code == art.EXIT_STEP == 1
+    assert attempted == [app["c4"]]
+    assert world.tags == []
+
+
+def test_workflows_diff_error_or_timeout_raises_step_error(tmp_path, monkeypatch) -> None:
+    with pytest.raises(art.StepError, match="git diff --quiet"):
+        art._workflows_differ_from_branch_tip(tmp_path, "a" * 40, "main")
+
+    def hang(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, 1)
+
+    monkeypatch.setattr(art.subprocess, "run", hang)
+    with pytest.raises(art.StepError, match="timed out"):
+        art._workflows_differ_from_branch_tip(tmp_path, "a" * 40, "main")
 
 
 def test_non_workflows_403_still_fails_immediately_without_skipping(
