@@ -149,3 +149,14 @@ def test_failing_app_images_in_tagged_release_fails(tmp_path: Path) -> None:
 
     assert proc.returncode != 0
     assert "simulated app_images failure" in proc.stderr
+
+
+def test_ls_remote_error_fails_closed(tmp_path: Path) -> None:
+    repo, _remote = _make_repo(tmp_path)
+    missing_remote = tmp_path / "does-not-exist.git"
+
+    proc = _run_check(repo, missing_remote)
+
+    assert proc.returncode != 0
+    assert "git ls-remote failed" in proc.stderr
+    assert "release PR" not in proc.stdout

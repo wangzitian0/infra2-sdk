@@ -89,12 +89,13 @@ PY
 )"
 
 ls_rc=0
-git -C "$repo" ls-remote --exit-code --tags "$remote" "refs/tags/${tag}" >/dev/null 2>&1 || ls_rc=$?
+ls_err=""
+ls_err="$(git -C "$repo" ls-remote --exit-code --tags "$remote" "refs/tags/${tag}" 2>&1 >/dev/null)" || ls_rc=$?
 if [ "$ls_rc" -eq 2 ]; then
   echo "starter-pinned: ${tag} is not tagged yet on ${remote} (release PR); relying on starter-copy wheel check"
   exit 0
 elif [ "$ls_rc" -ne 0 ]; then
-  echo "::error::git ls-remote failed for ${remote} (exit ${ls_rc})" >&2
+  echo "::error::git ls-remote failed for ${remote} (exit ${ls_rc}): ${ls_err}" >&2
   exit 1
 fi
 
@@ -135,7 +136,7 @@ echo "::endgroup::"
 echo "::group::copy starter/ without changing any pin"
 mkdir -p "$app"
 cp -R "$repo/starter/." "$app/"
-rm -rf "$app/web"
+rm -rf "$app/web" # keep stripped until #522's optional frontend check owns it
 find "$app" -name __pycache__ -prune -exec rm -rf {} +
 echo "::endgroup::"
 
@@ -159,14 +160,19 @@ fail() {
   exit 1
 }
 
-echo "::group::up --build --wait"
+echo "::group::up --no-build --wait using ${image_ref}"
+cat >"$work/compose.override.yaml" <<YAML
+services:
+  app:
+    image: ${image_ref}
+YAML
 for port in POSTGRES REDIS OTLP OTLP_GRPC OTLP_SIGNALS OPENPANEL LLM PREFECT APP; do
   export "TESTKIT_${port}_PORT=0"
 done
 TESTKIT_S3_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 export TESTKIT_S3_PORT
 compose_started=1
-compose up --build --wait || fail "up --build --wait failed"
+compose -f compose.yaml -f "$work/compose.override.yaml" up --no-build --wait || fail "up --no-build --wait failed"
 compose logs --no-log-prefix check
 port="$(compose port app 8000)"
 port="${port##*:}"
