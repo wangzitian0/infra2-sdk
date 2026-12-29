@@ -938,6 +938,19 @@ def test_a_secret_of_the_caller_goes_as_the_whole_value(tmp_path: Path) -> None:
     assert "Authorization" in unnamed.stderr_tail
 
 
+def test_run_checks_masks_consecutive_email_addresses(tmp_path: Path) -> None:
+    """Consecutive e-mail addresses joined by `%2C`, `+`, `.`, or `-` are all masked (#533)."""
+    lines = "a@b.co%2Cd@e.fr\na@b.co+d@e.fr\na@b.co.d@e.fr\na@b.co-d@e.fr-g@h.it"
+    (row,) = _checks(tmp_path, _step(f"print({lines!r})"))
+    assert row.passed
+    assert row.stdout_tail.splitlines() == [
+        "[EMAIL]%[EMAIL]",
+        "[EMAIL]+[EMAIL]",
+        "[EMAIL].[EMAIL]",
+        "[EMAIL]-[EMAIL]-[EMAIL]",
+    ]
+
+
 def test_the_redaction_of_a_long_output_has_a_bound(tmp_path: Path) -> None:
     """One unbroken token of 60 kB took the pattern rules about 20 s (#418): outside each limit."""
     started = time.monotonic()

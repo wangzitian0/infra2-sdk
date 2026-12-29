@@ -84,7 +84,9 @@ _RANDOM_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9+/_.=-])[A-Za-z0-9+/]{40,128}={0,2}(?![A-Za-z0-9+/_.=-])"
 )
 _RANDOM_TOKEN_MIN_ENTROPY = 4.5
-_EMAIL_RE = re.compile(r"(?<![\w.%+-])([.%+-]*+)(\w[\w.%+-]*+@[\w.-]+\.[A-Za-z]{2,}\b)")
+_EMAIL_BODY = r"([.%+-]*+)(\w[\w.%+-]*+@[\w.-]+\.[A-Za-z]{2,}\b)"
+_EMAIL_RE = re.compile(rf"(?<![\w.%+-]){_EMAIL_BODY}")
+_EMAIL_CONT_RE = re.compile(_EMAIL_BODY)
 _SECRET_VAL_RE = re.compile(
     # A token prefix starts a word: the character before it is not part of an identifier.
     # A lowercase escape (``\n``, ``\x22``, ``\u003c`` of a JSON encoder) or a percent code
@@ -1040,6 +1042,34 @@ def _scrub_pattern_entries(text: str) -> list[_PatternEntry]:
     return entries
 
 
+def _email_spans(text: str) -> list[tuple[int, int]]:
+    """Raw-text ``(start, end)`` spans of e-mail addresses in ``text``, including an address
+    that starts immediately after an earlier match following ``[.%+-]`` (#533)."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while (match := _EMAIL_RE.search(text, pos)) is not None:
+        spans.append((match.start(2), match.end(2)))
+        pos = match.end(2)
+        while (cont := _EMAIL_CONT_RE.match(text, pos)) is not None:
+            spans.append((cont.start(2), cont.end(2)))
+            pos = cont.end(2)
+    return spans
+
+
+def _sub_emails(text: str) -> str:
+    spans = _email_spans(text)
+    if not spans:
+        return text
+    parts: list[str] = []
+    last = 0
+    for start, end in spans:
+        parts.append(text[last:start])
+        parts.append("[EMAIL]")
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
+
+
 def pattern_redaction_spans(text: str) -> list[tuple[int, int, str]]:
     """Raw-text spans ``(start, end, replacement)`` for every pattern rule in ``_core``."""
     spans: list[tuple[int, int, str]] = [
@@ -1048,8 +1078,8 @@ def pattern_redaction_spans(text: str) -> list[tuple[int, int, str]]:
     for match in _RANDOM_TOKEN_RE.finditer(text):
         if _is_random_token(match.group(0)):
             spans.append((match.start(), match.end(), "[REDACTED]"))
-    for match in _EMAIL_RE.finditer(text):
-        spans.append((match.start(2), match.end(2), "[EMAIL]"))
+    for start, end in _email_spans(text):
+        spans.append((start, end, "[EMAIL]"))
     return spans
 
 
@@ -1197,7 +1227,7 @@ def redact_value(
     if config_tier:
         scrubbed = _sub_values(snapshot.config_re, snapshot.config, scrubbed)
     scrubbed = _RANDOM_TOKEN_RE.sub(_sub_random_token, scrubbed)
-    return _EMAIL_RE.sub(r"\1[EMAIL]", scrubbed)
+    return _sub_emails(scrubbed)
 
 
 def sanitize_headers(headers: Mapping[str, Any]) -> dict[str, Any]:

@@ -13,7 +13,8 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   8,000-character window are also read as rule context. Still shown: a value printed in another
   form (encoded, escaped, or another case), or in `delivery run` a value named only by a key more
   than 2,000 characters before the window.
-- **`redact`**: `_EMAIL_RE` runs in linear time on long unbroken runs of `[\w.%+-]` (#517).
+- **`redact`**: e-mail redaction runs in linear time on long unbroken runs of `[\w.%+-]` while
+  masking consecutive addresses separated by `.`, `-`, `+`, or `%` (#517, #533).
 - **`testkit` App template**: the local Compose `app` healthcheck parses `/health` JSON and
   requires `status == "healthy"` instead of accepting any HTTP 200 response (#528).
 
