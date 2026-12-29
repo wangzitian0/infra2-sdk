@@ -154,12 +154,38 @@ def _settings() -> CanarySettings:
     return CanarySettings.from_environ(os.environ)
 
 
+class _AccountHooks:
+    """What the To Do adds to an account of the SDK: its avatar goes with it, and the list, which
+    shows the authors, is new. The todos go with the row of the account (the table cascades)."""
+
+    avatar_key: str | None = None
+
+    async def on_before_delete(self, user: Any, request: Any = None) -> None:
+        try:
+            self.avatar_key = await asyncio.to_thread(_avatar_key, user.id)
+        except Exception as exc:  # noqa: BLE001
+            if _db_unavailable_response(exc) is None:
+                raise
+            raise StarletteHTTPException(503, detail="Account store unavailable") from None
+
+    async def on_after_delete(self, user: Any, request: Any = None) -> None:
+        def forget() -> None:
+            _delete_object(_settings(), self.avatar_key)
+            _feed_changed()
+
+        await asyncio.to_thread(forget)
+
+
 # The accounts: FastAPI Users on the Postgres and the Redis of this slot.
 AUTH = Auth(
     database_url=lambda: _settings().database_url,
     redis_url=lambda: _settings().redis_url,
     key_prefix=lambda: f"{_settings().redis_key_prefix}auth:",
     cookie_name="todo_login",
+    # Each run of the journey registers two accounts, and the runs of a release come close
+    # together.
+    register_limit="60/hour",
+    hooks=_AccountHooks,
 )
 
 
@@ -1912,26 +1938,6 @@ def fastapi_link_avatar(
                 f"{cfg.s3_key_prefix}{key}", expires_in=300, public=bool(cfg.s3_public_endpoint)
             )
         return JSONResponse(status_code=200, content={"url": url, "expires_in": 300})
-
-    return _run_todo_db(_do)
-
-
-@fastapi_app.delete("/api/users/me", tags=["Users"])
-def fastapi_delete_account(user: AuthUser = Depends(AUTH.current_user)) -> Response:
-    """Delete the signed-in account, its todos (the table cascades) and its avatar."""
-
-    def _do() -> Response:
-        def _delete(conn: Any) -> str | None:
-            row = conn.execute(
-                "DELETE FROM users WHERE id = %s RETURNING avatar_key", (user.id,)
-            ).fetchone()
-            return row[0] if row else None
-
-        _delete_object(_settings(), _with_todo_conn(_delete))
-        _feed_changed()
-        response = JSONResponse(status_code=200, content={"deleted": True})
-        response.delete_cookie(AUTH.cookie_name)
-        return response
 
     return _run_todo_db(_do)
 

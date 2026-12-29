@@ -6,6 +6,7 @@ import importlib.util
 import os
 import sqlite3
 import sys
+import tempfile
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,9 +17,12 @@ import fakeredis
 import psycopg
 import pytest
 import redis.asyncio
+import sqlalchemy.event
+import sqlalchemy.ext.asyncio
 from fastapi_users.password import PasswordHelper
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
+from sqlalchemy.pool import NullPool
 
 from infra2_sdk.auth import AuthUser
 from infra2_sdk.config import RuntimeEnvKey
@@ -207,8 +211,11 @@ class FakeTodoPgStore:
         # True: the migrations ran, as a deploy runs them before the app.
         self.table_created = migrated
         self.next_id = 0
+        # A file, not memory: the accounts of the SDK open it with a driver of their own.
+        self._directory = tempfile.TemporaryDirectory()
+        self.path = str(Path(self._directory.name) / "todo.db")
         self.db = sqlite3.connect(
-            ":memory:",
+            self.path,
             check_same_thread=False,
             isolation_level=None,
             detect_types=sqlite3.PARSE_DECLTYPES,
@@ -237,6 +244,26 @@ class FakeTodoPgStore:
         return FakeTodoPgConnection(self)
 
 
+_CREATE_ENGINE = sqlalchemy.ext.asyncio.create_async_engine
+
+
+def _cascade(connection: Any, _record: Any) -> None:
+    cursor = connection.cursor()
+    cursor.execute("PRAGMA foreign_keys = ON")  # a deleted account takes its todos
+    cursor.close()
+
+
+def _accounts_on(monkeypatch, path: str) -> None:
+    """The accounts of the SDK use SQLAlchemy: send them to the same database."""
+
+    def engine(_url: Any, **_options: Any) -> Any:
+        made = _CREATE_ENGINE(f"sqlite+aiosqlite:///{path}", poolclass=NullPool)
+        sqlalchemy.event.listen(made.sync_engine, "connect", _cascade)
+        return made
+
+    monkeypatch.setattr(sqlalchemy.ext.asyncio, "create_async_engine", engine)
+
+
 def wire_fake_todo_pg(monkeypatch, store: FakeTodoPgStore | None = None) -> FakeTodoPgStore:
     pg_store = store or FakeTodoPgStore()
     monkeypatch.setenv(
@@ -244,6 +271,7 @@ def wire_fake_todo_pg(monkeypatch, store: FakeTodoPgStore | None = None) -> Fake
         "postgresql://todo_app:test_todo_pg_pass_1234@platform-postgres:5432/postgres",
     )
     monkeypatch.setattr(psycopg, "connect", pg_store.connect)
+    _accounts_on(monkeypatch, pg_store.path)
     return pg_store
 
 

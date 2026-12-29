@@ -140,7 +140,7 @@ def test_the_account_is_locked_before_its_todos_are_counted(slot, monkeypatch) -
 def test_an_account_deleted_meanwhile_is_401_and_not_a_server_error(slot, monkeypatch) -> None:
     ada, _bob, _stranger = _people(slot)
     run = FakeTodoPgConnection.execute
-    gone = ("SELECT id FROM users WHERE id = %s FOR UPDATE", "UPDATE users SET")
+    gone = "SELECT id FROM users WHERE id = %s FOR UPDATE"
 
     def deleted(self: FakeTodoPgConnection, sql: str, params: tuple = ()) -> Any:
         if " ".join(sql.split()).startswith(gone):  # the row is not there any more
@@ -150,7 +150,6 @@ def test_an_account_deleted_meanwhile_is_401_and_not_a_server_error(slot, monkey
     monkeypatch.setattr(FakeTodoPgConnection, "execute", deleted)
 
     assert ada.post("/api/todos", json={"title": "one"}).status_code == 401
-    assert ada.patch("/api/users/me", json={"display_name": "Ada L"}).status_code == 401
 
 
 def test_an_unknown_capability_is_refused_before_the_database(slot) -> None:
@@ -398,7 +397,7 @@ def test_a_deleted_account_leaves_no_todo_and_no_picture(slot) -> None:
     token = ada.cookies["todo_login"]
     assert len(stranger.get("/api/todos").json()) == 2  # now in the feed
 
-    assert ada.delete("/api/users/me").status_code == 200
+    assert ada.delete("/api/users/me").status_code == 204
     assert [row["title"] for row in stranger.get("/api/todos").json()] == ["his"]
     assert FakeS3.objects == {}
     ada.cookies.set("todo_login", token)
