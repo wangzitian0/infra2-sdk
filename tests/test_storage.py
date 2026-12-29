@@ -986,23 +986,61 @@ def test_s3_put_and_get_bytes_sync_async_not_found_and_redaction(
         with pytest.raises(S3NotFoundError):
             asyncio.run(s3.aget_bytes("missing/async"))
 
-        # Missing bucket (NoSuchBucket / 404 HTTPStatusCode) also maps to S3NotFoundError.
+        # Missing bucket (NoSuchBucket / 404 HTTPStatusCode) maps to S3UnavailableError
+        # on both writes and reads (never S3NotFoundError).
         fake.fail_with = botocore.exceptions.ClientError(
             {
-                "Error": {"Code": "NoSuchBucket", "Message": f"bad {secret_key}"},
+                "Error": {"Code": "NoSuchBucket", "Message": f"bad {access_key} {secret_key}"},
                 "ResponseMetadata": {"HTTPStatusCode": 404},
             },
             "PutObject",
         )
-        with pytest.raises(S3NotFoundError) as nf_bucket:
+        with pytest.raises(S3UnavailableError) as put_bucket_err:
             s3.put_bytes("reports/b.bin", b"data")
-        assert secret_key not in str(nf_bucket.value)
-        assert access_key not in str(nf_bucket.value)
+        assert access_key not in str(put_bucket_err.value)
+        assert secret_key not in str(put_bucket_err.value)
+        assert put_bucket_err.value.__cause__ is None
+        assert put_bucket_err.value.__suppress_context__ is True
 
-        # NotFound echoes neither key nor secret if a server embeds them in the key/code.
+        with pytest.raises(S3UnavailableError) as get_bucket_err:
+            s3.get_bytes("reports/b.bin")
+        assert access_key not in str(get_bucket_err.value)
+        assert secret_key not in str(get_bucket_err.value)
+        assert get_bucket_err.value.__cause__ is None
+        assert get_bucket_err.value.__suppress_context__ is True
+
+        # NoSuchKey on put_bytes is still a write failure -> S3UnavailableError.
         fake.fail_with = botocore.exceptions.ClientError(
             {
-                "Error": {"Code": f"NotFound:{access_key}:{secret_key}", "Message": "gone"},
+                "Error": {"Code": "NoSuchKey", "Message": f"missing {secret_key}"},
+                "ResponseMetadata": {"HTTPStatusCode": 404},
+            },
+            "PutObject",
+        )
+        with pytest.raises(S3UnavailableError) as put_key_err:
+            s3.put_bytes("reports/b.bin", b"data")
+        assert access_key not in str(put_key_err.value)
+        assert secret_key not in str(put_key_err.value)
+
+        # NoSuchKey on get_bytes maps to S3NotFoundError.
+        fake.fail_with = botocore.exceptions.ClientError(
+            {
+                "Error": {"Code": "NoSuchKey", "Message": f"missing {secret_key}"},
+                "ResponseMetadata": {"HTTPStatusCode": 404},
+            },
+            "GetObject",
+        )
+        with pytest.raises(S3NotFoundError) as get_key_err:
+            s3.get_bytes(f"dir/{access_key}/{secret_key}")
+        assert access_key not in str(get_key_err.value)
+        assert secret_key not in str(get_key_err.value)
+        assert get_key_err.value.__cause__ is None
+        assert get_key_err.value.__suppress_context__ is True
+
+        # NotFound (HTTP 404) echoes neither key nor secret if present in the key/message.
+        fake.fail_with = botocore.exceptions.ClientError(
+            {
+                "Error": {"Code": "NotFound", "Message": f"gone {secret_key}"},
                 "ResponseMetadata": {"HTTPStatusCode": 404},
             },
             "GetObject",
@@ -1013,6 +1051,19 @@ def test_s3_put_and_get_bytes_sync_async_not_found_and_redaction(
         assert secret_key not in str(nf_leak.value)
         assert nf_leak.value.__cause__ is None
         assert nf_leak.value.__context__ is None or nf_leak.value.__suppress_context__ is True
+
+        # Unrecognized 404 error codes fail safe to redacted S3UnavailableError.
+        fake.fail_with = botocore.exceptions.ClientError(
+            {
+                "Error": {"Code": f"NotFound:{access_key}:{secret_key}", "Message": "gone"},
+                "ResponseMetadata": {"HTTPStatusCode": 404},
+            },
+            "GetObject",
+        )
+        with pytest.raises(S3UnavailableError) as unknown_404_err:
+            s3.get_bytes(f"dir/{access_key}/{secret_key}")
+        assert access_key not in str(unknown_404_err.value)
+        assert secret_key not in str(unknown_404_err.value)
 
         # Non-404 ClientError containing credentials raises redacted S3UnavailableError.
         fake.fail_with = botocore.exceptions.ClientError(

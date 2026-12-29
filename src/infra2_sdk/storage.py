@@ -1069,7 +1069,7 @@ class Redis(ContractModel):
 
 
 class S3NotFoundError(LookupError):
-    """Raised when an S3 object or bucket does not exist."""
+    """Raised when an S3 object key does not exist on a read."""
 
 
 class S3UnavailableError(RuntimeError):
@@ -1086,14 +1086,24 @@ def _s3_error_code(exc: BaseException) -> str:
     return str(error.get("Code", ""))
 
 
-def _is_s3_not_found(exc: BaseException) -> bool:
+def _s3_http_status(exc: BaseException) -> Any:
     resp = getattr(exc, "response", None)
     if not isinstance(resp, Mapping):
-        return False
-    code = _s3_error_code(exc)
+        return None
     meta = resp.get("ResponseMetadata")
-    status = meta.get("HTTPStatusCode") if isinstance(meta, Mapping) else None
-    return status == 404 or code in {"404", "NoSuchKey", "NoSuchBucket", "NotFound"}
+    return meta.get("HTTPStatusCode") if isinstance(meta, Mapping) else None
+
+
+def _is_s3_bucket_missing(exc: BaseException) -> bool:
+    code = _s3_error_code(exc)
+    status = _s3_http_status(exc)
+    return status == 404 or code in {"404", "NoSuchBucket", "NotFound"}
+
+
+def _is_s3_key_not_found(exc: BaseException) -> bool:
+    code = _s3_error_code(exc)
+    status = _s3_http_status(exc)
+    return code == "NoSuchKey" or (status == 404 and code in {"404", "NotFound"})
 
 
 class _S3ClientBox:
@@ -1294,9 +1304,11 @@ class S3(ContractModel):
             ConnectionError,
         )
 
-    def _translate_s3_error(self, exc: BaseException, *, key: str) -> NoReturn:
+    def _translate_s3_error(
+        self, exc: BaseException, *, key: str, allow_not_found: bool
+    ) -> NoReturn:
         secrets_to_hide = (self.access_key_id, self.secret_access_key)
-        if _is_s3_not_found(exc):
+        if allow_not_found and _is_s3_key_not_found(exc):
             code = redact_value(_s3_error_code(exc) or "NotFound", extra_secrets=secrets_to_hide)
             safe_bucket = redact_value(self.bucket, extra_secrets=secrets_to_hide)
             safe_key = redact_value(key, extra_secrets=secrets_to_hide)
@@ -1327,7 +1339,7 @@ class S3(ContractModel):
                     ContentType=content_type,
                 )
             except error_types as exc:
-                self._translate_s3_error(exc, key=cleaned_key)
+                self._translate_s3_error(exc, key=cleaned_key, allow_not_found=False)
 
     def get_bytes(self, key: str) -> bytes:
         """Read and return object bytes stored under ``key`` in the configured bucket."""
@@ -1347,7 +1359,7 @@ class S3(ContractModel):
                         with contextlib.suppress(Exception):
                             close_fn()
             except error_types as exc:
-                self._translate_s3_error(exc, key=cleaned_key)
+                self._translate_s3_error(exc, key=cleaned_key, allow_not_found=True)
 
     async def aput_bytes(
         self,
@@ -1373,7 +1385,7 @@ class S3(ContractModel):
                 client.head_bucket(Bucket=target)
                 return
             except Exception as exc:
-                if not _is_s3_not_found(exc):
+                if not _is_s3_bucket_missing(exc):
                     raise
             kwargs: dict[str, Any] = {"Bucket": target}
             if self.region and self.region != "us-east-1":
