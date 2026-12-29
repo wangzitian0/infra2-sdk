@@ -165,17 +165,28 @@ provider that `podman compose` invokes (this is the version the `podman` CI job 
 
 ```bash
 mkdir -p ~/.docker/cli-plugins
-curl -fsSL "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-$(uname -m)" \
+arch="$(uname -m)"
+curl -fsSL "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-${arch}" \
   -o ~/.docker/cli-plugins/docker-compose
+# Verify SHA-256 against the v5.8.1 release checksums.txt:
+#   x86_64:  cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
+#   aarch64: e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce
 chmod +x ~/.docker/cli-plugins/docker-compose
 systemctl --user enable --now podman.socket
 podman compose version
 ```
 
 On a host without a user `systemd` session (such as an agent sandbox or container), set
-`cgroup_manager = "cgroupfs"` in `~/.config/containers/containers.conf`, run
-`podman system service --time=0 "unix://$XDG_RUNTIME_DIR/podman/podman.sock" &`, and export
-`DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"` (and `CONTAINER_HOST`).
+`cgroup_manager = "cgroupfs"` in `~/.config/containers/containers.conf`, create the socket
+directory, and start the service:
+
+```bash
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache/podman-run}"
+mkdir -p "$XDG_RUNTIME_DIR/podman"
+podman system service --time=0 "unix://$XDG_RUNTIME_DIR/podman/podman.sock" &
+export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
+export CONTAINER_HOST="$DOCKER_HOST"
+```
 
 All remote Docker Hub images in `testkit.yaml` are qualified with `docker.io/` so Podman pulls
 them without editing `/etc/containers/registries.conf`.
