@@ -115,6 +115,9 @@ dev = [
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
+[project.entry-points.pytest11]
+infra2_testkit = "infra2_sdk._testkit_pytest"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
