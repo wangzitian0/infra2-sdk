@@ -834,11 +834,38 @@ def test_the_runner_hides_the_value_of_a_variable_that_has_a_secret_name(tmp_pat
 
 def test_the_pattern_passes_take_linear_time_on_a_long_unbroken_value() -> None:
     """A 40,000-character host took 8.9 s (the `key=value` pass tried each start to the end of
-    the run): the bound is 1 s, 400 times the time of the fix on a laptop."""
-    for text in ("http://" + "a" * 40_000, "x" * 40_000, "A1" * 20_000, "k=" * 20_000):
+    the run), and 128,000 characters of `a-` took 9.97 s in `_EMAIL_RE` (#517): the bound is
+    1 s."""
+    cases = (
+        "http://" + "a" * 40_000,
+        "x" * 40_000,
+        "A1" * 20_000,
+        "k=" * 20_000,
+        "a-" * 64_000,
+        ("ab-" * 42_667)[:128_000],
+        "-" * 128_000,
+    )
+    for text in cases:
         started = time.monotonic()
         redact(text)
         assert time.monotonic() - started < 1.0, text[:20]
+
+    started = time.monotonic()
+    assert redact(("a-" * 64_000) + " user@example.com").endswith(" [EMAIL]")
+    assert time.monotonic() - started < 1.0
+
+
+def test_email_redaction_keeps_punctuation_and_replaces_addresses() -> None:
+    cases = (
+        ("user@example.com", "[EMAIL]"),
+        ("first.last+tag%1@sub-domain.example.co.uk", "[EMAIL]"),
+        ("mail: -user@example.com, (...admin@a.io)", "mail: -[EMAIL], (...[EMAIL])"),
+        ("k9!x@a.bc", "k9![EMAIL]"),
+        ("a@b.co/c@d.org", "[EMAIL]/[EMAIL]"),
+        ("not-an-email@localhost", "not-an-email@localhost"),
+    )
+    for raw, expected in cases:
+        assert redact(raw) == expected, raw
 
 
 def test_adversarial_redaction_corpus_and_pydantic_error_hiding() -> None:
