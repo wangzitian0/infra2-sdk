@@ -495,6 +495,46 @@ async def test_stream_text_gives_each_delta_usage_and_safe_errors(chat: _ChatSer
     assert _secrets_in(info.value) == []
 
 
+async def test_stream_text_continues_across_tool_calls() -> None:
+    calls = 0
+
+    async def _with_tool(_msgs: list[ModelMessage], _info: AgentInfo) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield "Let me "
+            yield "look. "
+            yield {0: DeltaToolCall(name="balance", json_args="{}", tool_call_id="call-1")}
+        else:
+            yield "The balance "
+            yield "is 42."
+
+    agent = create_llm_agent("unit.stream_tools", model=FunctionModel(stream_function=_with_tool))
+
+    @agent.tool_plain
+    def balance() -> str:
+        return "42"
+
+    usage: dict[str, int] = {}
+    chunks = [delta async for delta in stream_text(agent, "balance?", usage_out=usage)]
+    assert "".join(chunks) == "Let me look. The balance is 42."
+    assert calls == 2
+    assert usage["input_tokens"] > 0 and usage["output_tokens"] > 0
+
+    calls = 0
+    sep_chunks = [delta async for delta in stream_text(agent, "balance?", part_separator="\n\n")]
+    assert "".join(sep_chunks) == "Let me look. \n\nThe balance is 42."
+    assert calls == 2
+
+    # Counter-example: no tool call yields exact deltas with no duplicates.
+    async def _plain(_msgs: list[ModelMessage], _info: AgentInfo) -> Any:
+        for chunk in ("Hello", ", ", "world", "!"):
+            yield chunk
+
+    plain = create_llm_agent("unit.stream_plain", model=FunctionModel(stream_function=_plain))
+    assert [delta async for delta in stream_text(plain, "hi")] == ["Hello", ", ", "world", "!"]
+
+
 @pytest.mark.parametrize("bad", ["\u201ckey\u201d", "\ufeffkey", "key\n", "two words", "k\u00e9y"])
 def test_an_api_key_that_no_header_can_hold_is_refused_without_its_text(bad: str) -> None:
     with pytest.raises(ValueError, match="printable ASCII") as refused:

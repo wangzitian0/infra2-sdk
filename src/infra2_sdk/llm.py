@@ -472,12 +472,16 @@ async def stream_text(
     *,
     usage_limits: Any | None = None,
     usage_out: dict[str, int] | None = None,
+    part_separator: str = "",
     **run_kwargs: Any,
 ) -> AsyncIterator[str]:
-    """Stream each text delta of an agent when it arrives.
+    """Stream each text delta of an agent across tool calls when it arrives.
 
-    One task owns the run, so another task can read or close this iterator, as a web
-    framework does. A failure of the run is raised unchanged.
+    Uses ``agent.run_stream_events`` so text emitted before a tool call does not end the
+    stream before the follow-up answer. When ``part_separator`` is non-empty, it is prepended
+    to the first non-empty text of each later text part. One task owns the run, so another
+    task can read or close this iterator, as a web framework does. A failure of the run is
+    raised unchanged.
     """
     queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=1)
     if usage_limits is not None:
@@ -485,14 +489,40 @@ async def stream_text(
 
     async def _produce() -> None:
         try:
-            async with agent.run_stream(user_prompt, **run_kwargs) as result:
-                # The default of pydantic_ai groups the deltas of 0.1 s.
-                async for delta in result.stream_text(delta=True, debounce_by=None):
-                    if delta:
-                        await queue.put(("delta", str(delta)))
-                if usage_out is not None:
-                    usage_out["input_tokens"] = int(result.usage.input_tokens or 0)
-                    usage_out["output_tokens"] = int(result.usage.output_tokens or 0)
+            from pydantic_ai.messages import PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta
+            from pydantic_ai.run import AgentRunResultEvent
+
+            said = False
+            apart = False
+            async with agent.run_stream_events(user_prompt, **run_kwargs) as events:
+                async for event in events:
+                    if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                        apart = said
+                        if event.part.content:
+                            chunk = (
+                                f"{part_separator}{event.part.content}"
+                                if (apart and part_separator)
+                                else event.part.content
+                            )
+                            await queue.put(("delta", chunk))
+                            said = True
+                            apart = False
+                    elif isinstance(event, PartDeltaEvent) and isinstance(
+                        event.delta, TextPartDelta
+                    ):
+                        if event.delta.content_delta:
+                            chunk = (
+                                f"{part_separator}{event.delta.content_delta}"
+                                if (apart and part_separator)
+                                else event.delta.content_delta
+                            )
+                            await queue.put(("delta", chunk))
+                            said = True
+                            apart = False
+                    elif isinstance(event, AgentRunResultEvent) and usage_out is not None:
+                        u = event.result.usage
+                        usage_out["input_tokens"] = int(u.input_tokens or 0)
+                        usage_out["output_tokens"] = int(u.output_tokens or 0)
             await queue.put(("done", None))
         except asyncio.CancelledError:
             raise
