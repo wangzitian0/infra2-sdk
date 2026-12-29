@@ -11,9 +11,12 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   without signing in.
 - **Canary Todo**: register and sign in on the page; tabs "All" (newest first, with each author)
   and "Mine"; the list comes from a Redis feed. An avatar replaces the text attachment: the
-  `/api/attachments` routes and `attachment_key` are gone (the column stays, so the release
-  before this one runs on the new table). Migration `0004_users` adds `users` and
-  `todos.owner_id`; a todo from before it has no author, and nobody can change it.
+  `/api/attachments` routes and `attachment_key` are gone (the column stays). Migration
+  `0004_users` adds `users` and `todos.owner_id`; a todo from before it has no author, and nobody
+  can change it. One account holds at most 200 todos.
+- **Incompatible**: a check that writes to the Canary Todo without signing in now gets 401;
+  register and sign in first, as `journey.py` does. To go back to 4.18.x, run
+  `alembic downgrade 0003_todo_dates_reminders` with the new image before the old one starts.
 - **Canary Todo** `journey.py` registers two throwaway accounts, checks that one cannot change the
   other's todo, and deletes both. `--seed` needs `JOURNEY_EMAIL` and `JOURNEY_PASSWORD`.
 - **Canary Todo**: a title is one line of at most 200 characters (400 otherwise). A validation

@@ -95,6 +95,21 @@ def test_everyone_reads_the_list_newest_first_with_its_authors_and_no_email(slot
     assert "@example.com" not in answer.text and "password" not in answer.text
 
 
+def test_an_account_holds_a_limited_number_of_todos(slot, monkeypatch) -> None:
+    monkeypatch.setattr(slot.module, "TODOS_PER_ACCOUNT", 2)
+    ada, bob, stranger = _people(slot)
+    first = _add(ada, "one")
+    _add(ada, "two")
+
+    refused = ada.post("/api/todos", json={"title": "three"})
+
+    assert refused.status_code == 409 and "at most 2" in refused.json()["error"]
+    assert [row["title"] for row in stranger.get("/api/todos").json()] == ["two", "one"]
+    _add(bob, "his")  # the limit is per account
+    assert ada.delete(f"/api/todos/{first}").status_code == 200
+    _add(ada, "three")
+
+
 def test_mine_is_the_todos_of_the_signed_in_user(slot) -> None:
     ada, bob, stranger = _people(slot)
     _add(ada, "hers")

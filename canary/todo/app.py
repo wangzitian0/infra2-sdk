@@ -389,6 +389,8 @@ TaskDate = Annotated[datetime, AfterValidator(_in_range)]
 
 # Everyone reads every title, so one account must not make the list large for all.
 TITLE_MAX = 200
+# The list is read in full, so one account holds at most this many todos.
+TODOS_PER_ACCOUNT = 200
 
 
 def _one_line(value: str) -> str:
@@ -1143,7 +1145,11 @@ def fastapi_get_my_todos(user: AuthUser = Depends(AUTH.current_user)) -> Respons
     tags=["Todos"],
     status_code=201,
     response_model=TodoItem,
-    responses={400: {"model": TodoErrorResponse}, 503: {"model": TodoErrorResponse}},
+    responses={
+        400: {"model": TodoErrorResponse},
+        409: {"model": TodoErrorResponse},
+        503: {"model": TodoErrorResponse},
+    },
 )
 def fastapi_create_todo(
     payload: TodoCreateRequest, request: Request, user: AuthUser = Depends(AUTH.current_user)
@@ -1155,7 +1161,14 @@ def fastapi_create_todo(
     completed_at = payload.completed_at or (datetime.now(UTC) if payload.completed else None)
 
     def _do() -> Response:
-        def _insert(conn: Any) -> dict[str, Any]:
+        def _insert(conn: Any) -> dict[str, Any] | None:
+            # The lock makes the creates of one account wait for each other, so the count holds.
+            conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user.id,))
+            held = conn.execute(
+                "SELECT count(*) FROM todos WHERE owner_id = %s", (user.id,)
+            ).fetchone()
+            if held and held[0] >= TODOS_PER_ACCOUNT:
+                return None
             row = conn.execute(
                 "INSERT INTO todos (title, completed, capability, project, due_at, completed_at, "
                 "owner_id) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
@@ -1175,6 +1188,9 @@ def fastapi_create_todo(
             return made
 
         created = _with_todo_conn(_insert)
+        if created is None:
+            full = f"An account holds at most {TODOS_PER_ACCOUNT} todos; delete one first"
+            return JSONResponse(status_code=409, content={"error": full})
         _feed_changed()
         request.state.event_properties = {"capability": created["capability"]}
         return JSONResponse(status_code=201, content=created)

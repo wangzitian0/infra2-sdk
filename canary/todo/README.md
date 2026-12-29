@@ -55,7 +55,8 @@ request. The reminder is delivered by another process, in the trace of the reque
 Everyone who reaches the App reads the list (`GET /api/todos`, newest first, with the name and
 avatar of each author, never the email). Writing needs a signed-in user: add, change, delete,
 remind, the weekly report (over their own todos) and the avatar. Only the author changes a todo;
-another user gets 403. A title is one line of at most 200 characters, since everyone reads it. A
+another user gets 403. A title is one line of at most 200 characters, since everyone reads it, and
+one account holds at most 200 todos (409 after that): the list is read in full. A
 todo from before the accounts has no author and stays as it is. The
 accounts are those of [`infra2_sdk.auth`](../../docs/auth.md): email and password, no mail, no
 rate limit, so put one in front before the App is open to the internet. The login wall of the
@@ -65,7 +66,7 @@ other routes. An App that is meant to be open to the public drops that row's reg
 
 The weekly report takes 5 requests a minute from one account and 30 from all together. Before the
 App is opened to the public, also: a rate limit for register and sign-in (many accounts share the
-30), and a limit on todos per account: the list is read in full.
+30). The limit of 200 todos is per account, so without it many accounts make a long list.
 
 The feed: each change bumps a version in Redis, and a read that finds no list of that version
 builds it from PostgreSQL (`feed.py`). It lives 15 seconds at most. Without Redis the list comes
@@ -110,6 +111,10 @@ signed-in user, which the journey opens too, so set `S3_PUBLIC_ENDPOINT` when `S
 
 ## Rules it keeps
 
+- **Going back a release needs a downgrade first.** An image that does not know the newest
+  revision stops at `alembic upgrade head` (`Can't locate revision`). Before the older image
+  starts, run `alembic -c alembic.ini downgrade <its newest revision>` with the newer image. Below
+  `0004_users` this drops the accounts and the author of each todo; the todos stay.
 - **Migrations before the app.** `alembic -c alembic.ini upgrade head` with `DATABASE_URL` makes
   the schema before the app serves (the start command of the image runs it, as in `starter/`).
   Request handlers run no DDL: a request without the `todos` table gets HTTP 503 that names

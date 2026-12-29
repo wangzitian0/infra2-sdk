@@ -1,5 +1,6 @@
-"""Accounts, and the owner of a todo. `owner_id` is nullable, so the release before this one runs
-on the new table too; a todo that such a release makes has no owner.
+"""Accounts, and the owner of a todo. `owner_id` is nullable, so an insert that names no owner still
+works. The image of the release before this one does not start on this revision: downgrade first
+(README, "Rules it keeps").
 
 Revision ID: 0004_users
 Revises: 0003_todo_dates_reminders
