@@ -641,7 +641,259 @@ def test_a_403_without_the_workflows_permission_keeps_the_generic_message(monkey
     monkeypatch.setattr(art.urllib.request, "urlopen", refused)
     with pytest.raises(art.StepError, match="HTTP 403") as caught:
         art._api_create_tag("o/app", "tok")("v0.3.68", "1" * 40)
+    assert not isinstance(caught.value, art.WorkflowPermissionTagError)
     assert "workflows" not in str(caught.value)
+
+
+def test_a_workflows_403_raises_workflow_permission_tag_error(monkeypatch) -> None:
+    def refused(request, timeout):
+        raise _http_error(403, {"X-Accepted-Github-Permissions": "workflows=write"})
+
+    monkeypatch.setattr(art.urllib.request, "urlopen", refused)
+    with pytest.raises(art.WorkflowPermissionTagError):
+        art._api_create_tag("o/app", "tok")("v0.3.2", "1" * 40)
+
+
+def test_older_commit_with_workflows_403_is_skipped_and_newer_commit_is_tagged(
+    app, tmp_path, monkeypatch, capsys
+) -> None:
+    digests = {**sources(app["c2"]), **sources(app["c4"])}
+    for image in IMAGES:
+        digests[(image, "v0.3.2")] = digests[(image, f"sha-{app['c2'][:7]}")]
+    world = World(digests)
+
+    def fake_urlopen(request, timeout=30):
+        if request.get_method() == "POST":
+            body = json.loads(request.data)
+            if body["sha"] == app["c2"]:
+                raise _http_error(
+                    403, {"X-Accepted-Github-Permissions": "contents=write,workflows=write"}
+                )
+            world.tags.append((body["ref"].removeprefix("refs/tags/"), body["sha"]))
+            return _Answer(201)
+        raise _http_error(404)
+
+    monkeypatch.setattr(art.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(art, "_registry_digest", lambda script: world.digest_of)
+    monkeypatch.setattr(art, "_registry_retag", world.retag)
+    monkeypatch.setattr(
+        art,
+        "read_ci_verdicts_from_api",
+        lambda *args, **kwargs: {
+            app["c2"]: ("2026-12-18T03:00:00Z", "pass"),
+            app["c4"]: ("2026-12-18T04:00:00Z", "pass"),
+        },
+    )
+    summary = tmp_path / "summary.md"
+    output = tmp_path / "output.txt"
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/app")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+
+    code = art.main(
+        [
+            "--evidence",
+            "ci",
+            "--image",
+            IMAGES[0],
+            "--image",
+            IMAGES[1],
+            "--source-prefix",
+            "sha-",
+            "--checkout",
+            str(app["path"]),
+        ]
+    )
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert code == 0
+    assert (out["action"], out["tag"], out["commit"]) == ("tagged", "v0.3.3", app["c4"])
+    assert out["skipped"] == [
+        {
+            "tag": "v0.3.2",
+            "commit": app["c2"],
+            "reason": "HTTP 403 requiring `workflows` permission; images already carry v0.3.2",
+        }
+    ]
+    # Existing v0.3.2 image digests for c2 must never be overwritten with c4.
+    for image in IMAGES:
+        assert world.digests[(image, "v0.3.2")] == world.digests[(image, f"sha-{app['c2'][:7]}")]
+        assert world.digests[(image, "v0.3.3")] == world.digests[(image, f"sha-{app['c4'][:7]}")]
+    assert world.tags == [("v0.3.3", app["c4"])]
+    assert output.read_text() == f"action=tagged\ntag=v0.3.3\ncommit={app['c4']}\n"
+    assert "v0.3.2" in captured.err and app["c2"] in captured.err
+    summary_text = summary.read_text()
+    assert "v0.3.2" in summary_text and app["c2"] in summary_text
+    assert "v0.3.3" in summary_text and app["c4"] in summary_text
+
+
+def test_resumed_images_for_blocked_commit_advance_to_next_free_patch_on_next_run(
+    app, tmp_path, monkeypatch, capsys
+) -> None:
+    """c2 already carries v0.3.2 images and c3 carries v0.3.3; both hit workflows 403.
+
+    On the run after c4 becomes eligible, v0.3.2 and v0.3.3 are skipped and c4 gets v0.3.4.
+    """
+    digests = {**sources(app["c2"]), **sources(app["c3"]), **sources(app["c4"])}
+    for image in IMAGES:
+        digests[(image, "v0.3.2")] = digests[(image, f"sha-{app['c2'][:7]}")]
+        digests[(image, "v0.3.3")] = digests[(image, f"sha-{app['c3'][:7]}")]
+    world = World(digests)
+
+    def create_tag(tag: str, sha: str) -> None:
+        if sha in (app["c2"], app["c3"]):
+            raise art.WorkflowPermissionTagError(art._forbidden_tag_message(tag, sha))
+        world.tags.append((tag, sha))
+
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/app")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(art, "_registry_digest", lambda script: world.digest_of)
+    monkeypatch.setattr(art, "_registry_retag", world.retag)
+    monkeypatch.setattr(art, "_api_create_tag", lambda repo, token: create_tag)
+    monkeypatch.setattr(art, "_api_tag_exists", lambda repo, token: world.remote_exists)
+    monkeypatch.setattr(
+        art,
+        "read_ci_verdicts_from_api",
+        lambda *args, **kwargs: {
+            app["c2"]: ("2026-12-18T02:00:00Z", "pass"),
+            app["c3"]: ("2026-12-18T03:00:00Z", "pass"),
+            app["c4"]: ("2026-12-18T04:00:00Z", "pass"),
+        },
+    )
+
+    code = art.main(
+        [
+            "--evidence",
+            "ci",
+            "--image",
+            IMAGES[0],
+            "--image",
+            IMAGES[1],
+            "--source-prefix",
+            "sha-",
+            "--checkout",
+            str(app["path"]),
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert (out["action"], out["tag"], out["commit"]) == ("tagged", "v0.3.4", app["c4"])
+    assert [(s["tag"], s["commit"]) for s in out["skipped"]] == [
+        ("v0.3.2", app["c2"]),
+        ("v0.3.3", app["c3"]),
+    ]
+    assert [t for _, _, t in world.retags] == ["v0.3.4", "v0.3.4"]
+    summary_text = summary.read_text()
+    for token in ("v0.3.2", app["c2"], "v0.3.3", app["c3"], "v0.3.4", app["c4"]):
+        assert token in summary_text
+
+
+def test_all_eligible_commits_blocked_by_workflows_403_exit_zero_with_reason(
+    app, tmp_path, monkeypatch, capsys
+) -> None:
+    digests = {**sources(app["c2"]), **sources(app["c3"])}
+    world = World(digests)
+
+    def fake_urlopen(request, timeout=30):
+        if request.get_method() == "POST":
+            raise _http_error(403, {"X-Accepted-Github-Permissions": "workflows=write"})
+        raise _http_error(404)
+
+    summary = tmp_path / "summary.md"
+    output = tmp_path / "output.txt"
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/app")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(art.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(art, "_registry_digest", lambda script: world.digest_of)
+    monkeypatch.setattr(art, "_registry_retag", world.retag)
+    monkeypatch.setattr(
+        art,
+        "read_ci_verdicts_from_api",
+        lambda *args, **kwargs: {
+            app["c2"]: ("2026-12-18T02:00:00Z", "pass"),
+            app["c3"]: ("2026-12-18T03:00:00Z", "pass"),
+        },
+    )
+
+    code = art.main(
+        [
+            "--evidence",
+            "ci",
+            "--image",
+            IMAGES[0],
+            "--image",
+            IMAGES[1],
+            "--source-prefix",
+            "sha-",
+            "--checkout",
+            str(app["path"]),
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert out["action"] == "none"
+    assert "workflows" in out["reason"]
+    assert [(s["tag"], s["commit"]) for s in out["skipped"]] == [
+        ("v0.3.2", app["c3"]),
+        ("v0.3.3", app["c2"]),
+    ]
+    assert world.tags == []
+    assert output.read_text() == "action=none\ntag=\ncommit=\n"
+    summary_text = summary.read_text()
+    for token in ("none", "workflows", "v0.3.2", app["c3"], "v0.3.3", app["c2"]):
+        assert token in summary_text
+
+
+def test_non_workflows_403_still_fails_immediately_without_skipping(
+    app, tmp_path, monkeypatch
+) -> None:
+    digests = {**sources(app["c2"]), **sources(app["c4"])}
+    world = World(digests)
+    attempted: list[str] = []
+
+    def fake_urlopen(request, timeout=30):
+        if request.get_method() == "POST":
+            body = json.loads(request.data)
+            attempted.append(body["sha"])
+            raise _http_error(403, {"X-Accepted-Github-Permissions": "contents=write"})
+        raise _http_error(404)
+
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/app")
+    monkeypatch.setattr(art.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(art, "_registry_digest", lambda script: world.digest_of)
+    monkeypatch.setattr(art, "_registry_retag", world.retag)
+    monkeypatch.setattr(
+        art,
+        "read_ci_verdicts_from_api",
+        lambda *args, **kwargs: {
+            app["c2"]: ("2026-12-18T02:00:00Z", "pass"),
+            app["c4"]: ("2026-12-18T04:00:00Z", "pass"),
+        },
+    )
+
+    code = art.main(
+        [
+            "--evidence",
+            "ci",
+            "--image",
+            IMAGES[0],
+            "--image",
+            IMAGES[1],
+            "--source-prefix",
+            "sha-",
+            "--checkout",
+            str(app["path"]),
+        ]
+    )
+    assert code == art.EXIT_STEP == 1
+    assert attempted == [app["c4"]]
+    assert world.tags == []
 
 
 def test_the_tag_lookup_reads_200_as_taken_404_as_free_and_any_other_answer_as_an_error(
