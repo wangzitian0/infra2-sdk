@@ -83,7 +83,8 @@ class Auth:
     def __init__(
         self,
         *,
-        database_url: Callable[[], str],
+        postgres: Postgres | Callable[[], Postgres | None] | None = None,
+        database_url: Callable[[], str] | None = None,
         redis_url: Callable[[], str],
         key_prefix: Callable[[], str],
         session_seconds: int = 7 * 24 * 3600,
@@ -94,10 +95,13 @@ class Auth:
         client_address: Callable[[Any], str] | None = None,
         hooks: type | None = None,
     ) -> None:
+        if postgres is None and database_url is None:
+            raise ValueError("pass postgres or database_url")
         if registration not in _REGISTRATION:
             raise ValueError(f"registration is one of {', '.join(_REGISTRATION)}")
         self.cookie_name = cookie_name
         self.router, self.current_user, self.library, self._manage = _build(
+            postgres=postgres,
             database_url=database_url,
             redis_url=redis_url,
             key_prefix=key_prefix,
@@ -167,7 +171,8 @@ def _account_table() -> Any:
 
 def _build(
     *,
-    database_url: Callable[[], str],
+    postgres: Postgres | Callable[[], Postgres | None] | None,
+    database_url: Callable[[], str] | None,
     redis_url: Callable[[], str],
     key_prefix: Callable[[], str],
     session_seconds: int,
@@ -222,16 +227,37 @@ def _build(
     # FastAPI Users hashes on the event loop, where one login would stop every other request.
     hashing = ThreadPoolExecutor(max_workers=_HASH_THREADS, thread_name_prefix="auth-password")
 
+    def resolve_db_url() -> str:
+        if postgres is not None:
+            try:
+                adapter = postgres() if callable(postgres) else postgres
+            except (ValueError, sql_errors.ArgumentError):
+                return ""
+            return adapter.url if adapter is not None else ""
+        return database_url().strip() if database_url is not None else ""
+
     # Request handlers share the pooled SQLAlchemy engine from ``Postgres``. Worker threads
     # run their own event loop and get a per-thread ``NullPool`` engine from ``Postgres`` so no
     # engine or asyncio lock is ever shared across two concurrent event loops.
     def database(*, unpooled: bool = False) -> Any:
+        if postgres is not None:
+            try:
+                adapter = postgres() if callable(postgres) else postgres
+            except (ValueError, sql_errors.ArgumentError) as exc:
+                raise unavailable(exc) from None
+            if adapter is None:
+                raise unavailable("no database adapter")
+            try:
+                return adapter.async_session_factory(unpooled=unpooled)
+            except (ValueError, sql_errors.ArgumentError) as exc:
+                raise unavailable(exc, adapter.url) from None
+        assert database_url is not None
         url = database_url().strip()
         if not url:
             raise unavailable("no database address")
         try:
-            postgres = Postgres(url=url)
-            return postgres.async_session_factory(unpooled=unpooled)
+            adapter = Postgres(url=url)
+            return adapter.async_session_factory(unpooled=unpooled)
         except (ValueError, sql_errors.ArgumentError) as exc:
             raise unavailable(exc, url) from None
 
@@ -291,7 +317,7 @@ def _build(
             except orm_errors.StaleDataError:  # deleted since it was read
                 raise HTTPException(401, detail="Unauthorized") from None
             except (sql_errors.SQLAlchemyError, OSError) as exc:
-                raise unavailable(exc, database_url().strip()) from None
+                raise unavailable(exc, resolve_db_url()) from None
 
         async def get(self, id: uuid.UUID) -> Any:
             return await self._guard(super().get(id))

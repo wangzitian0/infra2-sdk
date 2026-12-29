@@ -48,6 +48,16 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   skipped before `promote()` so no orphan GHCR `vX.Y.Z` image tags are created; HTTP 403 when
   workflows do not differ now fails immediately with exit code 1.
 
+### Fixed
+
+- **`auth` / `canary/todo` / `starter`**: `Auth` now accepts an optional `postgres=` adapter or
+  factory (taking precedence over `database_url=`, which is now optional; passing neither raises
+  `ValueError`) so `auth` shares the App's single pooled SQLAlchemy engine and inherits custom
+  pool/timeout limits instead of creating a second default engine; `canary/todo` passes
+  `postgres=_auth_postgres` to `Auth` and reads avatar keys asynchronously via
+  `Postgres.async_session()`; `starter/app.py` adds `POST /api/items` using `Postgres.async_session()`
+  and `starter/tests/test_app.py` adds a stand-in PostgreSQL migration/write/read test (#505).
+
 ## [4.19.1] - 2026-12-29
 
 ### Added
