@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -3909,3 +3910,273 @@ def test_staging_post_holds_a_browser_journey_and_a_real_model_flow_check(
     report = json.loads(capsys.readouterr().out)
     budgets = next(c for c in report["checks"] if c["id"] == "hooks_budgets")
     assert budgets["ok"], budgets["detail"]
+
+
+def _write_real_alembic_project(root: Path, revisions: Sequence[str] = ("0001_init",)) -> str:
+    """Create a real Alembic config and linear migration scripts under ``root``."""
+    versions = root / "migrations" / "versions"
+    versions.mkdir(parents=True, exist_ok=True)
+    ini = root / "alembic.ini"
+    ini.write_text(
+        "[alembic]\nscript_location = %(here)s/migrations\npath_separator = os\n",
+        encoding="utf-8",
+    )
+    prev: str | None = None
+    for rev in revisions:
+        down = "None" if prev is None else repr(prev)
+        (versions / f"{rev}.py").write_text(
+            f"revision = {rev!r}\ndown_revision = {down}\n"
+            "branch_labels = None\ndepends_on = None\n"
+            "def upgrade():\n    pass\ndef downgrade():\n    pass\n",
+            encoding="utf-8",
+        )
+        prev = rev
+    return str(ini)
+
+
+def _install_start_schema_db(
+    monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]
+) -> list[tuple[list[str], str]]:
+    """Install a fake Postgres connection and capture ``subprocess.run`` upgrade calls."""
+    import subprocess as sp
+
+    class _Cur(AbstractContextManager["_Cur"]):
+        def __init__(self) -> None:
+            self._rows: list[tuple[Any, ...]] = []
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execute(self, sql: str) -> None:
+            if "pg_enum" in sql:
+                self._rows = [
+                    (schema, name, label, False)
+                    for (schema, name), labels in state["enums"].items()
+                    for label in labels
+                ]
+            elif "format_type" in sql:
+                self._rows = list(state["columns"])
+            elif "to_regclass" in sql:
+                self._rows = [("public.alembic_version",)] if state["has_ver_table"] else [(None,)]
+            elif "alembic_version" in sql:
+                self._rows = [(rev,) for rev in state["revs"]]
+            else:
+                self._rows = [(1,)]
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._rows)
+
+        def fetchone(self) -> tuple[Any, ...]:
+            return self._rows[0]
+
+    class _Conn(AbstractContextManager["_Conn"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def cursor(self) -> _Cur:
+            return _Cur()
+
+    monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: _Conn())
+
+    calls: list[tuple[list[str], str]] = []
+
+    def _fake_run(argv: list[str], *, env: Mapping[str, str], check: bool = False) -> Any:
+        calls.append((list(argv), env.get("DATABASE_URL", "")))
+        return type("_Proc", (), {"returncode": state.get("upgrade_rc", 0)})()
+
+    monkeypatch.setattr(sp, "run", _fake_run)
+    return calls
+
+
+def test_start_schema_upgrades_when_revision_is_empty_or_known(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init", "0002_next"))
+    state: dict[str, Any] = {
+        "has_ver_table": False,
+        "revs": [],
+        "columns": list(_TODOS),
+        "enums": {("public", "todo_kind"): ["a", "b"]},
+        "upgrade_rc": 0,
+    }
+    calls = _install_start_schema_db(monkeypatch, state)
+    base = ["start-schema", "--database-url", _GATE_URL, "--alembic-config", alembic_ini]
+
+    # Missing alembic_version table -> runs upgrade head.
+    capsys.readouterr()
+    assert _run_delivery_cli(monkeypatch, [*base, "--json"]) == 0
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["action"] == "upgraded"
+    assert len(calls) == 1
+    assert calls[0][0][-4:] == ["-c", alembic_ini, "upgrade", "head"]
+    assert calls[0][1] == _GATE_URL
+
+    # Empty alembic_version table -> runs upgrade head.
+    state["has_ver_table"] = True
+    state["revs"] = []
+    assert _run_delivery_cli(monkeypatch, base) == 0
+    assert "ran alembic upgrade head (was: empty)" in capsys.readouterr().out
+    assert len(calls) == 2
+
+    # Known non-head revision -> runs upgrade head.
+    state["revs"] = ["0001_init"]
+    assert _run_delivery_cli(monkeypatch, base) == 0
+    assert "ran alembic upgrade head (was: 0001_init)" in capsys.readouterr().out
+    assert len(calls) == 3
+
+    # Known head revision -> still runs upgrade head and propagates non-zero exit code.
+    state["revs"] = ["0002_next"]
+    state["upgrade_rc"] = 255
+    assert _run_delivery_cli(monkeypatch, [*base, "--json"]) == 255
+    fail_out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert fail_out["action"] == "upgrade_failed" and fail_out["exit_code"] == 255
+    assert len(calls) == 4
+
+
+def test_start_schema_unknown_revision_allows_additive_and_blocks_incompatible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
+    (tmp_path / "gate_meta.py").write_text(_GATE_META_MODULE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    manifest = tmp_path / "runtime-hooks.manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "service": "demo/app",
+                "schema_check": {
+                    "metadata": "gate_meta:METADATA",
+                    "alembic_config": "alembic.ini",
+                },
+                "checks": [{"id": "unit", "argv": ["true"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state: dict[str, Any] = {
+        "has_ver_table": True,
+        "revs": ["0002_users_additive"],
+        "columns": [
+            *_TODOS,
+            ("public", "todos", "owner_id", "text", False, False),
+            ("public", "users", "id", "integer", True, False),
+            ("public", "users", "email", "text", True, False),
+        ],
+        "enums": {("public", "todo_kind"): ["a", "b"]},
+    }
+    calls = _install_start_schema_db(monkeypatch, state)
+    cmd = ["start-schema", "--database-url", _GATE_URL, "--manifest", str(manifest)]
+
+    # Unknown additive revision (nullable column + new unrelated table with NOT NULL cols):
+    # skips upgrade and exits 0.
+    capsys.readouterr()
+    assert _run_delivery_cli(monkeypatch, cmd) == 0
+    skip_out = capsys.readouterr().out
+    assert "skipping alembic upgrade head" in skip_out
+    assert "0002_users_additive" in skip_out
+    assert calls == []
+
+    # JSON output also reports skipped_compatible with unknown_revisions.
+    assert _run_delivery_cli(monkeypatch, [*cmd, "--json"]) == 0
+    ok_payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert ok_payload["action"] == "skipped_compatible"
+    assert ok_payload["unknown_revisions"] == ["0002_users_additive"]
+    assert calls == []
+
+    # Counter-example 1: dropped column of the image -> exits 1 and names the column.
+    state["columns"] = [row for row in _TODOS if row[2] != "title"]
+    assert _run_delivery_cli(monkeypatch, cmd) == 1
+    err = capsys.readouterr().err
+    assert "public.todos.title" in err
+    assert "0002_users_additive" in err
+    assert calls == []
+
+    # Counter-example 2: database of another App (missing table) -> exits 1 and names the table.
+    state["columns"] = [("public", "other_app_items", "id", "integer", True, False)]
+    assert _run_delivery_cli(monkeypatch, cmd) == 1
+    err = capsys.readouterr().err
+    assert "public.todos" in err
+    assert calls == []
+
+    # Counter-example 3: extra NOT NULL column with no default -> exits 1 and names the column.
+    state["columns"] = [*_TODOS, ("public", "todos", "tenant_id", "text", True, False)]
+    assert _run_delivery_cli(monkeypatch, cmd) == 1
+    err = capsys.readouterr().err
+    assert "public.todos.tenant_id" in err
+    assert calls == []
+
+    # Counter-example 4: unknown extra enum label -> exits 1 and names the enum.
+    state["columns"] = list(_TODOS)
+    state["enums"] = {("public", "todo_kind"): ["a", "b", "c"]}
+    assert _run_delivery_cli(monkeypatch, cmd) == 1
+    err = capsys.readouterr().err
+    assert "enum public.todo_kind" in err
+    assert calls == []
+
+    # Unknown revision with no --metadata fails closed (exit 3) without running upgrade.
+    state["enums"] = {("public", "todo_kind"): ["a", "b"]}
+    assert (
+        _run_delivery_cli(
+            monkeypatch,
+            ["start-schema", "--database-url", _GATE_URL, "--alembic-config", alembic_ini],
+        )
+        == 3
+    )
+    assert "--metadata is required" in capsys.readouterr().err
+    assert calls == []
+
+    # Missing DATABASE_URL / --alembic-config fail closed (exit 3).
+    assert _run_delivery_cli(monkeypatch, ["start-schema", "--database-url", ""]) == 3
+    assert "DATABASE_URL is required" in capsys.readouterr().err
+    assert _run_delivery_cli(monkeypatch, ["start-schema", "--database-url", _GATE_URL]) == 3
+    assert "--alembic-config is required" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_check_schema_refuses_automatic_rollback_without_start_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state: dict[str, Any] = {
+        "columns": list(_TODOS),
+        "enums": {("public", "todo_kind"): ["a", "b"]},
+        "extension_enums": set(),
+        "rev": "rev-1",
+        "heads": ["rev-2"],
+        "connects": 0,
+    }
+    alembic_ini = _install_gate_fakes(monkeypatch, tmp_path, state)
+    base = [
+        "check-schema",
+        "--database-url",
+        _GATE_URL,
+        *_GATE_META,
+        "--alembic-config",
+        alembic_ini,
+        "--json",
+    ]
+
+    # Pending migration + older release lacks start-schema -> Class C, blocked.
+    capsys.readouterr()
+    rc = _run_delivery_cli(monkeypatch, [*base, "--no-target-supports-start-schema"])
+    captured = capsys.readouterr()
+    report = json.loads(captured.out.strip().splitlines()[-1])
+    assert rc == 1
+    assert report["migrations_pending"] is True
+    assert report["rollback_class"] == "C"
+    assert "start-schema" in report["blocking_reason"]
+
+    # Pending migration + older release supports start-schema -> Class A, exit 0.
+    rc_ok = _run_delivery_cli(monkeypatch, [*base, "--target-supports-start-schema"])
+    report_ok = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc_ok == 0
+    assert report_ok["rollback_class"] == "A"
+
+    # No pending migration + older release lacks start-schema -> Class A, exit 0.
+    state["heads"] = ["rev-1"]
+    rc_settled = _run_delivery_cli(monkeypatch, [*base, "--no-target-supports-start-schema"])
+    report_settled = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc_settled == 0
+    assert report_settled["rollback_class"] == "A"

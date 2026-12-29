@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -379,14 +380,15 @@ def compare_catalogs(
     return tuple(lost), tuple(review)
 
 
-def _check_alembic_pending(
+def _inspect_alembic_revisions(
     cur: Any,
     *,
     alembic_config_path: str | None = None,
     default_schema: str = "public",
-) -> bool:
+) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+    """Return ``(pending, current_revisions, unknown_revisions)`` for ``alembic_version``."""
     if not alembic_config_path:
-        return False
+        return False, (), ()
     if not _IDENT_RE.fullmatch(default_schema):
         raise ValueError(f"invalid schema identifier {default_schema!r}")
     try:
@@ -405,10 +407,43 @@ def _check_alembic_pending(
     cur.execute(f"SELECT to_regclass('{ver_table}')")
     reg = cur.fetchone()
     if not reg or reg[0] is None:
-        return bool(expected_heads)
+        return bool(expected_heads), (), ()
     cur.execute(f'SELECT version_num FROM "{default_schema}"."alembic_version"')
-    current_heads = tuple(sorted(str(row[0]) for row in cur.fetchall() if row and row[0]))
-    return expected_heads != current_heads
+    current_revisions = tuple(sorted(str(row[0]) for row in cur.fetchall() if row and row[0]))
+    unknown: tuple[str, ...] = ()
+    if current_revisions:
+        if hasattr(script, "walk_revisions"):
+            known = {
+                str(rev.revision)
+                for rev in script.walk_revisions()
+                if getattr(rev, "revision", None)
+            }
+            unknown = tuple(rev for rev in current_revisions if rev not in known)
+        elif hasattr(script, "get_revision"):
+            missing: list[str] = []
+            for rev in current_revisions:
+                try:
+                    found = script.get_revision(rev)
+                except Exception:  # noqa: BLE001
+                    found = None
+                if found is None:
+                    missing.append(rev)
+            unknown = tuple(missing)
+    return expected_heads != current_revisions, current_revisions, unknown
+
+
+def _check_alembic_pending(
+    cur: Any,
+    *,
+    alembic_config_path: str | None = None,
+    default_schema: str = "public",
+) -> bool:
+    pending, _current, _unknown = _inspect_alembic_revisions(
+        cur,
+        alembic_config_path=alembic_config_path,
+        default_schema=default_schema,
+    )
+    return pending
 
 
 def _unwrap_native_enum(column_type: Any) -> Any | None:
@@ -656,6 +691,7 @@ def classify_rollback(
     additive_breaks_rollback: Sequence[str] = (),
     migrations_pending: bool = False,
     migrations_managed: bool = False,
+    target_supports_start_schema: bool = True,
 ) -> tuple[Literal["A", "C"], str]:
     """Return the rollback class and the reason that blocks the deploy ("" for none).
 
@@ -669,7 +705,9 @@ def classify_rollback(
     - No Alembic configuration: the gate does not know if the release migrates.
       ``extra`` blocks with class C. ``missing_enums`` blocks.
     - A pending migration: ``extra`` and additive ``NOT NULL`` columns without
-      ``server_default`` block with class C. The migration adds the rest.
+      ``server_default`` block with class C; if ``target_supports_start_schema`` is false,
+      automatic rollback is blocked with class C because the older release cannot start on
+      an unknown revision. The migration adds the rest.
     - No pending migration: nothing is removed, so a table or an optional column in
       ``extra`` is a report only. ``extra_breaks_code``, ``missing_tables``,
       ``missing_columns`` and ``missing_enums`` block.
@@ -688,6 +726,12 @@ def classify_rollback(
                 ROLLBACK_CLASS_C,
                 "a pending migration adds non-null column(s) without server_default: "
                 f"{_name_list(additive_breaks_rollback)}",
+            )
+        if not target_supports_start_schema:
+            return (
+                ROLLBACK_CLASS_C,
+                "a pending migration advances alembic_version past what the older release "
+                "knows, and the older release lacks start-schema",
             )
         return ROLLBACK_CLASS_A, ""
     drift = [*missing_tables, *missing_enums, *missing_columns, *extra_breaks_code]
@@ -758,6 +802,8 @@ def check_schema(
     default_schema: str = "public",
     connect_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
     ignore_tables: Collection[tuple[str, str]] = (),
+    target_supports_start_schema: bool = True,
+    assume_no_pending_migration: bool = False,
 ) -> SchemaDiffReport:
     """Compare the code and the older release (``against``) with the database."""
     connect_timeout = validate_positive_float(connect_timeout, label="connect_timeout")
@@ -787,10 +833,14 @@ def check_schema(
     def read(cur: Any) -> tuple[Any, ...]:
         live_enums, extension_enums = _fetch_db_enums(cur)
         live_tables, needs_value, extension_tables = _fetch_db_columns(cur)
-        pending = _check_alembic_pending(
-            cur,
-            alembic_config_path=alembic_config_path,
-            default_schema=default_schema,
+        pending = (
+            False
+            if assume_no_pending_migration
+            else _check_alembic_pending(
+                cur,
+                alembic_config_path=alembic_config_path,
+                default_schema=default_schema,
+            )
         )
         catalog = _read_catalog(cur) if against is not None else None
         return (
@@ -908,6 +958,7 @@ def check_schema(
         additive_breaks_rollback=additive_not_null,
         migrations_pending=pending,
         migrations_managed=managed,
+        target_supports_start_schema=target_supports_start_schema,
     )
     checked = ("tables", "columns", "enum_labels") if compares_schema else ()
     catalog_lost: tuple[str, ...] = ()
@@ -947,14 +998,66 @@ def _qualified_table(name: str, *, default_schema: str = "public") -> tuple[str,
     return parts
 
 
-def run_check_schema_cli(
-    argv: Sequence[str] | None = None,
+def _resolve_schema_cli_inputs(
+    args: argparse.Namespace,
     *,
     manifest_loader: Callable[[Path], Any] | None = None,
     load_hooks_manifest: Callable[[str | Path], Any] | None = None,
-) -> int:
-    """Execute the ``check-schema`` subcommand arguments."""
-    parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery check-schema")
+    require_target: bool = True,
+) -> tuple[list[str], str | None, str | None, list[str]]:
+    """Resolve ``(import_modules, metadata_spec, alembic_config, ignore_tables)``."""
+    schema_spec = None
+    if args.manifest is not None:
+        if manifest_loader is not None:
+            schema_spec = manifest_loader(args.manifest)
+        else:
+            loader = (
+                load_hooks_manifest
+                if load_hooks_manifest is not None
+                else importlib.import_module("infra2_sdk.delivery").RuntimeHooksManifest.from_file
+            )
+            schema_spec = getattr(loader(args.manifest), "schema_check", None)
+        if (
+            require_target
+            and schema_spec is None
+            and args.metadata is None
+            and args.alembic_config is None
+            and getattr(args, "against", None) is None
+        ):
+            raise GateNotEvaluated(
+                f"{args.manifest} has no schema_check; "
+                "give --metadata, --alembic-config, or --against"
+            )
+    import_modules = list(args.import_modules)
+    if not import_modules and schema_spec is not None:
+        import_modules = list(getattr(schema_spec, "imports", ()) or ())
+    metadata_spec = args.metadata or (
+        getattr(schema_spec, "metadata", None) if schema_spec is not None else None
+    )
+    alembic_config = args.alembic_config
+    if (
+        alembic_config is None
+        and schema_spec is not None
+        and getattr(schema_spec, "alembic_config", None)
+    ):
+        raw_cfg = str(schema_spec.alembic_config)
+        cfg_path = Path(raw_cfg)
+        if (
+            not cfg_path.is_absolute()
+            and not cfg_path.exists()
+            and args.manifest is not None
+            and (args.manifest.parent / cfg_path).is_file()
+        ):
+            alembic_config = str(args.manifest.parent / cfg_path)
+        else:
+            alembic_config = raw_cfg
+    ignore_tables = list(args.ignore_tables)
+    if not ignore_tables and schema_spec is not None:
+        ignore_tables = list(getattr(schema_spec, "ignore_tables", ()) or ())
+    return import_modules, metadata_spec, alembic_config, ignore_tables
+
+
+def _add_common_schema_cli_args(parser: argparse.ArgumentParser) -> None:
     db_env_key = "DATABASE_URL"
     assert db_env_key in shared_env_group_names("storage")
     parser.add_argument(
@@ -979,23 +1082,7 @@ def run_check_schema_cli(
         help="Dotted module name to import before loading --metadata",
     )
     parser.add_argument("--metadata", help="Dotted module:ATTR pointing to MetaData or enum stub")
-    parser.add_argument("--label", default="", help="Optional service label for output")
     parser.add_argument("--alembic-config")
-    snapshot_mode = parser.add_mutually_exclusive_group()
-    snapshot_mode.add_argument(
-        "--write-snapshot",
-        type=Path,
-        default=None,
-        metavar="FILE",
-        help="Write the catalog of the database to FILE and exit; compare nothing",
-    )
-    snapshot_mode.add_argument(
-        "--against",
-        type=Path,
-        default=None,
-        metavar="FILE",
-        help="Snapshot of the older release: block when the database lost what it holds",
-    )
     parser.add_argument(
         "--timeout",
         type=float,
@@ -1011,6 +1098,52 @@ def run_check_schema_cli(
         help="Table that the gate does not compare (repeatable)",
     )
     parser.add_argument("--json", action="store_true", dest="as_json")
+
+
+def _load_metadata_spec(import_modules: Sequence[str], metadata_spec: str | None) -> Any:
+    if import_modules:
+        if "" not in sys.path:
+            sys.path.insert(0, "")
+        for mod_name in import_modules:
+            importlib.import_module(mod_name)
+    return load_dotted_symbol(metadata_spec) if metadata_spec else None
+
+
+def run_check_schema_cli(
+    argv: Sequence[str] | None = None,
+    *,
+    manifest_loader: Callable[[Path], Any] | None = None,
+    load_hooks_manifest: Callable[[str | Path], Any] | None = None,
+) -> int:
+    """Execute the ``check-schema`` subcommand arguments."""
+    parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery check-schema")
+    _add_common_schema_cli_args(parser)
+    parser.add_argument("--label", default="", help="Optional service label for output")
+    parser.add_argument(
+        "--target-supports-start-schema",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Whether the older release runs start-schema (default: true). "
+            "Pass --no-target-supports-start-schema to refuse automatic Class A rollback "
+            "when a migration is pending."
+        ),
+    )
+    snapshot_mode = parser.add_mutually_exclusive_group()
+    snapshot_mode.add_argument(
+        "--write-snapshot",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Write the catalog of the database to FILE and exit; compare nothing",
+    )
+    snapshot_mode.add_argument(
+        "--against",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Snapshot of the older release: block when the database lost what it holds",
+    )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.write_snapshot is not None:
@@ -1032,66 +1165,16 @@ def run_check_schema_cli(
         )
         return EXIT_OK
     try:
-        schema_spec = None
-        if args.manifest is not None:
-            if manifest_loader is not None:
-                schema_spec = manifest_loader(args.manifest)
-            else:
-                loader = (
-                    load_hooks_manifest
-                    if load_hooks_manifest is not None
-                    else importlib.import_module(
-                        "infra2_sdk.delivery"
-                    ).RuntimeHooksManifest.from_file
-                )
-                schema_spec = getattr(loader(args.manifest), "schema_check", None)
-            if (
-                schema_spec is None
-                and args.metadata is None
-                and args.alembic_config is None
-                and args.against is None
-            ):
-                raise GateNotEvaluated(
-                    f"{args.manifest} has no schema_check; "
-                    "give --metadata, --alembic-config, or --against"
-                )
-        import_modules = list(args.import_modules)
-        if not import_modules and schema_spec is not None:
-            import_modules = list(getattr(schema_spec, "imports", ()) or ())
-        metadata_spec = args.metadata or (
-            getattr(schema_spec, "metadata", None) if schema_spec is not None else None
+        import_modules, metadata_spec, alembic_config, ignore_tables = _resolve_schema_cli_inputs(
+            args,
+            manifest_loader=manifest_loader,
+            load_hooks_manifest=load_hooks_manifest,
         )
-        alembic_config = args.alembic_config
-        if (
-            alembic_config is None
-            and schema_spec is not None
-            and getattr(schema_spec, "alembic_config", None)
-        ):
-            raw_cfg = str(schema_spec.alembic_config)
-            cfg_path = Path(raw_cfg)
-            if (
-                not cfg_path.is_absolute()
-                and not cfg_path.exists()
-                and args.manifest is not None
-                and (args.manifest.parent / cfg_path).is_file()
-            ):
-                alembic_config = str(args.manifest.parent / cfg_path)
-            else:
-                alembic_config = raw_cfg
         if not args.database_url:
             print("DATABASE_URL is required", file=sys.stderr)
             return EXIT_NOT_EVALUATED
         older = load_catalog_snapshot(args.against) if args.against is not None else None
-        ignore_tables = list(args.ignore_tables)
-        if not ignore_tables and schema_spec is not None:
-            ignore_tables = list(getattr(schema_spec, "ignore_tables", ()) or ())
-
-        if import_modules:
-            if "" not in sys.path:
-                sys.path.insert(0, "")
-            for mod_name in import_modules:
-                importlib.import_module(mod_name)
-        metadata = load_dotted_symbol(metadata_spec) if metadata_spec else None
+        metadata = _load_metadata_spec(import_modules, metadata_spec)
         report = check_schema(
             args.database_url,
             metadata=metadata,
@@ -1099,6 +1182,7 @@ def run_check_schema_cli(
             against=older,
             connect_timeout=args.timeout,
             ignore_tables=[_qualified_table(name) for name in ignore_tables],
+            target_supports_start_schema=args.target_supports_start_schema,
         )
     except (
         GateNotEvaluated,
@@ -1125,4 +1209,154 @@ def run_check_schema_cli(
     if report.is_blocking:
         print(f"BLOCKED: {report.blocking_reason}", file=sys.stderr)
         return EXIT_BLOCKED
+    return EXIT_OK
+
+
+def run_start_schema_cli(
+    argv: Sequence[str] | None = None,
+    *,
+    manifest_loader: Callable[[Path], Any] | None = None,
+    load_hooks_manifest: Callable[[str | Path], Any] | None = None,
+    run_upgrade: Callable[[str, str], int] | None = None,
+) -> int:
+    """Execute the ``start-schema`` startup migration command.
+
+    - Runs ``alembic -c <config> upgrade head`` when the database has no ``alembic_version``
+      table, no revision rows, or only revisions known to the image's migration scripts.
+    - When ``alembic_version`` holds a revision unknown to the image, runs the ``check-schema``
+      compatibility checks (as if no migration were pending) against ``--metadata``:
+      - If compatible: logs the unknown compatible revision(s), skips upgrade, and exits ``0``.
+      - If incompatible (or no metadata is available): fails closed and names the offending items.
+    """
+    parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery start-schema")
+    _add_common_schema_cli_args(parser)
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    try:
+        import_modules, metadata_spec, alembic_config, ignore_tables = _resolve_schema_cli_inputs(
+            args,
+            manifest_loader=manifest_loader,
+            load_hooks_manifest=load_hooks_manifest,
+            require_target=False,
+        )
+        if not args.database_url:
+            print("DATABASE_URL is required", file=sys.stderr)
+            return EXIT_NOT_EVALUATED
+        if not alembic_config:
+            raise GateNotEvaluated(
+                "--alembic-config is required "
+                "(or declare schema_check.alembic_config in --manifest)"
+            )
+        connect_timeout = validate_positive_float(args.timeout, label="connect_timeout")
+        _pending, current_revs, unknown_revs = _read_database(
+            args.database_url,
+            connect_timeout,
+            lambda cur: _inspect_alembic_revisions(cur, alembic_config_path=alembic_config),
+        )
+    except (
+        GateNotEvaluated,
+        RuntimeError,
+        ValueError,
+        ImportError,
+        AttributeError,
+        OSError,
+    ) as exc:
+        print(redact_value(exc, extra_secrets=(args.database_url,)), file=sys.stderr)
+        return EXIT_NOT_EVALUATED
+
+    if not unknown_revs:
+        if run_upgrade is not None:
+            rc = int(run_upgrade(alembic_config, args.database_url))
+        else:
+            env = {**os.environ, "DATABASE_URL": args.database_url}
+            proc = subprocess.run(
+                [sys.executable, "-m", "alembic", "-c", alembic_config, "upgrade", "head"],
+                env=env,
+                check=False,
+            )
+            rc = proc.returncode
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "action": "upgraded" if rc == 0 else "upgrade_failed",
+                        "exit_code": rc,
+                        "current_revisions": list(current_revs),
+                        "unknown_revisions": [],
+                    },
+                    sort_keys=True,
+                )
+            )
+        elif rc == 0:
+            revs = ", ".join(current_revs) if current_revs else "empty"
+            print(f"start-schema: ran alembic upgrade head (was: {revs})")
+        return rc
+
+    try:
+        if not metadata_spec:
+            raise GateNotEvaluated(
+                f"unknown Alembic revision(s) {', '.join(unknown_revs)}; "
+                "--metadata is required to verify schema compatibility"
+            )
+        metadata = _load_metadata_spec(import_modules, metadata_spec)
+        report = check_schema(
+            args.database_url,
+            metadata=metadata,
+            alembic_config_path=alembic_config,
+            connect_timeout=args.timeout,
+            ignore_tables=[_qualified_table(name) for name in ignore_tables],
+            assume_no_pending_migration=True,
+        )
+    except (
+        GateNotEvaluated,
+        RuntimeError,
+        ValueError,
+        ImportError,
+        AttributeError,
+        OSError,
+    ) as exc:
+        print(redact_value(exc, extra_secrets=(args.database_url,)), file=sys.stderr)
+        return EXIT_NOT_EVALUATED
+
+    unknown_label = ", ".join(unknown_revs)
+    if report.is_blocking:
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "action": "blocked",
+                        "exit_code": EXIT_BLOCKED,
+                        "current_revisions": list(current_revs),
+                        "unknown_revisions": list(unknown_revs),
+                        "blocking_reason": report.blocking_reason,
+                        "report": report.to_dict(),
+                    },
+                    sort_keys=True,
+                )
+            )
+        print(
+            f"BLOCKED: unknown Alembic revision(s) {unknown_label} incompatible with image "
+            f"schema: {report.blocking_reason}",
+            file=sys.stderr,
+        )
+        return EXIT_BLOCKED
+
+    if args.as_json:
+        print(
+            json.dumps(
+                {
+                    "action": "skipped_compatible",
+                    "exit_code": EXIT_OK,
+                    "current_revisions": list(current_revs),
+                    "unknown_revisions": list(unknown_revs),
+                    "report": report.to_dict(),
+                },
+                sort_keys=True,
+            )
+        )
+    else:
+        print(
+            f"start-schema: skipping alembic upgrade head; database holds unknown compatible "
+            f"revision(s): {unknown_label}"
+        )
     return EXIT_OK

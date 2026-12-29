@@ -1637,6 +1637,11 @@ def _main(argv: Sequence[str] | None = None) -> int:
             arg_list[1:],
             manifest_loader=lambda path: RuntimeHooksManifest.from_file(path).schema_check,
         )
+    if arg_list and arg_list[0] == "start-schema":
+        return _schema_gate.run_start_schema_cli(
+            arg_list[1:],
+            manifest_loader=lambda path: RuntimeHooksManifest.from_file(path).schema_check,
+        )
 
     parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1701,6 +1706,10 @@ def _main(argv: Sequence[str] | None = None) -> int:
     surf_p.add_argument("--json", action="store_true", help="Emit JSON-only stdout")
 
     sub.add_parser("check-schema", help="Run PostgreSQL schema/enum/Alembic pre-deploy gate.")
+    sub.add_parser(
+        "start-schema",
+        help="Run Alembic upgrade head, or verify compatibility and skip on an unknown revision.",
+    )
 
     run_p = sub.add_parser("run", help="Run the checks of one stage cell (local.pre, ci.pre, ...).")
     run_p.add_argument("cell", help="a cell of stages.yaml that the App owns")
