@@ -104,6 +104,7 @@ To check the monitoring, search for `trace_id`: each request carries it in a sam
 The avatar routes: `PUT /api/users/me/avatar` takes a raw PNG, JPEG or WebP body of at most
 256 KiB (the page scales a photo to 128 pixels first). The object is
 `<S3_KEY_PREFIX>avatars/<user>/<random>.<suffix>`, and a new one replaces it.
+The old object is removed after the database write; if the store does not answer then, it stays.
 `GET /api/users/{user_id}/avatar` returns it through the App, so the object store need not be
 reachable from the user; `GET /api/users/{user_id}/avatar/link` still issues a signed URL to a
 signed-in user, which the journey opens too, so set `S3_PUBLIC_ENDPOINT` when `S3_ENDPOINT` is internal, or run it with

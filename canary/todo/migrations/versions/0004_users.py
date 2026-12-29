@@ -22,32 +22,29 @@ def _flag(name: str, default: str) -> sa.Column:
 
 
 def upgrade() -> None:
-    have = sa.inspect(op.get_bind())
-    if not have.has_table("users"):
-        op.create_table(
-            "users",
-            sa.Column("id", sa.Uuid(), primary_key=True),
-            sa.Column("email", sa.Text(), nullable=False),
-            sa.Column("hashed_password", sa.Text(), nullable=False),
-            _flag("is_active", "true"),
-            _flag("is_superuser", "false"),
-            _flag("is_verified", "false"),
-            sa.Column("display_name", sa.Text(), nullable=False),
-            sa.Column("avatar_key", sa.Text(), nullable=True),
-            sa.Column(
-                "created_at",
-                sa.DateTime(timezone=True),
-                nullable=False,
-                server_default=sa.func.now(),
-            ),
-        )
-        op.create_index("ix_users_email_lower", "users", [sa.text("lower(email)")], unique=True)
-    if "owner_id" not in {column["name"] for column in have.get_columns("todos")}:
-        op.add_column("todos", sa.Column("owner_id", sa.Uuid(), nullable=True))
-        op.create_foreign_key(
-            "fk_todos_owner_id", "todos", "users", ["owner_id"], ["id"], ondelete="CASCADE"
-        )
-        op.create_index("ix_todos_owner_id", "todos", ["owner_id"])
+    op.create_table(
+        "users",
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        sa.Column("email", sa.Text(), nullable=False),
+        sa.Column("hashed_password", sa.Text(), nullable=False),
+        _flag("is_active", "true"),
+        _flag("is_superuser", "false"),
+        _flag("is_verified", "false"),
+        sa.Column("display_name", sa.Text(), nullable=False),
+        sa.Column("avatar_key", sa.Text(), nullable=True),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
+    )
+    op.create_index("ix_users_email_lower", "users", [sa.text("lower(email)")], unique=True)
+    op.add_column("todos", sa.Column("owner_id", sa.Uuid(), nullable=True))
+    op.create_foreign_key(
+        "fk_todos_owner_id", "todos", "users", ["owner_id"], ["id"], ondelete="CASCADE"
+    )
+    op.create_index("ix_todos_owner_id", "todos", ["owner_id"])
 
 
 def downgrade() -> None:

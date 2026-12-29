@@ -14,7 +14,14 @@ from typing import Any
 import feed
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
-from conftest import FakeRedis, load_todo_module, sign_in, wire_fake_redis, wire_fake_todo_pg
+from conftest import (
+    FakeRedis,
+    FakeTodoPgConnection,
+    load_todo_module,
+    sign_in,
+    wire_fake_redis,
+    wire_fake_todo_pg,
+)
 from starlette.testclient import TestClient
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 16
@@ -108,6 +115,53 @@ def test_an_account_holds_a_limited_number_of_todos(slot, monkeypatch) -> None:
     _add(bob, "his")  # the limit is per account
     assert ada.delete(f"/api/todos/{first}").status_code == 200
     _add(ada, "three")
+
+
+def test_the_account_is_locked_before_its_todos_are_counted(slot, monkeypatch) -> None:
+    # The fake has one connection: the race shows only on PostgreSQL, so this holds the order.
+    ada, _bob, _stranger = _people(slot)
+    seen: list[str] = []
+    run = FakeTodoPgConnection.execute
+
+    def record(self: FakeTodoPgConnection, sql: str, params: tuple = ()) -> Any:
+        seen.append(" ".join(sql.split()))
+        return run(self, sql, params)
+
+    monkeypatch.setattr(FakeTodoPgConnection, "execute", record)
+    _add(ada, "one")
+
+    def first(start: str) -> int:
+        return next(at for at, sql in enumerate(seen) if sql.startswith(start))
+
+    lock = first("SELECT id FROM users WHERE id = %s FOR UPDATE")
+    assert lock < first("SELECT count(*) FROM todos") < first("INSERT INTO todos")
+
+
+def test_an_account_deleted_meanwhile_is_401_and_not_a_server_error(slot, monkeypatch) -> None:
+    ada, _bob, _stranger = _people(slot)
+    run = FakeTodoPgConnection.execute
+    gone = ("SELECT id FROM users WHERE id = %s FOR UPDATE", "UPDATE users SET")
+
+    def deleted(self: FakeTodoPgConnection, sql: str, params: tuple = ()) -> Any:
+        if " ".join(sql.split()).startswith(gone):  # the row is not there any more
+            return run(self, "SELECT 1 WHERE 0", ())
+        return run(self, sql, params)
+
+    monkeypatch.setattr(FakeTodoPgConnection, "execute", deleted)
+
+    assert ada.post("/api/todos", json={"title": "one"}).status_code == 401
+    assert ada.patch("/api/users/me", json={"display_name": "Ada L"}).status_code == 401
+
+
+def test_an_unknown_capability_is_refused_before_the_database(slot) -> None:
+    ada, _bob, _stranger = _people(slot)
+    made = _add(ada, "one")
+
+    for answer in (
+        ada.post("/api/todos", json={"title": "two", "capability": "nonsense"}),
+        ada.patch(f"/api/todos/{made}", json={"capability": "nonsense"}),
+    ):
+        assert answer.status_code == 400 and "nonsense" not in answer.text, answer.text
 
 
 def test_mine_is_the_todos_of_the_signed_in_user(slot) -> None:

@@ -77,6 +77,8 @@ CREATE UNIQUE INDEX ix_users_email_lower ON users (lower(email));
 - A request that changes data and has an `Origin` of another host gets 403: the account routes, and
   each route with `current_user`. A proxy in front of the App must keep the `Host` header.
 - A deleted or inactive account is refused at once, whatever its sessions.
+- Signing in again keeps the earlier sessions, so a person can use several browsers. `POST /logout`
+  ends the session of its cookie.
 - A password hash is slow on purpose. Registration and sign-in hash on two threads of their own,
   so the App answers other requests in the meantime; a flood of sign-ins queues behind them.
 - `POST /register` says when an email has an account, as sign-up without mail must.

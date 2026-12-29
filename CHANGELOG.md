@@ -15,8 +15,9 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `0004_users` adds `users` and `todos.owner_id`; a todo from before it has no author, and nobody
   can change it. One account holds at most 200 todos.
 - **Incompatible**: a check that writes to the Canary Todo without signing in now gets 401;
-  register and sign in first, as `journey.py` does. To go back to 4.18.x, run
-  `alembic downgrade 0003_todo_dates_reminders` with the new image before the old one starts.
+  register and sign in first, as `journey.py` does. To go back to 4.18.7 to 4.18.10, run
+  `alembic downgrade 0003_todo_dates_reminders` with the new image before the old one starts; an
+  older image needs its own newest revision.
 - **Canary Todo** `journey.py` registers two throwaway accounts, checks that one cannot change the
   other's todo, and deletes both. `--seed` needs `JOURNEY_EMAIL` and `JOURNEY_PASSWORD`.
 - **Canary Todo**: a title is one line of at most 200 characters (400 otherwise). A validation

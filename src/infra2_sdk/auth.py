@@ -294,7 +294,10 @@ def _build(
         user: Annotated[Any, Depends(current_user)],
         accounts: Annotated[Any, Depends(manager)],
     ) -> Any:
-        updated = await accounts.user_db.update(user, {"display_name": changes.display_name})
+        try:
+            updated = await accounts.user_db.update(user, {"display_name": changes.display_name})
+        except users.exceptions.UserNotExists:  # deleted since the session was read
+            raise fastapi.HTTPException(status_code=401, detail="Unauthorized") from None
         return Read.model_validate(updated)
 
     return router, current_user

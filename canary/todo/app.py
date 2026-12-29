@@ -64,7 +64,7 @@ from infra2_sdk.telemetry import (
 
 try:
     import feed
-    from canary_schema import CANARY_CAPABILITY_ENUM_NAME
+    from canary_schema import CANARY_CAPABILITY_ENUM_NAME, CANARY_CAPABILITY_LABELS
     from canary_settings import CanarySettings
     from operations import OPERATION_LOG, OPERATION_METRIC, OPERATIONS, REMINDER_FLOW
     from report import build_prompt
@@ -79,7 +79,7 @@ except ImportError:
     if _todo_dir not in sys.path:
         sys.path.insert(0, _todo_dir)
     import feed
-    from canary_schema import CANARY_CAPABILITY_ENUM_NAME
+    from canary_schema import CANARY_CAPABILITY_ENUM_NAME, CANARY_CAPABILITY_LABELS
     from canary_settings import CanarySettings
     from operations import OPERATION_LOG, OPERATION_METRIC, OPERATIONS, REMINDER_FLOW
     from report import build_prompt
@@ -403,10 +403,19 @@ TaskTitle = Annotated[StrictStr, Field(max_length=TITLE_MAX), AfterValidator(_on
 TaskProject = Annotated[StrictStr, Field(max_length=64), AfterValidator(_one_line)]
 
 
+def _known_capability(value: str) -> str:
+    if value not in CANARY_CAPABILITY_LABELS:
+        raise ValueError(f"a capability is one of {', '.join(CANARY_CAPABILITY_LABELS)}")
+    return value
+
+
+TaskCapability = Annotated[StrictStr, AfterValidator(_known_capability)]
+
+
 class TodoCreateRequest(BaseModel):
     title: TaskTitle | None = None
     completed: StrictBool = False
-    capability: StrictStr = "general"
+    capability: TaskCapability = "general"
     project: TaskProject | None = None
     due_at: TaskDate | None = None
     completed_at: TaskDate | None = None
@@ -417,7 +426,7 @@ class TodoPatchRequest(BaseModel):
 
     title: TaskTitle | None = None
     completed: StrictBool | None = None
-    capability: StrictStr | None = None
+    capability: TaskCapability | None = None
     project: TaskProject | None = None
     due_at: TaskDate | None = None
 
@@ -1161,14 +1170,17 @@ def fastapi_create_todo(
     completed_at = payload.completed_at or (datetime.now(UTC) if payload.completed else None)
 
     def _do() -> Response:
-        def _insert(conn: Any) -> dict[str, Any] | None:
+        def _insert(conn: Any) -> dict[str, Any] | Response:
             # The lock makes the creates of one account wait for each other, so the count holds.
-            conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user.id,))
+            locked = conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user.id,))
+            if not locked.fetchone():  # deleted since the session was read
+                return JSONResponse(status_code=401, content={"error": "Unauthorized"})
             held = conn.execute(
                 "SELECT count(*) FROM todos WHERE owner_id = %s", (user.id,)
             ).fetchone()
             if held and held[0] >= TODOS_PER_ACCOUNT:
-                return None
+                full = f"An account holds at most {TODOS_PER_ACCOUNT} todos; delete one first"
+                return JSONResponse(status_code=409, content={"error": full})
             row = conn.execute(
                 "INSERT INTO todos (title, completed, capability, project, due_at, completed_at, "
                 "owner_id) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
@@ -1188,9 +1200,8 @@ def fastapi_create_todo(
             return made
 
         created = _with_todo_conn(_insert)
-        if created is None:
-            full = f"An account holds at most {TODOS_PER_ACCOUNT} todos; delete one first"
-            return JSONResponse(status_code=409, content={"error": full})
+        if isinstance(created, Response):
+            return created
         _feed_changed()
         request.state.event_properties = {"capability": created["capability"]}
         return JSONResponse(status_code=201, content=created)
