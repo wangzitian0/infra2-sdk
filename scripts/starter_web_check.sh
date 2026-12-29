@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# End-to-end check for the optional starter/web/ Next.js frontend (#522):
+#   1. OpenAPI drift check passes for starter/app.py, and fails (counter-example) once /api/auth/*
+#      is mounted without regenerating schema.ts.
+#   2. Brings up starter/ + starter/web/ on the testkit stand-ins (Postgres + Redis) with
+#      infra2_sdk.auth mounted at /api/auth in a temporary copy outside the repo.
+#   3. Playwright browser journey against http://localhost:<web_port>:
+#      register -> sign in -> add & see item (persists across reload) -> sign out.
+#   4. Forged X-Forwarded-For check through web (/api/auth/login): 10 failed logins with distinct
+#      forged X-Forwarded-For headers return 400, the 11th returns 429 with Retry-After, and a
+#      different email still returns 400.
+#
+# Usage: scripts/starter_web_check.sh <path of one infra2_sdk wheel>
+# Env:   PLAYWRIGHT_PYTHON (default: python3)
+set -euo pipefail
+
+[ "$#" -eq 1 ] || { echo "usage: starter_web_check.sh <path of one infra2_sdk wheel>" >&2; exit 2; }
+wheel_arg="$1"
+test -f "$wheel_arg" || { echo "::error::wheel $wheel_arg does not exist"; exit 1; }
+wheel="$(cd "$(dirname "$wheel_arg")" && pwd)/$(basename "$wheel_arg")"
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+playwright_py="${PLAYWRIGHT_PYTHON:-python3}"
+
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  runtime=docker
+elif command -v podman >/dev/null 2>&1; then
+  runtime=podman
+else
+  echo "neither a running docker daemon nor podman is available" >&2
+  exit 1
+fi
+
+"$playwright_py" -c "import playwright" >/dev/null 2>&1 || {
+  echo "::error::playwright not importable via $playwright_py (set PLAYWRIGHT_PYTHON)"
+  exit 1
+}
+
+name="starter-web-$$"
+work="$(mktemp -d)"
+app="$work/new-app"
+compose() { (cd "$app" && "$runtime" compose --project-name "$name" -f compose.yaml -f web/compose.yaml "$@"); }
+cleanup() {
+  if [ -f "$work/template.yaml" ] && [ -d "$app" ]; then
+    compose --profile openpanel --profile llm --profile prefect down --volumes --remove-orphans >/dev/null 2>&1 || true
+  fi
+  "$runtime" rmi -f "$name-app" "$name-web" "$name-sdk" >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+case "$work" in
+  "$repo"/*) echo "::error::the copy must live outside the repository"; exit 1 ;;
+esac
+
+fail() {
+  echo "::error::$1"
+  if [ -f "$work/template.yaml" ] && [ -d "$app" ]; then
+    compose logs --tail 50 check app web || true
+  fi
+  exit 1
+}
+
+echo "::group::copy starter/ (with web/) and point SDK at $(basename "$wheel")"
+mkdir -p "$app/vendor"
+tar -C "$repo/starter" \
+  --exclude='node_modules' \
+  --exclude='.next' \
+  --exclude='__pycache__' \
+  --exclude='.pytest_cache' \
+  --exclude='.ruff_cache' \
+  --exclude='*.tsbuildinfo' \
+  -cf - . | tar -C "$app" -xf -
+cp "$wheel" "$app/vendor/"
+
+python3 - "$app" "$(basename "$wheel")" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+app, wheel = Path(sys.argv[1]), sys.argv[2]
+
+pyproject = app / "pyproject.toml"
+text = pyproject.read_text(encoding="utf-8")
+pattern = r'"infra2-sdk\[([^\]]*)\] @ [^"]+"'
+assert len(re.findall(pattern, text)) == 1, "starter/pyproject.toml: one infra2-sdk URL dependency"
+text = re.sub(pattern, r'"infra2-sdk[\1,auth]"', text)
+pyproject.write_text(
+    text + f'\n[tool.uv.sources]\ninfra2-sdk = {{ path = "vendor/{wheel}" }}\n',
+    encoding="utf-8",
+)
+
+dockerfile = app / "Dockerfile"
+text = dockerfile.read_text(encoding="utf-8")
+anchor = "COPY pyproject.toml uv.lock ./"
+assert text.count(anchor) == 1, "starter/Dockerfile: one COPY of pyproject.toml and uv.lock"
+dockerfile.write_text(text.replace(anchor, "COPY vendor ./vendor\n" + anchor), encoding="utf-8")
+
+compose = app / "compose.yaml"
+pattern = r"oci://ghcr\.io/wangzitian0/infra2-testkit-app:v[0-9.]+"
+text, found = re.subn(pattern, "../template.yaml", compose.read_text(encoding="utf-8"))
+assert found == 1, "starter/compose.yaml: one include of the published App template"
+compose.write_text(text, encoding="utf-8")
+PY
+echo "::endgroup::"
+
+echo "::group::uv lock and sync (with auth extra)"
+(
+  cd "$app"
+  uv lock
+  uv sync --locked --no-dev
+)
+echo "::endgroup::"
+
+echo "::group::install web dependencies and verify OpenAPI schema drift counter-example"
+(
+  cd "$app/web"
+  npm ci --no-audit --no-fund
+  OPENAPI_PYTHON="$app/.venv/bin/python" OPENAPI_APP_DIR="$app" npm run types:check
+  npm test
+)
+
+# Mount infra2_sdk.auth at /api/auth and add the users table migration in the temp copy only.
+python3 - "$app" <<'PY'
+from pathlib import Path
+import sys
+
+app = Path(sys.argv[1])
+app_py = app / "app.py"
+app_py.write_text(
+    app_py.read_text(encoding="utf-8")
+    + """
+
+import os  # noqa: E402
+from infra2_sdk.auth import Auth  # noqa: E402
+
+auth = Auth(
+    postgres=get_db,
+    redis_url=lambda: os.environ.get("REDIS_URL", ""),
+    key_prefix=lambda: "starter-web:auth:",
+)
+app.include_router(auth.router, prefix="/api/auth")
+""",
+    encoding="utf-8",
+)
+
+migration = app / "migrations" / "versions" / "0002_users.py"
+migration.write_text(
+    '''"""Add users table for infra2_sdk.auth.
+
+Revision ID: 0002_users
+Revises: 0001_items
+"""
+
+from __future__ import annotations
+
+from alembic import op
+
+revision = "0002_users"
+down_revision = "0001_items"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.execute(
+        """
+        CREATE TABLE users (
+            id              uuid PRIMARY KEY,
+            email           text NOT NULL,
+            hashed_password text NOT NULL,
+            is_active       boolean NOT NULL DEFAULT true,
+            is_superuser    boolean NOT NULL DEFAULT false,
+            is_verified     boolean NOT NULL DEFAULT false,
+            display_name    text NOT NULL
+        );
+        CREATE UNIQUE INDEX ix_users_email_lower ON users (lower(email));
+        """
+    )
+
+
+def downgrade() -> None:
+    op.execute("DROP TABLE users")
+''',
+    encoding="utf-8",
+)
+PY
+
+# Counter-example: routes changed (/api/auth/* added) without regenerating schema.ts must fail.
+drift_rc=0
+OPENAPI_PYTHON="$app/.venv/bin/python" OPENAPI_APP_DIR="$app" \
+  sh "$app/web/scripts/check_types.sh" --check >"$work/drift.out" 2>&1 || drift_rc=$?
+if [ "$drift_rc" -eq 0 ]; then
+  cat "$work/drift.out"
+  fail "OpenAPI drift check passed despite unregenerated /api/auth/* routes"
+fi
+grep -q "out of date" "$work/drift.out" || {
+  cat "$work/drift.out"
+  fail "OpenAPI drift check failed without expected out-of-date message"
+}
+echo "OpenAPI drift counter-example: failed as expected (exit $drift_rc)"
+
+(
+  cd "$app/web"
+  OPENAPI_PYTHON="$app/.venv/bin/python" OPENAPI_APP_DIR="$app" npm run types
+  OPENAPI_PYTHON="$app/.venv/bin/python" OPENAPI_APP_DIR="$app" npm run types:check
+  npm run typecheck
+  npm run lint
+)
+echo "::endgroup::"
+
+echo "::group::build SDK image and start starter + web stack"
+mkdir -p "$work/sdk/dist"
+cp "$repo/pyproject.toml" "$repo/uv.lock" "$work/sdk/"
+cp "$wheel" "$work/sdk/dist/"
+"$runtime" build -t "$name-sdk" -f "$repo/testkit.Dockerfile" "$work/sdk"
+"$repo/scripts/testkit_template.sh" "$repo/src/infra2_sdk/data/testkit.yaml" "$name-sdk" \
+  >"$work/template.yaml"
+
+for port in POSTGRES REDIS OTLP OTLP_GRPC OTLP_SIGNALS OPENPANEL LLM PREFECT APP; do
+  export "TESTKIT_${port}_PORT=0"
+done
+TESTKIT_S3_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+export TESTKIT_S3_PORT
+export WEB_PORT=0
+
+compose up --build --wait || fail "compose up --build --wait failed"
+web_port="$(compose port web 3000)"
+web_port="${web_port##*:}"
+[ -n "$web_port" ] || fail "no host port for the web container"
+base_url="http://localhost:${web_port}"
+echo "web listening at $base_url"
+echo "::endgroup::"
+
+echo "::group::Playwright browser E2E (register -> sign in -> items -> sign out)"
+"$playwright_py" - "$base_url" <<'PY' || fail "Playwright E2E failed"
+import sys
+from playwright.sync_api import sync_playwright
+
+base_url = sys.argv[1]
+page_errors: list[str] = []
+
+with sync_playwright() as p:
+    browser = p.chromium.launch()
+    page = browser.new_page()
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    page.goto(base_url, wait_until="networkidle")
+    page.get_by_text("No items yet.").wait_for(timeout=10000)
+    page.get_by_role("link", name="Register").wait_for(timeout=10000)
+
+    # Register
+    page.get_by_role("link", name="Register").click()
+    page.get_by_label("Display name").fill("Alice")
+    page.get_by_label("Email").fill("alice@example.com")
+    page.get_by_label("Password").fill("StrongPass123!")
+    page.get_by_role("button", name="Create account").click()
+    page.wait_for_url(f"{base_url}/login", timeout=15000)
+
+    # Sign in
+    page.get_by_label("Email").fill("alice@example.com")
+    page.get_by_label("Password").fill("StrongPass123!")
+    page.get_by_role("button", name="Sign in").click()
+    page.wait_for_url(f"{base_url}/", timeout=15000)
+    page.get_by_text("Alice").wait_for(timeout=10000)
+    page.get_by_role("button", name="Sign out").wait_for(timeout=10000)
+
+    # Create and see item, then confirm persistence across reload
+    page.get_by_label("New item title").fill("Hello Web")
+    page.get_by_role("button", name="Add").click()
+    page.get_by_text("Hello Web").wait_for(timeout=10000)
+    page.reload(wait_until="networkidle")
+    page.get_by_text("Alice").wait_for(timeout=10000)
+    page.get_by_text("Hello Web").wait_for(timeout=10000)
+
+    # Sign out
+    page.get_by_role("button", name="Sign out").click()
+    page.get_by_role("link", name="Sign in").wait_for(timeout=10000)
+
+    browser.close()
+
+assert not page_errors, f"unexpected page errors: {page_errors}"
+print("Playwright E2E: register -> sign in -> item -> reload -> sign out passed")
+PY
+echo "::endgroup::"
+
+echo "::group::forged X-Forwarded-For rate-limit check through web proxy"
+for i in $(seq 1 10); do
+  code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+    -X POST "${base_url}/api/auth/login" \
+    -H "X-Forwarded-For: 203.0.113.${i}" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    --data "username=ratelimit@example.com&password=wrongpassword" || true)"
+  [ "$code" = "400" ] || fail "attempt ${i} expected HTTP 400, got ${code}"
+done
+
+headers_file="$work/429.headers"
+code="$(curl -sS --max-time 10 -D "$headers_file" -o /dev/null -w '%{http_code}' \
+  -X POST "${base_url}/api/auth/login" \
+  -H "X-Forwarded-For: 203.0.113.11" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  --data "username=ratelimit@example.com&password=wrongpassword" || true)"
+[ "$code" = "429" ] || fail "attempt 11 with forged X-Forwarded-For expected HTTP 429, got ${code}"
+grep -iq '^retry-after:' "$headers_file" || fail "HTTP 429 response missing Retry-After header"
+
+other_code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+  -X POST "${base_url}/api/auth/login" \
+  -H "X-Forwarded-For: 203.0.113.12" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  --data "username=other@example.com&password=wrongpassword" || true)"
+[ "$other_code" = "400" ] || fail "different email expected HTTP 400, got ${other_code}"
+echo "forged X-Forwarded-For check: 10x400 then 429 (+Retry-After), other email 400"
+echo "::endgroup::"
+
+echo "starter-web: passed"

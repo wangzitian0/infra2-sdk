@@ -38,7 +38,16 @@ For a non-Python frontend component, declare its injected `NEXT_PUBLIC_*` and Op
 }
 ```
 
-## 3. Browser telemetry in Next.js vs SSR HTML
+## 3. Optional starter frontend (`starter/web/`)
+
+For a new App, copy the optional Next.js (App Router, TypeScript) frontend from
+[`starter/web/`](../starter/web/README.md). It includes `openapi-typescript` generation with a
+drift check (`npm run types` / `npm run types:check`), a same-origin `/api/*` proxy that strips
+untrusted `X-Forwarded-For` headers (see [docs/auth.md](auth.md)), optional `/login`, `/register`,
+and sign-out flows for `/api/auth/*`, a standalone Node 22 `Dockerfile`, and an optional
+`compose.yaml` overlay. Removing `web/` leaves `starter/` with no Node and no Redis.
+
+## 4. Browser telemetry in Next.js vs SSR HTML
 
 - **Server-rendered Python HTML**: render `op1.js` (`window.op('init', ...)` + `window.op('setGlobalProperties', ...)`) and browser OTLP spans in the application UI layer (see `canary/todo/ui.py` and `canary/todo/app.py`), while backend product events go through `infra2_sdk.analytics.track_event()`.
 - **Next.js App**: use the official `@openpanel/nextjs` package with `OPENPANEL_CLIENT_ID` / `OPENPANEL_API_URL`; the package does the sending, so the App keeps no event queue of its own, and the backend sends its events with `track_event` only (`docs/analytics.md`). Send browser page-load spans to `process.env.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT` (standard OTLP/HTTP JSON `resourceSpans` payload with `service.name`, `deployment.environment.name`, and `service.version`).

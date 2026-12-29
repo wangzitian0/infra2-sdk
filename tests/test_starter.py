@@ -6,12 +6,14 @@ import http.server
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -193,3 +195,103 @@ def test_starter_journey_command_writes_junit_and_fails_on_bad_health(tmp_path: 
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_starter_without_web_stays_minimal_and_passes_app_tests(tmp_path: Path) -> None:
+    app_copy = tmp_path / "app"
+    shutil.copytree(
+        STARTER,
+        app_copy,
+        ignore=shutil.ignore_patterns("web", "__pycache__", ".pytest_cache", ".ruff_cache"),
+    )
+    assert not (app_copy / "web").exists()
+
+    for name in ("compose.yaml", "pyproject.toml", "Dockerfile"):
+        text = (app_copy / name).read_text(encoding="utf-8").lower()
+        assert "node" not in text, f"unexpected node reference in starter/{name}"
+        assert "redis" not in text, f"unexpected redis reference in starter/{name}"
+        assert "web/" not in text, f"unexpected web/ reference in starter/{name}"
+
+    res = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests/test_app.py", "-x", "-p", "no:cacheprovider"],
+        cwd=app_copy,
+        env=_runner_env(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_starter_web_openapi_generation_and_drift_check(tmp_path: Path) -> None:
+    web = STARTER / "web"
+    out_json = tmp_path / "openapi.json"
+    gen = subprocess.run(
+        [
+            sys.executable,
+            str(web / "scripts" / "generate_openapi.py"),
+            "--app-dir",
+            str(STARTER),
+            "--out",
+            str(out_json),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert gen.returncode == 0, gen.stdout + gen.stderr
+    spec = json.loads(out_json.read_text(encoding="utf-8"))
+    assert "/api/items" in spec["paths"]
+
+    openapi_ts = web / "node_modules" / ".bin" / "openapi-typescript"
+    if not openapi_ts.is_file():
+        pytest.skip("starter/web/node_modules not installed")
+
+    env = {**os.environ, "OPENAPI_PYTHON": sys.executable, "OPENAPI_APP_DIR": str(STARTER)}
+    ok = subprocess.run(
+        ["sh", str(web / "scripts" / "check_types.sh"), "--check"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+    # Counter-example: adding a route without regenerating schema.ts must fail drift check.
+    drifted_app = tmp_path / "drifted_app"
+    shutil.copytree(STARTER, drifted_app, ignore=shutil.ignore_patterns("web", "__pycache__"))
+    app_py = drifted_app / "app.py"
+    app_py.write_text(
+        app_py.read_text(encoding="utf-8")
+        + '\n@app.get("/api/ping")\n'
+        + "async def ping() -> dict[str, bool]:\n"
+        + '    return {"ok": True}\n',
+        encoding="utf-8",
+    )
+    drift_env = {
+        **os.environ,
+        "OPENAPI_PYTHON": sys.executable,
+        "OPENAPI_APP_DIR": str(drifted_app),
+    }
+    stale = subprocess.run(
+        ["sh", str(web / "scripts" / "check_types.sh"), "--check"],
+        env=drift_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stale.returncode != 0
+    assert "out of date" in stale.stderr
+
+
+def test_starter_web_proxy_unit_tests() -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    res = subprocess.run(
+        [node, "--test", str(STARTER / "web" / "tests" / "proxy.test.mjs")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
