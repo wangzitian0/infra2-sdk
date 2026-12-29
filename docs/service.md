@@ -23,7 +23,8 @@ text as SSE. Install the `fastapi` extra.
   carries it, and the logs and the request span name it.
 - It bounds each request body to 1 MiB (413 above it), with the middleware of Starlette, outside
   every middleware of the App. `FastAPI(max_body_size=...)` or `max_body_size` on a route sets
-  another limit.
+  another limit. A middleware that reads a body runs before the route is known, so it has the
+  limit of the application: an App with such a middleware and larger uploads sets it there.
 - FastAPI makes the request spans and metrics; requests to `/health` and `/api/health` make none
   and write no access log.
 - It also mounts `GET /api/health` (hidden from OpenAPI via `include_in_schema=False`) with the same

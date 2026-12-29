@@ -204,10 +204,22 @@ def _build(
             super().__init__(409, detail="The password changed meanwhile")
 
     def unavailable(exc: BaseException | str, address: str = "") -> Exception:
+        # The first line only: the lines of a database error that follow can quote a whole row.
+        said = next(iter(str(exc).splitlines()), "")
         _LOGGER.warning(
-            "account store unavailable: %s", redact_value(str(exc), extra_secrets=(address,))
+            "account store unavailable: %s", redact_value(said, extra_secrets=(address,))
         )
         return HTTPException(503, detail="Account store unavailable")
+
+    def refused_by_table(exc: Any) -> Exception:
+        """A rule of the App on ``users`` refuses an account: a fault of the App, so 500. The
+        database's own error is left behind, because it quotes the row with its password hash."""
+        diagnosis = getattr(exc.orig, "diag", None)
+        rule = getattr(diagnosis, "constraint_name", None) or getattr(
+            diagnosis, "column_name", None
+        )
+        rule = rule or type(exc.orig).__name__
+        return RuntimeError(f"a rule of the table users refuses the account: {rule}")
 
     # FastAPI Users hashes on the event loop, where one login would stop every other request.
     hashing = ThreadPoolExecutor(max_workers=_HASH_THREADS, thread_name_prefix="auth-password")
@@ -312,29 +324,33 @@ def _build(
             """``email`` as the lookup compares it: Python and Postgres lower some letters apart."""
             if "\x00" in email:
                 return email
-            made = await self._guard(self.session.scalar(sql.select(sql.func.lower(email))))
-            await self.session.commit()  # no connection is held while the password is read
-            return made
+            return await self._guard(self.session.scalar(sql.select(sql.func.lower(email))))
 
         async def create(self, create_dict: dict[str, Any]) -> Any:
             try:
                 return await self._guard(super().create(create_dict))
-            except sql_errors.IntegrityError:
+            except sql_errors.IntegrityError as exc:
                 await self.session.rollback()
-                if await self.get_by_email(create_dict["email"]) is None:
-                    raise  # not the address: a rule of the App that the account breaks
+                if await self.get_by_email(create_dict["email"]) is None:  # not the address
+                    raise refused_by_table(exc) from None
                 raise users.exceptions.UserAlreadyExists() from None
 
         async def update(self, user: Any, update_dict: dict[str, Any]) -> Any:
             if "hashed_password" in update_dict:  # a change, a reset or a newer hash
                 read = user.hashed_password
-                held = await self._guard(
-                    self.session.get(Account, user.id, with_for_update=True, populate_existing=True)
-                )  # the row is locked until the write is committed
+                # The row is locked until the write is committed. FOR NO KEY UPDATE: a row of the
+                # App that names the account can still be added meanwhile.
+                lock = self.session.get(
+                    Account, user.id, with_for_update={"key_share": True}, populate_existing=True
+                )
+                held = await self._guard(lock)
                 if held is None or held.hashed_password != read:
                     raise Moved()
                 user = held
-            return await self._guard(super().update(user, update_dict))
+            try:
+                return await self._guard(super().update(user, update_dict))
+            except sql_errors.IntegrityError as exc:
+                raise refused_by_table(exc) from None
 
         async def delete(self, user: Any) -> None:
             account = user.id
@@ -423,14 +439,22 @@ def _build(
             if self.worker:
                 try:
                     return await super().authenticate(credentials)
-                except Moved:  # changed while a newer hash of it was to be written
+                except Moved:  # another write came before a newer hash of it: read it again
+                    await self.user_db.session.rollback()
+                try:
+                    return await super().authenticate(credentials)
+                except Moved:
                     return None
             if not (_is_text(credentials.username) and _is_text(credentials.password)):
                 _event("sign_in_failed")
                 return None
             attempt = None
             if self.request is not None:
-                email = await self.user_db.folded(credentials.username)
+                email = credentials.username
+                if email.isascii():  # lowered alike by both: no query before the limit
+                    email = email.lower()
+                else:  # on a hashing thread, so that few connections are open for this at once
+                    email = await off_loop(lambda on_thread: on_thread.user_db.folded(email))
                 attempt = await spend(login_rate, "login", email, client_address(self.request))
             user = await off_loop(lambda on_thread: on_thread.authenticate(credentials))
             if user is None or not user.is_active:  # a disabled account keeps the count
