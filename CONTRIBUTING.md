@@ -71,9 +71,11 @@ trains.
 
 1. **Version** — `scripts/bump_version.sh patch|minor|major`. `pyproject.toml` holds the
    version; the script writes `uv.lock`, the wheel URL of `starter/pyproject.toml`, the template
-   tag of `starter/compose.yaml`, the image tag of `src/infra2_sdk/data/testkit.yaml` and the
+   tag of `starter/compose.yaml`, the workflow tags of `starter/ci.yml`, the image tag of
+   `src/infra2_sdk/data/testkit.yaml` and the
    heading of the `## Unreleased` section. No other file holds it. *Auto*: the guard test (the
-   starter URL and tag, the testkit image tag), the Canary image build (`uv export --locked`).
+   starter URL, workflow tags and template tag, the testkit image tag), the Canary image build
+   (`uv export --locked`).
 2. **Changes** — the section in `CHANGELOG.md` names each incompatible change
    and what replaces it. For each removed name or parameter, a search of infra2
    and truealpha. *Manual*.

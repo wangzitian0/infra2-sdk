@@ -28,8 +28,8 @@ REFS = {service: f"{repo}:abcdef1" for service, repo in IMAGES.items()}
 DIGEST = "sha256:" + "a" * 64
 BUILT = {ref: f"sha256:{service}" for service, ref in REFS.items()}
 
-# `docker` as the script calls it: `buildx bake`, `image inspect`, `compose ps`, `inspect`
-# and `push`.
+# `docker` as the script calls it: `buildx bake`, `compose config`, `image inspect`, `compose ps`,
+# `inspect` and `push`.
 FAKE_DOCKER = """#!/usr/bin/env python3
 import json, os, sys, urllib.request
 args = sys.argv[1:]
@@ -42,6 +42,12 @@ if args[:2] == ["image", "inspect"]:
     if args[-1] not in images:
         sys.exit(1)
     print(images[args[-1]])
+elif args[0] == "compose" and "config" in args:
+    if os.environ.get("COMPOSE_PROFILES") != "*":
+        sys.exit("profiled services are not included")
+    if os.path.exists(os.path.join(state, "config_fail")):
+        sys.exit("manifest unknown")
+    print("services:\\n  backend: {}\\n  frontend: {}")
 elif args[:3] == ["compose", "ps", "-a"]:
     if os.environ.get("COMPOSE_PROFILES") != "*":
         sys.exit("a service of a profile is not seen")
@@ -323,7 +329,11 @@ def test_build_loads_the_tagged_images_and_writes_no_cache(app: App) -> None:
     # A context such as `..` is outside that directory: bake may read the checkout, no more.
     assert f"--allow=fs.read={app.path}" in args
     assert args[-2:] == ["backend", "frontend"]
-    assert _sets(args) == [f"{service}.tags={ref}" for service, ref in REFS.items()]
+    assert _sets(args) == [
+        item
+        for service, ref in REFS.items()
+        for item in (f"{service}.tags={ref}", f"{service}.args.GIT_COMMIT_SHA={SHA}")
+    ]
     assert {"--load", "--provenance=false", "--sbom=false"} <= set(args)
 
 
@@ -364,6 +374,94 @@ def test_build_writes_the_cache_and_loads_nothing(app: App) -> None:
         cache = f"type=registry,ref={repo}:buildcache"
         assert f"{service}.cache-from={cache}" in _sets(args)
         assert f"{service}.cache-to={cache},mode=max" in _sets(args)
+
+
+def test_build_resolves_oci_include_without_rewriting_compose_file(app: App) -> None:
+    (app.path / "deploy").mkdir(exist_ok=True)
+    compose = app.path / "deploy" / "compose.yaml"
+    original = (
+        "include:\n"
+        "  - path: oci://ghcr.io/wangzitian0/infra2-testkit-app:v4.19.0\n"
+        "    project_directory: .\n"
+    )
+    compose.write_text(original, encoding="utf-8")
+
+    result = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "deploy/compose.yaml",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert compose.read_text(encoding="utf-8") == original
+    (cfg,) = [c for c in app.calls() if c["args"][0] == "compose" and "config" in c["args"]]
+    assert cfg["args"] == [
+        "compose",
+        "-f",
+        "compose.yaml",
+        "config",
+        "--no-interpolate",
+        "--no-normalize",
+    ]
+    assert cfg["cwd"] == str(app.path / "deploy")
+    (bake,) = [c for c in app.calls() if c["args"][:2] == ["buildx", "bake"]]
+    assert bake["args"][:3] == ["buildx", "bake", "-f"]
+    resolved_path = Path(bake["args"][3])
+    assert resolved_path.name == "compose.resolved.yaml"
+    assert not resolved_path.exists()
+    assert bake["cwd"] == str(app.path / "deploy")
+    assert f"--allow=fs.read={app.path}" in bake["args"]
+    assert json.loads(app.outputs()["images"]) == BUILT
+
+
+def test_build_ignores_oci_in_comments_and_skips_compose_config(app: App) -> None:
+    (app.path / "deploy").mkdir(exist_ok=True)
+    (app.path / "deploy" / "compose.yaml").write_text(
+        "# include oci://ghcr.io/wangzitian0/infra2-testkit-app:v4.19.0\nservices: {}\n",
+        encoding="utf-8",
+    )
+
+    result = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "deploy/compose.yaml",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not [c for c in app.calls() if c["args"][0] == "compose" and "config" in c["args"]]
+    (bake,) = [c for c in app.calls() if c["args"][:2] == ["buildx", "bake"]]
+    assert bake["args"][:4] == ["buildx", "bake", "-f", "compose.yaml"]
+
+
+def test_build_fails_when_compose_config_fails_for_oci_include(app: App) -> None:
+    (app.path / "deploy").mkdir(exist_ok=True)
+    (app.path / "deploy" / "compose.yaml").write_text(
+        "include:\n  - path: oci://ghcr.io/wangzitian0/infra2-testkit-app:v4.19.0\n",
+        encoding="utf-8",
+    )
+    (app.state / "config_fail").touch()
+
+    result = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "deploy/compose.yaml",
+    )
+
+    assert result.returncode == 1
+    assert "docker compose config failed" in result.stderr
+    assert not [c for c in app.calls() if c["args"][:2] == ["buildx", "bake"]]
 
 
 # --- verify ------------------------------------------------------------------------------------
