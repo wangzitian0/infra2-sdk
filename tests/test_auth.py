@@ -1026,3 +1026,122 @@ def test_auth_uses_postgres_default_statement_timeout_not_5s(stores: Stores) -> 
         return str(val)
 
     assert asyncio.run(run()) == "30s"
+
+
+def test_auth_requires_postgres_or_database_url(stores: Stores) -> None:
+    with pytest.raises(ValueError, match="pass postgres or database_url"):
+        Auth(redis_url=lambda: stores.redis_url, key_prefix=lambda: stores.prefix)
+
+
+@pytest.mark.skipif(not REAL_DATABASE, reason="requires live PostgreSQL")
+def test_auth_with_shared_postgres_reuses_single_engine_and_applies_limits(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#505: passing postgres= to Auth shares one engine and preserves custom pool/timeout."""
+    import sqlalchemy.pool
+
+    from infra2_sdk.storage import Postgres
+
+    auth_timeouts: list[str] = []
+    auth_engine_ids: list[int] = []
+    pooled_engines: list[Any] = []
+    real_create = sqlalchemy.ext.asyncio.create_async_engine
+
+    def _counting_create(url: Any, **options: Any) -> Any:
+        engine = real_create(url, **options)
+        if options.get("poolclass") is not sqlalchemy.pool.NullPool:
+            pooled_engines.append(engine)
+        return engine
+
+    monkeypatch.setattr(sqlalchemy.ext.asyncio, "create_async_engine", _counting_create)
+
+    class Hooks:
+        async def on_after_login(
+            self, user: Any, request: Any = None, response: Any = None
+        ) -> None:
+            auth_engine_ids.append(id(self.user_db.session.get_bind().engine))
+            val = await self.user_db.session.scalar(sqlalchemy.text("SHOW statement_timeout"))
+            auth_timeouts.append(str(val))
+            await super().on_after_login(user, request, response)
+
+    db = Postgres(url=stores.database_url, statement_timeout=10.0, pool_size=5)
+    auth = Auth(
+        postgres=lambda: db,
+        redis_url=lambda: stores.redis_url,
+        key_prefix=lambda: stores.prefix,
+        session_seconds=600,
+        register_limit="100/hour",
+        hooks=Hooks,
+    )
+    app = _app(stores, auth)
+
+    @app.get("/api/timeout")
+    async def show_timeout() -> dict[str, str]:
+        async with db.async_session() as session:
+            val = await session.scalar(sqlalchemy.text("SHOW statement_timeout"))
+        return {"statement_timeout": str(val)}
+
+    with _browser(app) as setup_client:
+        for i in range(5):
+            assert _register(setup_client, email=f"pre{i}@example.com").status_code == 201
+
+    auth_timeouts.clear()
+    auth_engine_ids.clear()
+
+    async def run() -> tuple[list[int], list[str], int, int, int]:
+        await Postgres.aclose_engines()
+        pooled_engines.clear()
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="https://testserver"
+            ) as client:
+                tasks = [
+                    *(
+                        client.post(
+                            "/api/users/register",
+                            json=ACCOUNT | {"email": f"new{i}@example.com"},
+                        )
+                        for i in range(5)
+                    ),
+                    *(
+                        client.post(
+                            "/api/users/login",
+                            data={
+                                "username": f"pre{i}@example.com",
+                                "password": ACCOUNT["password"],
+                            },
+                        )
+                        for i in range(5)
+                    ),
+                    *(client.get("/api/timeout") for _ in range(10)),
+                ]
+                responses = await asyncio.gather(*tasks)
+                app_timeouts = [r.json()["statement_timeout"] for r in responses[10:]]
+                pool_size = (
+                    pooled_engines[0].sync_engine.pool.size() if len(pooled_engines) == 1 else -1
+                )
+                return (
+                    [r.status_code for r in responses],
+                    app_timeouts,
+                    len(pooled_engines),
+                    pool_size,
+                    id(db.async_engine().sync_engine),
+                )
+        finally:
+            await Postgres.aclose_engines()
+
+    Postgres.close_pools()
+    try:
+        statuses, app_timeouts, pooled_count, pool_size, app_engine_id = asyncio.run(
+            asyncio.wait_for(run(), 60)
+        )
+    finally:
+        Postgres.close_pools()
+
+    assert statuses == [201] * 5 + [204] * 5 + [200] * 10
+    assert app_timeouts == ["10s"] * 10
+    assert pooled_count == 1
+    assert pool_size == 5
+    assert auth_timeouts == ["10s"] * 5
+    assert set(auth_engine_ids) == {app_engine_id}

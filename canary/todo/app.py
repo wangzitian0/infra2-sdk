@@ -176,9 +176,16 @@ class _AccountHooks:
         await asyncio.to_thread(forget)
 
 
+def _auth_postgres() -> Postgres | None:
+    raw = _settings().database_url.strip()
+    if not raw:
+        return None
+    return _get_postgres(raw)
+
+
 # The accounts: FastAPI Users on the Postgres and the Redis of this slot.
 AUTH = Auth(
-    database_url=lambda: _settings().database_url,
+    postgres=_auth_postgres,
     redis_url=lambda: _settings().redis_url,
     key_prefix=lambda: f"{_settings().redis_key_prefix}auth:",
     cookie_name="todo_login",
@@ -1794,6 +1801,29 @@ def _avatar_key(user_id: uuid.UUID) -> str | None:
     return _with_todo_conn(_query)
 
 
+async def _avatar_key_async(user_id: uuid.UUID) -> str | None:
+    raw = CanarySettings.read(os.environ, "database_url").strip()
+    if not raw:
+        raise _TodoStoreUnavailable("Missing PostgreSQL todo storage configuration")
+    try:
+        pg = _get_postgres(raw)
+    except ValueError as exc:
+        raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
+    from sqlalchemy import text
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        async with pg.async_session() as session:
+            result = await session.execute(
+                text("SELECT avatar_key FROM users WHERE id = :user_id"),
+                {"user_id": str(user_id)},
+            )
+            row = result.first()
+    except SQLAlchemyError as exc:
+        raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
+    return row[0] if row else None
+
+
 def _delete_object(cfg: CanarySettings, key: str | None) -> None:
     """Remove a replaced picture. One that stays costs space only, so a failure is a warning."""
     if not key or _s3_unconfigured_response(cfg) is not None:
@@ -1896,7 +1926,7 @@ async def fastapi_get_avatar(user_id: uuid.UUID) -> Response:
     if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
         return unconfigured
     try:
-        key = await asyncio.to_thread(_avatar_key, user_id)
+        key = await _avatar_key_async(user_id)
     except Exception as exc:  # noqa: BLE001
         if (resp := _db_unavailable_response(exc)) is not None:
             return resp

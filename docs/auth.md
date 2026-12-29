@@ -5,10 +5,13 @@ does the passwords (argon2), the sessions, the routes and, with its SQLAlchemy a
 this module connects it to the App's Postgres and Redis. Install the extra `auth`. It needs
 SQLAlchemy 2.0 (`<2.1`): the adapter does not take 2.1.
 
-Database sessions come from `infra2_sdk.storage.Postgres`: request handlers share its pooled
-SQLAlchemy `AsyncEngine` (and its default timeouts: `statement_timeout=30s`, `lock_timeout=15s`,
+Database sessions come from `infra2_sdk.storage.Postgres`: pass `postgres=` (a `Postgres`
+instance or a callable returning `Postgres | None`) so `auth` shares the App's single pooled
+SQLAlchemy `AsyncEngine` and inherits the App's pool and timeout limits. Request handlers share
+that pooled engine (defaults: `statement_timeout=30s`, `lock_timeout=15s`,
 `idle_in_transaction_session_timeout=60s`, `pool_size=15`), and password-hashing worker threads
-use its per-thread `NullPool` `AsyncEngine`.
+use its per-thread `NullPool` `AsyncEngine`. `database_url=` remains supported for backwards
+compatibility; if both are passed, `postgres=` takes precedence.
 
 This module adds what the library does not have: a change of the password that asks for the old
 one, the end of every session of an account, the deletion of one's own account, limits on
@@ -29,7 +32,9 @@ avatar (the App adds its own column).
 
 | Argument of `Auth` | Default | Means |
 |---|---|---|
-| `database_url`, `redis_url`, `key_prefix` | — | each a function that returns the value when a request needs it |
+| `postgres` | `None` | preferred: a `Postgres` adapter or a function returning `Postgres | None`, so `auth` shares the App's single engine and pool/timeout limits |
+| `database_url` | `None` | legacy fallback: a function returning the database URL (used only when `postgres` is omitted; builds a `Postgres` with default limits) |
+| `redis_url`, `key_prefix` | — | each a function that returns the value when a request needs it |
 | `session_seconds` | 7 days | how long a session lasts |
 | `cookie_name` | `session` | the session cookie |
 | `registration` | `open` | who may sign up: `open` anyone; `first` only while there is no account; `closed` nobody, and there is no `/register` |
@@ -41,9 +46,11 @@ avatar (the App adds its own column).
 ```python
 from fastapi import Depends, FastAPI
 from infra2_sdk.auth import Auth, AuthUser
+from infra2_sdk.storage import Postgres
 
+db = Postgres.from_env()
 auth = Auth(
-    database_url=lambda: settings().database_url,
+    postgres=lambda: db,
     redis_url=lambda: settings().redis_url,
     key_prefix=lambda: "app:auth:",
 )
