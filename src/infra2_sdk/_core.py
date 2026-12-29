@@ -193,6 +193,8 @@ class RuntimeEnvKey(StrEnum):
     LLM_LARGE_MODEL = "LLM_LARGE_MODEL"
     LLM_SMALL_MODEL = "LLM_SMALL_MODEL"
     LLM_MULTIMODAL_MODEL = "LLM_MULTIMODAL_MODEL"
+    PREFECT_API_URL = "PREFECT_API_URL"
+    JOBS_QUEUE = "JOBS_QUEUE"
 
 
 _LOCAL_DEV_VALUES = frozenset({"dev", "development", "local", "local_dev"})

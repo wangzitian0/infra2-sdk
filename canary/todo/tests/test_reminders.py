@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-import os
-import runpy
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
-import cloudpickle
 import pytest
 import reminders
 from conftest import load_todo_module, signed_in, wire_fake_redis, wire_fake_todo_pg
@@ -18,6 +13,8 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from starlette.testclient import TestClient
+
+from infra2_sdk.jobs import Jobs
 
 TRACE = "0af7651916cd43dd8448eb211c80319c"
 
@@ -122,27 +119,22 @@ def test_the_latest_request_says_when_the_reminder_comes(app, monkeypatch) -> No
     assert reminders.mark_delivered(todo_id, asked[1], database) is True
 
 
-def test_the_flow_takes_its_parameters_where_the_runner_runs_it() -> None:
-    """The runner pickles the served flow out of the script and validates its parameters in a
-    child process. No unit call of `deliver` sees what fails there."""
-    script = Path(reminders.__file__)
-    served = runpy.run_path(str(script), run_name="served_script")["remind"]
-    runner = (
-        "import sys, cloudpickle\n"
-        "flow = cloudpickle.loads(sys.stdin.buffer.read())\n"
-        "asked = {'todo_id': 7, 'remind_at': '2026-01-01T00:00:00.000001+00:00'}\n"
-        "print(flow.validate_parameters(asked)['todo_id'])\n"
+def test_reminders_and_app_do_not_import_prefect_and_run_in_process(app, monkeypatch) -> None:
+    module, store, client = app
+    for name in ("reminders.py", "app.py"):
+        source = (Path(reminders.__file__).parent / name).read_text(encoding="utf-8")
+        assert "from prefect" not in source and "import prefect" not in source, name
+    todo_id = _todo(client)
+    asked: list[Any] = []
+    monkeypatch.setattr(module, "_schedule_reminder", lambda _id, at, _s: asked.append(at))
+    assert client.post(f"/api/todos/{todo_id}/remind").status_code == 202
+    jobs = Jobs.in_process("canary-test")
+    jobs.enqueue_sync(
+        reminders.REMINDER_FLOW,
+        {"todo_id": str(todo_id), "remind_at": asked[0].isoformat(), "traceparent": ""},
     )
-    done = subprocess.run(
-        [sys.executable, "-c", runner],
-        input=cloudpickle.dumps(served),
-        capture_output=True,
-        env={**os.environ, "PYTHONPATH": str(script.parent)},
-        timeout=60,
-        check=False,
-    )
-
-    assert done.returncode == 0 and done.stdout.split()[-1] == b"7", done.stderr[-2000:]
+    jobs.run({reminders.REMINDER_FLOW: reminders.handle_reminder})
+    assert store.rows[0]["reminded_at"] is not None
 
 
 def test_the_server_refuses_to_serve_without_a_prefect_url(monkeypatch, capsys) -> None:

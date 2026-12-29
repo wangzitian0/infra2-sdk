@@ -22,6 +22,7 @@ _SUPPORTED = (
     "s3",
     "auth",
     "llm",
+    "jobs",
     "all",
 )
 
@@ -291,6 +292,22 @@ def _check_llm() -> None:
     assert asyncio.run(_collect()) == "ok"
 
 
+def _check_jobs() -> None:
+    import asyncio
+
+    import prefect  # noqa: F401
+
+    from infra2_sdk.jobs import Jobs, JobSchedule
+
+    seen: list[dict[str, str]] = []
+    jobs = Jobs.in_process("wheel-smoke", handlers={"ping": lambda p: seen.append(p)})
+    asyncio.run(jobs.enqueue("ping", {"ok": "1"}))
+    assert seen == [{"ok": "1"}]
+    assert jobs.probe().ok is True
+    sched = JobSchedule(kind="sweep", cron="0 * * * *")
+    assert jobs.schedule_deployment_name(sched.kind) == "wheel-smoke-sched-sweep"
+
+
 def _check_all() -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -335,6 +352,7 @@ def main(extra: str) -> None:
         "s3": (_check_core, _check_s3),
         "auth": (_check_core, _check_auth),
         "llm": (_check_core, _check_llm),
+        "jobs": (_check_core, _check_jobs),
         "all": (
             _check_core,
             _check_telemetry,
@@ -345,6 +363,7 @@ def main(extra: str) -> None:
             _check_s3,
             _check_auth,
             _check_llm,
+            _check_jobs,
             _check_all,
         ),
     }
