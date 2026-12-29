@@ -759,3 +759,36 @@ def test_init_service_mounts_hidden_probe_route(
     init_service(digest_app, "digest-app", log_level=None)
     with TestClient(digest_app) as client:
         assert client.get("/health").json()["image_digest"] == "sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize(
+    ("app_limit", "route_limit", "accepted"),
+    [(None, None, False), (3 * 1024 * 1024, None, True), (None, 3 * 1024 * 1024, True)],
+    ids=["default", "set on the application", "set on the route"],
+)
+def test_a_request_body_is_bounded_and_the_app_sets_its_own_limit(
+    app_limit, route_limit, accepted
+) -> None:
+    """FastAPI reads a body before it asks who sends it, so an App with no limit of its own
+    gets one; the framework's own setting is how it takes more."""
+    app = FastAPI(max_body_size=app_limit)
+    seen: list[int] = []
+
+    @app.post("/upload", max_body_size=route_limit)
+    def upload(body: dict[str, str]) -> dict[str, int]:
+        seen.append(len(body["data"]))
+        return {"size": seen[-1]}
+
+    init_service(app, "bounded-api", log_level=None)
+    data = "x" * (2 * 1024 * 1024)
+    with TestClient(app) as client:
+        assert client.post("/upload", json={"data": "small"}).status_code == 200
+        answer = client.post("/upload", json={"data": data})
+        chunked = client.post(
+            "/upload",
+            content=iter([b'{"data": "', data.encode(), b'"}']),
+            headers={"content-type": "application/json"},
+        )
+    for response in (answer, chunked):
+        assert response.status_code == (200 if accepted else 413), response.text
+    assert seen == ([5, len(data), len(data)] if accepted else [5])

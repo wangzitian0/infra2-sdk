@@ -48,6 +48,8 @@ _REQUEST_ID_HEADER = REQUEST_ID_HEADER.lower().encode("ascii")  # as ASGI names 
 _LOGGER = logging.getLogger("infra2_sdk.service")
 #: The default time of one check of ``/health``. A container check gets a few seconds.
 _DEFAULT_CHECK_TIMEOUT_SECONDS = 2.0
+# nginx bounds a request body at the same size by default.
+_MAX_BODY_BYTES = 1024 * 1024
 _INITIALIZED_ATTR = "infra2_service_name"
 
 
@@ -381,6 +383,10 @@ def init_service(
 ) -> None:
     """Mount the health routes and the request-ID middleware, and start logs and telemetry.
 
+    A request body is at most 1 MiB, because FastAPI reads it before it asks who sends it. A
+    larger one gets 413. An App that takes more says so with FastAPI's own ``max_body_size``, on
+    the application or on a route; that setting wins over this default.
+
     The standard OpenTelemetry variables configure the export, as for ``Telemetry.init``.
     The shutdown of the application sends the buffered telemetry.
 
@@ -397,6 +403,7 @@ def init_service(
     ``include_details=True`` for full redacted failure text).
     """
     JSONResponse = require_optional("fastapi.responses", extra="fastapi").JSONResponse
+    limits = require_optional("starlette.middleware.body_limit", extra="fastapi")
     jsonable_encoder = require_optional("fastapi.encoders", extra="fastapi").jsonable_encoder
     if hasattr(app.state, _INITIALIZED_ATTR):
         raise RuntimeError("init_service was already called for this app")
@@ -449,6 +456,7 @@ def init_service(
     app.state.service_release = release_info
     setattr(app.state, _INITIALIZED_ATTR, name)
 
+    app.add_middleware(limits.RequestBodyLimitMiddleware, max_body_size=_MAX_BODY_BYTES)
     orig_stack = app.build_middleware_stack
     app.build_middleware_stack = lambda: partial(_rid_middleware, orig_stack())
     app.middleware_stack = None
