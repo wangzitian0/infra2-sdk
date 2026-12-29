@@ -2,7 +2,8 @@
 
 An App tests against stand-ins for the services that it talks to, and does not write its own.
 They catch basic mistakes in what a client sends: a wrong path, bucket, key, payload or
-credential. They need Docker with Compose (or Podman), and no extra of the SDK.
+credential. On Linux (CI, a developer's machine, an agent host), use Docker with Compose, as CI does.
+Podman is a fallback on macOS only, when Docker cannot be used. They need no extra of the SDK.
 
 ## The whole environment of a new App
 
@@ -22,8 +23,7 @@ It builds `.`, so the folder holds the App and its `Dockerfile`; then it starts 
 default stand-ins (`postgres`, `redis`, `s3`, `otlp`), runs one check of each running stand-in,
 and starts the App. `openpanel`, `llm` and `prefect` are on demand by Compose profile: set
 `COMPOSE_PROFILES=openpanel,llm,prefect` (or the subset you need) in `.env` next to
-`compose.yaml` or in your shell. No Python or SDK is needed on the machine. It is tested with
-Docker Compose 2.38 and 5.8, and with Podman 4.9+ running Docker Compose `v5.8.1`.
+`compose.yaml` or in your shell. No Python or SDK is needed on the machine. It is tested on Linux in CI with Docker Compose 2.38 and 5.8.
 
 - **The App** listens on port 8000 and answers `GET /health` with 200 and a JSON object whose
   `status` is `"healthy"` (as `service.init_service` does when every check passes; `init_service`
@@ -158,42 +158,29 @@ has no shell, so that service carries its health. Values such as `TESTKIT_LLM_AN
 the shell, or from the `env_file` of the `include`
 ([canary/todo/compose.yaml](../canary/todo/compose.yaml) does this).
 
-## Podman
+## macOS fallback: Podman
 
-On a host with Podman and no Docker, install **Docker Compose `v5.8.1`** as the external Compose
-provider that `podman compose` invokes (this is the version the `podman` CI job tests):
+On Linux (CI, a developer's machine, an agent host), use Docker with Compose; no second Linux
+path is kept or tested in CI.
 
-```bash
-mkdir -p ~/.docker/cli-plugins
-arch="$(uname -m)"
-curl -fsSL "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-${arch}" \
-  -o ~/.docker/cli-plugins/docker-compose
-# Verify SHA-256 against the v5.8.1 release checksums.txt:
-#   x86_64:  cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
-#   aarch64: e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce
-chmod +x ~/.docker/cli-plugins/docker-compose
-systemctl --user enable --now podman.socket
-podman compose version
-```
-
-On a host without a user `systemd` session (such as an agent sandbox or container), set
-`cgroup_manager = "cgroupfs"` in `~/.config/containers/containers.conf`, create the socket
-directory, and start the service:
+On macOS, when Docker cannot be used, install Podman and `docker-compose` so `podman compose`
+invokes `docker-compose` as its external Compose provider (not `podman-compose`, which ignores
+`env_file` on an `include` and does not support the `oci://` three-line App template):
 
 ```bash
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache/podman-run}"
-mkdir -p "$XDG_RUNTIME_DIR/podman"
-podman system service --time=0 "unix://$XDG_RUNTIME_DIR/podman/podman.sock" &
-export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
-export CONTAINER_HOST="$DOCKER_HOST"
+brew install podman docker-compose
+podman machine init
+podman machine start
+PODMAN_COMPOSE_PROVIDER=docker-compose podman compose version
 ```
 
-All remote Docker Hub images in `testkit.yaml` are qualified with `docker.io/` so Podman pulls
-them without editing `/etc/containers/registries.conf`.
+`podman compose` prefers `docker-compose` on `PATH` (or `~/.docker/cli-plugins/docker-compose`)
+automatically unless `containers.conf` sets another `compose_provider`.
 
-**The `env_file` and `oci://` `include` features need Docker Compose.** With Podman,
-`podman compose` that runs `podman-compose` (1.6.0) ignores `env_file` on an `include` and is not
-supported for the three-line App template.
+All remote Docker Hub images in `testkit.yaml` are qualified with `docker.io/` and `python -c`
+health checks contain no spaces.
+
+No run on macOS was made: CI runs on Linux with Docker.
 
 ## In CI
 

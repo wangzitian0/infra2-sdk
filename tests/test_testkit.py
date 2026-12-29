@@ -269,8 +269,8 @@ def test_app_template_healthcheck_requires_healthy_status_body(
         (root / "src/infra2_sdk/data/testkit_app.yaml").read_text(encoding="utf-8"),
         Loader=_ComposeLoader,
     )
-    # Podman 4.9 splits `python -c` healthchecks at spaces, and default Ubuntu Podman has no
-    # unqualified search registries (#518).
+    # Keep `python -c` healthchecks free of spaces (Podman 4.9 splits them) and qualify Docker Hub
+    # images with `docker.io/` (#518, #544).
     for svc_name, svc in base_compose["services"].items():
         image = svc["image"]
         if ":-" in image and image.endswith("}"):
