@@ -2,6 +2,21 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Fixed
+
+- **`redact` / `delivery run`**: pattern rules and secret values are now hidden by the union of
+  their raw-text spans (sharing the regexes in `_core`, with no 512-character limit), and
+  `redact_url` preserves original host case and leaves unmodified query strings untouched (#438).
+  In `delivery run`, up to 2,000 trailing characters of a long line immediately before the
+  8,000-character window are also read as rule context. Still shown: a value printed in another
+  form (encoded, escaped, or another case), or in `delivery run` a value named only by a key more
+  than 2,000 characters before the window.
+- **`redact`**: `_EMAIL_RE` runs in linear time on long unbroken runs of `[\w.%+-]` (#517).
+- **`testkit` App template**: the local Compose `app` healthcheck parses `/health` JSON and
+  requires `status == "healthy"` instead of accepting any HTTP 200 response (#528).
+
 ## [4.19.0] - 2026-12-29
 
 - **New module `auth`** (extra `auth`): accounts with an email and a password, by FastAPI Users on

@@ -20,10 +20,10 @@ from pathlib import Path
 from typing import Any
 
 from infra2_sdk._core import (
-    PLACEHOLDER_RE,
     _extract_url_secrets,
+    _scrubbed_form,
     is_secret_env_name,
-    redact_value,
+    pattern_redaction_spans,
 )
 
 # The process gets only these ambient variables, plus the variables that the manifest names.
@@ -54,8 +54,6 @@ _REDACTED = "[REDACTED]"
 _CUT = f"[cut: no line break in the last {_PATTERN_WINDOW} characters]"
 # A short line before the window is read too: a key on it may name the value below.
 _LINE_BEFORE = 2000
-# The rest of a value next to a rule's mark is searched for values up to this length.
-_FRAGMENT_LIMIT = 512
 _BUDGET_SLACK = 0.05
 
 
@@ -123,10 +121,13 @@ Marks = Sequence[tuple[str, str]]
 
 
 def _merge(found: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
-    """Spans merged where they overlap or touch: one mark each, ``[REDACTED]`` for two marks."""
+    """Spans merged where they overlap or touch (keeping empty userinfo removals separate when
+    only touching): one mark each, ``[REDACTED]`` for two marks."""
     merged: list[tuple[int, int, str]] = []
     for start, end, mark in sorted(found):
-        if merged and start <= merged[-1][1]:
+        if merged and (
+            start < merged[-1][1] or (start == merged[-1][1] and mark and merged[-1][2])
+        ):
             first, last, kept = merged[-1]
             merged[-1] = (first, max(last, end), kept if kept == mark else _REDACTED)
         else:
@@ -145,66 +146,33 @@ def _spans(text: str, marks: Marks) -> list[tuple[int, int, str]]:
     return _merge(found)
 
 
-def _fragments(
-    text: str, rule_marks: Sequence[tuple[int, int]], marks: Marks
-) -> list[tuple[int, int, str]]:
-    """The rest of a value next to a mark that a pattern rule wrote in its place.
-
-    A rule's match can end inside a value (``password=Xy7;kP2`` stops at ``;``, a token at
-    ``!``); the part of the value right after the mark, or right before it, goes too. Values
-    longer than ``_FRAGMENT_LIMIT`` are skipped: the search grows with the square of a value.
-    """
-    found: list[tuple[int, int, str]] = []
-    for start, end in rule_marks:
-        for value, mark in marks:
-            if len(value) > _FRAGMENT_LIMIT:
-                continue
-            for k in range(1, len(value) - 1):
-                if text.startswith(value[k:], end):
-                    found.append((end, end + len(value) - k, mark))
-                    break
-            for k in range(len(value) - 1, 1, -1):
-                if text.endswith(value[:k], 0, start):
-                    found.append((start - k, start, mark))
-                    break
-    return found
-
-
-def _forms(marks: Marks) -> list[tuple[str, str]]:
-    """Each value with its mark, and the parts of it that the pattern rules leave.
-
-    A rule can change a part of a value (the password of a URL value) and keep the rest
-    (its host and path); the rest then goes as the whole mark too. The password of a URL value
-    printed alone goes as well.
-    """
-    forms: list[tuple[str, str]] = []
+def _expanded_marks(marks: Marks) -> list[tuple[str, str]]:
+    """Each value with its mark, plus URL credentials and scrubbed URL forms."""
+    expanded: list[tuple[str, str]] = []
     for value, mark in marks:
-        forms.append((value, mark))
-        ruled = redact_value(value)
-        pieces = {value[i : i + _MIN_SECRET] for i in range(len(value) - _MIN_SECRET + 1)}
-        if ruled != value and any(piece in ruled for piece in pieces):
-            forms.append((ruled, mark))
-        forms += [(part, mark) for part in _extract_url_secrets(value) if len(part) >= _MIN_SECRET]
-        # ``redact_url`` writes the query of a URL again, so a value in a query is encoded.
-        query = redact_value(f"https://redaction.invalid/?q={value}").partition("?q=")[2]
-        if query and query != value and len(query) >= _MIN_SECRET:
-            forms.append((query, mark))
-    return forms
+        expanded.append((value, mark))
+        expanded += [
+            (part, mark) for part in _extract_url_secrets(value) if len(part) >= _MIN_SECRET
+        ]
+        if form := _scrubbed_form(value):
+            expanded.append((form, mark))
+    return expanded
 
 
-def _hide(text: str, marks: Marks) -> str:
-    """Each value, each form of it and each rest of it next to a rule's mark, as its mark;
-    values that overlap or touch, one mark. A value inside a mark (a value ``REDACTED``) is
-    left there."""
-    rule_marks = [(m.start(), m.end()) for m in PLACEHOLDER_RE.finditer(text)]
-    found = [
-        span
-        for span in _spans(text, _forms(marks))
-        if not any(a <= span[0] and span[1] <= b for a, b in rule_marks)
-    ]
+def _hide_raw(text: str, marks: Marks, *, context_prefix: str = "") -> str:
+    """Hide the union, by position in raw ``text``, of the pattern rules (read with optional
+    ``context_prefix`` immediately before ``text``) and ``marks``."""
+    offset = len(context_prefix)
+    rule_spans: list[tuple[int, int, str]] = []
+    for start, end, rep in pattern_redaction_spans(context_prefix + text):
+        rel_start = start - offset
+        rel_end = end - offset
+        if rel_end > 0:
+            rule_spans.append((max(0, rel_start), rel_end, rep))
+    value_spans = _spans(text, _expanded_marks(marks))
     parts: list[str] = []
     last = 0
-    for start, end, mark in _merge(found + _fragments(text, rule_marks, marks)):
+    for start, end, mark in _merge([*rule_spans, *value_spans]):
         parts += [text[last:start], mark]
         last = end
     parts.append(text[last:])
@@ -255,14 +223,22 @@ def _first(text: str, size: int, values: Sequence[str]) -> str:
 def _clean_end(text: str, marks: Marks) -> str:
     """The redacted end of an output, from at most ``_PATTERN_WINDOW`` characters.
 
-    The pattern rules read the raw text of the window, so each rule sees its context; then
-    each value and the parts of it that a rule left go as their marks.
+    Pattern rules (reading up to ``_LINE_BEFORE`` trailing characters of a long line before the
+    window as context) and secret values are hidden by the union of their raw-text spans.
     """
     start = _window_start(text, _PATTERN_WINDOW, [value for value, _ in marks])
     if start is None:
         return _CUT
     window = text[start:]
-    return _hide(redact_value(window), marks) if window else ""
+    if not window:
+        return ""
+    ctx_prefix = ""
+    if start > 0 and text[start - 1] == "\n":
+        prev_end = start - 1
+        prev_nl = text.rfind("\n", 0, prev_end)
+        if prev_end - (prev_nl + 1) > _LINE_BEFORE:
+            ctx_prefix = text[prev_end - _LINE_BEFORE : start]
+    return _hide_raw(window, marks, context_prefix=ctx_prefix)
 
 
 def _tail(text: str, marks: Marks) -> str:
@@ -290,17 +266,17 @@ def _described(
     except Exception as exc:  # noqa: BLE001 - the rows of the run go on
         return f"{fallback}; describe raised {type(exc).__name__}"
     head = _first(answer, _PATTERN_WINDOW, [value for value, _ in marks])
-    return (_hide(_rules_around_marks(head, marks), marks) if head else "") or fallback
+    return (_rules_around_marks(head, marks) if head else "") or fallback
 
 
 def _rules_around_marks(text: str, marks: Marks) -> str:
-    """The pattern rules on text that already holds marks, with no rule reading into a mark:
-    ``password=[REDACTED]`` would become ``password=[REDACTED]]``."""
+    """Apply raw-text pattern rules and ``marks`` without letting a rule read into an existing
+    mark: ``password=[REDACTED]`` would become ``password=[REDACTED]]``."""
     seen = sorted({mark for _, mark in marks} | {_REDACTED}, key=len, reverse=True)
     nonce = os.urandom(6).hex()
     for index, mark in enumerate(seen):
         text = text.replace(mark, f"MARK{nonce}N{index}X")
-    text = redact_value(text)
+    text = _hide_raw(text, marks)
     for index, mark in enumerate(seen):
         text = text.replace(f"MARK{nonce}N{index}X", mark)
     return text
