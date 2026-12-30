@@ -34,6 +34,7 @@ from infra2_sdk._core import (
     ProbeResult,
     RuntimeEnvKey,
     bind_request_id,
+    failing_critical_verdicts,
     read_runtime_env,
     require_optional,
     validate_positive_float,
@@ -380,9 +381,7 @@ class HealthResponse(BaseModel):
         failures = {
             name for name, check in self.checks.items() if check.critical and check.ok is not True
         }
-        failures.update(
-            verdict.name for verdict in self.verdicts if verdict.critical and verdict.ok is not True
-        )
+        failures.update(failing_critical_verdicts(self.verdicts))
         return tuple(sorted(failures))
 
 
@@ -659,6 +658,19 @@ def init_service(
                 **detailed_body,
                 "status": _HealthStatus.DEGRADED.value,
                 "reasons": [*detailed_body["reasons"], det_reason],
+            }
+        bad_verdicts = failing_critical_verdicts(extra.get("verdicts"))
+        if bad_verdicts:
+            verdict_reasons = [f"verdict {v}: failed" for v in bad_verdicts]
+            public_body = {
+                **public_body,
+                "status": _HealthStatus.DEGRADED.value,
+                "reasons": [*public_body["reasons"], *verdict_reasons],
+            }
+            detailed_body = {
+                **detailed_body,
+                "status": _HealthStatus.DEGRADED.value,
+                "reasons": [*detailed_body["reasons"], *verdict_reasons],
             }
         result = (
             {**extra, **public_body, "service": name, **release_info},

@@ -1053,6 +1053,131 @@ def test_critical_failures_cover_non_probe_verdicts() -> None:
     assert parsed_extra.critical_failures() == ()
 
 
+@pytest.mark.parametrize("bad_ok", [False, None])
+def test_critical_verdict_degrades_health_and_non_critical_does_not(
+    monkeypatch: pytest.MonkeyPatch, bad_ok: bool | None
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "local_dev")
+
+    crit_app = FastAPI()
+    init_service(
+        crit_app,
+        "verdict-crit-api",
+        checks={"db": lambda: True},
+        health_extra=lambda: {
+            "verdicts": [HealthVerdict(name="nightly", ok=bad_ok, critical=True)]
+        },
+        log_level=None,
+    )
+    with TestClient(crit_app) as client:
+        for path in ("/health", "/api/health"):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == "degraded"
+            assert "verdict nightly: failed" in body["reasons"]
+            assert HealthResponse.model_validate(body).critical_failures() == ("nightly",)
+
+    noncrit_app = FastAPI()
+    init_service(
+        noncrit_app,
+        "verdict-noncrit-api",
+        checks={"db": lambda: True},
+        health_extra=lambda: {
+            "verdicts": [
+                HealthVerdict(name="optional_llm", ok=None, critical=False),
+                HealthVerdict(name="opt_false", ok=False, critical=False),
+            ]
+        },
+        log_level=None,
+    )
+    with TestClient(noncrit_app) as client:
+        for path in ("/health", "/api/health"):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == "healthy"
+            assert body["reasons"] == []
+
+
+def test_delivery_poll_fails_on_failing_critical_verdict_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    import io
+    import json
+    import runpy
+    import sys
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    responses: dict[str, dict[str, Any]] = {
+        "/crit/health": {
+            "status": "healthy",
+            "verdicts": [{"name": "contract", "ok": False, "critical": True}],
+        },
+        "/noncrit/health": {
+            "status": "healthy",
+            "verdicts": [{"name": "optional_llm", "ok": False, "critical": False}],
+        },
+    }
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            payload = responses.get(self.path)
+            if payload is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            encoded = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for path, expected_code, expected_detail in (
+            ("/crit/health", 1, "critical verdict(s) failed: contract"),
+            ("/noncrit/health", 0, "ok"),
+        ):
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "infra2_sdk.delivery",
+                    "poll",
+                    "--url",
+                    f"http://127.0.0.1:{port}{path}",
+                    "--timeout-seconds",
+                    "0.5",
+                    "--interval-seconds",
+                    "0.1",
+                ],
+            )
+            with (
+                contextlib.redirect_stdout(stdout_buf),
+                contextlib.redirect_stderr(stderr_buf),
+                pytest.raises(SystemExit) as exc_info,
+            ):
+                runpy.run_module("infra2_sdk.delivery", run_name="__main__")
+            assert exc_info.value.code == expected_code, stderr_buf.getvalue()
+            result = json.loads(stdout_buf.getvalue())
+            assert expected_detail in result["detail"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
 def test_init_service_maps_store_unavailable_to_503_with_redacted_log(caplog) -> None:
     import socket
 

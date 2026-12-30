@@ -87,8 +87,10 @@ is serving, and report dependency state in the JSON body:
 - `checks`: map of check name to `{ok, detail, duration_ms, critical}`.
 - `reasons`: list of sanitized failure reasons when degraded.
 - `verdicts`: list of generic non-probe verdicts `{name, ok, critical}` (extra fields allowed).
-  `ok: false` or `ok: null` on a verdict with `critical: true` is a critical failure reported by
-  `HealthResponse.critical_failures()`.
+  Any entry with `critical: true` and `ok: false` or `ok: null` marks `/health` and `/api/health`
+  `status` as `"degraded"` (with reason `verdict <name>: failed`), is reported by
+  `HealthResponse.critical_failures()`, and causes `delivery poll` to fail. Entries with
+  `critical: false` do not degrade status or fail `delivery poll`.
 
 A platform verifies readiness and promotion gates from the JSON body (`status`, `checks`,
 `verdicts`), not from HTTP `200` alone.
