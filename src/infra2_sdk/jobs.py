@@ -17,10 +17,13 @@ Two deployments keep ad-hoc jobs and cron schedules isolated:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
+import multiprocessing
 import os
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -247,6 +250,32 @@ def _sanitize_handler_exception(kind: str, exc: Exception) -> Exception:
         pass
     fallback_cls = type(cls.__name__, (RuntimeError,), {"__module__": cls.__module__})
     return fallback_cls(clean_msg)
+
+
+def _arm_post_engine_exit_on_timeout() -> None:
+    """Exit a Prefect flow-run child process once Prefect records Failed and outcome receipt."""
+    if multiprocessing.parent_process() is None:
+        return
+    loop = asyncio.get_running_loop()
+
+    async def _exit_after_engine(*_args: Any, **_kwargs: Any) -> None:
+        with contextlib.suppress(Exception):
+            sys.stdout.flush()
+            sys.stderr.flush()
+        os._exit(0)
+
+    loop.shutdown_default_executor = _exit_after_engine  # type: ignore[method-assign]
+
+
+async def _run_at_start(at_start: Callable[[], Awaitable[Any] | Any] | None) -> None:
+    if at_start is None:
+        return
+    try:
+        started = at_start()
+        if inspect.isawaitable(started):
+            await started
+    except Exception as exc:  # noqa: BLE001 - scrub before leaving worker boundary
+        raise _sanitize_handler_exception("at_start", exc) from None
 
 
 async def _invoke_handler(
@@ -785,11 +814,19 @@ class Jobs(ContractModel):
 
         async def _run_job_body(kind: str, payload: dict[str, str] | None = None) -> None:
             run_id = str(getattr(flow_run_rt, "id", "") or "")
-            with (
-                Telemetry.init(worker_name, manifest=manifest, log_level=None),
-                bind_log_context(kind=kind, run_id=run_id),
-            ):
-                await _invoke_handler(kind, dict(payload or {}), handler_map, timeout_map)
+            timed_out = False
+            try:
+                with (
+                    Telemetry.init(worker_name, manifest=manifest, log_level=None),
+                    bind_log_context(kind=kind, run_id=run_id),
+                ):
+                    await _invoke_handler(kind, dict(payload or {}), handler_map, timeout_map)
+            except TimeoutError:
+                timed_out = True
+                raise
+            finally:
+                if timed_out:
+                    _arm_post_engine_exit_on_timeout()
 
         async def _serve() -> None:
             with Telemetry.init(worker_name, manifest=manifest):
@@ -860,10 +897,7 @@ class Jobs(ContractModel):
                     await _cleanup_stale_schedules(client, self.queue, seen_kinds, pf)
                     await _recover_scheduled_deployments(client, sched_configs_by_dep_id, pf)
 
-                if at_start is not None:
-                    started = at_start()
-                    if inspect.isawaitable(started):
-                        await started
+                await _run_at_start(at_start)
 
                 await runner.start()
 
@@ -880,10 +914,7 @@ class Jobs(ContractModel):
         manifest: Any | None,
     ) -> None:
         with Telemetry.init(worker_name, manifest=manifest, log_level=None):
-            if at_start is not None:
-                started = at_start()
-                if inspect.isawaitable(started):
-                    await started
+            await _run_at_start(at_start)
             pending = list(self._in_process_queue)
             self._in_process_queue.clear()
             for run_id, kind, payload, _at in pending:

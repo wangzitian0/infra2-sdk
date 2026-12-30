@@ -720,6 +720,73 @@ def test_cancel_all_before_aenter_is_safe(monkeypatch) -> None:
     Jobs(queue="bare", api_url="http://127.0.0.1:4299/api").run({"noop": _noop})
 
 
+def test_at_start_exception_is_redacted(
+    monkeypatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_pw = "super-secret-pw"
+    raw_error = f"dsn postgresql://u:{secret_pw}@db:5432/app"
+
+    async def _noop(_payload: dict[str, str]) -> None:
+        return None
+
+    async def _failing_at_start() -> None:
+        raise RuntimeError(raw_error)
+
+    with caplog.at_level(logging.ERROR, logger="infra2_sdk.jobs"):
+        with pytest.raises(RuntimeError) as in_proc_exc:
+            Jobs.in_process("redact-at-start-ip").run(
+                {"noop": _noop},
+                at_start=_failing_at_start,
+            )
+        assert secret_pw not in str(in_proc_exc.value)
+        assert "postgresql://db:5432/app" in str(in_proc_exc.value)
+        assert in_proc_exc.value.__cause__ is None
+        assert in_proc_exc.value.__suppress_context__ is True
+        assert in_proc_exc.value.__dict__ == {}
+
+        class _NoopRunner:
+            def __init__(self, **_kwargs: Any) -> None:
+                pass
+
+            async def aadd_flow(self, fn: Any, **_kwargs: Any) -> str:
+                return "dep-noop"
+
+            async def start(self) -> None:
+                pytest.fail("runner.start() must not run when at_start fails")
+
+        class _NoopClient:
+            def __init__(self, api: str) -> None:
+                self.api = api
+
+            async def __aenter__(self) -> _NoopClient:
+                return self
+
+            async def __aexit__(self, *_exc: object) -> bool:
+                return False
+
+            async def read_deployments(self, **_kwargs: Any) -> list[Any]:
+                return []
+
+        monkeypatch.setattr(prefect, "flow", lambda **_kw: lambda fn: fn)
+        monkeypatch.setattr(pf_orch, "PrefectClient", _NoopClient)
+        monkeypatch.setattr(pf_runner, "Runner", _NoopRunner)
+
+        with pytest.raises(RuntimeError) as pf_exc:
+            Jobs(queue="redact-at-start-pf", api_url="http://127.0.0.1:4299/api").run(
+                {"noop": _noop},
+                at_start=_failing_at_start,
+            )
+        assert secret_pw not in str(pf_exc.value)
+        assert "postgresql://db:5432/app" in str(pf_exc.value)
+        assert pf_exc.value.__cause__ is None
+        assert pf_exc.value.__suppress_context__ is True
+        assert pf_exc.value.__dict__ == {}
+
+    joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert secret_pw not in joined_logs
+
+
 # ---------------------------------------------------------------------------
 # Live Prefect 3.9.9 integration tests (gated on PREFECT_TEST_API_URL)
 # ---------------------------------------------------------------------------
@@ -938,6 +1005,126 @@ if __name__ == "__main__":
             pytest.fail(f"worker output:\n{out}")
 
 
+def _pid_exited(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def _read_tick_rows(path: Path, tag: str) -> list[tuple[int, float]]:
+    if not path.is_file():
+        return []
+    rows: list[tuple[int, float]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == tag:
+            rows.append((int(parts[1]), float(parts[2])))
+    return rows
+
+
+@_skip_no_live_prefect
+def test_live_prefect_timeout_kills_to_thread_without_overlap_or_slot_starvation(
+    tmp_path: Path,
+) -> None:
+    queue = f"live-kill-thr-{uuid.uuid4().hex[:8]}"
+    tick_log = tmp_path / "ticks.log"
+    after_marker = tmp_path / "after-done"
+    jobs = Jobs(queue=queue, api_url=_LIVE_PREFECT_URL)
+
+    proc = _start_worker(
+        tmp_path,
+        _LIVE_PREFECT_URL,
+        queue,
+        f"""
+import asyncio
+import os
+import time
+from pathlib import Path
+from infra2_sdk.jobs import Jobs
+
+TICK_LOG = Path({str(tick_log)!r})
+AFTER_MARKER = Path({str(after_marker)!r})
+
+async def handle_tick(payload: dict[str, str]) -> None:
+    tag = payload.get("tag", "1")
+
+    def _blocking() -> None:
+        pid = os.getpid()
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            with TICK_LOG.open("a", encoding="utf-8") as fh:
+                fh.write(f"{{tag}} {{pid}} {{time.monotonic():.6f}}\\n")
+            time.sleep(0.3)
+
+    await asyncio.to_thread(_blocking)
+
+async def handle_after(_payload: dict[str, str]) -> None:
+    AFTER_MARKER.write_text("done", encoding="utf-8")
+
+if __name__ == "__main__":
+    Jobs.from_env().run(
+        {{"tick": handle_tick, "after": handle_after}},
+        timeouts={{"tick": 2.0, "after": 15.0}},
+        query_seconds=0.5,
+        limit=1,
+    )
+""",
+    )
+    try:
+        assert _wait_until(jobs.registered, timeout=60.0), "worker queue deployment not ready"
+        first_id = asyncio.run(jobs.enqueue("tick", {"tag": "t1"}))
+        assert _wait_until(lambda: bool(_read_tick_rows(tick_log, "t1")), timeout=45.0), (
+            "first tick never started writing"
+        )
+        assert _wait_until(
+            lambda: asyncio.run(_read_flow_run_state(_LIVE_PREFECT_URL, first_id)) == "FAILED",
+            timeout=15.0,
+        ), "timed-out blocking tick did not reach FAILED within 15s"
+
+        first_rows = _read_tick_rows(tick_log, "t1")
+        child_pid = first_rows[0][0]
+        assert _wait_until(lambda: _pid_exited(child_pid), timeout=3.0, interval=0.1), (
+            f"timed-out child process {child_pid} did not exit within 3s"
+        )
+        count_after_exit = len(_read_tick_rows(tick_log, "t1"))
+        time.sleep(0.8)
+        assert len(_read_tick_rows(tick_log, "t1")) == count_after_exit, (
+            "orphaned thread kept writing after child exit"
+        )
+
+        after_id = asyncio.run(jobs.enqueue("after", {}))
+        assert _wait_until(
+            lambda: asyncio.run(_read_flow_run_state(_LIVE_PREFECT_URL, after_id)) == "COMPLETED",
+            timeout=15.0,
+        ), "after job did not complete within 15s despite limit=1"
+        assert after_marker.is_file()
+
+        second_id = asyncio.run(jobs.enqueue("tick", {"tag": "t2"}))
+        assert _wait_until(lambda: bool(_read_tick_rows(tick_log, "t2")), timeout=45.0), (
+            "second tick never started writing"
+        )
+        assert _wait_until(
+            lambda: asyncio.run(_read_flow_run_state(_LIVE_PREFECT_URL, second_id)) == "FAILED",
+            timeout=15.0,
+        ), "second timed-out tick did not reach FAILED within 15s"
+
+        t1_final = _read_tick_rows(tick_log, "t1")
+        t2_final = _read_tick_rows(tick_log, "t2")
+        second_pid = t2_final[0][0]
+        assert second_pid != child_pid, f"second tick reused timed-out child PID {child_pid}"
+        assert max(ts for _pid, ts in t1_final) < min(ts for _pid, ts in t2_final), (
+            f"ticks overlapped: t1_last={t1_final[-1]} t2_first={t2_final[0]}"
+        )
+    finally:
+        _rc, _elapsed, out = _stop_worker(proc)
+        if not after_marker.is_file():
+            pytest.fail(f"worker output:\n{out}")
+
+
 @_skip_no_live_prefect
 def test_live_prefect_sigterm_five_jobs_and_at_start_recovery(tmp_path: Path) -> None:
     queue = f"live-stop-{uuid.uuid4().hex[:8]}"
@@ -1050,23 +1237,46 @@ class _TempPrefectServer:
         self.prefect_home.chmod(0o777)
         self.port = _free_local_port()
         self.api_url = f"http://127.0.0.1:{self.port}/api"
-        self.backend = self._detect_backend()
+        self.backend, self._image = self._detect_backend()
         self._proc: subprocess.Popen[str] | None = None
         self._container = f"infra2-sdk-prefect-test-{uuid.uuid4().hex[:10]}"
 
     @staticmethod
-    def _detect_backend() -> str:
-        if shutil.which("prefect"):
-            return "cli"
-        if shutil.which("podman"):
-            probe = subprocess.run(
-                ["podman", "image", "exists", _CACHED_PREFECT_IMAGE],
-                capture_output=True,
-                check=False,
+    def _candidate_images() -> tuple[str, ...]:
+        return tuple(
+            img
+            for img in (
+                os.environ.get("TESTKIT_PREFECT_IMAGE", "").strip(),
+                "docker.io/prefecthq/prefect:3.9.9-python3.12",
+                "prefecthq/prefect:3.9.9-python3.12",
+                _CACHED_PREFECT_IMAGE,
             )
-            if probe.returncode == 0:
-                return "podman"
-        return ""
+            if img
+        )
+
+    @classmethod
+    def _detect_backend(cls) -> tuple[str, str]:
+        if shutil.which("prefect"):
+            return "cli", ""
+        if shutil.which("podman"):
+            for image in cls._candidate_images():
+                probe = subprocess.run(
+                    ["podman", "image", "exists", image],
+                    capture_output=True,
+                    check=False,
+                )
+                if probe.returncode == 0:
+                    return "podman", image
+        if shutil.which("docker"):
+            for image in cls._candidate_images():
+                probe = subprocess.run(
+                    ["docker", "image", "inspect", image],
+                    capture_output=True,
+                    check=False,
+                )
+                if probe.returncode == 0:
+                    return "docker", image
+        return "", ""
 
     def start(self) -> None:
         if self.backend == "cli":
@@ -1089,23 +1299,8 @@ class _TempPrefectServer:
                 stderr=subprocess.STDOUT,
                 text=True,
             )
-        elif self.backend == "podman":
-            subprocess.run(
-                ["podman", "--cgroup-manager=cgroupfs", "rm", "-f", self._container],
-                capture_output=True,
-                check=False,
-            )
-            cmd = [
-                "podman",
-                "--cgroup-manager=cgroupfs",
-                "run",
-                "-d",
-                "--name",
-                self._container,
-                "-p",
-                f"127.0.0.1:{self.port}:4200",
-                "-v",
-                f"{self.prefect_home}:/prefect-home:Z",
+        elif self.backend in {"podman", "docker"}:
+            env_flags = [
                 "-e",
                 "PREFECT_HOME=/prefect-home",
                 "-e",
@@ -1117,7 +1312,30 @@ class _TempPrefectServer:
                 "PREFECT_SERVER_SERVICES_REPOSSESSOR_LOOP_SECONDS=2",
                 "-e",
                 "DO_NOT_TRACK=1",
-                _CACHED_PREFECT_IMAGE,
+            ]
+            if self.backend == "podman":
+                base = ["podman", "--cgroup-manager=cgroupfs"]
+                volume = f"{self.prefect_home}:/prefect-home:Z"
+            else:
+                base = ["docker"]
+                volume = f"{self.prefect_home}:/prefect-home"
+            subprocess.run(
+                [*base, "rm", "-f", self._container],
+                capture_output=True,
+                check=False,
+            )
+            cmd = [
+                *base,
+                "run",
+                "-d",
+                "--name",
+                self._container,
+                "-p",
+                f"127.0.0.1:{self.port}:4200",
+                "-v",
+                volume,
+                *env_flags,
+                self._image,
                 "prefect",
                 "server",
                 "start",
@@ -1130,7 +1348,7 @@ class _TempPrefectServer:
             if res.returncode != 0:
                 raise RuntimeError(f"failed to start temp prefect container: {res.stderr}")
         else:
-            pytest.skip("neither prefect server CLI nor cached podman Prefect image available")
+            pytest.skip("neither prefect server CLI nor cached podman/docker Prefect image found")
 
         if not _wait_health(self.api_url, timeout=90.0):
             raise RuntimeError(f"temp Prefect server failed healthcheck at {self.api_url}")
@@ -1151,6 +1369,12 @@ class _TempPrefectServer:
                 capture_output=True,
                 check=False,
             )
+        elif self.backend == "docker":
+            subprocess.run(
+                ["docker", "rm", "-f", self._container],
+                capture_output=True,
+                check=False,
+            )
 
     def restart(self) -> None:
         self.stop()
@@ -1161,7 +1385,7 @@ class _TempPrefectServer:
 def _temp_prefect_server(tmp_path: Path) -> Any:
     server = _TempPrefectServer(tmp_path)
     if not server.backend:
-        pytest.skip("neither prefect server CLI nor cached podman Prefect image available")
+        pytest.skip("neither prefect server CLI nor cached podman/docker Prefect image found")
     try:
         server.start()
         yield server
