@@ -24,6 +24,9 @@ from pathlib import Path
 _REPOSITORY_RE = re.compile(r"ghcr\.io(/[a-z0-9]+([._-]+[a-z0-9]+)*){2,}")
 _SERVICE_RE = re.compile(r"[a-zA-Z0-9_-]+")
 _DIGEST_SCRIPT = Path(__file__).with_name("registry_tag_digest.sh")
+_DEFAULT_COMPOSE_NAMES = frozenset(
+    {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
+)
 
 
 class ReleaseError(Exception):
@@ -134,7 +137,9 @@ def _json_object(text: str) -> dict:
 
 
 def _default_override(compose: Path) -> Path | None:
-    """Return sibling `compose.override.yaml` when present and distinct from `compose`."""
+    """Return sibling `compose.override.yaml` for a default compose filename when present."""
+    if compose.name not in _DEFAULT_COMPOSE_NAMES:
+        return None
     candidate = compose.parent / "compose.override.yaml"
     if candidate.is_file() and candidate.resolve() != compose.resolve():
         return candidate

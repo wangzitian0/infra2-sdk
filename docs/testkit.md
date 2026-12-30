@@ -239,8 +239,10 @@ not a base image for deployment.
 
 Apps join the devcontainer as one more Compose service beside the stand-ins (no Docker inside
 Docker). `infra2-devenv` presets the default local stand-in environment variables (`x-settings`
-from `src/infra2_sdk/data/testkit_app.yaml` plus `NO_PROXY="*"`, with
-`S3_PUBLIC_ENDPOINT=http://s3:9000` for in-network access; multi-line `NOTIFY_URLS` stays in
+from `src/infra2_sdk/data/testkit_app.yaml` plus `NO_PROXY="*"`, with literal defaults where
+`testkit_app.yaml` uses `${...}` including `S3_PUBLIC_ENDPOINT=http://127.0.0.1:29000` for
+host-mapped access, and `canary/todo/.devcontainer/compose.yaml` overriding `app` to
+`http://s3:9000` for in-network journeys; multi-line `NOTIFY_URLS` stays in
 Compose because Dockerfile `ENV` has no literal newlines), so `.devcontainer/compose.yaml` only
 lists overrides:
 

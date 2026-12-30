@@ -1816,3 +1816,56 @@ def test_postgres_url_options_preserve_timeouts_and_keep_unset_defaults(
         assert "-c idle_in_transaction_session_timeout=60000" not in opts_explicit
     finally:
         Postgres.close_pools()
+
+
+def test_live_s3_standin_bytes_round_trip() -> None:
+    """#592: live S3 stand-in round-trip for sync/async bytes, trailing spaces, and NotFound."""
+    import asyncio
+    import contextlib
+    import os
+    import uuid
+
+    endpoint = os.environ.get("S3_TEST_ENDPOINT", "").strip()
+    if not endpoint:
+        pytest.skip("S3_TEST_ENDPOINT is not set")
+
+    bucket = f"sdk-live-{uuid.uuid4().hex[:12]}"
+    created_keys = ("sync/hello.bin", "async/hello.bin", "doc/report", "doc/report ")
+    with S3(
+        endpoint_url=endpoint,
+        bucket=bucket,
+        access_key_id=os.environ.get("S3_TEST_ACCESS_KEY", "testkit-s3"),
+        secret_access_key=os.environ.get("S3_TEST_SECRET_KEY", "testkit-s3-secret"),
+        connect_timeout=5.0,
+        read_timeout=10.0,
+    ) as s3:
+        s3.ensure_bucket()
+        try:
+            s3.put_bytes("sync/hello.bin", b"sync-bytes", content_type="application/octet-stream")
+            assert s3.get_bytes("sync/hello.bin") == b"sync-bytes"
+
+            async def _async_round_trip() -> bytes:
+                await s3.aput_bytes(
+                    "async/hello.bin", b"async-bytes", content_type="application/octet-stream"
+                )
+                return await s3.aget_bytes("async/hello.bin")
+
+            assert asyncio.run(_async_round_trip()) == b"async-bytes"
+
+            # Keys differing only by a trailing space must stay distinct.
+            s3.put_bytes("doc/report", b"no-trailing-space")
+            s3.put_bytes("doc/report ", b"with-trailing-space")
+            assert s3.get_bytes("doc/report") == b"no-trailing-space"
+            assert s3.get_bytes("doc/report ") == b"with-trailing-space"
+
+            with pytest.raises(S3NotFoundError):
+                s3.get_bytes("missing/does-not-exist")
+            with pytest.raises(S3NotFoundError):
+                asyncio.run(s3.aget_bytes("missing/does-not-exist"))
+        finally:
+            client = s3.client()
+            for key in created_keys:
+                with contextlib.suppress(Exception):
+                    client.delete_object(Bucket=bucket, Key=key)
+            with contextlib.suppress(Exception):
+                client.delete_bucket(Bucket=bucket)
