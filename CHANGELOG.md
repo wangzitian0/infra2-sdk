@@ -12,8 +12,6 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `**Incompatible**` lines between its pin and that release (#510).
 - **Incompatible**: `EnvironmentManifest.from_dict` / `from_file` take no `strict` argument. An
   App passes none; a manifest with an unknown key is refused.
-- **Incompatible**: `RuntimeHooksManifest.from_dict` / `from_file` take no `strict` argument. An
-  App passes none; a manifest with an unknown key or cell is refused, and nothing is stripped.
 - **Incompatible**: `app-release-tag.yml` has no input `evidence` (`--evidence` and
   `--ledger-url` of `scripts/app_release_tag.py`): the `delivery-ledger` Preview verdict of
   infra2 is not read. An App deletes the input; its tag is cut on green push CI runs of `main`,
@@ -22,6 +20,29 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `scripts/app_release_tag.py`). An App deletes the input.
 - `validate_offline()` and `assert_env` no longer refuse the variable names `APP_ENV`,
   `IMAGE_TAG` and `SERVICE_NAME`. An App changes nothing.
+
+`delivery` holds no stage of a platform (#509). An App runs its checks as plain steps of its CI.
+
+- **Incompatible**: `delivery run <cell>` is removed. Run each check as a CI step.
+- **Incompatible**: `delivery doctor` is removed. Run
+  `config check <module>:<Settings> --json env.manifest.json`.
+- **Incompatible**: `delivery check-hooks` is removed. Nothing replaces it.
+- **Incompatible**: `data/stages.yaml` is removed from the wheel. A runner keeps its own table.
+- **Incompatible**: `delivery.CELL_POLICIES` is removed. A runner keeps its own table.
+- **Incompatible**: `delivery.STAGE_METADATA` is removed. A runner keeps its own table.
+- **Incompatible**: `delivery.TRAIN_SLOT_CELLS` is removed. A runner keeps its own table.
+- **Incompatible**: `delivery.CellPolicy` is removed. A runner keeps its own model.
+- **Incompatible**: `delivery.CheckRow` is removed. Write a CI step.
+- **Incompatible**: `delivery.RuntimeHooksManifest` is removed. A reader of
+  `runtime-hooks.manifest.json` parses it itself.
+- **Incompatible**: `delivery.Step` is removed. A runner keeps its own model.
+- **Incompatible**: `delivery.StepResult` is removed. A runner keeps its own model.
+- **Incompatible**: `delivery.run_checks` is removed. A runner runs its own processes.
+- **Incompatible**: `delivery.run_hook_process` is removed. A runner runs its own processes.
+- **Incompatible**: of a hooks manifest the SDK reads only `schema_check` (`check-schema` and
+  `start-schema --manifest`). It no longer reads or checks `schema_version`, `service`,
+  `artifacts_dir`, `required_env`, `optional_env`, `inherit` or `checks`. An App that infra2 runs
+  keeps the file: infra2 reads it.
 
 ## [4.19.3] - 2026-12-30
 

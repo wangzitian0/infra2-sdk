@@ -196,10 +196,17 @@ jobs:
           DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit uv run --no-sync pytest tests/test_testkit_fixtures.py -x
           uv run --no-sync pytest tests/test_jobs.py -q
           docker compose -f canary/todo/compose.yaml --profile prefect down --volumes
-      - name: The pipeline of the Canary (delivery run ci.pre)
+      - name: The environment manifest of the Canary
+        working-directory: canary/todo
+        run: uv run --no-sync python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo
+      - name: The unit tests of the Canary
+        timeout-minutes: 3
+        run: uv run --no-sync pytest canary/todo/tests -q -p no:cacheprovider -n 4
+      - name: The Canary on its own stack
+        timeout-minutes: 8
         env:
           SKIP_COMPOSE_BUILD: "1"
-        run: uv run --no-sync python -m infra2_sdk.delivery run ci.pre --manifest canary/todo/runtime-hooks.manifest.json --json ci-pre.json
+        run: uv run --no-sync python canary/todo/stack_check.py
       - name: Log in to GHCR
         if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
@@ -227,13 +234,6 @@ jobs:
             docker buildx imagetools inspect "$target" >/dev/null
             echo "canary sha image: $target" >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Keep the result of the Canary pipeline
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: canary-ci-pre
-          path: ci-pre.json
-          if-no-files-found: warn
 
   # The testkit as an App uses it: from the installed wheel, outside this repository.
   testkit:

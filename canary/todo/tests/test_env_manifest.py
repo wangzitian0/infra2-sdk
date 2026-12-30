@@ -1,7 +1,7 @@
 """The environment manifest of the Canary (#324).
 
-The check `env_manifest` of `runtime-hooks.manifest.json` (`python -m infra2_sdk.config check`)
-keeps `env.manifest.json` equal to `CanarySettings`. This test checks the content.
+A CI step (`python -m infra2_sdk.config check`) keeps `env.manifest.json` equal to
+`CanarySettings`. This test checks the content.
 """
 
 from __future__ import annotations

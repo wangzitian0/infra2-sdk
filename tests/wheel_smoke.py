@@ -50,7 +50,6 @@ def _check_core() -> None:
         assert_env,
         resolve_tier,
     )
-    from infra2_sdk.delivery import CELL_POLICIES, STAGE_METADATA, CheckRow
 
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     if pyproject_path.is_file():
@@ -96,8 +95,9 @@ def _check_core() -> None:
     from infra2_sdk.telemetry import redact
 
     assert "wheel-secret-1" not in redact("leaked: wheel-secret-1")
-    assert "staging.operation" in CELL_POLICIES
-    assert STAGE_METADATA["policy_version"] == 1
+    # The command line of `delivery` runs with the core dependencies only.
+    usage = [sys.executable, "-m", "infra2_sdk.delivery", "--help"]
+    subprocess.check_output(usage)
     # The wheel ships the testkit: its compose files and the receivers.
     command = [sys.executable, "-m", "infra2_sdk.testkit", "compose-file"]
     compose = Path(subprocess.check_output(command, text=True).strip())
@@ -111,7 +111,6 @@ def _check_core() -> None:
 
     assert callable(testkit.standin_env) and callable(testkit.test_database)
     assert "DATABASE_URL" in testkit.standin_env({})
-    assert CheckRow(id="smoke", argv=("echo", "ok"), needs=("running_service",)).resolve_cells()
 
 
 def _check_telemetry() -> None:

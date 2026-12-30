@@ -16,7 +16,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 
 from infra2_sdk._core import (
     ContractModel,
@@ -1908,25 +1908,82 @@ def _qualified_table(name: str, *, default_schema: str = "public") -> tuple[str,
     return parts
 
 
+class _SchemaCheckSpec(ContractModel):
+    """The ``schema_check`` object of the file that ``--manifest`` names."""
+
+    metadata: str | None = None
+    imports: tuple[str, ...] = ()
+    alembic_config: str | None = None
+    sql_migrations_dir: str | None = None
+    ignore_tables: tuple[str, ...] = ()
+    image_repository: str | None = None
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_metadata(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        module_name, sep, attr_path = text.partition(":")
+        if not sep or not module_name.strip() or not attr_path.strip():
+            raise ValueError(f"schema_check.metadata must be 'module:attr', not {value!r}")
+        return text
+
+    @field_validator("imports")
+    @classmethod
+    def _validate_imports(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(item.strip() for item in value)
+        if any(not item for item in cleaned):
+            raise ValueError("schema_check.imports entries must be non-empty")
+        return cleaned
+
+    @field_validator("alembic_config", "sql_migrations_dir", "image_repository")
+    @classmethod
+    def _validate_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if not text:
+            raise ValueError("schema_check optional string fields must not be blank")
+        return text
+
+    @field_validator("ignore_tables")
+    @classmethod
+    def _validate_ignore_tables(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for table_name in value:
+            _qualified_table(table_name)
+        return tuple(item.strip() for item in value)
+
+    @model_validator(mode="after")
+    def _require_target(self) -> _SchemaCheckSpec:
+        if (
+            self.metadata is None
+            and self.alembic_config is None
+            and self.sql_migrations_dir is None
+        ):
+            raise ValueError(
+                "schema_check requires metadata, alembic_config, or sql_migrations_dir"
+            )
+        return self
+
+
+def _read_schema_check(path: Path) -> _SchemaCheckSpec | None:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    block = document.get("schema_check")
+    return None if block is None else _SchemaCheckSpec.model_validate(block)
+
+
 def _resolve_schema_cli_inputs(
     args: argparse.Namespace,
     *,
-    manifest_loader: Callable[[Path], Any] | None = None,
-    load_hooks_manifest: Callable[[str | Path], Any] | None = None,
     require_target: bool = True,
 ) -> tuple[list[str], str | None, str | None, list[str]]:
     """Resolve ``(import_modules, metadata_spec, alembic_config, ignore_tables)``."""
     schema_spec = None
     if args.manifest is not None:
-        if manifest_loader is not None:
-            schema_spec = manifest_loader(args.manifest)
-        else:
-            loader = (
-                load_hooks_manifest
-                if load_hooks_manifest is not None
-                else importlib.import_module("infra2_sdk.delivery").RuntimeHooksManifest.from_file
-            )
-            schema_spec = getattr(loader(args.manifest), "schema_check", None)
+        schema_spec = _read_schema_check(args.manifest)
         if (
             require_target
             and schema_spec is None
@@ -1940,17 +1997,11 @@ def _resolve_schema_cli_inputs(
             )
     import_modules = list(args.import_modules)
     if not import_modules and schema_spec is not None:
-        import_modules = list(getattr(schema_spec, "imports", ()) or ())
-    metadata_spec = args.metadata or (
-        getattr(schema_spec, "metadata", None) if schema_spec is not None else None
-    )
+        import_modules = list(schema_spec.imports)
+    metadata_spec = args.metadata or (schema_spec.metadata if schema_spec is not None else None)
     alembic_config = args.alembic_config
-    if (
-        alembic_config is None
-        and schema_spec is not None
-        and getattr(schema_spec, "alembic_config", None)
-    ):
-        raw_cfg = str(schema_spec.alembic_config)
+    if alembic_config is None and schema_spec is not None and schema_spec.alembic_config:
+        raw_cfg = schema_spec.alembic_config
         cfg_path = Path(raw_cfg)
         if (
             not cfg_path.is_absolute()
@@ -1963,7 +2014,7 @@ def _resolve_schema_cli_inputs(
             alembic_config = raw_cfg
     ignore_tables = list(args.ignore_tables)
     if not ignore_tables and schema_spec is not None:
-        ignore_tables = list(getattr(schema_spec, "ignore_tables", ()) or ())
+        ignore_tables = list(schema_spec.ignore_tables)
     return import_modules, metadata_spec, alembic_config, ignore_tables
 
 
@@ -1982,7 +2033,7 @@ def _add_common_schema_cli_args(parser: argparse.ArgumentParser) -> None:
         dest="manifest",
         type=Path,
         default=None,
-        help="Path to runtime-hooks.manifest.json providing schema_check defaults",
+        help="JSON file whose schema_check object gives the defaults of the options below",
     )
     parser.add_argument(
         "--import",
@@ -2019,12 +2070,7 @@ def _load_metadata_spec(import_modules: Sequence[str], metadata_spec: str | None
     return load_dotted_symbol(metadata_spec) if metadata_spec else None
 
 
-def run_check_schema_cli(
-    argv: Sequence[str] | None = None,
-    *,
-    manifest_loader: Callable[[Path], Any] | None = None,
-    load_hooks_manifest: Callable[[str | Path], Any] | None = None,
-) -> int:
+def run_check_schema_cli(argv: Sequence[str] | None = None) -> int:
     """Execute the ``check-schema`` subcommand arguments."""
     parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery check-schema")
     _add_common_schema_cli_args(parser)
@@ -2076,9 +2122,7 @@ def run_check_schema_cli(
         return EXIT_OK
     try:
         import_modules, metadata_spec, alembic_config, ignore_tables = _resolve_schema_cli_inputs(
-            args,
-            manifest_loader=manifest_loader,
-            load_hooks_manifest=load_hooks_manifest,
+            args
         )
         if not args.database_url:
             print("DATABASE_URL is required", file=sys.stderr)
@@ -2125,8 +2169,6 @@ def run_check_schema_cli(
 def run_start_schema_cli(
     argv: Sequence[str] | None = None,
     *,
-    manifest_loader: Callable[[Path], Any] | None = None,
-    load_hooks_manifest: Callable[[str | Path], Any] | None = None,
     run_upgrade: Callable[[str, str], int] | None = None,
 ) -> int:
     """Execute the ``start-schema`` startup migration command.
@@ -2144,10 +2186,7 @@ def run_start_schema_cli(
 
     try:
         import_modules, metadata_spec, alembic_config, ignore_tables = _resolve_schema_cli_inputs(
-            args,
-            manifest_loader=manifest_loader,
-            load_hooks_manifest=load_hooks_manifest,
-            require_target=False,
+            args, require_target=False
         )
         if not args.database_url:
             print("DATABASE_URL is required", file=sys.stderr)

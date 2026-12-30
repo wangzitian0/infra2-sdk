@@ -122,7 +122,7 @@ Each module has one document: its public names, how it behaves, and its commands
 | LLM calls | `llm` | call an LLM through `pydantic_ai`, with safe errors and retries | `llm` | [docs/llm.md](docs/llm.md) |
 | Background and scheduled jobs | `jobs` | queue background jobs, schedule cron jobs, and run a worker on Prefect | `jobs` | [docs/jobs.md](docs/jobs.md) |
 | Notifications | `notify` | send email, Feishu, Discord, and JSON webhook messages through Apprise | `notify` | [docs/notify.md](docs/notify.md) |
-| Checks before and after a deploy | `delivery` | run the checks of each stage with one command, and check its database schema before a deploy | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
+| Checks before and after a deploy | `delivery` | wait for health, probe a deployed surface, and check its database schema before a deploy | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
 | Stand-ins for tests | `testkit` | start PostgreSQL, Redis, S3, OTLP, OpenPanel, model and Prefect stand-ins for its tests | none, and Docker | [docs/testkit.md](docs/testkit.md) |
 
 ## More
@@ -137,7 +137,6 @@ Each module has one document: its public names, how it behaves, and its commands
 | What changed in a release? | [CHANGELOG.md](CHANGELOG.md) |
 | How do I change the SDK or release it? | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Which variables does the SDK read? | [src/infra2_sdk/data/shared_env.yaml](src/infra2_sdk/data/shared_env.yaml) |
-| Which stages and budgets does delivery use? | [src/infra2_sdk/data/stages.yaml](src/infra2_sdk/data/stages.yaml) |
 
 ## Versions
 
@@ -151,5 +150,5 @@ Each module has one document: its public names, how it behaves, and its commands
   [CHANGELOG.md](CHANGELOG.md).
 - A pushed tag is never moved or reused. A bad release is replaced by the next patch, and its
   CHANGELOG section says not to adopt it (`4.17.0`).
-- A serialized contract carries an integer version (`EnvironmentManifest.contract_version` and
-  `RuntimeHooksManifest.schema_version` are 3); a receiver refuses another value.
+- A serialized contract carries an integer version (`EnvironmentManifest.contract_version` is
+  3); a receiver refuses another value.

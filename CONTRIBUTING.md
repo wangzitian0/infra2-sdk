@@ -5,7 +5,7 @@
 ## Layout
 
 - Ten public modules, one file each: `config`, `telemetry`, `analytics`, `http`, `service`,
-  `storage`, `auth`, `llm`, `delivery`, `testkit`. Private modules: `_core`, `_llm_replay`, `_runner`, `_schema_gate`,
+  `storage`, `auth`, `llm`, `delivery`, `testkit`. Private modules: `_core`, `_llm_replay`, `_schema_gate`,
   `_telemetry_runtime`, `_testkit_check`, `_testkit_pytest`.
 - The SDK has no deploy logic: Vault, Traefik, deploy Compose files and the release train stay
   in infra2. Test stand-ins are the same for each App, so they are here: `testkit` and its
@@ -17,13 +17,13 @@
 | Module | May import |
 |---|---|
 | `_core` | — |
-| `_llm_replay`, `_runner`, `_schema_gate`, `_telemetry_runtime`, `analytics`, `config`, `storage` | `_core` |
+| `_llm_replay`, `_schema_gate`, `_telemetry_runtime`, `analytics`, `config`, `storage` | `_core` |
 | `telemetry` | `_core`, `_telemetry_runtime`, `config` |
 | `http` | `_core`, `telemetry` |
 | `auth` | `_core`, `http`, `storage` |
 | `llm` | `_core`, `_llm_replay`, `telemetry` |
 | `service` | `_core`, `_telemetry_runtime`, `analytics`, `config`, `telemetry` |
-| `delivery` | `_core`, `_runner`, `_schema_gate`, `config` |
+| `delivery` | `_core`, `_schema_gate` |
 | `_testkit_check` | `analytics`, `llm`, `storage`, `telemetry` |
 | `_testkit_pytest` | `testkit` |
 | `testkit` | — (the testkit image runs it as the script `/testkit.py`) |

@@ -38,7 +38,6 @@ EXPECTED_MODULES = (
 EXPECTED_PRIVATE_MODULES = {
     "_core",
     "_llm_replay",
-    "_runner",
     "_schema_gate",
     "_telemetry_runtime",
     "_testkit_check",
@@ -55,7 +54,6 @@ PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
 ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "_core": set(),
     "_llm_replay": {"_core"},
-    "_runner": {"_core"},
     "_schema_gate": {"_core"},
     "_telemetry_runtime": {"_core"},
     "_testkit_check": {"analytics", "llm", "notify", "storage", "telemetry"},
@@ -70,7 +68,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "llm": {"_core", "_llm_replay", "telemetry"},
     "jobs": {"_core", "telemetry"},
     "notify": {"_core"},
-    "delivery": {"_core", "_runner", "_schema_gate", "config"},
+    "delivery": {"_core", "_schema_gate"},
     "testkit": {"_llm_replay"},
 }
 
@@ -181,12 +179,11 @@ def test_zero_import_time_io_and_lazy_metadata() -> None:
         "import sys, infra2_sdk\n"
         "for name in infra2_sdk.__all__:\n"
         "    __import__(f'infra2_sdk.{name}')\n"
-        "from infra2_sdk import _core, delivery\n"
+        "from infra2_sdk import _core\n"
         "assert 'yaml' not in sys.modules, 'pyyaml loaded on import'\n"
         "assert _core.shared_env_contract.cache_info().currsize == 0\n"
         "assert _core.shared_env_map.cache_info().currsize == 0\n"
         "assert _core.default_user_agent.cache_info().currsize == 0\n"
-        "assert delivery._load_stages_cached.cache_info().currsize == 0\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -320,7 +317,6 @@ def test_functional_tests_use_public_surface_only() -> None:
     def _sdk_internal_violation(path: Path) -> list[str]:
         private_modules = {
             "infra2_sdk._core",
-            "infra2_sdk._runner",
             "infra2_sdk._schema_gate",
             "infra2_sdk._telemetry_runtime",
             "infra2_sdk._testkit_pytest",
@@ -388,15 +384,8 @@ def test_functional_tests_use_public_surface_only() -> None:
     assert not violations, "Private SDK access in black-box tests:\n" + "\n".join(violations)
 
 
-# Public names that only infra2 uses: an App does not import them (`docs/delivery.md`).
-INFRA2_ONLY_NAMES = {
-    "delivery.STAGE_METADATA": "the infra2 runner reads the stage table",
-    "delivery.Step": "infra2 gives the checks of a cell to run_checks",
-    "delivery.StepResult": "infra2 reads the result of each check of a cell",
-    "delivery.TRAIN_SLOT_CELLS": "the infra2 train maps a hook slot to its cells",
-    "delivery.run_checks": "infra2 runs the checks of a cell after a deploy",
-    "delivery.run_hook_process": "the infra2 runner runs the hook commands",
-}
+# Public names that only infra2 uses: an App does not import them.
+INFRA2_ONLY_NAMES: dict[str, str] = {}
 
 
 def _used_sdk_imports(source: str, *, filename: str = "<string>") -> set[str]:

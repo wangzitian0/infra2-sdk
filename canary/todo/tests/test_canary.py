@@ -32,7 +32,6 @@ from starlette.testclient import TestClient
 
 import infra2_sdk
 from infra2_sdk.config import EnvironmentManifest
-from infra2_sdk.delivery import RuntimeHooksManifest
 from infra2_sdk.http import create_http_client
 from infra2_sdk.service import HealthResponse, ProbeResult
 
@@ -288,29 +287,21 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     assert worker.main(["--once", "--health-url", "http://127.0.0.1:8000/health"]) == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
-    hooks = RuntimeHooksManifest.from_file(Path(TODO_DIR) / "runtime-hooks.manifest.json")
-    by_id = {c.id: set(c.resolve_cells()) for c in hooks.checks}
-    assert hooks.service == "todo/app" and not hooks.required_env
-    # The Canary inherits the default checks of the SDK: it writes no smoke of its own.
-    assert hooks.inherit == "sdk"
-    assert by_id["smoke"] == {"staging.operation", "prod.operation"}
-    assert by_id["health"] == {"preview.post", "staging.post", "prod.post", "scheduled_audit"}
-    # One manifest for each stage: the pipeline of the repository and the gates after a deploy.
-    assert {"local.pre", "ci.pre"} <= by_id["unit"]
-    assert {"local.pre", "ci.pre"} <= by_id["env_manifest"]
-    assert [c.id for c in hooks.checks if "local.pre" in c.resolve_cells()] == [
-        "env_manifest",
-        "unit",
-    ], "the cheapest check runs first"
-    assert "ci.pre" in by_id["stack"] and "local.pre" not in by_id["stack"]
-    assert by_id["preview_gate"] == {"preview.post"}
-    assert by_id["staging_gate"] == {"staging.post"}
-    assert by_id["prod_gate"] == {"prod.post"}
-    assert by_id["scheduled_audit"] == {"scheduled_audit"}
+    # The hooks manifest that infra2 reads: the gates after a deploy. infra2 adds its own default
+    # checks for the line `inherit`.
+    hooks = json.loads((Path(TODO_DIR) / "runtime-hooks.manifest.json").read_text("utf-8"))
+    assert hooks["service"] == "todo/app" and not hooks["required_env"]
+    assert hooks["inherit"] == "sdk"
+    assert {c["id"]: c["cells"] for c in hooks["checks"]} == {
+        "preview_gate": ["preview.post"],
+        "staging_gate": ["staging.post"],
+        "prod_gate": ["prod.post"],
+        "scheduled_audit": ["scheduled_audit"],
+        "sso": ["staging.post", "prod.post", "scheduled_audit"],
+    }
     # The deployed cells check SSO on the LLM route (the row `sso`); `preview.post` also runs on a
     # local stack, which has no SSO. No gate reads the route itself.
-    argv = {c.id: " ".join(c.argv) for c in hooks.checks}
-    assert by_id["sso"] == {"staging.post", "prod.post", "scheduled_audit"}
+    argv = {c["id"]: " ".join(c["argv"]) for c in hooks["checks"]}
     assert all("--sso" not in argv[g] for g in argv)
     # The release gates check that the slot serves the release (APP_VERSION_REF).
     assert all(
@@ -324,25 +315,6 @@ def test_canary_worker_and_hooks(monkeypatch, capsys) -> None:
     assert all(
         '--service "${INFRA_SERVICE_ID:?INFRA_SERVICE_ID is not set}"' in argv[g] for g in gates
     )
-    import subprocess
-    import sys
-
-    cli_proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "infra2_sdk.delivery",
-            "check-hooks",
-            str(Path(TODO_DIR) / "runtime-hooks.manifest.json"),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert cli_proc.returncode == 0
-    shown = json.loads(cli_proc.stdout)
-    assert "staging.operation" in shown["checks"]["smoke"]
-    assert shown["inherited"] == ["smoke", "health"]
 
 
 def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:

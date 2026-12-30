@@ -26,29 +26,25 @@ def _runner_env() -> dict[str, str]:
     return env
 
 
-def test_starter_passes_delivery_doctor_and_local_pre() -> None:
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("infra2_sdk.config", "check", "settings:Settings", "--json", "env.manifest.json"),
+        ("pytest", "tests", "-q", "-p", "no:cacheprovider"),
+    ],
+)
+def test_starter_passes_the_plain_steps_of_its_ci(command: tuple[str, ...]) -> None:
     env = _runner_env()
-    doctor = subprocess.run(
-        [sys.executable, "-m", "infra2_sdk.delivery", "doctor", "--cwd", str(STARTER)],
-        cwd=ROOT,
+    env.pop("DATABASE_URL", None)
+    done = subprocess.run(
+        [sys.executable, "-m", *command],
+        cwd=STARTER,
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
     )
-    assert doctor.returncode == 0, doctor.stdout + doctor.stderr
-    assert "doctor: passed" in doctor.stdout
-
-    local_pre = subprocess.run(
-        [sys.executable, "-m", "infra2_sdk.delivery", "run", "local.pre", "--cwd", str(STARTER)],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert local_pre.returncode == 0, local_pre.stdout + local_pre.stderr
-    assert "local.pre: passed" in local_pre.stdout
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> None:
@@ -82,16 +78,19 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
     ):
         assert forbidden not in ci_text, forbidden
 
-    ci_pre = jobs["ci-pre"]
-    pg = ci_pre["services"]["postgres"]
+    checks = jobs["checks"]
+    pg = checks["services"]["postgres"]
     assert pg["image"] == "postgres:16-alpine"
     assert "25432:5432" in pg["ports"]
-    ci_pre_runs = "\n".join(str(s.get("run", "")) for s in ci_pre["steps"])
-    assert "infra2_sdk.delivery doctor" in ci_pre_runs
-    assert "infra2_sdk.delivery run ci.pre" in ci_pre_runs
-    ci_pre_step = next(s for s in ci_pre["steps"] if "delivery run ci.pre" in str(s.get("run", "")))
+    runs = {str(step.get("run", "")): step for step in checks["steps"]}
+    for wanted in (
+        "infra2_sdk.config check settings:Settings --json env.manifest.json",
+        "pytest tests",
+    ):
+        assert any(wanted in run for run in runs), wanted
+    unit = next(step for run, step in runs.items() if "pytest tests" in run)
     assert (
-        ci_pre_step["env"]["DATABASE_URL"]
+        unit["env"]["DATABASE_URL"]
         == "postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit"
     )
 
@@ -107,7 +106,7 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
     sdk_tag = tag_match.group(1)
 
     images = jobs["images"]
-    assert images["needs"] == "ci-pre"
+    assert images["needs"] == "checks"
     assert (
         images["uses"]
         == f"wangzitian0/infra2-sdk/.github/workflows/app-images-verify.yml@{sdk_tag}"
@@ -117,7 +116,7 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
 
     verdict = jobs["verdict"]
     assert verdict["if"] == "${{ always() }}"
-    assert set(verdict["needs"]) == {"ci-pre", "images"}
+    assert set(verdict["needs"]) == {"checks", "images"}
     (verdict_step,) = verdict["steps"]
     assert verdict_step["run"] == "exit 1"
     for result in ("failure", "cancelled", "skipped"):
