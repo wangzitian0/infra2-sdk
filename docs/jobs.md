@@ -76,16 +76,20 @@ or two environments sharing a Prefect server never consume each other's jobs.
   responsive.
 - Set `PREFECT_RUNNER_PROCESS_LIMIT` (Prefect default: `5`) or pass `limit=` to `Jobs.run()` to
   control how many jobs execute simultaneously.
-- Pass `timeouts={"<kind>": <seconds>}` to `Jobs.run()` (or `Jobs.in_process()`). At its limit a run
-  is cancelled at its `await`, ends `FAILED` (`TimeoutError`, `retries=0`) and frees its runner
-  slot. The limit does not stop blocking code:
-  - A call in `asyncio.to_thread` runs on. The run ends `FAILED` at its limit, but the job process
-    waits for the thread and **holds its slot until the call returns**, and the writes of the call
-    still happen. Give each blocking call its own timeout (for example PostgreSQL
-    `statement_timeout`).
-  - A blocking call made directly in the handler stalls the event loop, so the limit cannot fire:
-    a run of 8 s with a limit of 2 s ended `COMPLETED` (Prefect 3.9.9).
-  - In the in-process mode, `enqueue_sync()` and `run()` return only when the thread ends.
+- Pass `timeouts={"<kind>": <seconds>}` to `Jobs.run()` (or `Jobs.in_process()`). In
+  `Jobs.run()` (`mode="prefect"`), when a run exceeds its configured deadline, the run is cancelled
+  at its `await`, `Telemetry.init` flushes buffered telemetry, Prefect records `FAILED`
+  (`TimeoutError`, `retries=0`), and—once Prefect confirms the engine outcome was handled—the job
+  subprocess exits immediately (`os._exit(0)`) so an orphaned `asyncio.to_thread` call does not keep
+  writing, overlap the next scheduled tick, or hold a runner slot. If Prefect did not handle the
+  outcome, normal shutdown proceeds so Prefect can mark the run `CRASHED`. Because a deadline hit
+  skips `atexit` cleanup and terminates the thread with its subprocess, give each blocking call its
+  own timeout (such as PostgreSQL `statement_timeout`) and keep work idempotent. A `TimeoutError`
+  raised by handler code itself (rather than by the configured deadline) follows normal shutdown.
+  - A blocking call made directly on the event loop (without `asyncio.to_thread`) still stalls the
+    event loop until it yields: a run of 8 s with a limit of 2 s ended `COMPLETED` (Prefect 3.9.9).
+  - In `Jobs.in_process()`, threads share the caller's process, so `enqueue_sync()` and `run()`
+    wait for the thread to return.
   Without a timeout, a stuck job holds one of the 5 slots until the worker stops.
 
 ## Telemetry and privacy
@@ -95,10 +99,10 @@ or two environments sharing a Prefect server never consume each other's jobs.
 - `Jobs.run()` initializes `Telemetry.init` in the worker and in each job subprocess, and binds
   `kind` and `run_id` into the structured log context.
 - `probe()` calls `GET <PREFECT_API_URL>/health`, never raises, and redacts error details.
-- Handler exceptions are redacted with `redact_value()` before leaving the handler boundary (logs,
-  Prefect server state messages, and worker stdout/stderr), preserving the exception class name
-  without chaining the unredacted original exception (`from None`) or carrying unredacted
-  attributes.
+- Handler and `at_start` exceptions are redacted with `redact_value()` before leaving the worker
+  boundary (logs, Prefect server state messages, and worker stdout/stderr), preserving the
+  exception class name without chaining the unredacted original exception (`from None`) or carrying
+  unredacted attributes.
 - Prefect keeps the state of each run, so alerts for failed or missed runs belong in platform
   alerting rules, not in SDK code.
 
