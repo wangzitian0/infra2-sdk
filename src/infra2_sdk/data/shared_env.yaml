@@ -98,3 +98,11 @@ groups:
       sensitive: false
     - name: AUTH_TOKEN_SECRET
       sensitive: true
+    - name: GOOGLE_OAUTH_CLIENT_ID
+      sensitive: false
+    - name: GOOGLE_OAUTH_CLIENT_SECRET
+      sensitive: true
+    - name: GITHUB_OAUTH_CLIENT_ID
+      sensitive: false
+    - name: GITHUB_OAUTH_CLIENT_SECRET
+      sensitive: true

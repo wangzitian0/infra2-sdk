@@ -126,6 +126,12 @@ CREATE TABLE api_keys (
     created_at TIMESTAMPTZ NOT NULL DEFAULT '{CREATED_AT.isoformat()}',
     revoked_at TIMESTAMPTZ);
 CREATE INDEX ix_api_keys_user_id ON api_keys (user_id);
+CREATE TABLE oauth_accounts (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    oauth_name TEXT NOT NULL, account_id TEXT NOT NULL, account_email TEXT NOT NULL);
+CREATE INDEX ix_oauth_accounts_user_id ON oauth_accounts (user_id);
+CREATE UNIQUE INDEX ix_oauth_accounts_oauth_name_account_id
+    ON oauth_accounts (oauth_name, account_id);
 CREATE TABLE todos (
     id INTEGER PRIMARY KEY, title TEXT NOT NULL, completed FLAG NOT NULL DEFAULT 0,
     capability TEXT NOT NULL DEFAULT 'general',

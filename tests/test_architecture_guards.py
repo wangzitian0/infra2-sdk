@@ -249,7 +249,7 @@ def test_readme_and_module_documents_match_the_code() -> None:
     image = f"${{TESTKIT_IMAGE:-ghcr.io/wangzitian0/infra2-testkit:v{version}}}"
     testkit = (ROOT / "src/infra2_sdk/data/testkit.yaml").read_text(encoding="utf-8")
     services = yaml.safe_load(testkit)["services"]
-    for name in ("otlp-signals", "openpanel", "llm", "mail"):
+    for name in ("otlp-signals", "openpanel", "llm", "mail", "oauth"):
         assert services[name]["image"] == image, name
     devenv_image = f"${{TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v{version}}}"
     assert devenv_image in (ROOT / "starter" / ".devcontainer" / "compose.yaml").read_text(

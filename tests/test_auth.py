@@ -52,6 +52,12 @@ USERS = (
     " name TEXT NOT NULL, prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,"
     " scope TEXT, expires_at {ts}, created_at {ts} NOT NULL, revoked_at {ts})",
     "CREATE INDEX ix_api_keys_user_id ON api_keys (user_id)",
+    "CREATE TABLE oauth_accounts (id {uuid} PRIMARY KEY,"
+    " user_id {uuid} NOT NULL REFERENCES users (id) ON DELETE CASCADE,"
+    " oauth_name TEXT NOT NULL, account_id TEXT NOT NULL, account_email TEXT NOT NULL)",
+    "CREATE INDEX ix_oauth_accounts_user_id ON oauth_accounts (user_id)",
+    "CREATE UNIQUE INDEX ix_oauth_accounts_oauth_name_account_id"
+    " ON oauth_accounts (oauth_name, account_id)",
 )
 
 
@@ -2103,13 +2109,20 @@ def test_account_login_limit_none_disables_per_account_cap(stores: Stores) -> No
 
 
 def test_startup_fails_fast_when_auth_tables_are_missing(stores: Stores) -> None:
-    """#612: auth.router lifespan raises RuntimeError naming any missing users/api_keys table."""
+    """#612, #503: auth.router lifespan raises RuntimeError naming any missing table."""
+    stores.rows("DROP TABLE oauth_accounts")
+    with pytest.raises(RuntimeError, match="oauth_accounts"), _browser(_app(stores)):
+        pass
+
     stores.rows("DROP TABLE api_keys")
-    with pytest.raises(RuntimeError, match="api_keys"), _browser(_app(stores)):
+    with pytest.raises(RuntimeError, match=r"api_keys.*oauth_accounts"), _browser(_app(stores)):
         pass
 
     stores.rows("DROP TABLE users")
-    with pytest.raises(RuntimeError, match=r"users.*api_keys"), _browser(_app(stores)):
+    with (
+        pytest.raises(RuntimeError, match=r"users.*api_keys.*oauth_accounts"),
+        _browser(_app(stores)),
+    ):
         pass
 
 
@@ -2219,7 +2232,7 @@ def test_auth_metadata_from_env_and_probe_redacts_secrets(
     monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", _count_executor)
     class_meta = Auth.metadata
     assert created_executors == 0
-    assert list(class_meta.tables) == ["users", "api_keys"]
+    assert list(class_meta.tables) == ["users", "api_keys", "oauth_accounts"]
 
     env = {
         "DATABASE_URL": "postgresql://user:super-secret-db-pw@127.0.0.1:1/app",
@@ -2227,12 +2240,18 @@ def test_auth_metadata_from_env_and_probe_redacts_secrets(
     }
     auth = Auth.from_env(key_prefix="test:auth:", environ=env)
     assert auth.metadata is class_meta
-    assert list(auth.metadata.tables) == ["users", "api_keys"]
+    assert list(auth.metadata.tables) == ["users", "api_keys", "oauth_accounts"]
     users_tbl = auth.metadata.tables["users"]
     assert users_tbl.c.is_active.server_default is not None
     assert any(idx.name == "ix_users_email_lower" and idx.unique for idx in users_tbl.indexes)
     api_keys_tbl = auth.metadata.tables["api_keys"]
     assert any(idx.name == "ix_api_keys_key_hash" and idx.unique for idx in api_keys_tbl.indexes)
+    oauth_tbl = auth.metadata.tables["oauth_accounts"]
+    assert set(oauth_tbl.c.keys()) == {"id", "user_id", "oauth_name", "account_id", "account_email"}
+    assert any(
+        idx.name == "ix_oauth_accounts_oauth_name_account_id" and idx.unique
+        for idx in oauth_tbl.indexes
+    )
 
     result = auth.probe()
     assert result.name == "auth"
@@ -2867,3 +2886,492 @@ def test_account_mails_ignore_ambient_notify_urls_without_apprise_unless_require
     monkeypatch.setitem(sys.modules, "apprise", None)
     with pytest.raises(RuntimeError, match="apprise is required"):
         _app(stores, require_verified=True)
+
+
+# --- OAuth (Google & GitHub) (#503) --------------------------------------------------------------
+
+_GOOGLE_CID = "test-google-client-id"
+_GOOGLE_SECRET = "test-google-client-secret"
+_GITHUB_CID = "test-github-client-id"
+_GITHUB_SECRET = "test-github-client-secret"
+
+
+@contextlib.contextmanager
+def _oauth_standin() -> Iterator[str]:
+    import re
+    import subprocess
+
+    with subprocess.Popen(
+        [sys.executable, "-m", "infra2_sdk.testkit", "serve", "oauth", "--port", "0"],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.stdout is not None
+            port = int(re.search(r"port (\d+)", proc.stdout.readline()).group(1))
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def _set_oauth_identity(base_url: str, **fields: Any) -> None:
+    resp = httpx.post(f"{base_url}/control/identity", json=fields, timeout=5.0)
+    resp.raise_for_status()
+
+
+def _oauth_received(base_url: str) -> dict[str, Any]:
+    resp = httpx.get(f"{base_url}/received", timeout=5.0)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _oauth_authorize_and_get_code(
+    client: TestClient,
+    provider: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> tuple[str, str, str]:
+    """Hit /authorize, follow provider authorize (no redirect), return (code, state, query)."""
+    auth_resp = client.get(f"/api/users/oauth/{provider}/authorize", headers=headers)
+    assert auth_resp.status_code == 200, auth_resp.text
+    assert auth_resp.headers.get("cache-control") == "no-store"
+    auth_url = auth_resp.json()["authorization_url"]
+    prov_resp = httpx.get(auth_url, follow_redirects=False, timeout=5.0)
+    assert prov_resp.status_code == 302, prov_resp.text
+    location = urlsplit(prov_resp.headers["location"])
+    from urllib.parse import parse_qs
+
+    params = parse_qs(location.query)
+    return params["code"][0], params["state"][0], location.query
+
+
+def _oauth_app(
+    stores: Stores,
+    oauth_url: str,
+    *,
+    google: bool = True,
+    github: bool = True,
+    public_url: str = _TEST_PUBLIC_URL,
+    token_secret: str = _TEST_TOKEN_SECRET,
+    **kwargs: Any,
+) -> tuple[FastAPI, Auth]:
+    opts: dict[str, Any] = {
+        "public_url": public_url,
+        "token_secret": token_secret,
+        "oauth_provider_urls": {
+            "google": f"{oauth_url}/google",
+            "github": f"{oauth_url}/github",
+        },
+        **kwargs,
+    }
+    if google:
+        opts.setdefault("google_client_id", _GOOGLE_CID)
+        opts.setdefault("google_client_secret", _GOOGLE_SECRET)
+    if github:
+        opts.setdefault("github_client_id", _GITHUB_CID)
+        opts.setdefault("github_client_secret", _GITHUB_SECRET)
+    auth = _auth(stores, **opts)
+    app = _app(stores, auth=auth)
+
+    @app.get("/")
+    def landing(user: Annotated[AuthUser, Depends(auth.current_user)]) -> dict[str, str]:
+        return {"email": user.email, "display_name": user.display_name}
+
+    return app, auth
+
+
+def test_oauth_metadata_stores_zero_provider_tokens() -> None:
+    cols = set(Auth.metadata.tables["oauth_accounts"].c.keys())
+    assert cols == {"id", "user_id", "oauth_name", "account_id", "account_email"}
+    for forbidden in ("access_token", "refresh_token", "expires_at", "token_type", "id_token"):
+        assert forbidden not in cols
+
+
+def test_oauth_routes_mounted_only_when_all_required_config_present(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Missing APP_PUBLIC_URL / AUTH_TOKEN_SECRET -> neither provider mounts.
+    app_none = _app(
+        stores,
+        google_client_id=_GOOGLE_CID,
+        google_client_secret=_GOOGLE_SECRET,
+        github_client_id=_GITHUB_CID,
+        github_client_secret=_GITHUB_SECRET,
+    )
+    with _browser(app_none) as client:
+        assert client.get("/api/users/oauth/google/authorize").status_code == 404
+        assert client.get("/api/users/oauth/github/authorize").status_code == 404
+
+    # Google id without secret -> 404; GitHub fully configured via env -> mounted.
+    monkeypatch.setenv("APP_PUBLIC_URL", _TEST_PUBLIC_URL)
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", _TEST_TOKEN_SECRET)
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", _GOOGLE_CID)
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", _GITHUB_CID)
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", _GITHUB_SECRET)
+    app_partial = _app(stores)
+    with _browser(app_partial) as client:
+        assert client.get("/api/users/oauth/google/authorize").status_code == 404
+        assert client.get("/api/users/oauth/github/authorize").status_code == 200
+
+    # Invalid oauth_provider_urls rejected at construction.
+    with pytest.raises(ValueError, match="oauth_provider_urls"):
+        _auth(stores, oauth_provider_urls={"evil": "http://127.0.0.1:9999"})
+
+
+def test_oauth_google_and_github_sign_in_create_once_and_reuse(stores: Stores) -> None:
+    with _oauth_standin() as oauth_url:
+        app, _auth_obj = _oauth_app(stores, oauth_url)
+        with _browser(app) as client:
+            # First Google sign-in creates 1 user + 1 oauth_accounts row and redirects to /.
+            code, state, _ = _oauth_authorize_and_get_code(client, "google")
+            cb = client.get(
+                "/api/users/oauth/google/callback",
+                params={"code": code, "state": state},
+                follow_redirects=False,
+            )
+            assert cb.status_code == 302, cb.text
+            assert cb.headers["location"] == f"{_TEST_PUBLIC_URL}/"
+            assert cb.headers.get("cache-control") == "no-store"
+            me = client.get("/api/users/me")
+            assert me.status_code == 200
+            first_user_id = me.json()["id"]
+            assert me.json()["email"] == "ada@oauth.example.com"
+            assert me.json()["display_name"] == "Ada OAuth"
+            assert me.json()["is_verified"] is True
+            assert stores.rows("SELECT count(*) FROM users") == [(1,)]
+            assert stores.rows(
+                "SELECT oauth_name, account_id, account_email FROM oauth_accounts"
+            ) == [("google", "people/oauth-user-1", "ada@oauth.example.com")]
+            # Unusable password marker; password login fails safely.
+            (stored_pw,) = stores.rows("SELECT hashed_password FROM users")[0]
+            assert stored_pw == "!oauth"
+            assert (
+                client.post(
+                    "/api/users/login",
+                    data={"username": "ada@oauth.example.com", "password": "anything-at-all"},
+                ).status_code
+                == 400
+            )
+            # No provider tokens in Redis session values.
+            rd = (
+                redis.Redis.from_url(REAL_REDIS, decode_responses=True)
+                if REAL_REDIS
+                else fakeredis.FakeStrictRedis(server=stores.redis, decode_responses=True)
+            )
+            for key in stores.keys("session:"):
+                val = rd.get(key) or ""
+                assert "refresh-" not in val and "tok-" not in val
+
+            # Second Google sign-in (new email) reuses the same user without mutating users.email.
+            _set_oauth_identity(oauth_url, email="ada-new@oauth.example.com")
+            code2, state2, _ = _oauth_authorize_and_get_code(client, "google")
+            cb2 = client.get(
+                "/api/users/oauth/google/callback",
+                params={"code": code2, "state": state2},
+                follow_redirects=False,
+            )
+            assert cb2.status_code == 302
+            assert client.get("/api/users/me").json()["id"] == first_user_id
+            assert stores.rows("SELECT count(*) FROM users") == [(1,)]
+            assert stores.rows("SELECT count(*) FROM oauth_accounts") == [(1,)]
+            assert stores.rows("SELECT email FROM users") == [("ada@oauth.example.com",)]
+            assert stores.rows("SELECT account_email FROM oauth_accounts") == [
+                ("ada-new@oauth.example.com",)
+            ]
+
+            # GitHub sign-in with blank display name falls back to local-part & minimal scope.
+            _set_oauth_identity(
+                oauth_url, id="gh-42", email="grace@github.example.com", name="", login=""
+            )
+            gh_code, gh_state, _ = _oauth_authorize_and_get_code(client, "github")
+            gh_cb = client.get(
+                "/api/users/oauth/github/callback",
+                params={"code": gh_code, "state": gh_state},
+                follow_redirects=False,
+            )
+            assert gh_cb.status_code == 302
+            assert gh_cb.headers["location"] == f"{_TEST_PUBLIC_URL}/"
+            gh_me = client.get("/api/users/me").json()
+            assert gh_me["email"] == "grace@github.example.com"
+            assert gh_me["display_name"] == "grace"
+            assert stores.rows("SELECT count(*) FROM users") == [(2,)]
+            assert stores.rows("SELECT count(*) FROM oauth_accounts") == [(2,)]
+            gh_auth_reqs = [
+                r
+                for r in _oauth_received(oauth_url)["accepted"]
+                if r.get("provider") == "github" and r.get("step") == "authorize"
+            ]
+            assert gh_auth_reqs[-1]["scope"] == "read:user user:email"
+
+
+def test_oauth_email_collision_does_not_take_over_password_account(stores: Stores) -> None:
+    with _oauth_standin() as oauth_url:
+        _set_oauth_identity(oauth_url, id="attacker-1", email=ACCOUNT["email"].upper())
+        app, _auth_obj = _oauth_app(stores, oauth_url)
+        with _browser(app) as client:
+            assert _register(client).status_code == 201
+        for provider in ("google", "github"):
+            with _browser(app) as client:
+                code, state, _ = _oauth_authorize_and_get_code(client, provider)
+                resp = client.get(
+                    f"/api/users/oauth/{provider}/callback",
+                    params={"code": code, "state": state},
+                    follow_redirects=False,
+                )
+                assert resp.status_code == 400, resp.text
+                assert resp.json()["detail"] == "OAUTH_USER_ALREADY_EXISTS"
+                assert client.get("/api/users/me").status_code == 401
+        assert stores.rows("SELECT count(*) FROM users") == [(1,)]
+        assert stores.rows("SELECT count(*) FROM oauth_accounts") == [(0,)]
+        # Existing password account remains intact and usable.
+        with _browser(app) as client:
+            assert _login(client).status_code == 204
+            assert client.get("/api/users/me").json()["email"] == ACCOUNT["email"]
+
+
+def test_oauth_registration_policy_closed_and_first(stores: Stores) -> None:
+    with _oauth_standin() as oauth_url:
+        # Closed policy refuses new identities with 403 and zero rows.
+        closed_app, _ = _oauth_app(stores, oauth_url, registration="closed")
+        with _browser(closed_app) as client:
+            code, state, _ = _oauth_authorize_and_get_code(client, "google")
+            denied = client.get(
+                "/api/users/oauth/google/callback",
+                params={"code": code, "state": state},
+                follow_redirects=False,
+            )
+            assert denied.status_code == 403
+            assert stores.rows("SELECT count(*) FROM users") == [(0,)]
+            assert stores.rows("SELECT count(*) FROM oauth_accounts") == [(0,)]
+
+        # First policy lets the first identity in, refuses the second with 403 & zero extra rows,
+        # and still allows the first linked identity to sign in again.
+        first_app, _ = _oauth_app(stores, oauth_url, registration="first")
+        with _browser(first_app) as client:
+            code1, state1, _ = _oauth_authorize_and_get_code(client, "google")
+            ok = client.get(
+                "/api/users/oauth/google/callback",
+                params={"code": code1, "state": state1},
+                follow_redirects=False,
+            )
+            assert ok.status_code == 302
+            assert stores.rows("SELECT count(*) FROM users") == [(1,)]
+            assert stores.rows("SELECT count(*) FROM oauth_accounts") == [(1,)]
+
+        _set_oauth_identity(oauth_url, id="oauth-user-2", email="second@oauth.example.com")
+        with _browser(first_app) as client:
+            code2, state2, _ = _oauth_authorize_and_get_code(client, "google")
+            refused = client.get(
+                "/api/users/oauth/google/callback",
+                params={"code": code2, "state": state2},
+                follow_redirects=False,
+            )
+            assert refused.status_code == 403
+            assert stores.rows("SELECT count(*) FROM users") == [(1,)]
+            assert stores.rows("SELECT count(*) FROM oauth_accounts") == [(1,)]
+
+        _set_oauth_identity(oauth_url, id="oauth-user-1", email="ada@oauth.example.com")
+        with _browser(closed_app) as client:
+            code3, state3, _ = _oauth_authorize_and_get_code(client, "google")
+            returning = client.get(
+                "/api/users/oauth/google/callback",
+                params={"code": code3, "state": state3},
+                follow_redirects=False,
+            )
+            assert returning.status_code == 302
+
+
+def test_oauth_forged_host_cross_process_state_and_unverified_email(stores: Stores) -> None:
+    with _oauth_standin() as oauth_url:
+        app_a, _ = _oauth_app(stores, oauth_url, token_secret=_TEST_TOKEN_SECRET)
+        app_b, _ = _oauth_app(stores, oauth_url, token_secret=_TEST_TOKEN_SECRET)
+        app_other_secret, _ = _oauth_app(stores, oauth_url, token_secret="z" * 48)
+        forged_headers = {
+            "Host": "evil.example",
+            "X-Forwarded-Host": "evil.example",
+            "Origin": "https://evil.example",
+        }
+        with _browser(app_a) as client_a:
+            code, state, _ = _oauth_authorize_and_get_code(
+                client_a, "google", headers=forged_headers
+            )
+            cookies = dict(client_a.cookies)
+
+        expected_redirect = f"{_TEST_PUBLIC_URL}/api/users/oauth/google/callback"
+        seen = _oauth_received(oauth_url)["accepted"]
+        assert seen[0]["redirect_uri"] == expected_redirect
+
+        # Wrong secret refuses state before exchanging code.
+        with _browser(app_other_secret) as client_bad:
+            client_bad.cookies.update(cookies)
+            assert (
+                client_bad.get(
+                    "/api/users/oauth/google/callback",
+                    params={"code": code, "state": state},
+                ).status_code
+                == 400
+            )
+
+        # Cross-provider state replay refuses before exchanging code.
+        with _browser(app_b) as client_replay:
+            client_replay.cookies.update(cookies)
+            assert (
+                client_replay.get(
+                    "/api/users/oauth/github/callback",
+                    params={"code": code, "state": state},
+                ).status_code
+                == 400
+            )
+
+        # Missing CSRF cookie refuses before exchanging code.
+        with _browser(app_b) as client_no_csrf:
+            assert (
+                client_no_csrf.get(
+                    "/api/users/oauth/google/callback",
+                    params={"code": code, "state": state},
+                ).status_code
+                == 400
+            )
+
+        # Fresh instance with same AUTH_TOKEN_SECRET succeeds and ignores forged Host.
+        with _browser(app_b) as client_b:
+            client_b.cookies.update(cookies)
+            cb = client_b.get(
+                "/api/users/oauth/google/callback",
+                params={"code": code, "state": state},
+                headers=forged_headers,
+                follow_redirects=False,
+            )
+            assert cb.status_code == 302
+            assert cb.headers["location"] == f"{_TEST_PUBLIC_URL}/"
+
+        # Unverified provider email is rejected with 400 and creates zero rows.
+        _set_oauth_identity(
+            oauth_url, id="unverified-1", email="unverified@oauth.example.com", verified=False
+        )
+        with _browser(app_b) as client_u:
+            u_code, u_state, _ = _oauth_authorize_and_get_code(client_u, "google")
+            u_cb = client_u.get(
+                "/api/users/oauth/google/callback",
+                params={"code": u_code, "state": u_state},
+                follow_redirects=False,
+            )
+            assert u_cb.status_code == 400
+            assert u_cb.json()["detail"] == "OAUTH_NOT_AVAILABLE_EMAIL"
+        assert stores.rows("SELECT count(*) FROM users") == [(1,)]
+
+
+def test_oauth_passwordless_account_messages_and_reset_mail_sets_password(stores: Stores) -> None:
+    with _oauth_standin() as oauth_url, _mail_standin() as (smtp_port, mail_http_url):
+        notifier = _make_mail_notifier(smtp_port)
+        app, _ = _oauth_app(stores, oauth_url, notify=notifier)
+        with _browser(app) as client:
+            code, state, _ = _oauth_authorize_and_get_code(client, "google")
+            cb = client.get(
+                "/api/users/oauth/google/callback",
+                params={"code": code, "state": state},
+                follow_redirects=False,
+            )
+            assert cb.status_code == 302
+            for method, path, payload in (
+                (
+                    "POST",
+                    "/api/users/me/password",
+                    {"old_password": "x", "new_password": "new password 1"},
+                ),
+                ("DELETE", "/api/users/me", {"password": "x"}),
+                ("POST", "/api/users/api-keys", {"name": "k", "password": "x"}),
+            ):
+                resp = client.request(method, path, json=payload)
+                assert resp.status_code == 400, (method, path, resp.text)
+                assert "password reset" in resp.json()["detail"].lower()
+
+            # Setting a password via reset mail ends the old session and unlocks password flows.
+            assert (
+                client.post(
+                    "/api/users/forgot-password", json={"email": "ada@oauth.example.com"}
+                ).status_code
+                == 202
+            )
+            mails = _wait_for_mails(mail_http_url, 1)
+            token = _extract_token(mails[0]["body"], f"{_TEST_PUBLIC_URL}/reset-password?token=")
+            assert (
+                client.post(
+                    "/api/users/reset-password",
+                    json={"token": token, "password": "brand new secret pw"},
+                ).status_code
+                == 200
+            )
+            assert client.get("/api/users/me").status_code == 401
+            assert (
+                client.post(
+                    "/api/users/login",
+                    data={"username": "ada@oauth.example.com", "password": "brand new secret pw"},
+                ).status_code
+                == 204
+            )
+            assert (
+                client.post(
+                    "/api/users/me/password",
+                    json={"old_password": "brand new secret pw", "new_password": "even newer pw 2"},
+                ).status_code
+                == 204
+            )
+            assert (
+                client.request(
+                    "DELETE", "/api/users/me", json={"password": "even newer pw 2"}
+                ).status_code
+                == 204
+            )
+
+
+def test_oauth_full_http_redirect_lands_signed_in_on_app_page(stores: Stores) -> None:
+    """End-to-end HTTP redirect chain against a real uvicorn server + testkit oauth stand-in."""
+    import socket
+    import time
+
+    import uvicorn
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    app_port = sock.getsockname()[1]
+    public_url = f"http://127.0.0.1:{app_port}"
+
+    with _oauth_standin() as oauth_url:
+        app, _ = _oauth_app(stores, oauth_url, public_url=public_url)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="critical"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert server.started
+            with httpx.Client(base_url=public_url, follow_redirects=False, timeout=10.0) as http:
+                auth_resp = http.get("/api/users/oauth/google/authorize")
+                assert auth_resp.status_code == 200
+                # Simulate browser localhost trustworthiness for Secure cookies over http://127.0.0.1.
+                csrf_val = auth_resp.cookies.get("session_oauth_google")
+                assert csrf_val
+                prov_resp = http.get(auth_resp.json()["authorization_url"])
+                assert prov_resp.status_code == 302
+                cb_resp = http.get(
+                    prov_resp.headers["location"],
+                    headers={"Cookie": f"session_oauth_google={csrf_val}"},
+                )
+                assert cb_resp.status_code == 302
+                assert cb_resp.headers["location"] == f"{public_url}/"
+                session_val = cb_resp.cookies.get("session")
+                assert session_val
+                landed = http.get(
+                    cb_resp.headers["location"],
+                    headers={"Cookie": f"session={session_val}"},
+                )
+                assert landed.status_code == 200
+                assert str(landed.url) == f"{public_url}/"
+                assert landed.json()["email"] == "ada@oauth.example.com"
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5.0)
+            sock.close()

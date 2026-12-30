@@ -44,7 +44,7 @@ Pin the wheel of one GitHub release, and only the extras that the App calls:
 | `postgres` | `psycopg[binary]`, `psycopg-pool` | `storage.Postgres`, `delivery check-schema` |
 | `redis` | `redis` | `storage.Redis` |
 | `s3` | `boto3` | `storage.S3` |
-| `auth` | `fastapi-users[redis,sqlalchemy]`, SQLAlchemy 2.0, `limits`, `fastapi`, the `postgres` and `redis` packages | `auth` |
+| `auth` | `fastapi-users[oauth,redis,sqlalchemy]`, SQLAlchemy 2.0, `limits`, `fastapi`, the `postgres` and `redis` packages | `auth` |
 | `llm` | `pydantic-ai-slim[openai,openrouter,zai]`, the `telemetry` packages | `llm` |
 | `jobs` | `prefect-client` | `jobs` |
 | `notify` | `apprise` | `notify` |

@@ -189,7 +189,7 @@ def test_the_check_names_what_is_broken_and_an_app_test_does_not_see_its_request
         )
         lines = [line.split()[:2] for line in run.stdout.splitlines()]
         assert run.returncode == 1, run.stderr
-        assert lines[:8] == [
+        assert lines[:9] == [
             ["FAIL", "postgres"],
             ["FAIL", "redis"],
             ["FAIL", "s3"],
@@ -198,8 +198,9 @@ def test_the_check_names_what_is_broken_and_an_app_test_does_not_see_its_request
             ["ok", "llm"],
             ["FAIL", "prefect"],
             ["FAIL", "mail"],
+            ["FAIL", "oauth"],
         ], run.stdout
-        assert "testkit check FAILED: postgres, redis, s3, otlp, prefect, mail" in run.stdout
+        assert "testkit check FAILED: postgres, redis, s3, otlp, prefect, mail, oauth" in run.stdout
         for url in (llm, openpanel):
             assert get(f"{url}/received") == {"accepted": [], "refused": []}
             assert len(get(f"{url}/checks")) == 1
@@ -239,7 +240,7 @@ def test_the_commands_run_compose_on_the_file_of_the_package(tmp_path: Path) -> 
     assert (
         run("down")
         == f"{prefix} --profile openpanel --profile llm --profile prefect --profile mail"
-        " down --volumes"
+        " --profile oauth down --volumes"
     )
     # Another directory is another project, also under the same name.
     other = tmp_path / "other" / tmp_path.name
@@ -365,6 +366,7 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> Non
         "LLM_API_KEY": "testkit-llm-key",
         "PREFECT_API_URL": f"http://{nowhere}/api",
         "TESTKIT_MAIL_URL": "http://mail:8025",
+        "TESTKIT_OAUTH_URL": "http://oauth:8085",
         "TESTKIT_APP_TEMPLATE": "1",
         "COMPOSE_PROFILES": "",
         "NO_PROXY": "*",
@@ -384,7 +386,7 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> Non
     # 1. Explicit URL fails; unrequested optional stand-ins skip.
     run, lines = run_check()
     assert run.returncode == 1, run.stderr
-    assert lines[:8] == [
+    assert lines[:9] == [
         ["FAIL", "postgres"],
         ["FAIL", "redis"],
         ["FAIL", "s3"],
@@ -393,50 +395,67 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> Non
         ["skip", "llm:"],
         ["FAIL", "prefect"],
         ["skip", "mail:"],
+        ["skip", "oauth:"],
     ], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout
 
     # 2. A stand-in requested by COMPOSE_PROFILES fails even when stopped / unresolved (#543).
     run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api", COMPOSE_PROFILES="prefect")
     assert run.returncode == 1, run.stderr
-    assert lines[4:8] == [
+    assert lines[4:9] == [
         ["skip", "openpanel:"],
         ["skip", "llm:"],
         ["FAIL", "prefect"],
         ["skip", "mail:"],
+        ["skip", "oauth:"],
     ], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout
 
     # 3. Turning the profile off again skips prefect with no marker volume to remove (#548).
     run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api", COMPOSE_PROFILES="")
     assert run.returncode == 1, run.stderr
-    assert lines[4:8] == [
+    assert lines[4:9] == [
         ["skip", "openpanel:"],
         ["skip", "llm:"],
         ["skip", "prefect:"],
         ["skip", "mail:"],
+        ["skip", "oauth:"],
     ], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp" in run.stdout
 
     # 3b. Requesting mail via COMPOSE_PROFILES fails when mail is stopped (#500).
     run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api", COMPOSE_PROFILES="mail")
     assert run.returncode == 1, run.stderr
-    assert lines[4:8] == [
+    assert lines[4:9] == [
         ["skip", "openpanel:"],
         ["skip", "llm:"],
         ["skip", "prefect:"],
         ["FAIL", "mail"],
+        ["skip", "oauth:"],
     ], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp, mail" in run.stdout
+
+    # 3c. Requesting oauth via COMPOSE_PROFILES fails when oauth is stopped (#503).
+    run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api", COMPOSE_PROFILES="oauth")
+    assert run.returncode == 1, run.stderr
+    assert lines[4:9] == [
+        ["skip", "openpanel:"],
+        ["skip", "llm:"],
+        ["skip", "prefect:"],
+        ["skip", "mail:"],
+        ["FAIL", "oauth"],
+    ], run.stdout
+    assert "testkit check FAILED: postgres, redis, s3, otlp, oauth" in run.stdout
 
     # 4. Without TESTKIT_APP_TEMPLATE, even an empty URL is not skipped.
     run, lines = run_check(TESTKIT_APP_TEMPLATE="", OPENPANEL_API_URL="")
     assert run.returncode == 1, run.stderr
-    assert lines[4:8] == [
+    assert lines[4:9] == [
         ["FAIL", "openpanel"],
         ["FAIL", "llm"],
         ["FAIL", "prefect"],
         ["FAIL", "mail"],
+        ["FAIL", "oauth"],
     ], run.stdout
 
 
@@ -621,6 +640,64 @@ def test_mail_standin_receives_json_and_smtp_and_isolates_checks() -> None:
             assert [c["body"]["title"] for c in get(f"{url}/checks")] == ["testkit-check"]
         finally:
             process.kill()
+
+
+def test_oauth_standin_serves_google_and_github_and_isolates_checks() -> None:
+    """`serve oauth` supports Google/GitHub authorize+token+profile and isolates checks."""
+    from urllib.parse import parse_qs, urlencode, urlsplit
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *_args: Any) -> Any:
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    with receiver("oauth") as url:
+        for provider, auth_path, token_path, profile_path in (
+            ("google", "/google/o/oauth2/v2/auth", "/google/token", "/google/v1/people/me"),
+            (
+                "github",
+                "/github/login/oauth/authorize",
+                "/github/login/oauth/access_token",
+                "/github/user",
+            ),
+        ):
+            qs = urlencode(
+                {
+                    "response_type": "code",
+                    "client_id": "app-client",
+                    "redirect_uri": "https://app.example.test/cb",
+                    "state": "st1",
+                }
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                opener.open(f"{url}{auth_path}?{qs}", timeout=5)
+            assert exc.value.code == 302
+            code = parse_qs(urlsplit(exc.value.headers["Location"]).query)["code"][0]
+            body = urlencode(
+                {
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": "https://app.example.test/cb",
+                }
+            ).encode()
+            req = urllib.request.Request(
+                f"{url}{token_path}",
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                token = json.load(resp)["access_token"]
+            prof_req = urllib.request.Request(
+                f"{url}{profile_path}", headers={"Authorization": f"Bearer {token}"}
+            )
+            with urllib.request.urlopen(prof_req, timeout=5) as resp:
+                profile = json.load(resp)
+            assert profile
+            if provider == "github":
+                assert profile["email"] is None
+        assert len(get(f"{url}/received")["accepted"]) == 4
+        assert get(f"{url}/checks") == []
 
 
 def test_devenv_env_defaults_match_testkit_app_and_devcontainers_avoid_copies() -> None:

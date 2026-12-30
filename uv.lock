@@ -838,6 +838,9 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+oauth = [
+    { name = "httpx-oauth" },
+]
 redis = [
     { name = "redis" },
 ]
@@ -1193,6 +1196,18 @@ http2 = [
 ]
 
 [[package]]
+name = "httpx-oauth"
+version = "0.17.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/7f/91/8b9f58cbf6e8914577183731233e66d3e586f1397b23190f46a929206b96/httpx_oauth-0.17.0.tar.gz", hash = "sha256:d279997ea80e7fc6f713acc8ed0fcc07ec319bae939753a2579d1fb7a753167b", size = 124506, upload-time = "2026-05-13T14:47:08.744Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b5/23/db1df57aeb6b96ad6c2c3b84bf45d22fc3293949cee7c506cbd5aa1805a3/httpx_oauth-0.17.0-py3-none-any.whl", hash = "sha256:8098e48dfeb97d0f35a83aa7bfaf18d2e7dcd9f3962f19f60fc0ec939e5d6bd2", size = 38083, upload-time = "2026-05-13T14:47:07.659Z" },
+]
+
+[[package]]
 name = "httpx2"
 version = "2.16.2"
 source = { registry = "https://pypi.org/simple" }
@@ -1261,7 +1276,7 @@ all = [
     { name = "apprise" },
     { name = "boto3" },
     { name = "fastapi" },
-    { name = "fastapi-users", extra = ["redis", "sqlalchemy"] },
+    { name = "fastapi-users", extra = ["oauth", "redis", "sqlalchemy"] },
     { name = "httpx" },
     { name = "limits" },
     { name = "opentelemetry-api" },
@@ -1278,7 +1293,7 @@ all = [
 ]
 auth = [
     { name = "fastapi" },
-    { name = "fastapi-users", extra = ["redis", "sqlalchemy"] },
+    { name = "fastapi-users", extra = ["oauth", "redis", "sqlalchemy"] },
     { name = "limits" },
     { name = "psycopg", extra = ["binary"] },
     { name = "psycopg-pool" },
@@ -1340,7 +1355,7 @@ dev = [
     { name = "build" },
     { name = "fakeredis", extra = ["lua"] },
     { name = "fastapi" },
-    { name = "fastapi-users", extra = ["redis", "sqlalchemy"] },
+    { name = "fastapi-users", extra = ["oauth", "redis", "sqlalchemy"] },
     { name = "httpx" },
     { name = "limits" },
     { name = "opentelemetry-api" },
@@ -1370,8 +1385,8 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'all'", specifier = ">=0.164,<1" },
     { name = "fastapi", marker = "extra == 'auth'", specifier = ">=0.164,<1" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.164,<1" },
-    { name = "fastapi-users", extras = ["redis", "sqlalchemy"], marker = "extra == 'all'", specifier = ">=15.0.5,<16" },
-    { name = "fastapi-users", extras = ["redis", "sqlalchemy"], marker = "extra == 'auth'", specifier = ">=15.0.5,<16" },
+    { name = "fastapi-users", extras = ["oauth", "redis", "sqlalchemy"], marker = "extra == 'all'", specifier = ">=15.0.5,<16" },
+    { name = "fastapi-users", extras = ["oauth", "redis", "sqlalchemy"], marker = "extra == 'auth'", specifier = ">=15.0.5,<16" },
     { name = "httpx", marker = "extra == 'all'", specifier = ">=0.27,<1" },
     { name = "httpx", marker = "extra == 'fastapi'", specifier = ">=0.27,<1" },
     { name = "httpx", marker = "extra == 'http'", specifier = ">=0.27,<1" },
@@ -1427,7 +1442,7 @@ dev = [
     { name = "build", specifier = ">=1.2,!=1.5.1,<2" },
     { name = "fakeredis", extras = ["lua"], specifier = ">=2.26,<3" },
     { name = "fastapi", specifier = ">=0.164,<1" },
-    { name = "fastapi-users", extras = ["redis", "sqlalchemy"], specifier = ">=15.0.5,<16" },
+    { name = "fastapi-users", extras = ["oauth", "redis", "sqlalchemy"], specifier = ">=15.0.5,<16" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "limits", specifier = ">=5,<6" },
     { name = "opentelemetry-api", specifier = ">=1.24,<2" },
