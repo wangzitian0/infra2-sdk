@@ -102,7 +102,6 @@ def _import_prefect() -> dict[str, Any]:
         "flow_run": runtime_fr,
         "Cron": schedules_mod.Cron,
         "Cancelled": states.Cancelled,
-        "Crashed": states.Crashed,
         "Scheduled": states.Scheduled,
     }
 
@@ -601,7 +600,6 @@ class Jobs(ContractModel):
     _in_process_queue: list[tuple[str, str, dict[str, str], datetime | None]] = PrivateAttr(
         default_factory=list
     )
-    _in_process_results: list[dict[str, Any]] = PrivateAttr(default_factory=list)
 
     @field_validator("queue")
     @classmethod
@@ -660,6 +658,13 @@ class Jobs(ContractModel):
         )
         instance._in_process_timeouts = validated_timeouts
         return instance
+
+    def client(self, **kwargs: Any) -> Any:
+        """Return a Prefect ``PrefectClient`` bound to ``self.api_url``."""
+        if self.mode == "in_process":
+            raise ValueError("Jobs.client() requires PREFECT_API_URL (mode='prefect')")
+        pf = _import_prefect()
+        return pf["PrefectClient"](api=self.api_url, **kwargs)
 
     def probe(self, *, timeout: float = _DEFAULT_PROBE_TIMEOUT) -> ProbeResult:
         """Check Prefect ``/api/health`` without raising. Error details are redacted."""
@@ -731,9 +736,6 @@ class Jobs(ContractModel):
                         self._in_process_handlers,
                         self._in_process_timeouts,
                     )
-                self._in_process_results.append(
-                    {"run_id": run_id, "kind": clean_kind, "status": "completed"}
-                )
             else:
                 self._in_process_queue.append((run_id, clean_kind, body, at))
             return run_id
@@ -744,7 +746,7 @@ class Jobs(ContractModel):
         try:
             async with (
                 _get_enqueue_semaphore(self.api_url),
-                pf["PrefectClient"](api=self.api_url) as client,
+                self.client() as client,
             ):
                 for attempt in range(2):
                     deployment_id = await _ensure_queue_deployment(
@@ -918,7 +920,7 @@ class Jobs(ContractModel):
                     )
                     sched_configs_by_dep_id[str(dep_id)] = (dep_id, sched)
 
-                async with pf["PrefectClient"](api=self.api_url) as client:
+                async with self.client() as client:
                     await _cleanup_stale_schedules(client, self.queue, seen_kinds, pf)
                     await _recover_scheduled_deployments(client, sched_configs_by_dep_id, pf)
 
@@ -946,17 +948,11 @@ class Jobs(ContractModel):
                 with bind_log_context(kind=kind, run_id=run_id):
                     try:
                         await _invoke_handler(kind, payload, handlers, timeouts)
-                        self._in_process_results.append(
-                            {"run_id": run_id, "kind": kind, "status": "completed"}
-                        )
-                    except Exception as exc:  # noqa: BLE001 - record failed run without retrying
-                        self._in_process_results.append(
-                            {
-                                "run_id": run_id,
-                                "kind": kind,
-                                "status": "failed",
-                                "error": redact_value(exc),
-                            }
+                    except Exception as exc:  # noqa: BLE001 - continue without retrying
+                        LOGGER.warning(
+                            "in-process job failed: kind=%s error=%s",
+                            kind,
+                            redact_value(exc),
                         )
 
 

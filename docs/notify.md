@@ -10,7 +10,7 @@ alert rules (those stay in infra2).
 
 | Name | What it gives |
 |---|---|
-| `Notify` | Parses `<tag>=<url>` lines from `channels_text`; `Notify.from_env(environ=None)` reads `NOTIFY_URLS`; `tags` lists sorted tag names; `probe()` validates all URLs with Apprise without exposing tokens; `await send(to, title, body, *, recipient=None)` delivers one message from a worker thread, so the event loop is not blocked (code with no event loop uses `asyncio.run`) |
+| `Notify` | Parses `<tag>=<url>` lines from `channels_text`; `Notify.from_env(environ=None)` reads `NOTIFY_URLS`; `tags` lists sorted tag names; `client()` returns a fresh `apprise.Apprise` loaded with all configured channels; `probe()` validates all URLs with Apprise without exposing tokens; `await send(to, title, body, *, recipient=None)` delivers one message from a worker thread, so the event loop is not blocked (code with no event loop uses `asyncio.run`) |
 
 ## Configuration
 
@@ -22,6 +22,16 @@ mail=mailto://user:pass@smtp.example.com:587?from=noreply@example.com
 ops=feishu://example-token
 alerts=discord://123456789012345678/example-token
 webhook=json://127.0.0.1:28025/received
+```
+
+```python
+import asyncio
+
+from infra2_sdk.notify import Notify
+
+notifier = Notify.from_env()
+apprise_client = notifier.client()
+asyncio.run(notifier.send("webhook", "Deploy done", "Release is healthy"))
 ```
 
 - `apprise` is imported lazily only when `probe()` or `send()` runs.

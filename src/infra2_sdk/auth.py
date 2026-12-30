@@ -190,7 +190,6 @@ class Auth:
         self._postgres_source = postgres
         self._database_url_source = database_url
         self._redis_url_source = redis_url
-        self._key_prefix_source = key_prefix
         (
             self.router,
             self.current_user,

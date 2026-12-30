@@ -11,7 +11,7 @@ missed runs (platform rules reading Prefect state, not SDK code).
 
 | Name | Reads | Gives |
 |---|---|---|
-| `Jobs` | `PREFECT_API_URL`, `JOBS_QUEUE` | `.from_env(environ=None)`; `.in_process(queue, handlers=None, timeouts=None)`; `.probe(timeout=5.0)`; `.registered()`; `await .enqueue(kind, payload=None, at=None)`; `.enqueue_sync(kind, payload=None, at=None)`; `.run(handlers, at_start=None, schedules=(), timeouts=None, service_name=None, manifest=None, query_seconds=1.0, limit=None)` |
+| `Jobs` | `PREFECT_API_URL`, `JOBS_QUEUE` | `.from_env(environ=None)`; `.in_process(queue, handlers=None, timeouts=None)`; `.client(**kwargs)`; `.probe(timeout=5.0)`; `.registered()`; `await .enqueue(kind, payload=None, at=None)`; `.enqueue_sync(kind, payload=None, at=None)`; `.run(handlers, at_start=None, schedules=(), timeouts=None, service_name=None, manifest=None, query_seconds=1.0, limit=None)` |
 | `JobSchedule` | — | Cron schedule contract: `kind`, `cron`, `timezone="UTC"`, `max_lateness_seconds=None`, `payload={}` |
 
 ## Two-deployment architecture
@@ -50,8 +50,10 @@ or two environments sharing a Prefect server never consume each other's jobs.
   polling starts. Run the Prefect server with
   `PREFECT_SERVER_CONCURRENCY_LEASE_STORAGE=prefect.server.concurrency.lease_storage.filesystem`
   so slot leases persist across restarts and Prefect's repossessor reclaims orphaned slots once
-  they expire. Every job must be **idempotent**, the App must record job state in its own database
-  table, and `at_start` must re-enqueue unfinished work on worker startup.
+  they expire. **A handler can run twice** (for example when a worker is killed mid-run and
+  `at_start` queues the unfinished job again), so every handler must be **idempotent**, the App
+  must record job state in its own database table, and `at_start` must re-enqueue unfinished work
+  on worker startup.
 - **Skipped scheduled runs are never `COMPLETED`.** Late scheduled runs end in `CANCELLED`
   (`state.name == "Skipped"`), so Prefect dashboards and alerting rules distinguish skipped ticks
   from work that actually ran. For irregular cron expressions (such as weekday schedules
@@ -112,3 +114,20 @@ Use `Jobs.in_process(queue, handlers=..., timeouts=...)` explicitly in tests to 
 jobs with no Prefect server. Missing `PREFECT_API_URL` or `JOBS_QUEUE` in `Jobs.from_env()` (or
 missing `api_url` on `Jobs(...)`) always raises `ValueError` and **never** falls back to
 in-process mode.
+
+```python
+from infra2_sdk.jobs import Jobs
+
+received: list[dict[str, str]] = []
+
+
+async def send_receipt(payload: dict[str, str]) -> None:
+    received.append(payload)
+
+
+jobs = Jobs.from_env()
+prefect_client = jobs.client()
+
+test_jobs = Jobs.in_process("orders", handlers={"receipt": send_receipt})
+test_jobs.enqueue_sync("receipt", {"order_id": "42"})
+```

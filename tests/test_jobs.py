@@ -56,6 +56,16 @@ def test_from_env_requires_api_url_and_queue_and_never_falls_back(monkeypatch) -
     assert jobs.mode == "prefect"
 
 
+def test_client_returns_prefect_client_and_refuses_in_process() -> None:
+    jobs = Jobs(queue="orders", api_url="http://127.0.0.1:4200/api")
+    client = jobs.client()
+    assert isinstance(client, pf_orch.PrefectClient)
+    assert str(client.api_url).rstrip("/") == "http://127.0.0.1:4200/api"
+
+    with pytest.raises(ValueError, match="PREFECT_API_URL"):
+        Jobs.in_process("orders").client()
+
+
 def test_in_process_runs_handlers_payloads_unknown_kind_and_timeouts() -> None:
     seen: list[tuple[str, dict[str, str]]] = []
 
@@ -1258,15 +1268,6 @@ class _TempPrefectServer:
     def _detect_backend(cls) -> tuple[str, str]:
         if shutil.which("prefect"):
             return "cli", ""
-        if shutil.which("podman"):
-            for image in cls._candidate_images():
-                probe = subprocess.run(
-                    ["podman", "image", "exists", image],
-                    capture_output=True,
-                    check=False,
-                )
-                if probe.returncode == 0:
-                    return "podman", image
         if shutil.which("docker"):
             for image in cls._candidate_images():
                 probe = subprocess.run(
@@ -1276,6 +1277,15 @@ class _TempPrefectServer:
                 )
                 if probe.returncode == 0:
                     return "docker", image
+        if shutil.which("podman"):
+            for image in cls._candidate_images():
+                probe = subprocess.run(
+                    ["podman", "image", "exists", image],
+                    capture_output=True,
+                    check=False,
+                )
+                if probe.returncode == 0:
+                    return "podman", image
         return "", ""
 
     def start(self) -> None:
@@ -1399,6 +1409,26 @@ def _temp_prefect_server(tmp_path: Path) -> Any:
         yield server
     finally:
         server.stop()
+
+
+@contextmanager
+def _live_or_temp_prefect_url(tmp_path: Path) -> Any:
+    if _LIVE_PREFECT_URL:
+        yield _LIVE_PREFECT_URL
+        return
+    for tool in ("docker", "podman"):
+        if not shutil.which(tool):
+            continue
+        probe = subprocess.run(
+            [tool, "image", "inspect", "prefecthq/prefect:3.9.9-python3.12"],
+            capture_output=True,
+            check=False,
+        )
+        if probe.returncode == 0:
+            with _temp_prefect_server(tmp_path) as server:
+                yield server.api_url
+            return
+    pytest.skip("PREFECT_TEST_API_URL not set and prefecthq/prefect:3.9.9-python3.12 not cached")
 
 
 async def _read_flow_run_full(api_url: str, run_id: str) -> Any:
@@ -1831,6 +1861,148 @@ if __name__ == "__main__":
                 active -= 1
         assert max_active == 1, f"overlapping executions observed: {lines}"
         assert not any("enter:r2:" in ln for ln in lines)
+
+
+@_skip_no_live_prefect
+def test_live_temp_prefect_queued_job_survives_server_restart(tmp_path: Path) -> None:
+    queue = f"live-restart-{uuid.uuid4().hex[:8]}"
+    received_file = tmp_path / "received.jsonl"
+
+    with _temp_prefect_server(tmp_path) as server:
+        jobs = Jobs(queue=queue, api_url=server.api_url)
+        run_id = asyncio.run(jobs.enqueue("deliver", {"order": "99"}))
+        assert run_id
+
+        server.restart()
+
+        worker = _start_worker(
+            tmp_path,
+            server.api_url,
+            queue,
+            f"""
+import json
+from pathlib import Path
+from infra2_sdk.jobs import Jobs
+
+RECEIVED = Path({str(received_file)!r})
+
+async def handle_deliver(payload: dict[str, str]) -> None:
+    with RECEIVED.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload) + "\\n")
+
+if __name__ == "__main__":
+    Jobs.from_env().run({{"deliver": handle_deliver}}, query_seconds=0.5)
+""",
+        )
+        try:
+            assert _wait_until(
+                lambda: asyncio.run(_read_flow_run_state(server.api_url, run_id)) == "COMPLETED",
+                timeout=60.0,
+            ), "queued job did not complete after server restart"
+        finally:
+            _rc, _elapsed, out = _stop_worker(worker)
+            if not received_file.is_file():
+                pytest.fail(f"worker output:\n{out}")
+
+        lines = [
+            json.loads(line)
+            for line in received_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert lines == [{"order": "99"}]
+
+
+def test_live_prefect_killed_worker_at_start_reruns_job(tmp_path: Path) -> None:
+    queue = f"live-kill-rerun-{uuid.uuid4().hex[:8]}"
+    started_file = tmp_path / "started-j1"
+    done_file = tmp_path / "done-j1"
+    attempts_file = tmp_path / "attempts.log"
+    requeued_file = tmp_path / "requeued-id"
+
+    with _live_or_temp_prefect_url(tmp_path) as api_url:
+        jobs = Jobs(queue=queue, api_url=api_url)
+
+        worker_one = _start_worker(
+            tmp_path,
+            api_url,
+            queue,
+            f"""
+import asyncio
+import json
+from pathlib import Path
+from infra2_sdk.jobs import Jobs
+
+STARTED = Path({str(started_file)!r})
+DONE = Path({str(done_file)!r})
+ATTEMPTS = Path({str(attempts_file)!r})
+
+async def handle_process(payload: dict[str, str]) -> None:
+    with ATTEMPTS.open("a", encoding="utf-8") as fh:
+        fh.write("worker_one\\n")
+    STARTED.write_text("1", encoding="utf-8")
+    await asyncio.sleep(60.0)
+    DONE.write_text(json.dumps(payload), encoding="utf-8")
+
+if __name__ == "__main__":
+    Jobs.from_env().run({{"process": handle_process}}, query_seconds=0.5)
+""",
+        )
+        try:
+            assert _wait_until(jobs.registered, timeout=60.0), "worker queue deployment not ready"
+            asyncio.run(jobs.enqueue("process", {"id": "j1", "item": "abc"}))
+            assert _wait_until(started_file.is_file, timeout=60.0), "worker_one never started j1"
+        finally:
+            if worker_one.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(worker_one.pid, signal.SIGKILL)
+            worker_one.communicate(timeout=10)
+
+        assert not done_file.exists(), "worker_one unexpectedly finished j1 before SIGKILL"
+
+        worker_two = _start_worker(
+            tmp_path,
+            api_url,
+            queue,
+            f"""
+import json
+from pathlib import Path
+from infra2_sdk.jobs import Jobs
+
+DONE = Path({str(done_file)!r})
+ATTEMPTS = Path({str(attempts_file)!r})
+REQUEUED = Path({str(requeued_file)!r})
+
+async def at_start() -> None:
+    if not DONE.exists():
+        requeued_id = await Jobs.from_env().enqueue("process", {{"id": "j1", "item": "abc"}})
+        REQUEUED.write_text(requeued_id, encoding="utf-8")
+
+async def handle_process(payload: dict[str, str]) -> None:
+    with ATTEMPTS.open("a", encoding="utf-8") as fh:
+        fh.write("worker_two\\n")
+    DONE.write_text(json.dumps(payload), encoding="utf-8")
+
+if __name__ == "__main__":
+    Jobs.from_env().run({{"process": handle_process}}, at_start=at_start, query_seconds=0.5)
+""",
+        )
+        try:
+            assert _wait_until(requeued_file.is_file, timeout=60.0), "at_start did not requeue j1"
+            requeued_id = requeued_file.read_text(encoding="utf-8").strip()
+            assert _wait_until(
+                lambda: asyncio.run(_read_flow_run_state(api_url, requeued_id)) == "COMPLETED",
+                timeout=60.0,
+            ), "requeued job did not complete"
+        finally:
+            _rc2, _elapsed2, out2 = _stop_worker(worker_two)
+            if not done_file.is_file():
+                pytest.fail(f"worker_two output:\n{out2}")
+
+        assert json.loads(done_file.read_text(encoding="utf-8")) == {"id": "j1", "item": "abc"}
+        attempts = [
+            line for line in attempts_file.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+        assert len(attempts) == 2
 
 
 def test_handler_raised_timeout_error_is_redacted_not_treated_as_deadline() -> None:
