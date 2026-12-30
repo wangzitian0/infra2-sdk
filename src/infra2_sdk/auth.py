@@ -453,6 +453,10 @@ def _build(
         now = datetime.now(UTC)
         try:
             async with database()() as session:
+                # Lock the account row so revocation serializes with concurrent key creation.
+                await session.execute(
+                    sql.select(Account.id).where(Account.id == user_id).with_for_update()
+                )
                 await session.execute(
                     sql.update(ApiKey)
                     .where(ApiKey.user_id == user_id, ApiKey.revoked_at.is_(None))
@@ -990,8 +994,9 @@ def _build(
 
     @dual_router.post("/logout-all", status_code=204, response_model=None)
     async def sign_out_everywhere(request: Request, user: Signed, stored: Stored) -> Any:
-        await stored.end_all(user.id)
+        # Revoke API keys in Postgres before Redis so a Redis failure cannot leave keys active.
         await revoke_all_api_keys(user.id)
+        await stored.end_all(user.id)
         _event("signed_out_everywhere", user.id)
         if has_bearer(request):
             return fastapi.Response(status_code=204)
@@ -1028,7 +1033,7 @@ def _build(
             revoked_at: datetime | None = None
 
         class ApiKeyCreated(BaseModel):
-            model_config = ConfigDict(frozen=True, extra="forbid")
+            model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
             id: uuid.UUID
             name: str
@@ -1054,7 +1059,7 @@ def _build(
             now = datetime.now(UTC)
             if expires is not None and expires <= now:
                 raise HTTPException(400, detail="expires_at must be in the future")
-            await confirmed(accounts, user, payload.password)
+            known = await confirmed(accounts, user, payload.password)
             raw_key = f"{_API_KEY_PREFIX}{secrets.token_urlsafe(32)}"
             prefix = raw_key[: len(_API_KEY_PREFIX) + _API_KEY_DISPLAY_CHARS]
             key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
@@ -1071,9 +1076,24 @@ def _build(
             )
             try:
                 async with database()() as session:
+                    # Lock the account row and re-check state to close the TOCTOU window
+                    # against concurrent password change, disable, or delete.
+                    held = (
+                        await session.execute(
+                            sql.select(Account).where(Account.id == user.id).with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if (
+                        held is None
+                        or not held.is_active
+                        or held.hashed_password != known.hashed_password
+                    ):
+                        raise HTTPException(401, detail="Unauthorized")
                     session.add(key_row)
                     await session.commit()
                     await session.refresh(key_row)
+            except HTTPException:
+                raise
             except Exception as exc:
                 if not _is_unavailable(exc):
                     raise

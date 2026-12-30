@@ -1938,3 +1938,58 @@ def test_api_keys_disabled_by_default_without_table(stores: Stores) -> None:
         assert _create_key(client).status_code == 404
         with pytest.raises(RuntimeError, match="api_keys=True"):
             client.get("/api/key-only")
+
+
+def test_create_api_key_refuses_toctou_password_change_or_disable(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import secrets
+
+    _enable_api_keys_table(stores)
+    app, _auth_obj = _api_key_app(stores)
+    real_token = secrets.token_urlsafe
+    other_hash = _hash("changed concurrently")
+
+    with _browser(app) as client:
+        _register(client)
+        _login(client)
+        ((original_hash,),) = stores.rows("SELECT hashed_password FROM users")
+
+        def flip_password(nbytes: int = 32) -> str:
+            stores.rows(f"UPDATE users SET hashed_password = '{other_hash}'")
+            return real_token(nbytes)
+
+        monkeypatch.setattr(secrets, "token_urlsafe", flip_password)
+        assert _create_key(client).status_code == 401
+        assert stores.rows("SELECT count(*) FROM api_keys") == [(0,)]
+
+        stores.rows(f"UPDATE users SET hashed_password = '{original_hash}'")
+
+        def disable_user(nbytes: int = 32) -> str:
+            stores.rows("UPDATE users SET is_active = false")
+            return real_token(nbytes)
+
+        monkeypatch.setattr(secrets, "token_urlsafe", disable_user)
+        assert _create_key(client).status_code == 401
+        assert stores.rows("SELECT count(*) FROM api_keys") == [(0,)]
+
+
+def test_logout_all_revokes_api_keys_before_redis_end_all(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_api_keys_table(stores)
+    app, _auth_obj = _api_key_app(stores)
+    with _browser(app) as client:
+        _register(client)
+        _login(client)
+        raw_key = _create_key(client).json()["key"]
+        header = {"Authorization": f"Bearer {raw_key}"}
+        assert client.get("/api/key-only", headers=header).status_code == 200
+
+        async def fail_zrange(*_a: Any, **_k: Any) -> Any:
+            raise redis.exceptions.ConnectionError("redis down")
+
+        monkeypatch.setattr(redis.asyncio.Redis, "zrange", fail_zrange)
+        assert client.post("/api/users/logout-all").status_code == 503
+        # API key was already revoked in Postgres before Redis failed.
+        assert client.get("/api/key-only", headers=header).status_code == 401
