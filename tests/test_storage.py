@@ -2309,7 +2309,11 @@ try:
     print(json.dumps(results), flush=True)
 finally:
     srv_proc.terminate()
-    srv_proc.wait(timeout=3)
+    try:
+        srv_proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        srv_proc.kill()
+        srv_proc.wait(timeout=3)
 """
     import json
 
@@ -2328,4 +2332,3 @@ finally:
     for mode in ("sync", "async"):
         assert payload[mode]["store"] == "postgres", payload
         assert payload[mode]["elapsed"] < 3.5, payload
-
