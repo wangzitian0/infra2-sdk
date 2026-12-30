@@ -248,7 +248,7 @@ def _pg_dialect() -> Any | None:
         return None
     try:
         import sqlalchemy as sa
-        from psycopg import ProgrammingError
+        from psycopg import DataError, ProgrammingError
         from psycopg.adapt import Transformer
         from psycopg.types.json import Json, Jsonb
         from sqlalchemy.dialects.postgresql.base import PGCompiler
@@ -262,11 +262,13 @@ def _pg_dialect() -> Any | None:
             try:
                 return str(super().render_literal_value(value, type_))
             except sa.exc.CompileError as orig:
+                if orig.__cause__ is not None:
+                    raise
                 is_jb, is_j = isinstance(type_, pg_mod.JSONB), isinstance(type_, sa.JSON)
                 val: Any = Jsonb(value) if is_jb else (Json(value) if is_j else value)
                 try:
                     raw = Transformer().as_literal(val)
-                except (ProgrammingError, TypeError):
+                except (ProgrammingError, DataError, TypeError):
                     raise orig from None
                 if raw is None:
                     raise orig
@@ -819,7 +821,7 @@ def _metadata_table_facts(metadata: Any, *, default_schema: str) -> tuple[Any, .
                 if sqltext is not None:
                     raw_text = _compile_sa_expr(sqltext, literal_binds=True)
                     norm = _normalize_sql_expr(raw_text, table_name=table_name)
-                    if norm:
+                    if norm and _UNRENDERABLE_SQL not in raw_text:
                         ck_norms.add(norm)
                         ck_raws.append(raw_text)
         for index in getattr(table, "indexes", ()):
