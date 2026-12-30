@@ -2,6 +2,43 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## [4.19.6] - 2026-12-30
+
+### Fixed
+
+- **`config` / `analytics` / `docs`**: temporarily restored `branch-<slug>` and `branch_<slug>`
+  preview slot resolution to `EnvironmentTier.PREVIEW` in `resolve_tier()` (while keeping
+  `canary`, `commit-*`, `tag-v*`, `preview/*`, and `pr-*` rejected) and aligned
+  `docs/contract.md`, `docs/analytics.md`, and `docs/config.md` (`environment_name()` returns
+  `"preview"`) (#514, #636).
+- **`service`**: `init_service`'s store error handler now checks App exception handlers along
+  `type(exc).__mro__` below `Exception` before `unavailable_store(exc)` (whether registered before
+  or after `init_service`), and delegates 503 outage responses through App `503` status-code and
+  `HTTPException` handlers so App error envelopes (such as `{error_id, detail, request_id}`) are
+  preserved without generic `Exception` catch-alls turning outages into 500 (#521, #635).
+- **`auth`**: closed the concurrency race between `POST /logout-all` (and
+  `on_after_reset_password`) and `POST /api-keys` by revoking API keys before and after
+  `stored.end_all()` (without holding a PostgreSQL `FOR UPDATE` lock across Redis) and
+  re-verifying the caller's session token via `Sessions.is_active_token()` after acquiring the
+  `Account` `FOR UPDATE` lock (#502, #638).
+- **`jobs` / `tests`**: on configured deadline timeouts in `mode="prefect"` (distinguished via
+  `asyncio.timeout` + `deadline.expired()`), the job child process now exits immediately
+  (`os._exit(0)`) after `Telemetry.init` flushes and Prefect confirms
+  `engine_outcome_is_handled()`, stopping orphaned `asyncio.to_thread` calls from overlapping the
+  next scheduled tick or holding runner slots while preserving crash fallback when unhandled;
+  handler-raised `TimeoutError` follows normal shutdown; `at_start` exceptions are now redacted;
+  and `_TempPrefectServer` now supports Docker (as host `uid:gid`), unskipping live Prefect
+  restart/overlap tests in `canary-todo` CI (#600, #637).
+- **`delivery`**: fixed `start-schema` rollback gate false blocks (`CHECK` `%` literal
+  compilation via `paramstyle="named"`, `btrim`/`TRIM(BOTH FROM ...)` and `include_table=False`
+  index expression normalization, `Numeric(p)`/`DECIMAL(p)` `scale=None -> 0`, `Float(p)`
+  precision comparison, multi-dimensional `ARRAY` dimensions, `Sequence()` PKs, partitioned tables
+  via `relispartition`, and additive `null_on_omit` `UNIQUE`/`CHECK` handling) and closed false
+  passes (same-name unique index dropped `WHERE` and plain-to-`UNIQUE`, bare `FetchedValue()`,
+  domain-default exclusion `typtype = 'd'`, `k.conkey`-scoped and `pg_catalog`-pinned additive
+  `CHECK` probing, and standalone partition-local blocking FKs via `k.conparentid = 0`) (#489,
+  #639).
+
 ## [4.19.5] - 2026-12-30
 
 ### Added
