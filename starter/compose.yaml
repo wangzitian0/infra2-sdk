@@ -1,3 +1,3 @@
 include:
-  - path: oci://ghcr.io/wangzitian0/infra2-testkit-app:v4.19.6
+  - path: oci://ghcr.io/wangzitian0/infra2-testkit-app:v4.19.7
     project_directory: .

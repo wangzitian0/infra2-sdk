@@ -2,6 +2,20 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## [4.19.7] - 2026-12-30
+
+### Fixed
+
+- **`delivery` / `ci`**: fixed the `v4.19.6` rollback schema-gate regression where `start-schema`
+  falsely refused older images whose declared expression or partial unique indexes matched the
+  database (`desc()`, `cast()`, `!=`, `IN`, `NOT IN`, `AND`, `BETWEEN`, `LIKE`, and `||`). Removed
+  regex SQL rewriting from `_normalize_sql_expr` and canonicalized declared unique indexes via
+  PostgreSQL `pg_temp` inside rolled-back savepoints, while passing `live_unique_names` into
+  `_diffs_from_compare_metadata` to avoid duplicate SQLAlchemy-vs-PG `remove_index` false
+  positives. Added live PostgreSQL 16 coverage for 34 unique index shapes (plus counter-examples)
+  and enforced zero-skip execution of `test_schema_gate_live_postgres_16` in `canary-todo` CI
+  (#641, #489, #642).
+
 ## [4.19.6] - 2026-12-30
 
 ### Fixed
