@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -12,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from infra2_sdk import _schema_gate
@@ -34,6 +36,11 @@ _UNHEALTHY_STATUSES = frozenset(
     {"unhealthy", "degraded", "not_ready", "fail", "failed", "error", "down"}
 )
 _HEALTHY_STATUSES = frozenset({"healthy", "ready", "alive", "ok", "pass"})
+_ALLOWED_TASK_NAMES = frozenset(
+    {"health_probe", "schema_check", "app_verify", "app_benchmark", "readonly_smoke"}
+)
+_READONLY_TASK_NAMES = frozenset({"health_probe", "schema_check", "readonly_smoke"})
+_TASK_FIELDS = frozenset({"name", "command", "writes", "needs", "timeout_seconds"})
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -517,6 +524,153 @@ def _probe_surface(
         time.sleep(min(wait_seconds, remaining))
 
 
+def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
+def _load_tasks_file(path: Path) -> Any:
+    suffix = path.suffix.lower()
+    if suffix not in {".json", ".yaml", ".yml"}:
+        raise ValueError(
+            f"unsupported tasks file extension {path.suffix!r}; expected .json, .yaml, or .yml"
+        )
+    text = path.read_text(encoding="utf-8")
+    if suffix == ".json":
+        return json.loads(text, object_pairs_hook=_no_dup_pairs)
+
+    import yaml
+
+    class _StrictSafeLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_mapping(
+        loader: _StrictSafeLoader, node: yaml.MappingNode, deep: bool = False
+    ) -> dict[Any, Any]:
+        loader.flatten_mapping(node)
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            try:
+                dup = key in mapping
+            except TypeError as exc:
+                raise ValueError(f"unhashable YAML mapping key {key!r}") from exc
+            if dup:
+                raise ValueError(f"duplicate key {key!r}")
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    _StrictSafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        _construct_mapping,
+    )
+    try:
+        return yaml.load(text, Loader=_StrictSafeLoader)  # noqa: S506
+    except yaml.YAMLError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _validate_tasks_payload(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, dict):
+        extra_top = sorted(k for k in data if k != "tasks")
+        if extra_top:
+            raise ValueError(f"unknown top-level key(s): {', '.join(repr(k) for k in extra_top)}")
+        if "tasks" not in data:
+            raise ValueError("tasks file object must contain a 'tasks' list")
+        tasks = data["tasks"]
+    elif isinstance(data, list):
+        tasks = data
+    else:
+        raise ValueError("tasks file must be a list or an object with a 'tasks' list")
+
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("'tasks' must be a non-empty list")
+
+    validated: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for idx, entry in enumerate(tasks):
+        if not isinstance(entry, dict):
+            raise ValueError(f"tasks[{idx}]: entry must be a mapping")
+        raw_name = entry.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError(f"tasks[{idx}]: name must be a non-empty string")
+        name = raw_name.strip()
+        label = f"task {name!r}"
+        if name not in _ALLOWED_TASK_NAMES:
+            allowed = ", ".join(sorted(_ALLOWED_TASK_NAMES))
+            raise ValueError(f"{label}: unknown task name {name!r}; allowed: {allowed}")
+        if name in seen_names:
+            raise ValueError(f"{label}: duplicate task name")
+        seen_names.add(name)
+
+        extra = sorted(k for k in entry if k not in _TASK_FIELDS)
+        if extra:
+            raise ValueError(f"{label}: unknown field(s): {', '.join(extra)}")
+        missing = sorted(_TASK_FIELDS - set(entry))
+        if missing:
+            raise ValueError(f"{label}: missing required field(s): {', '.join(missing)}")
+
+        command = entry["command"]
+        if isinstance(command, str):
+            if not command.strip():
+                raise ValueError(f"{label}: command must be a non-empty string")
+        elif isinstance(command, list):
+            if not command or not all(isinstance(part, str) and part.strip() for part in command):
+                raise ValueError(f"{label}: command list must contain non-empty strings")
+        else:
+            raise ValueError(
+                f"{label}: command must be a non-empty string or non-empty list of strings"
+            )
+
+        writes = entry["writes"]
+        if type(writes) is not bool:
+            raise ValueError(f"{label}: writes must be a boolean")
+        if name in _READONLY_TASK_NAMES and writes is True:
+            raise ValueError(f"{label}: writes must be false")
+
+        needs = entry["needs"]
+        if not isinstance(needs, list):
+            raise ValueError(f"{label}: needs must be a list of strings")
+        seen_needs: set[str] = set()
+        for item in needs:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"{label}: needs entries must be non-empty strings")
+            cleaned_need = item.strip()
+            if cleaned_need in seen_needs:
+                raise ValueError(f"{label}: duplicate need {cleaned_need!r}")
+            seen_needs.add(cleaned_need)
+
+        timeout = entry["timeout_seconds"]
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError(f"{label}: timeout_seconds must be a finite positive number")
+
+        validated.append(
+            {
+                "name": name,
+                "command": command,
+                "writes": writes,
+                "needs": needs,
+                "timeout_seconds": timeout,
+            }
+        )
+    return validated
+
+
+def _check_tasks_file(file_path: str) -> dict[str, Any]:
+    data = _load_tasks_file(Path(file_path))
+    validated = _validate_tasks_payload(data)
+    return {"ok": True, "tasks": [t["name"] for t in validated]}
+
+
 def _add_identity_probe_args(
     parser: argparse.ArgumentParser,
     *,
@@ -578,9 +732,18 @@ def _main(argv: Sequence[str] | None = None) -> int:
         "start-schema",
         help="Run Alembic upgrade head, or verify compatibility and skip on an unknown revision.",
     )
+    tasks_p = sub.add_parser(
+        "check-tasks",
+        help="Validate an App task declaration file (JSON or YAML).",
+    )
+    tasks_p.add_argument("file", metavar="<file>", help="Path to tasks.json or tasks.yaml")
 
     args = parser.parse_args(arg_list)
     try:
+        if args.command == "check-tasks":
+            res = _check_tasks_file(args.file)
+            print(json.dumps(res, sort_keys=True))
+            return 0
         if args.command == "surface":
             url_from_env = args.url is None
             url = (

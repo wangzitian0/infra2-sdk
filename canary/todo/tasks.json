@@ -1,0 +1,57 @@
+{
+  "tasks": [
+    {
+      "name": "health_probe",
+      "command": [
+        "python",
+        "-m",
+        "infra2_sdk.delivery",
+        "poll",
+        "--url",
+        "http://127.0.0.1:8000/health"
+      ],
+      "writes": false,
+      "needs": [],
+      "timeout_seconds": 60
+    },
+    {
+      "name": "schema_check",
+      "command": [
+        "python",
+        "-m",
+        "infra2_sdk.delivery",
+        "check-schema",
+        "--manifest",
+        "runtime-hooks.manifest.json",
+        "--json"
+      ],
+      "writes": false,
+      "needs": [],
+      "timeout_seconds": 120
+    },
+    {
+      "name": "app_verify",
+      "command": [
+        "python",
+        "journey.py",
+        "http://127.0.0.1:8000",
+        "--summary"
+      ],
+      "writes": true,
+      "needs": [],
+      "timeout_seconds": 300
+    },
+    {
+      "name": "readonly_smoke",
+      "command": [
+        "python",
+        "journey.py",
+        "http://127.0.0.1:8000",
+        "--read-only"
+      ],
+      "writes": false,
+      "needs": [],
+      "timeout_seconds": 120
+    }
+  ]
+}

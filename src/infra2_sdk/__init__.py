@@ -1,4 +1,5 @@
-"""Clean MECE config, telemetry, analytics, HTTP, service, storage, auth, LLM, delivery, testkit."""
+"""Clean MECE config, telemetry, analytics, HTTP, service, storage, auth, LLM, jobs, notify,
+delivery, testkit."""
 
 from __future__ import annotations
 

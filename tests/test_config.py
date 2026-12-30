@@ -1219,3 +1219,34 @@ def test_llm_from_env_and_assert_env_report_same_missing_variable() -> None:
             assert_env(llm_manifest, partial_env)
         with pytest.raises(ValueError, match=f"{expected_missing} is required"):
             LlmSettings.from_env(partial_env)
+
+
+def test_export_include_shared_env_telemetry_excludes_browser_keys(tmp_path: Path) -> None:
+    import subprocess
+
+    starter_dir = Path(__file__).resolve().parents[1] / "starter"
+    out_file = tmp_path / "out.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "infra2_sdk.config",
+            "export",
+            "settings:Settings",
+            "--json",
+            str(out_file),
+            "--source",
+            "starter",
+            "--include-shared-env",
+            "telemetry",
+        ],
+        cwd=starter_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    env_names = [field["env"] for field in payload["fields"]]
+    assert any(name.startswith("OTEL_") for name in env_names), env_names
+    assert not any(name.startswith("NEXT_PUBLIC_") for name in env_names), env_names

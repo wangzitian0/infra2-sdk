@@ -96,6 +96,20 @@ is serving, and report dependency state in the JSON body:
 A platform verifies readiness and promotion gates from the JSON body (`status`, `checks`,
 `verdicts`), not from HTTP `200` alone.
 
+## Task declarations
+
+Apps may declare operational verification tasks in a `tasks.json` (or `.yaml` / `.yml`) file using
+the fixed names `health_probe`, `schema_check`, `app_verify`, `app_benchmark`, and
+`readonly_smoke`, validated offline with:
+
+```bash
+python -m infra2_sdk.delivery check-tasks tasks.json
+```
+
+Each task declares `name`, `command`, `writes`, `needs`, and `timeout_seconds`; read-only tasks
+(`health_probe`, `schema_check`, `readonly_smoke`) must set `writes` to `false`. See
+[docs/delivery.md](delivery.md#check-tasks) for the validation rules.
+
 ## Image tags and background jobs
 
 - Images are published as content-addressed digests (`sha256:...`), immutable release tags

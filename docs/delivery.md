@@ -15,6 +15,7 @@ that `poll` calls (`service`), the configuration check at start (`config`).
 | `python -m infra2_sdk.delivery surface [--url <url>] [--component name=url] [--expected-sha <hex>] [--expected-version <v>] [--expected-digest <digest>] [--expect-status METHOD:/path=CODE[,CODE2]] [--timeout-seconds 80] [--interval-seconds 5] [--json]` | 0 when all health targets, orthogonal 3-axis identity checks, and `--expect-status` assertions pass (`--url` defaults from `$APP_URL`; when `--url` is omitted, `--expected-version` defaults from `$APP_VERSION_REF` if non-empty and not `"local"` and `--expected-sha` defaults from `$APP_COMMIT_SHA`); 1 otherwise |
 | `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--target-supports-start-schema \| --no-target-supports-start-schema] [--json]` | 0 ok; 1 blocked; 3 not evaluated |
 | `python -m infra2_sdk.delivery start-schema [--database-url <dsn>] [--manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--ignore-table <schema.table>] [--timeout 15.0] [--json]` | 0 upgraded or skipped compatible unknown revision; 1 blocked (incompatible); 3 not evaluated (or Alembic exit code on upgrade failure) |
+| `python -m infra2_sdk.delivery check-tasks <file>` | 0 when the JSON/YAML task declarations are valid; 1 on duplicate keys, unknown names, bad fields, invalid `writes`, or non-positive `timeout_seconds` |
 
 ## `check-schema`
 
@@ -81,3 +82,20 @@ survive rollback or manual pinning against a database that already ran a newer a
 - Component targets (`--component name=https://.../version.json`) ending in `.json` are probed directly
   and accept pure version manifests containing expected identity fields (`version`, `git_sha`, `image_digest`)
   when no unhealthy indicator is present.
+
+## `check-tasks`
+
+Validates an App task declaration file (`.json`, `.yaml`, or `.yml`) offline without executing any
+command. Duplicate mapping keys are rejected.
+
+- Top-level shape: either a non-empty list of task objects or `{"tasks": [...]}` with no other
+  top-level keys.
+- Required fields on every task: `name`, `command`, `writes`, `needs`, and `timeout_seconds`
+  (unknown fields are rejected).
+- Allowed `name` values: `health_probe`, `schema_check`, `app_verify`, `app_benchmark`, and
+  `readonly_smoke` (names must be unique).
+- `command` is a non-empty string or a non-empty list of non-empty strings.
+- `writes` is a strict boolean and must be `false` for `health_probe`, `schema_check`, and
+  `readonly_smoke`.
+- `needs` is a list of unique non-empty strings.
+- `timeout_seconds` is a finite positive number.
