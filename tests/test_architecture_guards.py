@@ -384,10 +384,6 @@ def test_functional_tests_use_public_surface_only() -> None:
     assert not violations, "Private SDK access in black-box tests:\n" + "\n".join(violations)
 
 
-# Public names that only infra2 uses: an App does not import them.
-INFRA2_ONLY_NAMES: dict[str, str] = {}
-
-
 def _used_sdk_imports(source: str, *, filename: str = "<string>") -> set[str]:
     """Return canonical ``module.name`` SDK imports that are actually referenced in ``source``."""
     tree = ast.parse(source, filename=filename)
@@ -417,8 +413,8 @@ def test_used_sdk_imports_ignores_unused_imports() -> None:
     assert _used_sdk_imports(sample) == {"storage.Postgres"}
 
 
-def test_every_public_name_has_a_todo_caller_or_an_infra2_only_reason() -> None:
-    """P3: `canary/todo` imports and references each public name, except INFRA2_ONLY_NAMES."""
+def test_every_public_name_has_a_todo_caller() -> None:
+    """P3: `canary/todo` imports and references every public SDK name."""
     imported: set[str] = set()
     # Top-level modules only: `canary/todo/tests` holds tests, not the App.
     for path in sorted((ROOT / "canary" / "todo").glob("*.py")):
@@ -428,12 +424,8 @@ def test_every_public_name_has_a_todo_caller_or_an_infra2_only_reason() -> None:
         for module in EXPECTED_MODULES
         for name in importlib.import_module(f"infra2_sdk.{module}").__all__
     }
-    rows = set(INFRA2_ONLY_NAMES)
-    assert public - imported == rows, (
-        "add a canary/todo caller, or an INFRA2_ONLY_NAMES row with its reason, for "
-        f"{sorted(public - imported - rows)}; delete the rows that todo uses now or that "
-        f"are no longer public: {sorted((rows & imported) | (rows - public))}"
-    )
+    missing = sorted(public - imported)
+    assert not missing, f"add a canary/todo caller for: {missing}"
 
 
 def test_runtime_env_key_matches_shared_env_yaml_and_port() -> None:

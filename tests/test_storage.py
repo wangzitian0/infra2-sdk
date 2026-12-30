@@ -957,26 +957,9 @@ def test_s3_put_and_get_bytes_sync_async_not_found_and_redaction(
         secret_access_key=secret_key,
     )
     with s3:
-        s3.put_bytes("reports/a.bin", b"\x00\x01hello", content_type="application/octet-stream")
-        assert s3.get_bytes("reports/a.bin") == b"\x00\x01hello"
-        assert objects[("bytes-bucket", "reports/a.bin")][1] == "application/octet-stream"
-        assert closed_bodies == 1
-
-        async def _roundtrip() -> bytes:
-            await s3.aput_bytes("avatars/u1.png", b"png-bytes", content_type="image/png")
-            return await s3.aget_bytes("avatars/u1.png")
-
-        assert asyncio.run(_roundtrip()) == b"png-bytes"
-        assert objects[("bytes-bucket", "avatars/u1.png")][1] == "image/png"
-        assert closed_bodies == 2
-
-        with pytest.raises(ValueError, match="key"):
-            s3.put_bytes("   ", b"x")
-        with pytest.raises(ValueError, match="key"):
-            s3.get_bytes("   ")
-
-        # #592: empty / whitespace-only keys are rejected with a message naming blank/empty,
-        # while non-blank keys keep leading/trailing spaces verbatim.
+        # Byte round-trips and trailing/leading space preservation are covered against the live
+        # `s3` stand-in in `test_live_s3_standin_bytes_round_trip` (#592). Here we keep only
+        # validation and offline/error-mapping checks that require no running stand-in.
         for bad_key in ("", "   ", "\t\n"):
             with pytest.raises(ValueError, match=r"empty|blank"):
                 s3.put_bytes(bad_key, b"x")
@@ -989,30 +972,10 @@ def test_s3_put_and_get_bytes_sync_async_not_found_and_redaction(
             with pytest.raises(ValueError, match=r"empty|blank"):
                 s3.presign_get(bad_key)
 
-        s3.put_bytes("doc/report", b"plain")
-        s3.put_bytes("doc/report ", b"trailing")
-        s3.put_bytes(" doc/report", b"leading")
-        assert s3.get_bytes("doc/report") == b"plain"
-        assert s3.get_bytes("doc/report ") == b"trailing"
-        assert s3.get_bytes(" doc/report") == b"leading"
-
-        async def _spaced_async() -> tuple[bytes, bytes, bytes]:
-            await s3.aput_bytes("async/k", b"a0")
-            await s3.aput_bytes("async/k ", b"a1")
-            await s3.aput_bytes(" async/k", b"a2")
-            return (
-                await s3.aget_bytes("async/k"),
-                await s3.aget_bytes("async/k "),
-                await s3.aget_bytes(" async/k"),
-            )
-
-        assert asyncio.run(_spaced_async()) == (b"a0", b"a1", b"a2")
-        assert objects[("bytes-bucket", "doc/report ")][0] == b"trailing"
-        assert objects[("bytes-bucket", " doc/report")][0] == b"leading"
-        assert objects[("bytes-bucket", "async/k ")][0] == b"a1"
-        assert objects[("bytes-bucket", " async/k")][0] == b"a2"
         assert "doc/report " in s3.presign_get("doc/report ")
         assert " doc/report" in s3.presign_get(" doc/report")
+        del closed_bodies
+        assert objects == {}
 
         with pytest.raises(S3NotFoundError) as nf_sync:
             s3.get_bytes("missing/object")

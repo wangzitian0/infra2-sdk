@@ -67,6 +67,27 @@ def test_the_http_app_names_a_missing_variable_and_a_failed_database(tmp_path: P
     assert _result(down) == "200 degraded postgres False"
 
 
+def test_storage_doc_example_compiles(tmp_path: Path) -> None:
+    """`docs/storage.md` `Postgres.async_session()` example imports and exposes coroutine (#505)."""
+    text = (ROOT / "docs/storage.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```python\n(.*?)```", text, flags=re.S)
+    assert blocks, "expected runnable python example in docs/storage.md"
+    block = next(b for b in blocks if "async_session" in b)
+    driver = (
+        "import inspect, example\n"
+        "assert inspect.iscoroutinefunction(example.create_and_fetch_item)\n"
+        "print('RESULT', 'ok')\n"
+    )
+    done = _run(
+        block,
+        driver,
+        tmp_path,
+        DATABASE_URL="postgresql://u:p@127.0.0.1:1/db",
+    )
+    assert done.returncode == 0, done.stderr[-500:]
+    assert _result(done) == "ok"
+
+
 def test_the_worker_reads_its_url_and_finishes(tmp_path: Path) -> None:
     class _Prices(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
