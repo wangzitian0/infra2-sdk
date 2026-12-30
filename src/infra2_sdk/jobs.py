@@ -374,7 +374,7 @@ async def _skip_flow_run(
     *,
     message: str,
     pf: Mapping[str, Any],
-) -> None:
+) -> bool:
     """Force a skipped scheduled run into ``CANCELLED`` (``name='Skipped'``)."""
     try:
         await client.set_flow_run_state(
@@ -382,8 +382,10 @@ async def _skip_flow_run(
             pf["Cancelled"](name="Skipped", message=message),
             force=True,
         )
+        return True
     except Exception as exc:  # noqa: BLE001 - keep poll/startup moving on transient errors
         LOGGER.warning("failed to mark run %s skipped: %s", run_id, redact_value(exc))
+        return False
 
 
 def _scheduled_run_time(run: Any) -> datetime | None:
@@ -407,34 +409,56 @@ async def _recover_scheduled_deployments(
             await client.delete_global_concurrency_limit_by_name(f"deployment:{raw_id}")
 
     dep_filter = pf["DeploymentFilter"](id=pf["DeploymentFilterId"](any_=dep_ids))
-    # In Prefect 3.9.9, Submitting() carries StateType.PENDING and Late() carries SCHEDULED.
-    unfinished = await client.read_flow_runs(
-        deployment_filter=dep_filter,
-        flow_run_filter=pf["FlowRunFilter"](
-            state=pf["FlowRunFilterState"](
-                type=pf["FlowRunFilterStateType"](
-                    any_=[
-                        pf["StateType"].RUNNING,
-                        pf["StateType"].PENDING,
-                        pf["StateType"].CANCELLING,
-                    ]
+    page_size = 200
+    seen_unfinished: set[str] = set()
+    unfinished_offset = 0
+    while True:
+        # In Prefect 3.9.9, Submitting() carries StateType.PENDING and Late() carries SCHEDULED.
+        unfinished = await client.read_flow_runs(
+            deployment_filter=dep_filter,
+            flow_run_filter=pf["FlowRunFilter"](
+                state=pf["FlowRunFilterState"](
+                    type=pf["FlowRunFilterStateType"](
+                        any_=[
+                            pf["StateType"].RUNNING,
+                            pf["StateType"].PENDING,
+                            pf["StateType"].CANCELLING,
+                        ]
+                    )
                 )
-            )
-        ),
-    )
-    for run in unfinished:
-        dep_key = str(getattr(run, "deployment_id", ""))
-        entry = sched_configs_by_dep_id.get(dep_key)
-        label = entry[1].kind if entry is not None else dep_key
-        LOGGER.warning("recovering orphaned scheduled run: kind=%s run_id=%s", label, run.id)
-        await client.set_flow_run_state(
-            run.id,
-            pf["Crashed"](message="Orphaned scheduled run recovered on worker startup"),
-            force=True,
+            ),
+            limit=page_size,
+            offset=unfinished_offset,
         )
+        if not unfinished:
+            break
+        crashed_in_page = 0
+        new_in_page = 0
+        for run in unfinished:
+            run_id_str = str(run.id)
+            if run_id_str in seen_unfinished:
+                continue
+            seen_unfinished.add(run_id_str)
+            new_in_page += 1
+            dep_key = str(getattr(run, "deployment_id", ""))
+            entry = sched_configs_by_dep_id.get(dep_key)
+            label = entry[1].kind if entry is not None else dep_key
+            LOGGER.warning("recovering orphaned scheduled run: kind=%s run_id=%s", label, run.id)
+            try:
+                await client.set_flow_run_state(
+                    run.id,
+                    pf["Crashed"](message="Orphaned scheduled run recovered on worker startup"),
+                    force=True,
+                )
+                crashed_in_page += 1
+            except Exception as exc:  # noqa: BLE001 - keep startup moving on transient errors
+                LOGGER.warning("failed to crash orphaned run %s: %s", run.id, redact_value(exc))
+        if len(unfinished) < page_size or new_in_page == 0:
+            break
+        unfinished_offset += len(unfinished) - crashed_in_page
 
     now_utc = datetime.now(UTC)
-    page_size = 200
+    seen_queued: set[str] = set()
     offset = 0
     while True:
         queued = await client.read_flow_runs(
@@ -450,7 +474,13 @@ async def _recover_scheduled_deployments(
         if not queued:
             break
         skipped_in_page = 0
+        new_in_page = 0
         for run in queued:
+            run_id_str = str(run.id)
+            if run_id_str in seen_queued:
+                continue
+            seen_queued.add(run_id_str)
+            new_in_page += 1
             dep_key = str(getattr(run, "deployment_id", ""))
             entry = sched_configs_by_dep_id.get(dep_key)
             if entry is None:
@@ -469,7 +499,7 @@ async def _recover_scheduled_deployments(
                     lag,
                     max_lateness or 0.0,
                 )
-                await _skip_flow_run(
+                if await _skip_flow_run(
                     client,
                     run.id,
                     message=(
@@ -477,9 +507,9 @@ async def _recover_scheduled_deployments(
                         f"(lag={lag:.2f}s > max={max_lateness or 0.0:.2f}s)"
                     ),
                     pf=pf,
-                )
-                skipped_in_page += 1
-        if len(queued) < page_size:
+                ):
+                    skipped_in_page += 1
+        if len(queued) < page_size or new_in_page == 0:
             break
         offset += len(queued) - skipped_in_page
 
@@ -631,8 +661,13 @@ def _make_concurrent_runner(
             enter = getattr(super(), "__aenter__", None)
             result = await enter() if enter is not None else self
             poller = getattr(self, "_scheduled_run_poller", None)
-            if scheduled_configs and pf is not None and poller is not None:
-                _install_scheduled_poller_guard(poller, scheduled_configs, pf)
+            if scheduled_configs and pf is not None:
+                if poller is not None:
+                    _install_scheduled_poller_guard(poller, scheduled_configs, pf)
+                else:
+                    LOGGER.warning(
+                        "scheduled poller guard not installed: runner has no _scheduled_run_poller"
+                    )
             return result
 
         async def cancel_all(self) -> None:
