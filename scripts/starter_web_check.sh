@@ -170,9 +170,22 @@ async def create_item(
 # Insert before `def main()` / `if __name__ == "__main__":` so `python app.py` mounts /api/auth.
 app_py.write_text(source.replace(anchor, auth_block + anchor), encoding="utf-8")
 
+schema_py = app / "schema.py"
+schema_src = schema_py.read_text(encoding="utf-8")
+schema_py.write_text(
+    schema_src
+    + """
+from infra2_sdk.auth import Auth  # noqa: E402
+
+for _auth_table in Auth.metadata.sorted_tables:
+    _auth_table.to_metadata(METADATA)
+""",
+    encoding="utf-8",
+)
+
 migration = app / "migrations" / "versions" / "0002_users.py"
 migration.write_text(
-    '''"""Add users table for infra2_sdk.auth.
+    '''"""Add auth tables from Auth.metadata.
 
 Revision ID: 0002_users
 Revises: 0001_items
@@ -181,6 +194,7 @@ Revises: 0001_items
 from __future__ import annotations
 
 from alembic import op
+from infra2_sdk.auth import Auth
 
 revision = "0002_users"
 down_revision = "0001_items"
@@ -189,24 +203,11 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.execute(
-        """
-        CREATE TABLE users (
-            id              uuid PRIMARY KEY,
-            email           text NOT NULL,
-            hashed_password text NOT NULL,
-            is_active       boolean NOT NULL DEFAULT true,
-            is_superuser    boolean NOT NULL DEFAULT false,
-            is_verified     boolean NOT NULL DEFAULT false,
-            display_name    text NOT NULL
-        );
-        CREATE UNIQUE INDEX ix_users_email_lower ON users (lower(email));
-        """
-    )
+    Auth.metadata.create_all(bind=op.get_bind())
 
 
 def downgrade() -> None:
-    op.execute("DROP TABLE users")
+    Auth.metadata.drop_all(bind=op.get_bind())
 ''',
     encoding="utf-8",
 )
