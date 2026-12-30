@@ -826,19 +826,9 @@ def _build(
         wait = max(1, math.ceil(retry_after))
         raise HTTPException(429, detail="Too many attempts", headers={"Retry-After": str(wait)})
 
-    async def revoke_all_api_keys(
-        user_id: uuid.UUID,
-        *,
-        end_sessions: Callable[[], Awaitable[None]] | None = None,
-    ) -> None:
-        """Revoke every active personal API key belonging to ``user_id``.
-
-        When ``end_sessions`` is given, it runs while the account row ``FOR UPDATE`` lock is
-        held so concurrent key creation sees ended sessions. API key revocations commit before
-        any session-store exception is re-raised.
-        """
+    async def revoke_all_api_keys(user_id: uuid.UUID) -> None:
+        """Revoke every active personal API key belonging to ``user_id``."""
         now = datetime.now(UTC)
-        session_exc: BaseException | None = None
         try:
             async with database()() as session:
                 # Lock the account row so revocation serializes with concurrent key creation.
@@ -850,18 +840,11 @@ def _build(
                     .where(ApiKey.user_id == user_id, ApiKey.revoked_at.is_(None))
                     .values(revoked_at=now)
                 )
-                if end_sessions is not None:
-                    try:
-                        await end_sessions()
-                    except BaseException as exc:
-                        session_exc = exc
                 await session.commit()
         except Exception as exc:
             if not _is_unavailable(exc):
                 raise
             raise unavailable(exc, resolve_db_url()) from None
-        if session_exc is not None:
-            raise session_exc
 
     class Table(library_db.SQLAlchemyUserDatabase):
         """The library's adapter. A database that does not answer is 503, not 500, and a password
@@ -1172,8 +1155,12 @@ def _build(
             await super().on_after_login(user, request, response)
 
         async def on_after_reset_password(self, user: Any, request: Any = None) -> None:
-            stored = await sessions()
-            await revoke_all_api_keys(user.id, end_sessions=lambda: stored.end_all(user.id))
+            # Revoke before (so Redis outages cannot leave pre-existing keys live or wipe
+            # sessions on PG commit failure), end sessions with no DB lock held, then revoke
+            # again to sweep any key created before end_all finished.
+            await revoke_all_api_keys(user.id)
+            await (await sessions()).end_all(user.id)
+            await revoke_all_api_keys(user.id)
             _event("password_reset", user.id)
             await super().on_after_reset_password(user, request)
 
@@ -2116,9 +2103,12 @@ def _build(
 
     @dual_router.post("/logout-all", status_code=204, response_model=None)
     async def sign_out_everywhere(request: Request, user: Signed, stored: Stored) -> Any:
-        # Revoke API keys and end Redis sessions under one account row lock so key creation
-        # cannot commit a new key for a session that logout-all is ending.
-        await revoke_all_api_keys(user.id, end_sessions=lambda: stored.end_all(user.id))
+        # Commit key revocations before Redis (so Redis failure cannot leave keys active and PG
+        # failure cannot wipe sessions), end sessions with no DB lock held, then revoke once more
+        # so any key committed before end_all finished is revoked before 204 returns.
+        await revoke_all_api_keys(user.id)
+        await stored.end_all(user.id)
+        await revoke_all_api_keys(user.id)
         _event("signed_out_everywhere", user.id)
         if has_bearer(request):
             return fastapi.Response(status_code=204)
