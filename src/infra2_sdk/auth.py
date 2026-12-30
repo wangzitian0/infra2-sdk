@@ -32,9 +32,8 @@ from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt
 
-from infra2_sdk._core import ContractModel, redact_value, require_optional
+from infra2_sdk._core import ContractModel, ProbeResult, redact_value, require_optional
 from infra2_sdk.http import KeyedRateLimiter
-from infra2_sdk.service import ProbeResult
 from infra2_sdk.storage import Postgres, Redis, unavailable_store
 
 __all__ = ("Auth", "AuthUser")
@@ -205,6 +204,7 @@ class Auth:
         start = time.monotonic()
         failures: list[str] = []
         pg: Postgres | None = None
+        raw_db = ""
         try:
             if self._postgres_source is not None:
                 pg = (
@@ -216,7 +216,7 @@ class Auth:
                 raw_db = self._database_url_source().strip()
                 pg = Postgres(url=raw_db) if raw_db else None
         except Exception as exc:  # noqa: BLE001
-            failures.append(f"postgres: {redact_value(exc)}")
+            failures.append(f"postgres: {redact_value(exc, extra_secrets=(raw_db,))}")
             pg = None
         if pg is None and not failures:
             failures.append("postgres: not configured")
@@ -226,18 +226,22 @@ class Auth:
                 failures.append(f"postgres: {pg_res.detail}")
 
         rd: Redis | None = None
+        raw_redis = ""
         try:
             raw_redis = self._redis_url_source().strip()
             rd = (
                 Redis(url=raw_redis, connect_timeout=2.0, socket_timeout=2.0) if raw_redis else None
             )
         except Exception as exc:  # noqa: BLE001
-            failures.append(f"redis: {redact_value(exc)}")
+            failures.append(f"redis: {redact_value(exc, extra_secrets=(raw_redis,))}")
             rd = None
         if rd is None and not any(item.startswith("redis:") for item in failures):
             failures.append("redis: not configured")
         elif rd is not None:
-            rd_res = rd.probe(name="redis")
+            try:
+                rd_res = rd.probe(name="redis", pooled=False)
+            finally:
+                rd.close()
             if not rd_res.ok:
                 failures.append(f"redis: {rd_res.detail}")
 
