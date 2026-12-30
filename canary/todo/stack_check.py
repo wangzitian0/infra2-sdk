@@ -133,10 +133,32 @@ def _json_post(url: str, payload: object) -> object:
         return json.loads(resp.read().decode())
 
 
+def _completed_scheduled_run_ids() -> set[str]:
+    """Return IDs of completed ``auto_scheduled`` runs currently recorded by Prefect."""
+    deployment = _json_get(f"{PREFECT}/deployments/name/{SCHEDULED_DEPLOYMENT}")
+    deployment_id = deployment.get("id")
+    if not deployment_id:
+        raise ValueError(f"deployment missing id: {deployment}")
+    runs = _json_post(
+        f"{PREFECT}/flow_runs/filter",
+        {
+            "deployments": {"id": {"any_": [deployment_id]}},
+            "flow_runs": {"state": {"type": {"any_": ["COMPLETED"]}}},
+            "sort": "END_TIME_DESC",
+            "limit": 50,
+        },
+    )
+    return {
+        str(run["id"])
+        for run in (runs if isinstance(runs, list) else [])
+        if run.get("auto_scheduled") is True and (run.get("state") or {}).get("type") == "COMPLETED"
+    }
+
+
 def check_scheduled_job(
     compose: list[str],
     *,
-    timeout_seconds: float = 30.0,
+    timeout_seconds: float = 45.0,
     seen_completed_ids: set[str] | None = None,
     dump_logs_on_failure: bool = True,
 ) -> set[str]:
@@ -370,6 +392,26 @@ def check_app(compose: list[str]) -> None:
     print("stack: worker ok")
 
     # Resident worker loop handles SIGTERM cleanly inside the container and exits 0.
+    resident_driver = (
+        "import signal, subprocess, sys\n"
+        "p = subprocess.Popen(\n"
+        "    [sys.executable, '-u', '/app/worker.py', '--interval', '1'],\n"
+        "    stdout=subprocess.PIPE,\n"
+        "    text=True,\n"
+        ")\n"
+        "assert p.stdout is not None\n"
+        "saw_tick = False\n"
+        "for line in p.stdout:\n"
+        "    sys.stdout.write(line)\n"
+        "    sys.stdout.flush()\n"
+        "    if '\"health_url\"' in line:\n"
+        "        saw_tick = True\n"
+        "        p.send_signal(signal.SIGTERM)\n"
+        "        break\n"
+        "sys.stdout.write(p.stdout.read())\n"
+        "rc = p.wait(timeout=15)\n"
+        "sys.exit(rc if saw_tick else (rc or 1))\n"
+    )
     resident = subprocess.run(
         [
             *compose,
@@ -378,14 +420,14 @@ def check_app(compose: list[str]) -> None:
             "-e",
             "OTEL_SERVICE_NAME=platform-todo-worker",
             "app",
-            "sh",
+            "python",
             "-c",
-            'python /app/worker.py --interval 1 & pid=$!; sleep 2; kill -TERM "$pid"; wait "$pid"',
+            resident_driver,
         ],
         capture_output=True,
         text=True,
         check=True,
-        timeout=30,
+        timeout=60,
     )
     resident_records = [json.loads(line) for line in resident.stdout.splitlines() if line.strip()]
     assert any(r.get("ok") is True for r in resident_records), resident.stdout
@@ -666,14 +708,15 @@ def main() -> int:
         up.check_returncode()
         check_app(compose)
         check_journey(compose)
-        completed = check_scheduled_job(compose)
+        check_scheduled_job(compose)
         subprocess.run([*compose, "stop", "reminders"], check=True, timeout=60)
         try:
+            completed_at_stop = _completed_scheduled_run_ids()
             try:
                 check_scheduled_job(
                     compose,
-                    timeout_seconds=7.0,
-                    seen_completed_ids=completed,
+                    timeout_seconds=8.0,
+                    seen_completed_ids=completed_at_stop,
                     dump_logs_on_failure=False,
                 )
             except SystemExit:
@@ -684,7 +727,7 @@ def main() -> int:
                 raise SystemExit("stack: scheduled job completed while reminders was stopped")
         finally:
             subprocess.run([*compose, "start", "reminders"], check=True, timeout=60)
-        check_scheduled_job(compose, seen_completed_ids=completed)
+        check_scheduled_job(compose, seen_completed_ids=completed_at_stop)
         check_llm_standin()
         check_smoke()
         check_gate()

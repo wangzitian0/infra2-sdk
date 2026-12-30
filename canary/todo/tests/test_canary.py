@@ -647,7 +647,8 @@ def test_check_s3_executes_real_http_get_on_presigned_url_and_cleans_up(
 
 
 def test_worker_interval_stops_cleanly_on_sigterm(monkeypatch) -> None:
-    """worker.py --interval runs ticks and exits 0 cleanly on SIGTERM."""
+    """worker.py --interval runs ticks and exits 0 cleanly on SIGTERM (during tick or init)."""
+    import contextlib
     import os
     import signal
     import threading
@@ -664,6 +665,24 @@ def test_worker_interval_stops_cleanly_on_sigterm(monkeypatch) -> None:
     monkeypatch.setattr(worker, "run_once", _tick)
     assert worker.main(["--interval", "1.0", "--health-url", "http://127.0.0.1:8000/health"]) == 0
     assert calls >= 1
+
+    # SIGTERM arriving during Telemetry.init must still be caught and exit 0.
+    init_calls = 0
+
+    @contextlib.contextmanager
+    def _sigterm_during_init(*_args: Any, **_kwargs: Any):
+        os.kill(os.getpid(), signal.SIGTERM)
+        yield
+
+    def _no_tick(*, health_url: str) -> dict[str, Any]:
+        nonlocal init_calls
+        init_calls += 1
+        return {"ok": True, "health_url": health_url}
+
+    monkeypatch.setattr(worker.Telemetry, "init", _sigterm_during_init)
+    monkeypatch.setattr(worker, "run_once", _no_tick)
+    assert worker.main(["--interval", "1.0", "--health-url", "http://127.0.0.1:8000/health"]) == 0
+    assert init_calls == 0
 
 
 def _stub_gating(monkeypatch, todo_mod, *, delay: float = 0.05, **outcomes: str) -> list[str]:

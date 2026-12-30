@@ -125,29 +125,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     def _handle_stop(_signum: int, _frame: Any) -> None:
         stop_event.set()
 
-    with Telemetry.init(f"{cfg.canary_service_name}-worker", manifest=manifest):
-        if interval == 0.0:
-            worker_mode = "once" if args.once else "single"
-            with bind_log_context(worker_mode=worker_mode):
-                result = run_once(health_url=health_url)
-            print(json.dumps(result), flush=True)
-            return 0 if result["ok"] else 1
-
+    if interval > 0.0:
         for sig in (signal.SIGTERM, signal.SIGINT):
             with contextlib.suppress(ValueError):
                 prev_handlers[sig] = signal.signal(sig, _handle_stop)
-        try:
+    try:
+        with Telemetry.init(f"{cfg.canary_service_name}-worker", manifest=manifest):
+            if interval == 0.0:
+                worker_mode = "once" if args.once else "single"
+                with bind_log_context(worker_mode=worker_mode):
+                    result = run_once(health_url=health_url)
+                print(json.dumps(result), flush=True)
+                return 0 if result["ok"] else 1
+
+            # Telemetry.__enter__ installs a SIGTERM handler that exits 143; restore
+            # _handle_stop inside the block so the resident loop exits 0 cleanly.
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                with contextlib.suppress(ValueError):
+                    signal.signal(sig, _handle_stop)
             with bind_log_context(worker_mode="interval"):
                 while not stop_event.is_set():
                     result = run_once(health_url=health_url)
                     print(json.dumps(result), flush=True)
                     if stop_event.wait(interval):
                         break
-        finally:
-            for sig, handler in prev_handlers.items():
-                with contextlib.suppress(ValueError):
-                    signal.signal(sig, handler)
-        return 0
+            return 0
+    finally:
+        for sig, handler in prev_handlers.items():
+            with contextlib.suppress(ValueError):
+                signal.signal(sig, handler)
 
 
 if __name__ == "__main__":  # pragma: no cover
