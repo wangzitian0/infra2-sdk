@@ -803,25 +803,51 @@ def test_devenv_env_defaults_match_testkit_app_and_devcontainers_avoid_copies() 
     assert starter_dc["postCreateCommand"] == "uv sync && uv run alembic upgrade head"
 
 
-def test_sandbox_cli_validation_and_mock_lifecycle(tmp_path: Path) -> None:
-    """Validate sandbox IDs, TTLs, missing-env non-zero exit, and mock docker lifecycle."""
-    bad_id = subprocess.run(
-        [*CLI, "sandbox", "up", "--id", "Bad ID!"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bad_id.returncode == 2
-    assert "invalid sandbox id" in bad_id.stderr
+def _run_testkit_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    _capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    import runpy
+    import tempfile
 
-    bad_ttl = subprocess.run(
-        [*CLI, "sandbox", "up", "--id", "ok-1", "--ttl", "0h"],
-        capture_output=True,
-        text=True,
-        check=False,
+    if env is not None:
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "argv", ["infra2_sdk.testkit", *argv])
+    with (
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8") as out_fh,
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8") as err_fh,
+    ):
+        monkeypatch.setattr(sys, "stdout", out_fh)
+        monkeypatch.setattr(sys, "stderr", err_fh)
+        try:
+            runpy.run_module("infra2_sdk.testkit", run_name="__main__")
+            code = 0
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else (1 if exc.code else 0)
+        out_fh.seek(0)
+        err_fh.seek(0)
+        return code, out_fh.read(), err_fh.read()
+
+
+def test_sandbox_cli_validation_and_mock_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Validate sandbox IDs, TTLs, missing-env non-zero exit, and mock docker lifecycle."""
+    code, _, err = _run_testkit_cli(monkeypatch, capsys, ["sandbox", "up", "--id", "Bad ID!"])
+    assert code == 2
+    assert "invalid sandbox id" in err
+
+    code, _, err = _run_testkit_cli(
+        monkeypatch, capsys, ["sandbox", "up", "--id", "ok-1", "--ttl", "0h"]
     )
-    assert bad_ttl.returncode == 2
-    assert "invalid TTL" in bad_ttl.stderr
+    assert code == 2
+    assert "invalid TTL" in err
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -880,52 +906,41 @@ elif args[:2] == ["network", "inspect"]:
         encoding="utf-8",
     )
     docker.chmod(0o755)
-    env = os.environ | {"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}
+    env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}
 
-    missing = subprocess.run(
-        [*CLI, "sandbox", "env", "--id", "missing"],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
+    code, _, err = _run_testkit_cli(
+        monkeypatch, capsys, ["sandbox", "env", "--id", "missing"], env=env
     )
-    assert missing.returncode == 1
-    assert "not running" in missing.stderr
+    assert code == 1
+    assert "not running" in err
 
-    listed = subprocess.run(
-        [*CLI, "sandbox", "list", "--json"],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-    )
-    items = json.loads(listed.stdout)
+    code, out, _ = _run_testkit_cli(monkeypatch, capsys, ["sandbox", "list", "--json"], env=env)
+    assert code == 0
+    items = json.loads(out)
     assert len(items) == 1
     assert items[0]["id"] == "demo1"
     assert items[0]["expired"] is True
 
-    shown = subprocess.run(
-        [*CLI, "sandbox", "env", "--id", "demo1", "--json"],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
+    code, out, _ = _run_testkit_cli(monkeypatch, capsys, ["sandbox", "list"], env=env)
+    assert code == 0
+    assert "demo1 project=infra2-sandbox-demo1 state=expired" in out
+
+    code, out, _ = _run_testkit_cli(
+        monkeypatch, capsys, ["sandbox", "env", "--id", "demo1", "--json"], env=env
     )
-    resolved = json.loads(shown.stdout)
+    assert code == 0
+    resolved = json.loads(out)
     assert resolved["ENVIRONMENT"] == "sandbox"
     assert resolved["TESTKIT_POSTGRES_PORT"] == "45432"
     assert resolved["TESTKIT_PUBLIC_HOST"] == "100.64.0.9"
     assert resolved["DATABASE_URL"].endswith("@127.0.0.1:45432/testkit")
 
     state_file.write_text("", encoding="utf-8")
-    reaped = subprocess.run(
-        [*CLI, "sandbox", "reap", "--now", "200", "--json"],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
+    code, out, _ = _run_testkit_cli(
+        monkeypatch, capsys, ["sandbox", "reap", "--now", "200", "--json"], env=env
     )
-    assert json.loads(reaped.stdout) == {"reaped": ["demo1"]}
+    assert code == 0
+    assert json.loads(out) == {"reaped": ["demo1"]}
     calls = [json.loads(line) for line in state_file.read_text(encoding="utf-8").splitlines()]
     assert ["rm", "-f", "-v", "cid-1"] in calls
     assert ["network", "rm", "net-1"] in calls
@@ -937,7 +952,11 @@ elif args[:2] == ["network", "inspect"]:
         ):
             assert "label=com.infra2_sdk.sandbox.id" in cmd
 
-    # Verify TESTKIT_CORS_ORIGINS rejects bare `*`, injects into otlp, and IPv6 hosts bracket.
+    code, out, _ = _run_testkit_cli(monkeypatch, capsys, ["sandbox", "down", "--id", "demo1"])
+    assert code == 0
+    assert out == ""
+
+    # Verify TESTKIT_CORS_ORIGINS rejects bare `*` and `$`, injects into otlp, brackets IPv6.
     docker_up = fake_bin / "docker"
     docker_up.write_text(
         f"""#!/usr/bin/env python3
@@ -983,11 +1002,12 @@ elif args[:1] == ["inspect"]:
     docker_up.chmod(0o755)
     up_env = env | {
         "COMPOSE_PROFILES": "mail",
-        "TESTKIT_CORS_ORIGINS": "*,https://ok.example.test",
+        "TESTKIT_CORS_ORIGINS": "*,http://a${VAR}.test,https://ok.example.test",
     }
-    up_res = subprocess.run(
+    code, out, _ = _run_testkit_cli(
+        monkeypatch,
+        capsys,
         [
-            *CLI,
             "sandbox",
             "up",
             "otlp",
@@ -999,13 +1019,12 @@ elif args[:1] == ["inspect"]:
             "*",
             "--json",
         ],
-        capture_output=True,
-        text=True,
         env=up_env,
-        check=True,
     )
+    assert code == 0
     captured = json.loads((tmp_path / "up_env.json").read_text(encoding="utf-8"))
     assert "*" not in captured["TESTKIT_CORS_ORIGINS"].split(",")
+    assert "http://a${VAR}.test" not in captured["TESTKIT_CORS_ORIGINS"].split(",")
     assert "https://ok.example.test" in captured["TESTKIT_CORS_ORIGINS"].split(",")
     assert "http://[::1]:*" in captured["TESTKIT_CORS_ORIGINS"].split(",")
     otel_cfg = captured["override"]["services"]["otlp"]["environment"]["TESTKIT_OTELCOL"]
@@ -1016,7 +1035,8 @@ elif args[:1] == ["inspect"]:
     assert captured["S3_PUBLIC_ENDPOINT"].startswith("http://[::1]:")
     assert set(captured["override"].get("volumes", {})) == {"data-vol"}
     assert set(captured["override"].get("networks", {})) == {"default"}
-    assert json.loads(up_res.stdout)["S3_PUBLIC_ENDPOINT"] == "http://[::1]:49000"
+    assert json.loads(out)["S3_PUBLIC_ENDPOINT"] == "http://[::1]:49000"
+
     # Also verify non-127.0.0.1 --bind-host emits YAML `ports: !override` replacing default IP.
     test_compose = tmp_path / "bind.yaml"
     test_compose.write_text(
@@ -1032,7 +1052,8 @@ args = sys.argv[1:]
 if "config" in args and "--format" in args:
     print(json.dumps({{
         "services": {{"postgres": {{"ports": [
-            {{"target": 5432, "published": "45432", "protocol": "tcp"}}
+            {{"target": 5432, "published": "45432", "protocol": "tcp"}},
+            {{"target": 5432, "published": "45433", "protocol": "udp"}}
         ]}}}},
         "volumes": {{"postgres-data": {{}}}},
         "networks": {{"default": {{}}}},
@@ -1061,9 +1082,12 @@ elif args[:1] == ["inspect"]:
         encoding="utf-8",
     )
     docker_up.chmod(0o755)
-    bind_res = subprocess.run(
+    monkeypatch.delenv("TESTKIT_CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("COMPOSE_PROFILES", raising=False)
+    code, out, _ = _run_testkit_cli(
+        monkeypatch,
+        capsys,
         [
-            *CLI,
             "sandbox",
             "up",
             "-f",
@@ -1077,12 +1101,11 @@ elif args[:1] == ["inspect"]:
             "100.64.0.5",
             "--json",
         ],
-        capture_output=True,
-        text=True,
         env=env,
-        check=True,
     )
+    assert code == 0
     ov_text = (tmp_path / "bind_override.yaml").read_text(encoding="utf-8")
     assert "ports: !override" in ov_text
     assert '"host_ip": "0.0.0.0"' in ov_text
-    assert json.loads(bind_res.stdout)["TESTKIT_PUBLIC_HOST"] == "100.64.0.5"
+    assert '"published": "45433", "target": 5432, "protocol": "udp"' in ov_text
+    assert json.loads(out)["TESTKIT_PUBLIC_HOST"] == "100.64.0.5"

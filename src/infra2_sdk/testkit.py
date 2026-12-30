@@ -737,7 +737,7 @@ def _sanitize_cors_origins(raw_items: Sequence[str]) -> list[str]:
             origin = item.strip().rstrip("/")
             if not origin or origin == "*":
                 continue
-            if any(ord(ch) <= 32 or ch in {'"', "'", "\\"} for ch in origin):
+            if any(ord(ch) <= 32 or ch in {'"', "'", "\\", "$"} for ch in origin):
                 continue
             is_port_wildcard = origin.endswith(":*")
             check_url = origin[:-2] if is_port_wildcard else origin
@@ -1097,10 +1097,13 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
     except ValueError as exc:
         parser.error(str(exc))
     bind_host = (args.bind_host or os.environ.get("TESTKIT_BIND_HOST", "") or "127.0.0.1").strip()
+    default_public_host = (
+        "127.0.0.1"
+        if bind_host == "0.0.0.0"
+        else ("::1" if bind_host in {"::", "[::]"} else bind_host)
+    )
     public_host = (
-        args.public_host
-        or os.environ.get("TESTKIT_PUBLIC_HOST", "")
-        or ("127.0.0.1" if bind_host == "0.0.0.0" else bind_host)
+        args.public_host or os.environ.get("TESTKIT_PUBLIC_HOST", "") or default_public_host
     ).strip()
 
     explicit_files = list(args.file)
@@ -1222,8 +1225,13 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
                 if not isinstance(entry, Mapping):
                     continue
                 target = entry.get("target")
+                protocol = str(entry.get("protocol") or "tcp").lower()
                 published = str(entry.get("published") or "")
-                env_key = _SANDBOX_SERVICE_PORT_MAP.get((svc_name, f"{target}/tcp"))
+                env_key = (
+                    _SANDBOX_SERVICE_PORT_MAP.get((svc_name, f"{target}/tcp"))
+                    if protocol == "tcp"
+                    else None
+                )
                 if env_key and env_key in run_env:
                     published = run_env[env_key]
                 rewritten.append(
@@ -1231,7 +1239,7 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
                         "host_ip": bind_host.strip("[]"),
                         "published": published,
                         "target": target,
-                        "protocol": str(entry.get("protocol") or "tcp"),
+                        "protocol": protocol,
                     }
                 )
             if rewritten:
