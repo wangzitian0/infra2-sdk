@@ -1627,25 +1627,24 @@ def test_serve_proxy_headers_default_untrusted_cidr_star_and_lazy_dns(
     captured: dict[str, Any] = {}
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: captured.update({"app": app, **kw}))
 
-    def _capture_serve(environ: dict[str, str]) -> Any:
+    def _capture_serve(environ: dict[str, str], **kwargs: Any) -> tuple[Any, list[tuple[str, str]]]:
         captured.clear()
-        seen: list[tuple[str, int]] = []
+        seen: list[tuple[str, str]] = []
 
         async def inner(scope: Any, _receive: Any, _send: Any) -> None:
-            seen.append(scope["client"])
+            seen.append((scope.get("scheme", "http"), scope["client"][0]))
 
-        serve(inner, environ=environ)
-        assert captured["proxy_headers"] is False
+        serve(inner, environ=environ, **kwargs)
         return captured["app"], seen
 
     async def _invoke(
         wrapped: Any,
-        seen: list[tuple[str, int]],
+        seen: list[tuple[str, str]],
         peer: tuple[str, int],
         headers: list[tuple[bytes, bytes]],
-    ) -> tuple[str, int]:
+    ) -> tuple[str, str]:
         seen.clear()
-        scope = {"type": "http", "client": peer, "headers": headers}
+        scope = {"type": "http", "scheme": "http", "client": peer, "headers": headers}
 
         async def _recv() -> dict[str, Any]:
             return {"type": "http.request", "body": b"", "more_body": False}
@@ -1657,45 +1656,37 @@ def test_serve_proxy_headers_default_untrusted_cidr_star_and_lazy_dns(
         assert len(seen) == 1
         return seen[0]
 
-    # Default empty FORWARDED_ALLOW_IPS trusts NO proxy (even 127.0.0.1).
-    wrapped, seen = _capture_serve({})
-    assert asyncio.run(
-        _invoke(wrapped, seen, ("127.0.0.1", 5000), [(b"x-forwarded-for", b"203.0.113.9")])
-    ) == ("127.0.0.1", 5000)
+    # Default unset FORWARDED_ALLOW_IPS matches v4.19.8 ("127.0.0.1,::1") via uvicorn directly.
+    _capture_serve({})
+    assert captured["forwarded_allow_ips"] == "127.0.0.1,::1"
+    assert "proxy_headers" not in captured
 
-    # CIDR + literal + duplicate XFF headers: picks rightmost untrusted valid IP.
-    wrapped, seen = _capture_serve({"FORWARDED_ALLOW_IPS": "10.0.0.0/8, 192.0.2.1"})
-    assert asyncio.run(
-        _invoke(
-            wrapped,
-            seen,
-            ("::ffff:10.0.0.2", 4000),
-            [
-                (b"x-forwarded-for", b"203.0.113.99"),
-                (b"x-forwarded-for", b"198.51.100.7, 10.0.0.3"),
-            ],
-        )
-    ) == ("198.51.100.7", 4000)
-    # Untrusted peer is never overwritten.
-    assert asyncio.run(
-        _invoke(wrapped, seen, ("172.18.0.1", 4000), [(b"x-forwarded-for", b"198.51.100.7")])
-    ) == ("172.18.0.1", 4000)
-    # Invalid trailing entry stops walk safely (keeps peer).
-    assert asyncio.run(
-        _invoke(
-            wrapped, seen, ("10.0.0.2", 4000), [(b"x-forwarded-for", b"198.51.100.7, not-an-ip")]
-        )
-    ) == ("10.0.0.2", 4000)
+    # Explicit empty string trusts NO proxy.
+    _capture_serve({"FORWARDED_ALLOW_IPS": ""})
+    assert captured["forwarded_allow_ips"] == ""
+    assert "proxy_headers" not in captured
 
-    # Wildcard `*`: picks leftmost valid IP.
-    wrapped, seen = _capture_serve({"FORWARDED_ALLOW_IPS": "*"})
-    assert asyncio.run(
-        _invoke(
-            wrapped, seen, ("172.18.0.5", 4000), [(b"x-forwarded-for", b"203.0.113.5, 10.0.0.1")]
-        )
-    ) == ("203.0.113.5", 4000)
+    # Static CIDR + literal passed directly to uvicorn (app object untouched).
+    sentinel_inner = FastAPI()
+    captured.clear()
+    serve(sentinel_inner, environ={"FORWARDED_ALLOW_IPS": "10.0.0.0/8, 192.0.2.1"})
+    assert captured["app"] is sentinel_inner
+    assert captured["forwarded_allow_ips"] == "10.0.0.0/8,192.0.2.1"
 
-    # Lazy short-TTL (2s) DNS hostname resolution: starts unresolved, then resolves web IP.
+    # Wildcard `*` passed directly to uvicorn even alongside hostnames.
+    captured.clear()
+    serve("pkg:app", environ={"FORWARDED_ALLOW_IPS": "web, *"})
+    assert captured["app"] == "pkg:app"
+    assert "*" in captured["forwarded_allow_ips"].split(",")
+
+    # proxy_headers=False is forwarded untouched to uvicorn, ignoring FORWARDED_ALLOW_IPS=*.
+    captured.clear()
+    serve("pkg:app", environ={"FORWARDED_ALLOW_IPS": "*"}, proxy_headers=False)
+    assert captured["app"] == "pkg:app"
+    assert captured["proxy_headers"] is False
+    assert "forwarded_allow_ips" not in captured
+
+    # Lazy short-TTL (2s) DNS hostname resolution updates BOTH scheme and client via uvicorn.
     clock = [100.0]
     dns_answers: list[str | None] = [None]
     dns_calls = [0]
@@ -1715,33 +1706,173 @@ def test_serve_proxy_headers_default_untrusted_cidr_star_and_lazy_dns(
     monkeypatch.setattr("infra2_sdk.service.socket.getaddrinfo", _fake_getaddrinfo)
 
     wrapped, seen = _capture_serve({"FORWARDED_ALLOW_IPS": "web"})
+    assert captured["proxy_headers"] is False
+    hdrs = [
+        (b"x-forwarded-proto", b"https"),
+        (b"x-forwarded-for", b"198.51.100.1"),
+    ]
     # Unresolved -> host gateway rejected, result cached for 2s.
-    assert asyncio.run(
-        _invoke(wrapped, seen, ("172.18.0.1", 4000), [(b"x-forwarded-for", b"198.51.100.1")])
-    ) == ("172.18.0.1", 4000)
+    assert asyncio.run(_invoke(wrapped, seen, ("172.18.0.1", 4000), hdrs)) == (
+        "http",
+        "172.18.0.1",
+    )
     assert dns_calls[0] == 1
     # Still within 2s TTL -> cache hit.
     dns_answers[0] = "172.18.0.5"
     clock[0] = 101.0
-    assert asyncio.run(
-        _invoke(wrapped, seen, ("172.18.0.5", 4000), [(b"x-forwarded-for", b"198.51.100.1")])
-    ) == ("172.18.0.5", 4000)
+    assert asyncio.run(_invoke(wrapped, seen, ("::ffff:172.18.0.5", 4000), hdrs)) == (
+        "http",
+        "172.18.0.5",
+    )
     assert dns_calls[0] == 1
-    # Past 2s TTL -> re-resolves: trusts web container IP, still rejects host gateway.
+    # Past 2s TTL -> re-resolves: trusts dual-stack web IP for BOTH scheme and client.
     clock[0] = 103.0
-    assert asyncio.run(
-        _invoke(wrapped, seen, ("172.18.0.5", 4000), [(b"x-forwarded-for", b"198.51.100.1")])
-    ) == ("198.51.100.1", 4000)
+    assert asyncio.run(_invoke(wrapped, seen, ("::ffff:172.18.0.5", 4000), hdrs)) == (
+        "https",
+        "198.51.100.1",
+    )
     assert dns_calls[0] == 2
-    assert asyncio.run(
-        _invoke(wrapped, seen, ("172.18.0.1", 4000), [(b"x-forwarded-for", b"198.51.100.1")])
-    ) == ("172.18.0.1", 4000)
+    assert asyncio.run(_invoke(wrapped, seen, ("172.18.0.1", 4000), hdrs)) == (
+        "http",
+        "172.18.0.1",
+    )
     assert dns_calls[0] == 2
 
-    # Explicit forwarded_allow_ips kwarg bypasses env middleware wrapping.
+    # Explicit forwarded_allow_ips kwarg overrides env.
     captured.clear()
     sentinel_app = FastAPI()
-    serve(sentinel_app, forwarded_allow_ips="10.0.0.1")
+    serve(sentinel_app, environ={"FORWARDED_ALLOW_IPS": "*"}, forwarded_allow_ips="10.0.0.1")
     assert captured["app"] is sentinel_app
     assert captured["forwarded_allow_ips"] == "10.0.0.1"
-    assert "proxy_headers" not in captured
+
+
+def test_serve_real_server_proxy_headers_scheme_import_string_and_defaults(
+    tmp_path: Any,
+) -> None:
+    """Real uvicorn TCP servers verify #671: scheme, import strings, proxy_headers, and default."""
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    import httpx
+
+    mod_file = tmp_path / "sample_proxy_app.py"
+    mod_file.write_text(
+        "from fastapi import FastAPI, Request\n"
+        "app = FastAPI()\n"
+        "@app.get('/who')\n"
+        "def who(request: Request) -> dict[str, str]:\n"
+        "    return {\n"
+        "        'scheme': request.url.scheme,\n"
+        "        'client': request.client.host if request.client else '',\n"
+        "    }\n",
+        encoding="utf-8",
+    )
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    cases: list[tuple[str, str, dict[str, str] | None, str, tuple[str, str]]] = [
+        ("unset_default", "app", None, "", ("https", "203.0.113.7")),
+        ("empty_untrusted", "app", {"FORWARDED_ALLOW_IPS": ""}, "", ("http", "127.0.0.1")),
+        (
+            "other_ip_untrusted",
+            "app",
+            {"FORWARDED_ALLOW_IPS": "192.0.2.1"},
+            "",
+            ("http", "127.0.0.1"),
+        ),
+        ("star_enabled", "app", {"FORWARDED_ALLOW_IPS": "*"}, "", ("https", "203.0.113.7")),
+        (
+            "star_proxy_headers_false",
+            "app",
+            {"FORWARDED_ALLOW_IPS": "*"},
+            ", proxy_headers=False",
+            ("http", "127.0.0.1"),
+        ),
+        (
+            "star_proxy_headers_true",
+            "app",
+            {"FORWARDED_ALLOW_IPS": "*"},
+            ", proxy_headers=True",
+            ("https", "203.0.113.7"),
+        ),
+        (
+            "import_str_star",
+            "str",
+            {"FORWARDED_ALLOW_IPS": "*"},
+            "",
+            ("https", "203.0.113.7"),
+        ),
+        (
+            "import_str_hostname",
+            "str",
+            {"FORWARDED_ALLOW_IPS": "localhost"},
+            "",
+            ("https", "203.0.113.7"),
+        ),
+    ]
+
+    procs: list[tuple[str, int, subprocess.Popen[str], tuple[str, str]]] = []
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"FORWARDED_ALLOW_IPS", "PORT", "OTEL_EXPORTER_OTLP_ENDPOINT"}
+    }
+    base_env["PYTHONPATH"] = str(tmp_path)
+    try:
+        for name, target_kind, env_override, extra_kw, expected in cases:
+            port = _free_port()
+            target = "sample_proxy_app.app" if target_kind == "app" else "'sample_proxy_app:app'"
+            code = (
+                "import sample_proxy_app\n"
+                "from infra2_sdk.service import serve\n"
+                f"serve({target}, host='127.0.0.1', port={port}{extra_kw})\n"
+            )
+            env = dict(base_env)
+            if env_override is not None:
+                env.update(env_override)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", code],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            procs.append((name, port, proc, expected))
+
+        headers = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.7"}
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
+            for name, port, proc, expected in procs:
+                deadline = time.monotonic() + 15.0
+                last_err: Exception | None = None
+                resp: httpx.Response | None = None
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        out = proc.stdout.read() if proc.stdout else ""
+                        raise AssertionError(
+                            f"{name} exited early ({proc.returncode}):\n{out[-800:]}"
+                        )
+                    try:
+                        resp = client.get(f"http://127.0.0.1:{port}/who", headers=headers)
+                        break
+                    except httpx.TransportError as exc:
+                        last_err = exc
+                        time.sleep(0.05)
+                assert resp is not None, f"{name} did not become ready: {last_err}"
+                assert resp.status_code == 200, (name, resp.status_code, resp.text)
+                body = resp.json()
+                assert (body["scheme"], body["client"]) == expected, (name, body, expected)
+    finally:
+        for _name, _port, proc, _expected in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        for _name, _port, proc, _expected in procs:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
