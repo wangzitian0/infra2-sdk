@@ -953,6 +953,12 @@ def test_s3_put_and_get_bytes_sync_async_not_found_and_redaction(
                 )
             return {"Body": _Body(entry[0])}
 
+        def generate_presigned_url(
+            self, _op: str, *, Params: dict[str, Any], ExpiresIn: int
+        ) -> str:
+            del ExpiresIn
+            return f"http://platform-s3:9000/{Params['Bucket']}/{Params['Key']}?sig=1"
+
         def close(self) -> None:
             return None
 
@@ -983,6 +989,45 @@ def test_s3_put_and_get_bytes_sync_async_not_found_and_redaction(
             s3.put_bytes("   ", b"x")
         with pytest.raises(ValueError, match="key"):
             s3.get_bytes("   ")
+
+        # #592: empty / whitespace-only keys are rejected with a message naming blank/empty,
+        # while non-blank keys keep leading/trailing spaces verbatim.
+        for bad_key in ("", "   ", "\t\n"):
+            with pytest.raises(ValueError, match=r"empty|blank"):
+                s3.put_bytes(bad_key, b"x")
+            with pytest.raises(ValueError, match=r"empty|blank"):
+                s3.get_bytes(bad_key)
+            with pytest.raises(ValueError, match=r"empty|blank"):
+                asyncio.run(s3.aput_bytes(bad_key, b"x"))
+            with pytest.raises(ValueError, match=r"empty|blank"):
+                asyncio.run(s3.aget_bytes(bad_key))
+            with pytest.raises(ValueError, match=r"empty|blank"):
+                s3.presign_get(bad_key)
+
+        s3.put_bytes("doc/report", b"plain")
+        s3.put_bytes("doc/report ", b"trailing")
+        s3.put_bytes(" doc/report", b"leading")
+        assert s3.get_bytes("doc/report") == b"plain"
+        assert s3.get_bytes("doc/report ") == b"trailing"
+        assert s3.get_bytes(" doc/report") == b"leading"
+
+        async def _spaced_async() -> tuple[bytes, bytes, bytes]:
+            await s3.aput_bytes("async/k", b"a0")
+            await s3.aput_bytes("async/k ", b"a1")
+            await s3.aput_bytes(" async/k", b"a2")
+            return (
+                await s3.aget_bytes("async/k"),
+                await s3.aget_bytes("async/k "),
+                await s3.aget_bytes(" async/k"),
+            )
+
+        assert asyncio.run(_spaced_async()) == (b"a0", b"a1", b"a2")
+        assert objects[("bytes-bucket", "doc/report ")][0] == b"trailing"
+        assert objects[("bytes-bucket", " doc/report")][0] == b"leading"
+        assert objects[("bytes-bucket", "async/k ")][0] == b"a1"
+        assert objects[("bytes-bucket", " async/k")][0] == b"a2"
+        assert "doc/report " in s3.presign_get("doc/report ")
+        assert " doc/report" in s3.presign_get(" doc/report")
 
         with pytest.raises(S3NotFoundError) as nf_sync:
             s3.get_bytes("missing/object")
@@ -1475,3 +1520,299 @@ def test_unavailable_store_classifies_real_outages_and_rejects_counterexamples()
     assert unavailable_store(TimeoutError("external api")) is None
     assert unavailable_store(FileNotFoundError("missing file")) is None
     assert unavailable_store(RuntimeError("bug")) is None
+
+
+def test_s3_bare_http_404_raises_unavailable_while_nosuchkey_raises_not_found() -> None:
+    """#592/#520: bare 404 from a non-S3 server raises S3UnavailableError, not S3NotFoundError."""
+    import http.server
+    import threading
+
+    responses: dict[str, tuple[str, bytes]] = {
+        "/bkt/empty-404": ("text/plain", b""),
+        "/bkt/plain-404": ("text/plain", b"Not Found"),
+        "/bkt/html-404": ("text/html", b"<html><body>404 Not Found</body></html>"),
+        "/bkt/s3-missing": (
+            "application/xml",
+            b"<Error><Code>NoSuchKey</Code><Message>Missing key.</Message></Error>",
+        ),
+        "/bkt/s3-notfound": (
+            "application/xml",
+            b"<Error><Code>NotFound</Code><Message>Not Found</Message></Error>",
+        ),
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            ctype, body = responses.get(self.path, ("text/plain", b"Not Found"))
+            self.send_response(404)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: object) -> None:
+            return None
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with S3(
+            endpoint_url=f"http://127.0.0.1:{port}",
+            bucket="bkt",
+            access_key_id="ak-bare-404",
+            secret_access_key="sk-bare-404",
+            connect_timeout=2.0,
+            read_timeout=2.0,
+        ) as s3:
+            for key in ("empty-404", "plain-404", "html-404"):
+                with pytest.raises(S3UnavailableError) as err:
+                    s3.get_bytes(key)
+                assert "ak-bare-404" not in str(err.value)
+                assert "sk-bare-404" not in str(err.value)
+            with pytest.raises(S3NotFoundError):
+                s3.get_bytes("s3-missing")
+            with pytest.raises(S3NotFoundError):
+                s3.get_bytes("s3-notfound")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_postgres_closed_loops_dispose_engines_and_same_loop_reuses_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#578: short-lived loops dispose engines on close; one loop still reuses one pool."""
+    import asyncio
+    import gc
+    import queue as std_queue
+    import weakref
+
+    import anyio
+    import sqlalchemy.ext.asyncio
+
+    created_tags: list[str] = []
+    disposed_async: list[str] = []
+    disposed_sync_false: list[str] = []
+    finished_pgconns: list[str] = []
+
+    class _FakePGConn:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        def finish(self) -> None:
+            finished_pgconns.append(self._tag)
+
+    class _FakeRawAsyncConn:
+        def __init__(self, tag: str) -> None:
+            self.pgconn = _FakePGConn(tag)
+            self._closed = False
+
+        @property
+        def closed(self) -> bool:
+            return self._closed
+
+    class _FakeDBAPIConn:
+        def __init__(self, tag: str) -> None:
+            self._connection = _FakeRawAsyncConn(tag)
+
+    class _FakeRecord:
+        def __init__(self, tag: str) -> None:
+            self.dbapi_connection: Any = _FakeDBAPIConn(tag)
+
+    class _FakePool:
+        def __init__(self, tag: str) -> None:
+            self._pool: std_queue.Queue[Any] = std_queue.Queue()
+            self._pool.put(_FakeRecord(tag))
+
+    class _FakeSyncEngine:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+            self.pool = _FakePool(tag)
+
+        def dispose(self, *, close: bool = True) -> None:
+            assert close is False
+            disposed_sync_false.append(self._tag)
+
+    class _FakeAsyncEngine:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+            self.sync_engine = _FakeSyncEngine(tag)
+
+        async def dispose(self) -> None:
+            disposed_async.append(self._tag)
+
+    def _fake_create_engine(url: Any, **kw: Any) -> _FakeAsyncEngine:
+        del url, kw
+        tag = f"eng-{len(created_tags)}"
+        created_tags.append(tag)
+        return _FakeAsyncEngine(tag)
+
+    Postgres.close_pools()
+    monkeypatch.setattr(sqlalchemy.ext.asyncio, "create_async_engine", _fake_create_engine)
+    pg = Postgres(url="postgresql://app:pw@db.internal:5432/appdb")
+    try:
+        # 1. 150 sequential asyncio.run loops with anyio.to_thread.run_sync in each.
+        held_loops: list[asyncio.AbstractEventLoop] = []
+
+        async def _job_with_thread() -> str:
+            loop = asyncio.get_running_loop()
+            held_loops.append(loop)
+            await anyio.to_thread.run_sync(lambda: "work")
+            return pg.async_engine()._tag
+
+        for _ in range(150):
+            asyncio.run(_job_with_thread())
+
+        assert len(created_tags) == 150
+        assert len(disposed_async) == 150
+        assert set(disposed_async) == set(created_tags)
+
+        # 2. 20 jobs with 10 concurrent engine accesses each (one pool per job, disposed on close).
+        created_tags.clear()
+        disposed_async.clear()
+
+        async def _ten_concurrent_sessions() -> set[str]:
+            async def _one() -> str:
+                return pg.async_engine()._tag
+
+            tags = await asyncio.gather(*(_one() for _ in range(10)))
+            return set(tags)
+
+        for _ in range(20):
+            tags_in_job = asyncio.run(_ten_concurrent_sessions())
+            # Counter-example (#505): within one loop, all 10 concurrent calls reuse one pool.
+            assert len(tags_in_job) == 1
+
+        assert len(created_tags) == 20
+        assert len(disposed_async) == 20
+
+        # 3. Repeated loop.close() calls are safe and never double-dispose.
+        manual_loop = asyncio.new_event_loop()
+        disposed_async.clear()
+        tag = manual_loop.run_until_complete(_ten_concurrent_sessions())
+        manual_loop.close()
+        manual_loop.close()
+        assert len(tag) == 1
+        assert len(disposed_async) == 1
+
+        # 4. No strong reference cycle: an abandoned hooked loop is collected by GC.
+        abandoned_loop = asyncio.new_event_loop()
+        abandoned_ref = weakref.ref(abandoned_loop)
+        abandoned_loop.run_until_complete(_ten_concurrent_sessions())
+        del abandoned_loop
+        gc.collect()
+        assert abandoned_ref() is None
+
+        # 5. Sweeping an already-closed unhookable loop force-closes checked-in psycopg pgconn.
+        class _UnhookableClosedLoop:
+            __slots__ = ("_closed", "__weakref__")
+
+            def __init__(self) -> None:
+                self._closed = False
+
+            def is_closed(self) -> bool:
+                return self._closed
+
+            def close(self) -> None:
+                self._closed = True
+
+        fake_loop = _UnhookableClosedLoop()
+        real_get_running_loop = asyncio.get_running_loop
+        monkeypatch.setattr(asyncio, "get_running_loop", lambda: fake_loop)
+        unhookable_tag = pg.async_engine()._tag
+        fake_loop.close()
+        monkeypatch.setattr(asyncio, "get_running_loop", real_get_running_loop)
+
+        async def _trigger_sweep() -> str:
+            return pg.async_engine()._tag
+
+        asyncio.run(_trigger_sweep())
+        assert unhookable_tag in finished_pgconns
+        assert unhookable_tag in disposed_sync_false
+    finally:
+        Postgres.close_pools()
+
+
+def test_postgres_url_options_preserve_timeouts_and_keep_unset_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#579: DATABASE_URL timeout options are preserved on async_engine, pool, and Auth paths."""
+    import asyncio
+
+    import sqlalchemy.ext.asyncio
+
+    captured_async: list[dict[str, Any]] = []
+
+    def _fake_create_engine(url: Any, **kw: Any) -> Any:
+        captured_async.append({"url": url, **kw})
+
+        class _Eng:
+            sync_engine = None
+
+            async def dispose(self) -> None:
+                return None
+
+        return _Eng()
+
+    connect_calls: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        psycopg,
+        "connect",
+        lambda dsn, **kw: (connect_calls.append((dsn, kw)), nullcontext(object()))[1],
+    )
+    monkeypatch.setattr(sqlalchemy.ext.asyncio, "create_async_engine", _fake_create_engine)
+
+    Postgres.close_pools()
+    try:
+        # All three set with `-c key=val`, `%20` and `+`, and mixed case.
+        url_all = (
+            "postgresql://u:p@db.internal:5432/appdb"
+            "?options=-c%20STATEMENT_TIMEOUT%3D120000+-c%20lock_timeout%3D5000"
+            "%20-c%20idle_in_transaction_session_timeout%3D0"
+        )
+        pg_all = Postgres(url=url_all)
+
+        async def _mk(p: Postgres) -> Any:
+            return p.async_engine()
+
+        asyncio.run(_mk(pg_all))
+        opts_all = captured_async[-1]["connect_args"]["options"]
+        assert "STATEMENT_TIMEOUT=120000" in opts_all
+        assert "lock_timeout=5000" in opts_all
+        assert "idle_in_transaction_session_timeout=0" in opts_all
+        assert "-c statement_timeout=30000" not in opts_all
+        assert "-c lock_timeout=15000" not in opts_all
+        assert "-c idle_in_transaction_session_timeout=60000" not in opts_all
+
+        # Partial override via `-ckey=val` and `--key-name=val` keeps default for unset keys.
+        url_partial = (
+            "postgresql://u:p@db.internal:5432/appdb"
+            "?options=-cstatement_timeout%3D90000%20--idle-in-transaction-session-timeout%3D12000"
+        )
+        pg_partial = Postgres(url=url_partial)
+        asyncio.run(_mk(pg_partial))
+        opts_partial = captured_async[-1]["connect_args"]["options"]
+        assert "-cstatement_timeout=90000" in opts_partial
+        assert "--idle-in-transaction-session-timeout=12000" in opts_partial
+        assert "-c statement_timeout=30000" not in opts_partial
+        assert "-c idle_in_transaction_session_timeout=60000" not in opts_partial
+        assert "-c lock_timeout=15000" in opts_partial
+
+        # Sync pool/connect target agrees with URL options when constructor args are unset.
+        with pg_all.connect():
+            pass
+        assert "options" not in connect_calls[-1][1]
+        assert "STATEMENT_TIMEOUT%3D120000" in connect_calls[-1][0]
+
+        # Explicit constructor timeout still appends over URL option (matches connect/pool).
+        pg_explicit = Postgres(url=url_all, statement_timeout=2.5)
+        asyncio.run(_mk(pg_explicit))
+        opts_explicit = captured_async[-1]["connect_args"]["options"]
+        assert opts_explicit.endswith("-c statement_timeout=2500")
+        assert "-c lock_timeout=15000" not in opts_explicit
+        assert "-c idle_in_transaction_session_timeout=60000" not in opts_explicit
+    finally:
+        Postgres.close_pools()

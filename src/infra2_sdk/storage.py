@@ -10,6 +10,7 @@ import inspect
 import os
 import re
 import secrets
+import shlex
 import sys
 import threading
 import time
@@ -17,7 +18,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Literal, NoReturn, Self
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from opentelemetry import trace
 from pydantic import Field, PrivateAttr, field_validator, model_validator
@@ -49,6 +50,8 @@ _ACTIVE_POOLS: dict[tuple[Any, ...], Any] = {}
 _ACTIVE_ASYNC_ENGINES: dict[
     tuple[Any, ...], tuple[weakref.ref[asyncio.AbstractEventLoop], Any, Any]
 ] = {}
+# Event loops whose ``.close`` method has been wrapped once to dispose cached async engines.
+_HOOKED_LOOPS: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
 # Per-thread NullPool async engines keyed by (thread_key_prefix, thread_ident)
 # -> (thread_ref, engine, factory)
 _ACTIVE_THREAD_ASYNC_ENGINES: dict[
@@ -59,6 +62,123 @@ _ACTIVE_THREAD_ASYNC_ENGINES: dict[
 def _is_thread_dead(ref: weakref.ref[threading.Thread]) -> bool:
     thread = ref()
     return thread is None or not thread.is_alive()
+
+
+def _is_loop_dead_or_closed(ref: weakref.ref[asyncio.AbstractEventLoop]) -> bool:
+    loop = ref()
+    return loop is None or loop.is_closed()
+
+
+def _finish_psycopg_async_conn(dbapi_conn: Any) -> bool:
+    """Synchronously close a ``psycopg.AsyncConnection`` via ``pgconn.finish()``."""
+    raw = getattr(dbapi_conn, "_connection", None)
+    pgconn = getattr(raw, "pgconn", None)
+    finish = getattr(pgconn, "finish", None)
+    if not callable(finish):
+        return False
+    if not getattr(raw, "closed", False):
+        with contextlib.suppress(Exception):
+            raw._closed = True
+        with contextlib.suppress(Exception):
+            finish()
+    return True
+
+
+def _force_close_pooled_async_engine(engine: Any) -> None:
+    """Close checked-in async pool connections without requiring a running event loop."""
+    sync_engine = getattr(engine, "sync_engine", None)
+    dispose_sync = getattr(sync_engine, "dispose", None)
+    if callable(dispose_sync):
+        pool = getattr(sync_engine, "pool", None)
+        queue = getattr(pool, "_pool", None)
+        if queue is not None and callable(getattr(queue, "get", None)):
+            with contextlib.suppress(Exception):
+                while True:
+                    try:
+                        record = queue.get(False)
+                    except Exception:  # noqa: BLE001 — queue.Empty
+                        break
+                    dbapi_conn = getattr(record, "dbapi_connection", None)
+                    if dbapi_conn is not None and _finish_psycopg_async_conn(dbapi_conn):
+                        with contextlib.suppress(Exception):
+                            record.dbapi_connection = None
+        with contextlib.suppress(Exception):
+            dispose_sync(close=False)
+        return
+    _close_async_client(engine)
+
+
+def _dispose_async_engine_on_closing_loop(
+    engine: Any,
+    owner: asyncio.AbstractEventLoop | None,
+) -> None:
+    """Dispose ``engine`` synchronously before ``owner`` finishes closing."""
+    dispose_async = getattr(engine, "dispose", None)
+    if (
+        owner is not None
+        and not owner.is_closed()
+        and not owner.is_running()
+        and callable(dispose_async)
+    ):
+        try:
+            coro = dispose_async()
+            if inspect.isawaitable(coro):
+                owner.run_until_complete(coro)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    _force_close_pooled_async_engine(engine)
+
+
+def _install_loop_close_hook(loop: asyncio.AbstractEventLoop) -> None:
+    """Wrap ``loop.close`` once so cached async engines dispose before the loop closes.
+
+    Must be called while holding ``_ACTIVE_POOLS_LOCK``.
+    """
+    if loop in _HOOKED_LOOPS:
+        return
+    try:
+        orig_close = loop.close
+    except AttributeError:
+        return
+    loop_ref = weakref.ref(loop)
+    orig_func = getattr(orig_close, "__func__", None)
+    bound_to_loop = getattr(orig_close, "__self__", None) is loop and orig_func is not None
+    saved_orig = None if bound_to_loop else orig_close
+    closing = False
+
+    def _close_with_engine_dispose() -> None:
+        nonlocal closing
+        if closing:
+            return
+        closing = True
+        owner = loop_ref()
+        engines_to_dispose: list[Any] = []
+        if owner is not None:
+            with _ACTIVE_POOLS_LOCK:
+                _HOOKED_LOOPS.discard(owner)
+                matching = [
+                    k for k, (ref, _eng, _fac) in _ACTIVE_ASYNC_ENGINES.items() if ref() is owner
+                ]
+                for k in matching:
+                    _ref, eng, _fac = _ACTIVE_ASYNC_ENGINES.pop(k)
+                    engines_to_dispose.append(eng)
+        try:
+            for eng in engines_to_dispose:
+                _dispose_async_engine_on_closing_loop(eng, owner)
+        finally:
+            closing = False
+            if bound_to_loop and orig_func is not None:
+                if owner is not None:
+                    orig_func(owner)
+            elif saved_orig is not None:
+                saved_orig()
+
+    try:
+        loop.close = _close_with_engine_dispose  # type: ignore[method-assign]
+    except (AttributeError, TypeError):
+        return
+    _HOOKED_LOOPS.add(loop)
 
 
 def _dispose_async_engine_sync(
@@ -92,13 +212,7 @@ def _dispose_async_engine_sync(
             return
         except Exception:  # noqa: BLE001
             pass
-    sync_engine = getattr(engine, "sync_engine", None)
-    dispose_sync = getattr(sync_engine, "dispose", None)
-    if callable(dispose_sync):
-        with contextlib.suppress(Exception):
-            dispose_sync(close=False)
-        return
-    _close_async_client(engine)
+    _force_close_pooled_async_engine(engine)
 
 
 class _AsyncSessionFactory:
@@ -195,6 +309,36 @@ def _run_probe(
                 detail=detail,
                 duration_ms=(time.perf_counter() - started) * 1000,
             )
+
+
+def _parse_postgres_option_keys(dsn: str) -> frozenset[str]:
+    """Return normalized GUC names already set in a PostgreSQL URL's ``options`` query."""
+    pairs = parse_qsl(urlsplit(dsn).query, keep_blank_values=True)
+    keys: set[str] = set()
+    for param, raw_val in pairs:
+        if param != "options" or not raw_val.strip():
+            continue
+        try:
+            tokens = shlex.split(raw_val)
+        except ValueError:
+            tokens = raw_val.split()
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            spec = ""
+            if tok == "-c" and idx + 1 < len(tokens):
+                spec = tokens[idx + 1]
+                idx += 2
+            elif (tok.startswith("-c") and len(tok) > 2) or (tok.startswith("--") and "=" in tok):
+                spec = tok[2:]
+                idx += 1
+            else:
+                idx += 1
+                continue
+            name, sep, _val = spec.partition("=")
+            if sep and name.strip():
+                keys.add(name.strip().lower().replace("-", "_"))
+    return frozenset(keys)
 
 
 def _validate_redis_url(value: str) -> str:
@@ -412,12 +556,18 @@ class Postgres(ContractModel):
         timeout_arg, stmt_ms, lock_ms, idle_ms, eff_pool_size, eff_pool_timeout = (
             self._effective_async_limits()
         )
-        dsn, merged_opts = merge_postgres_options(
-            self.dsn,
-            f"-c statement_timeout={stmt_ms}",
-            f"-c lock_timeout={lock_ms}",
-            f"-c idle_in_transaction_session_timeout={idle_ms}",
-        )
+        url_opt_keys = _parse_postgres_option_keys(self.dsn)
+        extra_opts: list[str] = []
+        if self.statement_timeout is not None or "statement_timeout" not in url_opt_keys:
+            extra_opts.append(f"-c statement_timeout={stmt_ms}")
+        if self.lock_timeout is not None or "lock_timeout" not in url_opt_keys:
+            extra_opts.append(f"-c lock_timeout={lock_ms}")
+        if (
+            self.idle_in_transaction_session_timeout is not None
+            or "idle_in_transaction_session_timeout" not in url_opt_keys
+        ):
+            extra_opts.append(f"-c idle_in_transaction_session_timeout={idle_ms}")
+        dsn, merged_opts = merge_postgres_options(self.dsn, *extra_opts)
         connect_args: dict[str, Any] = {
             "connect_timeout": timeout_arg,
             "options": merged_opts,
@@ -468,7 +618,7 @@ class Postgres(ContractModel):
             dead_keys = [
                 k
                 for k, (ref, _eng, _fac) in _ACTIVE_ASYNC_ENGINES.items()
-                if k != cache_key and ref() is None
+                if k != cache_key and _is_loop_dead_or_closed(ref)
             ]
             for dk in dead_keys:
                 dead_ref, dead_eng, _ = _ACTIVE_ASYNC_ENGINES.pop(dk)
@@ -492,6 +642,7 @@ class Postgres(ContractModel):
                 hide_parameters=True,
             )
             _ACTIVE_ASYNC_ENGINES[cache_key] = (new_ref, created, factory)
+            _install_loop_close_hook(running_loop)
         for stale_ref, stale in stale_engines:
             _dispose_async_engine_sync(stale, stale_ref)
         return created
@@ -1105,7 +1256,7 @@ def _is_s3_bucket_missing(exc: BaseException) -> bool:
 def _is_s3_key_not_found(exc: BaseException) -> bool:
     code = _s3_error_code(exc)
     status = _s3_http_status(exc)
-    return code == "NoSuchKey" or (status == 404 and code in {"404", "NotFound"})
+    return code == "NoSuchKey" or (status == 404 and code == "NotFound")
 
 
 # PostgreSQL SQLSTATE codes that indicate the server cannot accept or keep a connection:
@@ -1395,10 +1546,9 @@ class S3(ContractModel):
 
     @staticmethod
     def _require_key(key: str) -> str:
-        cleaned = key.strip()
-        if not cleaned:
-            raise ValueError("key must not be empty")
-        return cleaned
+        if not key or not key.strip():
+            raise ValueError("key must not be empty or blank")
+        return key
 
     def _s3_error_types(self) -> tuple[type[BaseException], ...]:
         botocore_exc = require_optional("botocore.exceptions", extra="s3")
