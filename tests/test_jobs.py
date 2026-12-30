@@ -241,6 +241,74 @@ def test_sync_handler_within_timeout_completes_and_propagates_errors() -> None:
     assert seen == [{"item": "7"}, {"item": "8"}]
 
 
+def test_in_process_sync_handler_stopiteration_fails_cleanly_and_redacts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_bearer = "sk-stopiter-secret-123456"
+    seen: list[str] = []
+
+    def handle_empty_iter(_payload: dict[str, str]) -> None:
+        next(iter([]))
+
+    def handle_secret_stopiter(_payload: dict[str, str]) -> None:
+        raise StopIteration(f"failed auth Bearer {fake_bearer}")
+
+    def handle_ok(payload: dict[str, str]) -> None:
+        seen.append(payload["id"])
+
+    immediate = Jobs.in_process(
+        "sync-stopiter-immediate",
+        handlers={
+            "empty": handle_empty_iter,
+            "secret": handle_secret_stopiter,
+            "ok": handle_ok,
+        },
+        timeouts={"empty": 2.0, "secret": 2.0, "ok": 2.0},
+    )
+
+    with caplog.at_level(logging.ERROR, logger="infra2_sdk.jobs"):
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError) as empty_info:
+            immediate.enqueue_sync("empty", {})
+        assert time.monotonic() - t0 < 1.0
+        assert str(empty_info.value) == "StopIteration"
+        assert empty_info.value.__cause__ is None
+        assert empty_info.value.__context__ is None
+        assert empty_info.value.__suppress_context__ is True
+
+        t1 = time.monotonic()
+        with pytest.raises(RuntimeError) as secret_info:
+            immediate.enqueue_sync("secret", {})
+        assert time.monotonic() - t1 < 1.0
+        assert "StopIteration" in str(secret_info.value)
+        assert fake_bearer not in str(secret_info.value)
+        assert secret_info.value.__cause__ is None
+        assert secret_info.value.__context__ is None
+        assert secret_info.value.__suppress_context__ is True
+
+        immediate.enqueue_sync("ok", {"id": "after-immediate"})
+
+    joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert fake_bearer not in joined_logs
+    assert "StopIteration" in joined_logs
+
+    queued = Jobs.in_process("sync-stopiter-queued")
+    queued.enqueue_sync("empty", {})
+    queued.enqueue_sync("secret", {})
+    queued.enqueue_sync("ok", {"id": "after-queued"})
+    t2 = time.monotonic()
+    queued.run(
+        {
+            "empty": handle_empty_iter,
+            "secret": handle_secret_stopiter,
+            "ok": handle_ok,
+        },
+        timeouts={"empty": 2.0, "secret": 2.0, "ok": 2.0},
+    )
+    assert time.monotonic() - t2 < 1.0
+    assert seen == ["after-immediate", "after-queued"]
+
+
 def test_async_handler_timeout_and_success_unchanged() -> None:
     seen: list[str] = []
 
@@ -1641,3 +1709,60 @@ if __name__ == "__main__":
                 active -= 1
         assert max_active == 1, f"overlapping executions observed: {lines}"
         assert not any("enter:r2:" in ln for ln in lines)
+
+
+def test_live_temp_prefect_sync_stopiteration_fails_and_next_job_completes(
+    tmp_path: Path,
+) -> None:
+    queue = f"live-stopiter-{uuid.uuid4().hex[:8]}"
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+
+    with _temp_prefect_server(tmp_path) as server:
+        jobs = Jobs(queue=queue, api_url=server.api_url)
+        proc = _start_worker(
+            tmp_path,
+            server.api_url,
+            queue,
+            f"""
+from pathlib import Path
+from infra2_sdk.jobs import Jobs
+
+MARKER_DIR = Path({str(marker_dir)!r})
+
+def handle_stopiter(_payload: dict[str, str]) -> None:
+    next(iter([]))
+
+def handle_ok(payload: dict[str, str]) -> None:
+    (MARKER_DIR / payload["token"]).write_text("done", encoding="utf-8")
+
+if __name__ == "__main__":
+    Jobs.from_env().run(
+        {{"stopiter": handle_stopiter, "ok": handle_ok}},
+        query_seconds=0.5,
+        limit=1,
+    )
+""",
+        )
+        try:
+            assert _wait_until(jobs.registered, timeout=60.0)
+            stop_id = asyncio.run(jobs.enqueue("stopiter", {}))
+            ok_id = asyncio.run(jobs.enqueue("ok", {"token": "after-stopiter"}))
+
+            t0 = time.monotonic()
+            assert _wait_until(
+                lambda: (
+                    asyncio.run(_read_flow_run_state(server.api_url, stop_id)) == "FAILED"
+                    and asyncio.run(_read_flow_run_state(server.api_url, ok_id)) == "COMPLETED"
+                ),
+                timeout=25.0,
+            ), "StopIteration job hung or blocked next job"
+            assert time.monotonic() - t0 < 25.0
+
+            stop_run = asyncio.run(_read_flow_run_full(server.api_url, stop_id))
+            stop_msg = str(stop_run.state.message or "")
+            assert "StopIteration" in stop_msg
+            assert "interacts badly" not in stop_msg
+            assert (marker_dir / "after-stopiter").read_text(encoding="utf-8") == "done"
+        finally:
+            _stop_worker(proc)

@@ -240,8 +240,19 @@ async def _run_sync_in_daemon_thread(
             value.close()
 
     def _set_exception(exc: BaseException) -> None:
-        if not future.done():
-            future.set_exception(exc)
+        if future.done():
+            return
+        # Python 3.11/3.12 raise TypeError inside Future.set_exception(StopIteration) without
+        # marking the future done, hanging `await future` forever (and 3.13 drops the message).
+        target: BaseException = exc
+        if isinstance(exc, StopIteration):
+            detail = str(exc)
+            target = RuntimeError(f"StopIteration: {detail}" if detail else "StopIteration")
+        try:
+            future.set_exception(target)
+        except (TypeError, RuntimeError) as err:
+            if not future.done():
+                future.set_exception(RuntimeError(f"{type(exc).__name__}: {err}"))
 
     def _target() -> None:
         try:
