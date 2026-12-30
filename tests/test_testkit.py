@@ -343,6 +343,7 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> Non
         "LLM_BASE_URL": "http://llm:8081/v1",
         "LLM_API_KEY": "testkit-llm-key",
         "PREFECT_API_URL": f"http://{nowhere}/api",
+        "TESTKIT_MAIL_URL": "http://mail:8025",
         "TESTKIT_APP_TEMPLATE": "1",
         "COMPOSE_PROFILES": "",
         "NO_PROXY": "*",
@@ -362,7 +363,7 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> Non
     # 1. Explicit URL fails; unrequested optional stand-ins skip.
     run, lines = run_check()
     assert run.returncode == 1, run.stderr
-    assert lines[:7] == [
+    assert lines[:8] == [
         ["FAIL", "postgres"],
         ["FAIL", "redis"],
         ["FAIL", "s3"],
@@ -370,22 +371,42 @@ def test_the_check_skips_absent_optional_standins_and_fails_broken_ones() -> Non
         ["skip", "openpanel:"],
         ["skip", "llm:"],
         ["FAIL", "prefect"],
+        ["skip", "mail:"],
     ], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout
 
     # 2. A stand-in requested by COMPOSE_PROFILES fails even when stopped / unresolved (#543).
     run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api", COMPOSE_PROFILES="prefect")
     assert run.returncode == 1, run.stderr
-    assert lines[4:7] == [["skip", "openpanel:"], ["skip", "llm:"], ["FAIL", "prefect"]], run.stdout
+    assert lines[4:8] == [
+        ["skip", "openpanel:"],
+        ["skip", "llm:"],
+        ["FAIL", "prefect"],
+        ["skip", "mail:"],
+    ], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp, prefect" in run.stdout
 
     # 3. Turning the profile off again skips prefect with no marker volume to remove (#548).
     run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api", COMPOSE_PROFILES="")
     assert run.returncode == 1, run.stderr
-    assert lines[4:7] == [["skip", "openpanel:"], ["skip", "llm:"], ["skip", "prefect:"]], (
-        run.stdout
-    )
+    assert lines[4:8] == [
+        ["skip", "openpanel:"],
+        ["skip", "llm:"],
+        ["skip", "prefect:"],
+        ["skip", "mail:"],
+    ], run.stdout
     assert "testkit check FAILED: postgres, redis, s3, otlp" in run.stdout
+
+    # 3b. Requesting mail via COMPOSE_PROFILES fails when mail is stopped (#500).
+    run, lines = run_check(PREFECT_API_URL="http://prefect:4200/api", COMPOSE_PROFILES="mail")
+    assert run.returncode == 1, run.stderr
+    assert lines[4:8] == [
+        ["skip", "openpanel:"],
+        ["skip", "llm:"],
+        ["skip", "prefect:"],
+        ["FAIL", "mail"],
+    ], run.stdout
+    assert "testkit check FAILED: postgres, redis, s3, otlp, mail" in run.stdout
 
     # 4. Without TESTKIT_APP_TEMPLATE, even an empty URL is not skipped.
     run, lines = run_check(TESTKIT_APP_TEMPLATE="", OPENPANEL_API_URL="")

@@ -230,3 +230,59 @@ def test_empty_notify_probe_and_malformed_channels_text() -> None:
     with pytest.raises(ValueError, match="line 1") as exc_info:
         Notify("bad tag=feishu://secret123456")
     assert "secret123456" not in str(exc_info.value)
+
+
+def test_recipient_override_preserves_plus_and_strips_header_bcc_injection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_apprise = apprise.Apprise
+    built: list[Any] = []
+
+    class _CapturingApprise:
+        def __init__(self) -> None:
+            self._inner = real_apprise()
+
+        def add(self, url: str) -> bool:
+            return self._inner.add(url)
+
+        def __len__(self) -> int:
+            return len(self._inner)
+
+        def __iter__(self) -> Any:
+            return iter(self._inner)
+
+        def notify(self, **_kwargs: Any) -> bool:
+            built.extend(list(self._inner))
+            return True
+
+    monkeypatch.setattr(apprise, "Apprise", _CapturingApprise)
+    url = (
+        "mailto://smtp.example.com:587"
+        "?from=s+1@example.com&%2BBcc=evil@example.com&%2BCc=spy@example.com"
+    )
+    Notify(f"mail={url}").send("mail", "Sub", "Body", recipient="alice@example.com")
+    assert len(built) == 1
+    plugin = built[0]
+    assert plugin.from_addr == (False, "s+1@example.com")
+    assert list(plugin.targets) == [(False, "alice@example.com")]
+    assert not plugin.cc and not plugin.bcc
+    assert "Bcc" not in dict(getattr(plugin, "headers", None) or {})
+    assert "Cc" not in dict(getattr(plugin, "headers", None) or {})
+
+
+def test_json_channel_redacts_hostname_in_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _BoomApprise:
+        def add(self, _url: str) -> bool:
+            return True
+
+        def __len__(self) -> int:
+            return 1
+
+        def notify(self, **_kwargs: Any) -> bool:
+            raise OSError("connection refused: secret-hook.internal:8443")
+
+    monkeypatch.setattr(apprise, "Apprise", _BoomApprise)
+    notifier = Notify("hook=json://secret-hook.internal:8443/received")
+    with pytest.raises(RuntimeError, match="hook") as exc_info:
+        notifier.send("hook", "Alert", "Body")
+    assert "secret-hook.internal" not in str(exc_info.value)

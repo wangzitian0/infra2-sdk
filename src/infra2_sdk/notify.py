@@ -16,7 +16,7 @@ import time
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType, ModuleType
 from typing import Any
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 
 from infra2_sdk._core import (
     ProbeResult,
@@ -30,6 +30,19 @@ __all__ = ("Notify",)
 _TAG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _PLAIN_EMAIL_RE = re.compile(r"\A[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\Z")
 _RECIPIENT_QUERY_KEYS = frozenset({"to", "cc", "bcc"})
+
+
+def _split_query_preserve_plus(query: str) -> list[tuple[str, str]]:
+    """Split a URL query string without converting literal ``+`` to spaces (matching Apprise)."""
+    if not query:
+        return []
+    pairs: list[tuple[str, str]] = []
+    for segment in query.split("&"):
+        if not segment:
+            continue
+        raw_key, _, raw_value = segment.partition("=")
+        pairs.append((unquote(raw_key), unquote(raw_value)))
+    return pairs
 
 
 def _parse_channels(channels_text: str) -> Mapping[str, tuple[str, ...]]:
@@ -83,13 +96,13 @@ def _url_secret_tokens(url: str) -> set[str]:
         if candidate:
             tokens.add(candidate)
             tokens.add(unquote(candidate))
-    if parts.scheme.lower() not in {"mailto", "mailtos", "json", "jsons"} and parts.hostname:
+    if parts.scheme.lower() not in {"mailto", "mailtos"} and parts.hostname:
         tokens.add(parts.hostname)
     for segment in parts.path.split("/"):
         if len(segment) >= 4:
             tokens.add(segment)
             tokens.add(unquote(segment))
-    for _key, value in parse_qsl(parts.query, keep_blank_values=True):
+    for _key, value in _split_query_preserve_plus(parts.query):
         if len(value) >= 4:
             tokens.add(value)
     return tokens
@@ -141,8 +154,8 @@ def _build_isolated_channel(
     parts = urlsplit(url)
     kept_query = [
         (k, v)
-        for k, v in parse_qsl(parts.query, keep_blank_values=True)
-        if k.lower() not in _RECIPIENT_QUERY_KEYS
+        for k, v in _split_query_preserve_plus(parts.query)
+        if k.strip().lstrip("+").lower() not in _RECIPIENT_QUERY_KEYS
     ]
     kept_query.append(("to", recipient))
     rebuilt = urlunsplit(
@@ -157,6 +170,20 @@ def _build_isolated_channel(
         raise ValueError(f"channel verification failed for tag {tag!r}")
     if _extract_mail_server_identity(plugin) != expected_identity:
         raise ValueError(f"SMTP server verification failed for tag {tag!r}")
+    if getattr(plugin, "from_addr", None) != getattr(base_plugin, "from_addr", None):
+        raise ValueError(f"sender verification failed for tag {tag!r}")
+    if getattr(plugin, "reply_to", None) != getattr(base_plugin, "reply_to", None):
+        raise ValueError(f"reply-to verification failed for tag {tag!r}")
+    plugin_headers = dict(getattr(plugin, "headers", None) or {})
+    if any(str(h).strip().lower() in _RECIPIENT_QUERY_KEYS for h in plugin_headers):
+        raise ValueError(f"unexpected recipient header for tag {tag!r}")
+    base_headers = {
+        k: v
+        for k, v in dict(getattr(base_plugin, "headers", None) or {}).items()
+        if str(k).strip().lower() not in _RECIPIENT_QUERY_KEYS
+    }
+    if plugin_headers != base_headers:
+        raise ValueError(f"header verification failed for tag {tag!r}")
 
     targets = list(plugin.targets)
     if len(targets) != 1 or targets[0] != (False, recipient):
