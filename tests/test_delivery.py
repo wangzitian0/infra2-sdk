@@ -3957,6 +3957,12 @@ def _install_start_schema_db(
                     for (schema, name), labels in state["enums"].items()
                     for label in labels
                 ]
+            elif "contype = 'u'" in sql:
+                self._rows = list(state.get("unique_constraints", []))
+            elif "pg_index" in sql:
+                self._rows = list(state.get("unique_indexes", []))
+            elif "contype = 'c'" in sql:
+                self._rows = list(state.get("checks", []))
             elif "format_type" in sql:
                 self._rows = list(state["columns"])
             elif "to_regclass" in sql:
@@ -4276,3 +4282,280 @@ def test_start_schema_edge_cases_empty_metadata_signal_and_blocked_reason(
     assert rc_blk == 1
     assert "unknown Alembic revision(s) 0002_future" in blk_out["blocking_reason"]
     assert "no migration is pending" not in blk_out["blocking_reason"]
+
+
+def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#489 / #587: all 6 write-refusing drift cases exit 1; 4 counter-examples exit 0."""
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
+    (tmp_path / "drift_meta.py").write_text(
+        "\n".join(
+            [
+                "from sqlalchemy import (",
+                "    BigInteger, Boolean, CheckConstraint, Column, DateTime,",
+                "    Enum, Index, Integer, MetaData, Numeric, String, Table, Text,",
+                "    UniqueConstraint,",
+                ")",
+                "METADATA = MetaData()",
+                "Table(",
+                "    'items',",
+                "    METADATA,",
+                "    Column('id', Integer, primary_key=True),",
+                "    Column('title', Text, nullable=False),",
+                "    Column('code', String(20), nullable=False),",
+                "    Column('short_code', String(3), nullable=False),",
+                "    Column('note', Text, nullable=True),",
+                "    Column('count', BigInteger, nullable=False),",
+                "    Column('active', Boolean, nullable=False),",
+                "    Column('amount', Numeric(10, 2), nullable=False),",
+                "    Column('created_at', DateTime(timezone=True), nullable=False),",
+                "    Column('slug', String(32), unique=True, nullable=False),",
+                "    Column('email', String(255), unique=True, index=True, nullable=True),",
+                "    Column('status', Enum('Open', 'Closed', name='item_status'), nullable=False),",
+                "    Column('price', Integer, nullable=False),",
+                "    UniqueConstraint('code', 'short_code', name='uq_items_codes'),",
+                "    CheckConstraint('price >= 0', name='ck_items_price'),",
+                "    CheckConstraint(\"status IN ('Open', 'Closed')\", name='ck_items_status'),",
+                "    Index('ix_items_active_price', 'price'),",
+                ")",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    base_cols: list[tuple[Any, ...]] = [
+        ("public", "items", "id", "integer", True, False),
+        ("public", "items", "title", "text", True, False),
+        ("public", "items", "code", "character varying(20)", True, False),
+        ("public", "items", "short_code", "character varying(3)", True, False),
+        ("public", "items", "note", "text", False, False),
+        ("public", "items", "count", "int8", True, False),
+        ("public", "items", "active", "bool", True, False),
+        ("public", "items", "amount", "numeric(10, 2)", True, False),
+        ("public", "items", "created_at", "timestamptz", True, False),
+        ("public", "items", "slug", "character varying(32)", True, False),
+        ("public", "items", "email", "character varying(255)", False, False),
+        ("public", "items", "status", "public.item_status", True, False),
+        ("public", "items", "price", "int4", True, False),
+    ]
+    # Constraints declared by the older metadata itself (with auto-generated PG names).
+    base_unique_constraints = [
+        ("public", "items", "items_slug_key", ("slug",), "UNIQUE (slug)"),
+        (
+            "public",
+            "items",
+            "items_short_code_code_key",
+            ("short_code", "code"),
+            "UNIQUE (short_code, code)",
+        ),
+    ]
+    base_unique_indexes = [
+        (
+            "public",
+            "items",
+            "auto_ix_email_uniq",
+            ("email",),
+            "CREATE UNIQUE INDEX auto_ix_email_uniq ON public.items USING btree (email)",
+            "",
+        ),
+    ]
+    base_checks = [
+        ("public", "items", "items_price_ck", "CHECK ((price >= (0)::numeric))"),
+        (
+            "public",
+            "items",
+            "items_status_ck",
+            "CHECK (((status)::text = ANY "
+            "(ARRAY[('Open'::character varying)::text, ('Closed'::character varying)::text])))",
+        ),
+        # PG auto-generated NOT NULL check constraint must be ignored.
+        ("public", "items", "items_title_not_null", "CHECK ((title IS NOT NULL))"),
+    ]
+
+    def run_case(
+        *,
+        columns: list[tuple[Any, ...]] | None = None,
+        unique_constraints: list[tuple[Any, ...]] | None = None,
+        unique_indexes: list[tuple[Any, ...]] | None = None,
+        checks: list[tuple[Any, ...]] | None = None,
+    ) -> tuple[int, dict[str, Any], str]:
+        state: dict[str, Any] = {
+            "has_ver_table": True,
+            "revs": ["r2newer"],
+            "columns": list(base_cols if columns is None else columns),
+            "enums": {("public", "item_status"): ["Open", "Closed"]},
+            "unique_constraints": list(
+                base_unique_constraints if unique_constraints is None else unique_constraints
+            ),
+            "unique_indexes": list(
+                base_unique_indexes if unique_indexes is None else unique_indexes
+            ),
+            "checks": list(base_checks if checks is None else checks),
+        }
+        calls = _install_start_schema_db(monkeypatch, state)
+        capsys.readouterr()
+        rc = _run_delivery_cli(
+            monkeypatch,
+            [
+                "start-schema",
+                "--database-url",
+                _GATE_URL,
+                "--alembic-config",
+                alembic_ini,
+                "--metadata",
+                "drift_meta:METADATA",
+                "--json",
+            ],
+        )
+        captured = capsys.readouterr()
+        assert calls == []
+        payload = json.loads(captured.out.strip().splitlines()[-1])
+        return rc, payload, captured.err
+
+    def replace_col(col_name: str, new_type: str, needs_val: bool) -> list[tuple[Any, ...]]:
+        return [
+            ("public", "items", col_name, new_type, needs_val, False) if r[2] == col_name else r
+            for r in base_cols
+        ]
+
+    # Baseline with Postgres/SQLite alias normalization + own declared constraints exits 0.
+    rc, payload, _ = run_case()
+    assert rc == 0 and payload["action"] == "skipped_compatible"
+
+    # --- 6 BLOCKED WRITE-REFUSING DRIFT CASES ---
+
+    # 1a. Column type changed: text -> integer.
+    rc, payload, err = run_case(columns=replace_col("title", "integer", True))
+    assert rc == 1 and "public.items.title" in err and "integer" in err
+
+    # 1b. Incompatible timestamp / numeric precision narrowing.
+    rc, _, err = run_case(columns=replace_col("created_at", "timestamp without time zone", True))
+    assert rc == 1 and "public.items.created_at" in err
+    rc, _, err = run_case(columns=replace_col("amount", "numeric(10, 4)", True))
+    assert rc == 1 and "public.items.amount" in err
+
+    # 2. Column string length narrowed: text -> varchar(3) and varchar(20) -> varchar(3).
+    rc, _, err = run_case(columns=replace_col("title", "character varying(3)", True))
+    assert rc == 1 and "public.items.title" in err and "narrowed" in err
+    rc, _, err = run_case(columns=replace_col("code", "character varying(3)", True))
+    assert rc == 1 and "public.items.code" in err and "narrowed" in err
+
+    # 3. Nullable column changed to NOT NULL without a server_default.
+    rc, _, err = run_case(columns=replace_col("note", "text", True))
+    assert rc == 1 and "public.items.note" in err and "NOT NULL" in err
+
+    # 4. New UNIQUE constraint added on an older table (and NULLS NOT DISTINCT upgrade).
+    rc, _, err = run_case(
+        unique_constraints=[
+            *base_unique_constraints,
+            ("public", "items", "uq_items_title_new", ("title",), "UNIQUE (title)"),
+        ]
+    )
+    assert rc == 1 and "uq_items_title_new" in err and "public.items" in err
+    rc, _, err = run_case(
+        unique_constraints=[
+            ("public", "items", "items_slug_nnd", ("slug",), "UNIQUE NULLS NOT DISTINCT (slug)"),
+            base_unique_constraints[1],
+        ]
+    )
+    assert rc == 1 and "items_slug_nnd" in err
+
+    # 5. New unique index added on an older table (plain + partial + expression).
+    for idx_row in (
+        (
+            "public",
+            "items",
+            "ix_items_note_uniq",
+            ("note",),
+            "CREATE UNIQUE INDEX ix_items_note_uniq ON public.items USING btree (note)",
+            "",
+        ),
+        (
+            "public",
+            "items",
+            "ix_items_title_partial",
+            ("title",),
+            "CREATE UNIQUE INDEX ix_items_title_partial ON public.items (title) WHERE active",
+            "active",
+        ),
+        (
+            "public",
+            "items",
+            "ix_items_code_lower",
+            ("lower((code)::text)",),
+            "CREATE UNIQUE INDEX ix_items_code_lower ON public.items (lower((code)::text))",
+            "",
+        ),
+    ):
+        rc, _, err = run_case(unique_indexes=[*base_unique_indexes, idx_row])
+        assert rc == 1 and idx_row[2] in err and "public.items" in err
+
+    # 6. New CHECK constraint added on an older table (including custom *_not_null).
+    for chk_row in (
+        ("public", "items", "ck_items_title_len", "CHECK ((char_length(title) >= 5))"),
+        ("public", "items", "ck_items_note_not_null", "CHECK ((note IS NOT NULL))"),
+    ):
+        rc, _, err = run_case(checks=[*base_checks, chk_row])
+        assert rc == 1 and chk_row[2] in err and "public.items" in err
+
+    # --- 4 ALLOWED COUNTER-EXAMPLES ---
+
+    # Counter-example 1: Added nullable column and NOT NULL column WITH server_default.
+    rc, payload, _ = run_case(
+        columns=[
+            *base_cols,
+            ("public", "items", "extra_nullable", "text", False, False),
+            ("public", "items", "extra_defaulted", "text", False, False),
+        ]
+    )
+    assert rc == 0 and payload["action"] == "skipped_compatible"
+
+    # Counter-example 2: Added new table (even with its own UNIQUE, unique index, CHECK).
+    rc, payload, _ = run_case(
+        columns=[
+            *base_cols,
+            ("public", "new_table", "id", "integer", True, False),
+            ("public", "new_table", "code", "text", True, False),
+        ],
+        unique_constraints=[
+            *base_unique_constraints,
+            ("public", "new_table", "uq_new_code", ("code",), "UNIQUE (code)"),
+        ],
+        unique_indexes=[
+            *base_unique_indexes,
+            (
+                "public",
+                "new_table",
+                "ix_new_code",
+                ("code",),
+                "CREATE UNIQUE INDEX ix_new_code ON public.new_table (code)",
+                "",
+            ),
+        ],
+        checks=[
+            *base_checks,
+            ("public", "new_table", "ck_new_id", "CHECK ((id > 0))"),
+        ],
+    )
+    assert rc == 0 and payload["action"] == "skipped_compatible"
+
+    # Counter-example 3: Added non-unique index (excluded by pg_index indisunique query).
+    rc, payload, _ = run_case(unique_indexes=base_unique_indexes)
+    assert rc == 0 and payload["action"] == "skipped_compatible"
+
+    # Counter-example 4: Widened column string length (varchar(3)->varchar(20), varchar(20)->text)
+    # and widened numeric(10,2)->numeric(12,4).
+    widened_cols = [
+        ("public", "items", "short_code", "character varying(20)", True, False)
+        if r[2] == "short_code"
+        else ("public", "items", "code", "text", True, False)
+        if r[2] == "code"
+        else ("public", "items", "amount", "numeric(12, 4)", True, False)
+        if r[2] == "amount"
+        else r
+        for r in base_cols
+    ]
+    rc, payload, _ = run_case(columns=widened_cols)
+    assert rc == 0 and payload["action"] == "skipped_compatible"
