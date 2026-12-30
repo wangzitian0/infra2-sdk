@@ -2,7 +2,7 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.19.4] - 2026-12-30
 
 ### Removed
 
@@ -36,18 +36,23 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   a string value or a `profile_id` of 8 or more digits. An App passes its own names in
   `sensitive_keys=(...)`; only case is ignored, so it names `account_number` and `accountNumber`
   both (#512).
-- **Incompatible**: `llm` and `jobs` policy/name removals (see #513, #589, #600):
+- **Incompatible**: `llm` and `jobs` policy/name removals (see #513, #559, #589, #600):
   - `llm`: provider base URLs removed (`zai` uses `pydantic_ai` default unless `LLM_BASE_URL` or
     `base_url` is set), 60 s request timeout removed, `create_llm_agent` `max_attempts` default
     changed from `3` to `1`, record/replay removed (`LlmReplayServer` -> `LlmStandIn`,
     `standin_*` errors, `python -m infra2_sdk.llm replay` and `TESTKIT_LLM_RECORDINGS` removed)
-    (#513).
+    (#513); `stream_text` rejects structured `output_type` and validator retries (#559).
   - `jobs`: non-`async def` handlers raise `TypeError` at start (use `await asyncio.to_thread(...)`
     for blocking work, noting timeouts do not preempt threads holding the slot);
     `Jobs.queue_deployment_name` and `Jobs.schedule_deployment_name` removed (#589, #600).
 - **Incompatible**: `HealthResponse.critical_failures()` no longer reads an extra
   `nightly_verdicts` field of the health body; an App that wants such an entry counted puts it in
   `verdicts` (`name`, `ok`, `critical`) (#454).
+- **Incompatible**: `resolve_tier()` removes preview slot aliases (e.g. `branch-x` now raises
+  `ValueError`), and `shared_env.yaml` splits `browser_telemetry` from `telemetry` (#514).
+- **Incompatible**: `Auth` removes the `api_keys=` constructor switch and checks on startup that
+  both `users` and `api_keys` tables exist when a database is configured (#612); API key creation
+  replaces caller-supplied `expires_at` with server-computed `expires_in_days` (`1..365`) (#613).
 
 `delivery` holds no stage of a platform (#509). An App runs its checks as plain steps of its CI.
 
@@ -71,6 +76,49 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `start-schema --manifest`). It no longer reads or checks `schema_version`, `service`,
   `artifacts_dir`, `required_env`, `optional_env`, `inherit` or `checks`. An App that infra2 runs
   keeps the file: infra2 reads it.
+- **Incompatible**: `delivery` removes `--write-snapshot`, `--against`, and `CatalogSnapshot`
+  from schema checks (#515). Structural comparison now delegates to
+  `alembic.autogenerate.compare_metadata` with custom type-narrowing and schema-scoping checks
+  (#489).
+
+### Added
+
+- **`storage` / `service` / `auth`**: map unreachable store errors to HTTP `503` with redacted
+  logs while preserving parent handlers and scoping `ClientError` handling to S3 operations (#521).
+- **`auth`**: added bearer token login/logout backend and per-account login rate limit (#501),
+  personal API keys (`POST/GET/DELETE /api-keys`, `current_api_key`) (#502), `Auth.metadata`
+  (class and instance descriptor exposing `users` and `api_keys`), `Auth.from_env()`, and redacted
+  `Auth.probe()`; deleted duplicated DDL/schema definitions from docs, `canary/todo/canary_schema.py`,
+  and `scripts/starter_web_check.sh` (#501, #502).
+- **`llm`**: added `LlmStandIn.on_request` script hooks (originally added on `LlmReplayServer`)
+  with hardened error handling and body copy (#507).
+- **`starter` / `devenv`**: wired official OpenTelemetry web and `@openpanel/nextjs` packages into
+  `starter/web/` with CSP, telemetry URL validation, and testkit CORS hardening (#508); switched
+  `starter/Dockerfile` `CMD` to `start-schema` and updated `check-schema` default (#489); baked
+  stand-in ENV defaults into `devenv` and ran starter migrations on create (#497).
+- **`docs` / `canary`**: added `docs/contract.md` covering `runtime_identity`, manifest keys, and
+  critical health verdicts without platform-specific names (#524), and updated `canary/todo` to
+  emit a `critical=True` `HealthVerdict` (`todo_store_contract`) (#454).
+
+### Fixed
+
+- **`storage`**: disposed async engines on event-loop close, preserved URL timeout options,
+  preserved S3 keys, and rejected bare `404` responses as unavailable (#578, #579, #592, #520).
+- **`jobs`**: redacted handler exceptions, recovered scheduled runs after `SIGKILL` with paginated
+  startup recovery and missing-poller warning, and restored server-side concurrency limit with
+  filesystem-persisted leases (#599, #600).
+- **`auth` / `canary`**: guarded `>72`-byte bcrypt passwords and unusable hashes (#502, #561);
+  serialized API key creation with revocation and hid errors (#502); isolated `confirm_account`
+  limits, tightened disable-lock handling, and asserted cross-origin `/bearer/login` returns `403`
+  (#611, #612, #613).
+- **`delivery`**: failed closed on write-refusing live-DB drift in `start-schema`, hardened
+  expression/index/`CHECK` constraint normalization (including rolled-back `pg_temp` savepoint
+  canonicalization), checked new foreign keys and dropped `NOT NULL` defaults (#489, #587, #605),
+  and replaced hand-rolled structural comparison with `alembic.autogenerate.compare_metadata` plus
+  `_custom_compare_type`, `_is_safe_type_widening`, `_array_dims_and_base`, and `include_name`
+  schema scoping (#587).
+- **`ci` / `starter`**: resolved gate/starter/testkit compose override, host presign URL, live S3
+  stand-in test, and `Postgres`/guard polish items (#580, #581, #582, #583, #590, #505).
 
 ## [4.19.3] - 2026-12-30
 
