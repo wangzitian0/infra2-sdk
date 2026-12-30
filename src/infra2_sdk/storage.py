@@ -39,6 +39,11 @@ from infra2_sdk._core import (
 )
 
 _DEFAULT_CONNECT_TIMEOUT = 5.0
+_DEFAULT_TCP_USER_TIMEOUT = 10.0
+_DEFAULT_KEEPALIVES = True
+_DEFAULT_KEEPALIVES_IDLE = 5
+_DEFAULT_KEEPALIVES_INTERVAL = 2
+_DEFAULT_KEEPALIVES_COUNT = 3
 _DEFAULT_STATEMENT_TIMEOUT = 30.0
 _DEFAULT_LOCK_TIMEOUT = 15.0
 _DEFAULT_IDLE_IN_TX_TIMEOUT = 60.0
@@ -311,6 +316,22 @@ def _run_probe(
             )
 
 
+def _parse_postgres_conninfo(dsn: str) -> dict[str, str]:
+    """Return parsed libpq connection parameters from ``dsn``."""
+    psycopg_mod = sys.modules.get("psycopg")
+    conninfo_mod = getattr(psycopg_mod, "conninfo", None) if psycopg_mod is not None else None
+    to_dict = getattr(conninfo_mod, "conninfo_to_dict", None) if conninfo_mod is not None else None
+    if callable(to_dict):
+        try:
+            raw = to_dict(dsn)
+        except Exception:  # noqa: BLE001 — fall back to URL query parsing
+            pass
+        else:
+            if isinstance(raw, Mapping):
+                return {str(k): str(v) for k, v in raw.items()}
+    return dict(parse_qsl(urlsplit(dsn).query, keep_blank_values=True))
+
+
 def _parse_postgres_option_keys(dsn: str) -> frozenset[str]:
     """Return normalized GUC names already set in a PostgreSQL URL's ``options`` query."""
     pairs = parse_qsl(urlsplit(dsn).query, keep_blank_values=True)
@@ -366,6 +387,11 @@ class Postgres(ContractModel):
     statement_timeout: float | None = None
     lock_timeout: float | None = None
     idle_in_transaction_session_timeout: float | None = None
+    tcp_user_timeout: float | None = None
+    keepalives: bool | None = None
+    keepalives_idle: int | None = None
+    keepalives_interval: int | None = None
+    keepalives_count: int | None = None
     pool_min_size: int = 0
     pool_max_size: int = 8
     pool_size: int | None = None
@@ -402,6 +428,36 @@ class Postgres(ContractModel):
         if value is None:
             return None
         return validate_positive_float(value, label="idle_in_transaction_session_timeout")
+
+    @field_validator("tcp_user_timeout", mode="before")
+    @classmethod
+    def _validate_tcp_user_timeout_not_bool(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("tcp_user_timeout must be finite")
+        return value
+
+    @field_validator("tcp_user_timeout", mode="after")
+    @classmethod
+    def _validate_tcp_user_timeout(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        return validate_positive_float(value, label="tcp_user_timeout", allow_zero=True)
+
+    @field_validator("keepalives", mode="before")
+    @classmethod
+    def _validate_keepalives(cls, value: Any) -> bool | None:
+        if value is None or isinstance(value, bool):
+            return value
+        raise ValueError("keepalives must be a boolean")
+
+    @field_validator("keepalives_idle", "keepalives_interval", "keepalives_count", mode="before")
+    @classmethod
+    def _validate_keepalive_int(cls, value: Any, info: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{info.field_name} must be an integer >= 1")
+        return value
 
     @field_validator("pool_size", mode="before")
     @classmethod
@@ -482,6 +538,11 @@ class Postgres(ContractModel):
         statement_timeout: float | None = None,
         lock_timeout: float | None = None,
         idle_in_transaction_session_timeout: float | None = None,
+        tcp_user_timeout: float | None = None,
+        keepalives: bool | None = None,
+        keepalives_idle: int | None = None,
+        keepalives_interval: int | None = None,
+        keepalives_count: int | None = None,
         pool_min_size: int = 0,
         pool_max_size: int = 8,
         pool_size: int | None = None,
@@ -498,11 +559,50 @@ class Postgres(ContractModel):
             statement_timeout=statement_timeout,
             lock_timeout=lock_timeout,
             idle_in_transaction_session_timeout=idle_in_transaction_session_timeout,
+            tcp_user_timeout=tcp_user_timeout,
+            keepalives=keepalives,
+            keepalives_idle=keepalives_idle,
+            keepalives_interval=keepalives_interval,
+            keepalives_count=keepalives_count,
             pool_min_size=pool_min_size,
             pool_max_size=pool_max_size,
             pool_size=pool_size,
             pool_timeout=pool_timeout,
         )
+
+    def _client_network_args(self, dsn: str) -> dict[str, int]:
+        """Return libpq client-side dead-peer timeout kwargs respecting DSN overrides."""
+        dsn_params = _parse_postgres_conninfo(dsn)
+        args: dict[str, int] = {}
+        if self.tcp_user_timeout is not None:
+            args["tcp_user_timeout"] = (
+                0 if self.tcp_user_timeout == 0 else ceil_min_one(self.tcp_user_timeout * 1000)
+            )
+        elif "tcp_user_timeout" not in dsn_params:
+            args["tcp_user_timeout"] = ceil_min_one(_DEFAULT_TCP_USER_TIMEOUT * 1000)
+
+        if self.keepalives is not None:
+            args["keepalives"] = 1 if self.keepalives else 0
+            keepalives_disabled = not self.keepalives
+        elif "keepalives" not in dsn_params:
+            args["keepalives"] = 1 if _DEFAULT_KEEPALIVES else 0
+            keepalives_disabled = not _DEFAULT_KEEPALIVES
+        else:
+            keepalives_disabled = dsn_params["keepalives"].strip() == "0"
+
+        for key, value, default in (
+            ("keepalives_idle", self.keepalives_idle, _DEFAULT_KEEPALIVES_IDLE),
+            ("keepalives_interval", self.keepalives_interval, _DEFAULT_KEEPALIVES_INTERVAL),
+            ("keepalives_count", self.keepalives_count, _DEFAULT_KEEPALIVES_COUNT),
+        ):
+            if value is not None:
+                args[key] = value
+            elif not keepalives_disabled and key not in dsn_params:
+                args[key] = default
+        return args
+
+    def _client_network_key(self) -> tuple[tuple[str, int], ...]:
+        return tuple(sorted(self._client_network_args(self.dsn).items()))
 
     def _pool_key_prefix(self) -> tuple[Any, ...]:
         timeout_arg = ceil_min_one(self.connect_timeout)
@@ -516,9 +616,12 @@ class Postgres(ContractModel):
             self.pool_min_size,
             self.pool_max_size,
             eff_pool_timeout,
+            self._client_network_key(),
         )
 
-    def _effective_async_limits(self) -> tuple[int, int, int, int, int, float]:
+    def _effective_async_limits(
+        self,
+    ) -> tuple[int, int, int, int, int, float, tuple[tuple[str, int], ...]]:
         timeout_arg = ceil_min_one(self.connect_timeout)
         eff_stmt = (
             _DEFAULT_STATEMENT_TIMEOUT if self.statement_timeout is None else self.statement_timeout
@@ -538,22 +641,23 @@ class Postgres(ContractModel):
             ceil_min_one(eff_idle * 1000),
             eff_pool_size,
             eff_pool_timeout,
+            self._client_network_key(),
         )
 
     def _async_key_prefix(self) -> tuple[Any, ...]:
         return (self.dsn, *self._effective_async_limits())
 
     def _thread_async_key_prefix(self) -> tuple[Any, ...]:
-        timeout_arg, stmt_ms, lock_ms, idle_ms, _eff_pool_size, _eff_pool_timeout = (
+        timeout_arg, stmt_ms, lock_ms, idle_ms, _eff_pool_size, _eff_pool_timeout, net_key = (
             self._effective_async_limits()
         )
-        return (self.dsn, timeout_arg, stmt_ms, lock_ms, idle_ms)
+        return (self.dsn, timeout_arg, stmt_ms, lock_ms, idle_ms, net_key)
 
     def _async_engine_target(self) -> tuple[Any, dict[str, Any], tuple[Any, ...]]:
         sql = require_optional("sqlalchemy", extra="postgres")
         sql_errors = require_optional("sqlalchemy.exc", extra="postgres")
         require_optional("psycopg", extra="postgres")
-        timeout_arg, stmt_ms, lock_ms, idle_ms, eff_pool_size, eff_pool_timeout = (
+        timeout_arg, stmt_ms, lock_ms, idle_ms, eff_pool_size, eff_pool_timeout, net_key = (
             self._effective_async_limits()
         )
         url_opt_keys = _parse_postgres_option_keys(self.dsn)
@@ -571,6 +675,7 @@ class Postgres(ContractModel):
         connect_args: dict[str, Any] = {
             "connect_timeout": timeout_arg,
             "options": merged_opts,
+            **self._client_network_args(self.dsn),
         }
         try:
             sa_url = sql.make_url(dsn).set(drivername="postgresql+psycopg")
@@ -585,6 +690,7 @@ class Postgres(ContractModel):
             idle_ms,
             eff_pool_size,
             eff_pool_timeout,
+            net_key,
         )
         return sa_url, connect_args, key_prefix
 
@@ -610,7 +716,7 @@ class Postgres(ContractModel):
             )
         aio = require_optional("sqlalchemy.ext.asyncio", extra="postgres")
         sa_url, connect_args, key_prefix = self._async_engine_target()
-        _, _, _, _, eff_pool_size, eff_pool_timeout = self._effective_async_limits()
+        _, _, _, _, eff_pool_size, eff_pool_timeout, _ = self._effective_async_limits()
         factory = aio.create_async_engine
         cache_key = (*key_prefix, id(running_loop))
         stale_engines: list[tuple[weakref.ref[asyncio.AbstractEventLoop] | None, Any]] = []
@@ -815,6 +921,8 @@ class Postgres(ContractModel):
         timeout_arg = ceil_min_one(self.connect_timeout)
         connect_kw.setdefault("connect_timeout", timeout_arg)
         dsn = self.dsn
+        for key, value in self._client_network_args(dsn).items():
+            connect_kw.setdefault(key, value)
         if "options" not in connect_kw:
             extra_opts: list[str] = []
             if self.statement_timeout is not None:
@@ -888,6 +996,7 @@ class Postgres(ContractModel):
                     target_dsn,
                     connect_timeout=timeout_arg,
                     options=target_opts,
+                    **self._client_network_args(self.dsn),
                 )
             with conn_ctx as conn, conn.cursor() as cur:
                 if pooled:
