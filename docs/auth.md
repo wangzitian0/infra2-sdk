@@ -18,15 +18,14 @@ one, the end of every session of an account, the deletion of one's own account, 
 attempts, a sign-up policy, a check of the page's origin, password hashing off the event loop,
 503 for a store that does not answer, a log line for each event and a command for the operator.
 
-**Not here:** the login wall of the platform (the access gate in front of the App), sign-in with
-another provider (OAuth), roles, a second factor, and any other field of a user, such as an
-avatar (the App adds its own column).
+**Not here:** the login wall of the platform (the access gate in front of the App), roles, a second
+factor, and any other field of a user, such as an avatar (the App adds its own column).
 
 ## Public names
 
 | Name | Takes | Gives |
 |---|---|---|
-| `Auth` | the arguments below | `.router`: the account routes; `.current_user`: a FastAPI dependency; `.current_api_key`: a FastAPI dependency for personal API keys; `.send_account_mail(kind, user_id)`: mints a single-use token in Redis and sends a reset or verification mail; `.cookie_name`; `.metadata`: SQLAlchemy `MetaData` for `users` and `api_keys` (class and instance attribute); `.library`: the `FastAPIUsers` object, for the other routers of the library; `.from_env(...)`: builds an `Auth` from `DATABASE_URL` and `REDIS_URL`; `.probe()`: checks both stores and returns a redacted `ProbeResult` |
+| `Auth` | the arguments below | `.router`: the account routes; `.current_user`: a FastAPI dependency; `.current_api_key`: a FastAPI dependency for personal API keys; `.send_account_mail(kind, user_id)`: mints a single-use token in Redis and sends a reset or verification mail; `.cookie_name`; `.metadata`: SQLAlchemy `MetaData` for `users`, `api_keys`, and `oauth_accounts` (class and instance attribute); `.library`: the `FastAPIUsers` object, for the other routers of the library; `.from_env(...)`: builds an `Auth` from `DATABASE_URL` and `REDIS_URL`; `.probe()`: checks both stores and returns a redacted `ProbeResult` |
 | `AuthUser` | — | one account: `id`, `email`, `hashed_password`, `is_active`, `is_superuser`, `is_verified`, `display_name` |
 
 | Argument of `Auth` | Default | Means |
@@ -52,6 +51,10 @@ avatar (the App adds its own column).
 | `reset_path` | `"/reset-password"` | path appended to `public_url` for password reset links |
 | `verify_path` | `"/verify-email"` | path appended to `public_url` for email verification links |
 | `require_verified` | `False` | when `True`, unverified accounts cannot sign in or pass `current_user`, operator `create` marks accounts verified, and startup fails unless `public_url`, `token_secret`, and a mail channel are configured |
+| `google_client_id`, `google_client_secret` | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` env | Google OAuth client credentials; Google routes mount only when both, `APP_PUBLIC_URL`, and `AUTH_TOKEN_SECRET` are set |
+| `github_client_id`, `github_client_secret` | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` env | GitHub OAuth client credentials; GitHub routes mount only when both, `APP_PUBLIC_URL`, and `AUTH_TOKEN_SECRET` are set |
+| `oauth_landing_path` | `"/"` | path appended to `APP_PUBLIC_URL` for the `302` redirect after a successful OAuth callback |
+| `oauth_provider_urls` | `None` | optional mapping (`{"google": url, "github": url}`) overriding provider base URLs for stand-in testing |
 
 ```python
 from fastapi import Depends, FastAPI
@@ -97,6 +100,8 @@ App's job: put `owner_id = user.id` in the `WHERE` of each change.
 | `POST /reset-password` | JSON `token`, `password` | 200 (`null`); consumes the single-use token atomically, updates the password, and ends every session and API key; 400 for a bad/used/expired token or weak password |
 | `POST /request-verify-token` | JSON `email` | 202 `{"detail": "Accepted"}` immediately before any database lookup (when account mails are configured); sends a single-use verification link off-loop only to the account's stored email |
 | `POST /verify` | JSON `token` | 200 with the verified account; consumes the single-use token atomically and sets `is_verified = true`; 400 for a bad/used/expired token or already-verified account |
+| `GET /oauth/{provider}/authorize` | — | 200 `{"authorization_url": "..."}` and CSRF cookie (mounted for `google` / `github` when that provider's client ID & secret, `APP_PUBLIC_URL`, and `AUTH_TOKEN_SECRET` are all set) |
+| `GET /oauth/{provider}/callback` | query `code`, `state` | `302` redirect to `APP_PUBLIC_URL` + `oauth_landing_path` with session cookie; 400 for bad/expired state, CSRF mismatch, unverified email, or email collision; 403 when `registration` refuses a new identity; 429 on `register_limit` |
 
 `/register`, `/login`, `/bearer/login`, `/me/password`, `/api-keys` and `DELETE /me` answer 429
 with `Retry-After` after too many attempts.
@@ -159,11 +164,47 @@ auth = Auth.from_env(
 )
 ```
 
+## Sign in with Google or GitHub (OAuth)
+
+An App enables Google or GitHub sign-in by setting that provider's client variables alongside
+`APP_PUBLIC_URL` and `AUTH_TOKEN_SECRET` (at least 32 characters; shared across replicas and
+restarts — no per-process throwaway secret is used):
+
+- Google: `GOOGLE_OAUTH_CLIENT_ID` (non-sensitive), `GOOGLE_OAUTH_CLIENT_SECRET` (sensitive)
+- GitHub: `GITHUB_OAUTH_CLIENT_ID` (non-sensitive), `GITHUB_OAUTH_CLIENT_SECRET` (sensitive)
+
+Without both client variables, `APP_PUBLIC_URL`, and `AUTH_TOKEN_SECRET`, that provider's routes
+are not mounted. No mail channel is required for OAuth itself.
+
+- **Callback URL & landing redirect:** `redirect_uri` is built strictly from `APP_PUBLIC_URL`
+  plus the FastAPI route path (`url_path_for`); `Host`, `Origin`, and `X-Forwarded-Host` are
+  never read. After validating the signed `state` JWT (which carries the CSRF token and provider
+  name) and matching CSRF cookie, exchanging the code, and setting the session cookie, the
+  callback answers `302` to `APP_PUBLIC_URL` + `oauth_landing_path` (default `/`).
+- **Zero stored provider tokens:** `oauth_accounts` stores only `id`, `user_id`, `oauth_name`,
+  `account_id`, and `account_email` (with a unique index on `(oauth_name, account_id)`).
+  Provider `access_token`, `refresh_token`, and `expires_at` are discarded immediately after
+  fetching identity.
+- **No email takeover & verified emails only:** `associate_by_email` is always `False`. A
+  provider identity whose email matches an existing password account receives `400`
+  (`OAUTH_USER_ALREADY_EXISTS`) and creates no link or session. Unverified provider emails are
+  rejected with `400` (`OAUTH_NOT_AVAILABLE_EMAIL`). GitHub requests least-privilege scopes
+  `read:user user:email` and always reads the verified primary email from `/user/emails`.
+- **Registration policy, rate limit & `display_name`:** existing linked accounts can always sign
+  in. New identities enforce `registration` (`closed`, or `first` serialized under Postgres
+  advisory lock) with `403` and zero rows written, count against `register_limit` (`429`), and
+  populate `display_name` from the provider profile (falling back to the email local-part, cleaned
+  and truncated to 40 characters).
+- **Passwordless accounts:** new OAuth accounts store the unusable password marker `"!oauth"`.
+  Password login fails identically to a wrong password. Until the user sets a password via the
+  password reset mail flow above, `POST /me/password`, `DELETE /me`, and `POST /api-keys` return
+  `400` explaining that no password is set and pointing to password reset mail.
+
 ## The table
 
-The App's migration makes the tables from `Auth.metadata` (which defines `users` and
-`api_keys`, accessible on both the class and instances without constructing `Auth`); the module
-runs no DDL. Do not copy the table definitions by hand — pass
+The App's migration makes the tables from `Auth.metadata` (which defines `users`, `api_keys`,
+and `oauth_accounts`, accessible on both the class and instances without constructing `Auth`); the
+module runs no DDL. Do not copy the table definitions by hand — pass
 `target_metadata = [Base.metadata, Auth.metadata]` in Alembic `migrations/env.py`, or clone the
 SDK tables with `.to_metadata(metadata)` when appending App-specific columns (each extra column
 needs a server default or allows NULL):
@@ -176,10 +217,12 @@ metadata = MetaData()
 users = Auth.metadata.tables["users"].to_metadata(metadata)
 users.append_column(Column("avatar_key", Text, nullable=True))
 Auth.metadata.tables["api_keys"].to_metadata(metadata)
+Auth.metadata.tables["oauth_accounts"].to_metadata(metadata)
 ```
 
 At startup, when a database URL or adapter is configured, `auth.router`'s lifespan verifies that
-both `users` and `api_keys` exist and raises `RuntimeError` naming any missing table.
+`users`, `api_keys`, and `oauth_accounts` exist and raises `RuntimeError` naming any missing
+table.
 
 A table of the App that names an account declares `REFERENCES users (id) ON DELETE CASCADE`, or
 the App removes its rows in `on_before_delete`. Otherwise `DELETE /me` answers 409 and the account
@@ -318,9 +361,9 @@ address at the proxy does.
   address: `registered`, `registration_refused`, `signed_in`, `sign_in_failed`, `login_limited`,
   `login_account_limited`, `confirm_failed`, `confirm_limited`, `register_limited`,
   `password_changed`, `password_reset`, `signed_out_everywhere`, `account_deleted`,
-  `password_reset_sent`, `verify_mail_sent`, `account_mail_limited`, `email_verified`, and the
-  operator's `account_create`, `account_password`, `account_disable`, `account_enable`,
-  `account_verify`.
+  `password_reset_sent`, `verify_mail_sent`, `account_mail_limited`, `email_verified`,
+  `oauth_email_collision`, and the operator's `account_create`, `account_password`,
+  `account_disable`, `account_enable`, `account_verify`.
 
 ## Hooks and the other routers of the library
 

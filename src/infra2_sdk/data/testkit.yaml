@@ -183,6 +183,16 @@ services:
       <<: *check
       test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:8025/received',timeout=2)"]
 
+  oauth:
+    <<: *receiver
+    profiles: [oauth]
+    command: ["python", "/testkit.py", "serve", "oauth", "--host", "0.0.0.0", "--port", "8085"]
+    ports:
+      - {host_ip: 127.0.0.1, published: "${TESTKIT_OAUTH_PORT:-28085}", target: 8085}
+    healthcheck:
+      <<: *check
+      test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:8085/received',timeout=2)"]
+
 volumes:
   postgres-data:
   redis-data:

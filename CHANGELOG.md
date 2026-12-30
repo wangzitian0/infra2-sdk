@@ -6,6 +6,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Added
 
+- **`auth` / `testkit` / `canary/todo`**: added Google and GitHub OAuth sign-in (`oauth_accounts`
+  table storing zero provider tokens, `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` /
+  `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET` env vars, routes mounted only when
+  provider credentials + `APP_PUBLIC_URL` + `AUTH_TOKEN_SECRET` are set, `redirect_uri` built
+  strictly from `APP_PUBLIC_URL`, `associate_by_email=False`, verified-email enforcement,
+  `registration` policy + `register_limit` + `display_name` population, `302` redirect to landing
+  path, passwordless `"!oauth"` guidance on `/me/password` / `DELETE /me` / `POST /api-keys`,
+  and `testkit` `oauth` stand-in) (#503).
 - **`auth` / `starter/web`**: added password reset and email verification flows backed by
   `APP_PUBLIC_URL`, `AUTH_TOKEN_SECRET`, and a mail channel (`Notify._is_mail_channel`),
   async `await notifier.send(...)` dispatch outside the request, constant-time `202` responses
@@ -15,6 +23,9 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Removed
 
+- **Incompatible**: `Auth.metadata` and `auth.router`'s startup table check now include
+  `oauth_accounts` (alongside `users` and `api_keys`); Apps must add the `oauth_accounts`
+  migration (see `canary/todo/migrations/versions/0006_oauth_accounts.py`) before starting (#503).
 - **Incompatible**: removed throwaway per-process token secret fallbacks inside `auth`; the
   reset and verification library routes now fail closed with `RuntimeError` when
   `AUTH_TOKEN_SECRET` is unset (#504).

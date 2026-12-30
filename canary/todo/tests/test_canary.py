@@ -446,7 +446,7 @@ def test_the_names_of_the_schema_load_no_sqlalchemy() -> None:
         "import sys, canary_schema\n"
         "assert 'sqlalchemy' not in sys.modules\n"
         "assert canary_schema.CANARY_CAPABILITY_ENUM_NAME == 'canary_todo_capability'\n"
-        "assert list(canary_schema.METADATA.tables) == ['users', 'api_keys', 'todos']\n"
+        "assert list(canary_schema.METADATA.tables) == ['users', 'api_keys', 'oauth_accounts', 'todos']\n"
         "assert 'sqlalchemy' in sys.modules\n"
     )
     done = subprocess.run(

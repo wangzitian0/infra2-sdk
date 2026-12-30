@@ -31,10 +31,10 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import SplitResult, parse_qs, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit, urlunsplit
 
-_STANDINS = ("postgres", "redis", "s3", "otlp", "openpanel", "llm", "prefect", "mail")
-_PROFILES = ("openpanel", "llm", "prefect", "mail")
+_STANDINS = ("postgres", "redis", "s3", "otlp", "openpanel", "llm", "prefect", "mail", "oauth")
+_PROFILES = ("openpanel", "llm", "prefect", "mail", "oauth")
 _SIGNALS = (("traces", "resourceSpans"), ("metrics", "resourceMetrics"), ("logs", "resourceLogs"))
 _OPENPANEL_FILES = {
     "/healthcheck": ("application/json", b'{"ok":true}'),
@@ -274,6 +274,297 @@ def _serve_mail(host: str, smtp_port: int, http_port: int) -> None:
         smtp_server.server_close()
 
 
+def _serve_oauth(host: str, port: int) -> None:
+    """Stand-in OAuth2 provider serving Google and GitHub endpoints on one HTTP port."""
+    default_identity: dict[str, Any] = {
+        "id": os.environ.get("TESTKIT_OAUTH_USER_ID", "oauth-user-1"),
+        "email": os.environ.get("TESTKIT_OAUTH_EMAIL", "ada@oauth.example.com"),
+        "name": os.environ.get("TESTKIT_OAUTH_NAME", "Ada OAuth"),
+        "login": os.environ.get("TESTKIT_OAUTH_LOGIN", "ada-oauth"),
+        "verified": True,
+    }
+    lock = threading.Lock()
+    identity: dict[str, Any] = dict(default_identity)
+    codes: dict[str, dict[str, Any]] = {}
+    tokens: dict[str, dict[str, Any]] = {}
+    accepted: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
+    refused: list[dict[str, str]] = []
+
+    def _safe_redirect(url: str) -> bool:
+        if not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+            return False
+        parsed = urlsplit(url)
+        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+    def _record(bucket: str, entry: dict[str, Any], *, is_check: bool = False) -> None:
+        with lock:
+            if bucket == "refused":
+                refused.append(entry)  # type: ignore[arg-type]
+            elif is_check:
+                checks.append(entry)
+            else:
+                accepted.append(entry)
+
+    def _bearer_token(headers: Any) -> str:
+        raw = str(headers.get("Authorization") or "").strip()
+        scheme, _, value = raw.partition(" ")
+        if scheme.lower() in {"bearer", "token"} and value.strip():
+            return value.strip()
+        return ""
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def _send(self, status: int, content_type: str, payload: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _json(self, status: int, value: object) -> None:
+            self._send(status, "application/json", json.dumps(value).encode())
+
+        def _handle_authorize(self, provider: str, query: dict[str, list[str]]) -> None:
+            client_id = (query.get("client_id") or [""])[0]
+            redirect_uri = (query.get("redirect_uri") or [""])[0]
+            state = (query.get("state") or [""])[0]
+            scope = (query.get("scope") or [""])[0]
+            response_type = (query.get("response_type") or [""])[0]
+            if not client_id or response_type != "code" or not _safe_redirect(redirect_uri):
+                _record("refused", {"path": self.path, "why": "invalid authorize params"})
+                self._json(400, {"error": "invalid_request"})
+                return
+            code = f"code-{secrets.token_urlsafe(12)}"
+            is_check = client_id.startswith(_CHECK)
+            with lock:
+                snap = dict(identity)
+                codes[code] = {
+                    "provider": provider,
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "identity": snap,
+                    "is_check": is_check,
+                }
+            _record(
+                "accepted",
+                {
+                    "provider": provider,
+                    "step": "authorize",
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "scope": scope,
+                    "state": state,
+                },
+                is_check=is_check,
+            )
+            sep = "&" if "?" in redirect_uri else "?"
+            params: dict[str, str] = {"code": code}
+            if state:
+                params["state"] = state
+            location = f"{redirect_uri}{sep}{urlencode(params)}"
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _handle_token(self, provider: str) -> None:
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            content_type = str(self.headers.get("Content-Type") or "").lower()
+            if "application/json" in content_type:
+                try:
+                    parsed = _object(raw)
+                except _Refused as error:
+                    _record("refused", {"path": self.path, "why": str(error)})
+                    self._json(error.status, {"error": "invalid_request"})
+                    return
+                code = str(parsed.get("code") or "")
+                redirect_uri = str(parsed.get("redirect_uri") or "")
+                grant_type = str(parsed.get("grant_type") or "authorization_code")
+            else:
+                form = parse_qs(raw.decode("utf-8", errors="replace"))
+                code = (form.get("code") or [""])[0]
+                redirect_uri = (form.get("redirect_uri") or [""])[0]
+                grant_type = (form.get("grant_type") or ["authorization_code"])[0]
+            if grant_type != "authorization_code" or not code:
+                _record("refused", {"path": self.path, "why": "missing code or bad grant_type"})
+                self._json(400, {"error": "invalid_grant"})
+                return
+            with lock:
+                issued = codes.pop(code, None)
+            if (
+                issued is None
+                or issued["provider"] != provider
+                or (redirect_uri and redirect_uri != issued["redirect_uri"])
+            ):
+                _record("refused", {"path": self.path, "why": "unknown or mismatched code"})
+                self._json(400, {"error": "invalid_grant"})
+                return
+            access_token = f"tok-{secrets.token_urlsafe(16)}"
+            with lock:
+                tokens[access_token] = {
+                    "provider": provider,
+                    "identity": issued["identity"],
+                }
+            _record(
+                "accepted",
+                {
+                    "provider": provider,
+                    "step": "token",
+                    "redirect_uri": redirect_uri or issued["redirect_uri"],
+                },
+                is_check=bool(issued["is_check"]),
+            )
+            if provider == "google":
+                self._json(
+                    200,
+                    {
+                        "access_token": access_token,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": f"refresh-{secrets.token_urlsafe(12)}",
+                    },
+                )
+            else:
+                self._json(
+                    200,
+                    {
+                        "access_token": access_token,
+                        "token_type": "bearer",
+                        "scope": "read:user,user:email",
+                        "refresh_token": f"gh-refresh-{secrets.token_urlsafe(12)}",
+                    },
+                )
+
+        def do_GET(self) -> None:
+            parsed = urlsplit(self.path)
+            path = parsed.path
+            query = parse_qs(parsed.query)
+            if path == "/received":
+                with lock:
+                    self._json(200, {"accepted": list(accepted), "refused": list(refused)})
+                return
+            if path == "/checks":
+                with lock:
+                    self._json(200, list(checks))
+                return
+            if path == "/google/o/oauth2/v2/auth":
+                self._handle_authorize("google", query)
+                return
+            if path == "/github/login/oauth/authorize":
+                self._handle_authorize("github", query)
+                return
+            if path == "/google/v1/people/me":
+                token = _bearer_token(self.headers)
+                with lock:
+                    session = tokens.get(token)
+                if session is None or session["provider"] != "google":
+                    self._json(401, {"error": "invalid_token"})
+                    return
+                ident = session["identity"]
+                self._json(
+                    200,
+                    {
+                        "resourceName": f"people/{ident['id']}",
+                        "emailAddresses": [
+                            {
+                                "value": ident["email"],
+                                "metadata": {
+                                    "primary": True,
+                                    "verified": bool(ident.get("verified", True)),
+                                },
+                            }
+                        ],
+                        "names": [{"displayName": ident["name"]}],
+                    },
+                )
+                return
+            if path == "/github/user":
+                token = _bearer_token(self.headers)
+                with lock:
+                    session = tokens.get(token)
+                if session is None or session["provider"] != "github":
+                    self._json(401, {"message": "Bad credentials"})
+                    return
+                ident = session["identity"]
+                self._json(
+                    200,
+                    {
+                        "id": ident["id"],
+                        "login": ident["login"],
+                        "name": ident["name"],
+                        "email": None,
+                    },
+                )
+                return
+            if path == "/github/user/emails":
+                token = _bearer_token(self.headers)
+                with lock:
+                    session = tokens.get(token)
+                if session is None or session["provider"] != "github":
+                    self._json(401, {"message": "Bad credentials"})
+                    return
+                ident = session["identity"]
+                self._json(
+                    200,
+                    [
+                        {
+                            "email": ident["email"],
+                            "primary": True,
+                            "verified": bool(ident.get("verified", True)),
+                        }
+                    ],
+                )
+                return
+            self._json(404, {"error": f"no GET {path}"})
+
+        def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            if path == "/google/token":
+                self._handle_token("google")
+                return
+            if path == "/github/login/oauth/access_token":
+                self._handle_token("github")
+                return
+            if path == "/control/identity":
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                try:
+                    body = _object(raw)
+                except _Refused as error:
+                    self._json(error.status, {"error": str(error)})
+                    return
+                with lock:
+                    for key in ("id", "email", "name", "login", "verified"):
+                        if key in body:
+                            identity[key] = body[key]
+                    snap = dict(identity)
+                self._json(200, snap)
+                return
+            if path == "/control/reset":
+                with lock:
+                    identity.clear()
+                    identity.update(default_identity)
+                    codes.clear()
+                    tokens.clear()
+                    accepted.clear()
+                    checks.clear()
+                    refused.clear()
+                self._json(200, {"ok": True})
+                return
+            _record("refused", {"path": path, "why": "unknown POST path"})
+            self._json(404, {"error": f"no POST {path}"})
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    print(f"testkit oauth on port {server.server_address[1]}", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
 def _serve(
     kind: str,
     host: str,
@@ -283,6 +574,9 @@ def _serve(
 ) -> None:
     if kind == "mail":
         _serve_mail(host, port, http_port)
+        return
+    if kind == "oauth":
+        _serve_oauth(host, port)
         return
     if kind == "llm":
         from infra2_sdk import _llm_standin
@@ -401,7 +695,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     commands.add_parser("down", help="remove the stand-ins and their data")
     commands.add_parser("compose-file", help="print the path of the compose file")
     serve = commands.add_parser("serve", help="run one receiver (the compose file does this)")
-    serve.add_argument("kind", choices=("openpanel", "llm", "otlp", "mail"))
+    serve.add_argument("kind", choices=("openpanel", "llm", "otlp", "mail", "oauth"))
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, required=True, help="0 takes a free port")
     serve.add_argument(

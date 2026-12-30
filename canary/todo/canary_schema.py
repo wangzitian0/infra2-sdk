@@ -54,6 +54,7 @@ def _build() -> dict[str, Any]:
         Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now())
     )
     auth_metadata.tables["api_keys"].to_metadata(metadata)
+    auth_metadata.tables["oauth_accounts"].to_metadata(metadata)
     todos = Table(
         "todos",
         metadata,

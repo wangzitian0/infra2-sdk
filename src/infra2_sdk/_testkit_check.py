@@ -11,6 +11,7 @@ import secrets
 import socket
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -121,6 +122,36 @@ def _mail() -> str:
     return "sent a json and a mail message and read them from the stand-in"
 
 
+def _oauth() -> str:
+    base = os.environ.get("TESTKIT_OAUTH_URL", "http://oauth:8085").rstrip("/")
+    mark = f"{_CHECK}-{secrets.token_hex(4)}"
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *_args: Any) -> Any:
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    auth_url = f"{base}/google/o/oauth2/v2/auth?" + urllib.parse.urlencode(
+        {
+            "response_type": "code",
+            "client_id": mark,
+            "redirect_uri": "http://127.0.0.1/callback",
+            "state": "check",
+        }
+    )
+    try:
+        opener.open(auth_url, timeout=5)
+        raise RuntimeError("expected 302 from oauth authorize")
+    except urllib.error.HTTPError as err:
+        if err.code != 302:
+            raise RuntimeError(f"expected 302 from oauth authorize, got {err.code}") from None
+        location = err.headers.get("Location") or ""
+    if "code=" not in location:
+        raise RuntimeError("oauth authorize redirect missing code")
+    _kept(base, mark)
+    return "completed authorize redirect and read the request from the stand-in"
+
+
 _CHECKS: dict[str, Callable[[], str]] = {
     "postgres": _postgres,
     "redis": _redis,
@@ -130,12 +161,14 @@ _CHECKS: dict[str, Callable[[], str]] = {
     "llm": _llm,
     "prefect": _prefect,
     "mail": _mail,
+    "oauth": _oauth,
 }
 _OPTIONAL_DEFAULTS: dict[str, tuple[str, str]] = {
     "openpanel": ("OPENPANEL_API_URL", "http://openpanel:4400"),
     "llm": ("LLM_BASE_URL", "http://llm:8081/v1"),
     "prefect": ("PREFECT_API_URL", "http://prefect:4200/api"),
     "mail": ("TESTKIT_MAIL_URL", "http://mail:8025"),
+    "oauth": ("TESTKIT_OAUTH_URL", "http://oauth:8085"),
 }
 
 

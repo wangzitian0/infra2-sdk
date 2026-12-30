@@ -26,7 +26,7 @@ import sys
 import time
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -41,6 +41,7 @@ from infra2_sdk._core import (
     RuntimeEnvKey,
     redact_value,
     require_optional,
+    validate_http_url,
 )
 from infra2_sdk.http import KeyedRateLimiter
 from infra2_sdk.storage import Postgres, Redis, unavailable_store
@@ -59,6 +60,11 @@ _API_KEY_SCOPE_MAX = 256
 # A password hash is slow on purpose and takes 64 MiB: this many run at once.
 _HASH_THREADS = 2
 _REGISTRATION = ("open", "first", "closed")
+_OAUTH_PROVIDERS = ("google", "github")
+_UNUSABLE_OAUTH_PASSWORD = "!oauth"
+_PASSWORDLESS_DETAIL = (
+    "No password is set on this account; use password reset mail to set one first"
+)
 # The Postgres advisory lock that makes "the first account only" hold for two requests at once.
 _FIRST_ACCOUNT_LOCK = 0x61757468
 
@@ -100,12 +106,20 @@ class Auth:
     - ``router``: ``POST /register``, ``POST /login``, ``POST /logout``, ``POST /bearer/login``,
       ``POST /bearer/logout``, ``POST /logout-all``, ``GET /me``, ``PATCH /me`` (``display_name``
       only), ``POST /me/password``, ``DELETE /me``, ``POST /api-keys``, ``GET /api-keys``, and
-      ``DELETE /api-keys/{key_id}``. On startup, when a database is configured, it checks that both
-      ``users`` and ``api_keys`` tables exist and raises ``RuntimeError`` naming any missing table.
+      ``DELETE /api-keys/{key_id}``. On startup, when a database is configured, it checks that
+      ``users``, ``api_keys``, and ``oauth_accounts`` tables exist and raises ``RuntimeError``
+      naming any missing table.
       When ``APP_PUBLIC_URL``, ``AUTH_TOKEN_SECRET``, and a mail channel in ``NOTIFY_URLS`` (or
       ``notify``) are all set, ``router`` also mounts ``POST /forgot-password``,
       ``POST /reset-password``, ``POST /request-verify-token``, and ``POST /verify``, and
       ``POST /register`` sends a verification mail.
+      When a provider's client id and secret (``GOOGLE_OAUTH_CLIENT_ID`` /
+      ``GOOGLE_OAUTH_CLIENT_SECRET`` or ``GITHUB_OAUTH_CLIENT_ID`` /
+      ``GITHUB_OAUTH_CLIENT_SECRET``), ``APP_PUBLIC_URL``, and ``AUTH_TOKEN_SECRET`` are all set,
+      ``router`` also mounts ``GET /oauth/<provider>/authorize`` and
+      ``GET /oauth/<provider>/callback`` (redirecting to ``APP_PUBLIC_URL`` +
+      ``oauth_landing_path`` with a session cookie, storing no provider tokens, and refusing email
+      collisions with existing accounts).
     - ``current_user``: a dependency that gives the signed-in ``AuthUser`` from the session
       cookie or an ``Authorization: Bearer`` token (never falling back to the cookie when a
       ``Bearer`` header is present). It answers 401 without a session, and 403 to a cookie-backed
@@ -116,9 +130,9 @@ class Auth:
     - ``cookie_name``: the session cookie. It is ``Secure`` and ``HttpOnly``.
     - ``library``: the ``FastAPIUsers`` object, for the routers of the library that ``router``
       does not include, such as the reset of a forgotten password.
-    - ``metadata``: the SQLAlchemy ``MetaData`` holding the SDK ``users`` and ``api_keys``
-      tables (accessible on both ``Auth.metadata`` and instances) so an App generates migrations
-      from the SDK's own models.
+    - ``metadata``: the SQLAlchemy ``MetaData`` holding the SDK ``users``, ``api_keys``, and
+      ``oauth_accounts`` tables (accessible on both ``Auth.metadata`` and instances) so an App
+      generates migrations from the SDK's own models.
     - ``from_env(...)``: builds an ``Auth`` wired to ``Postgres.from_env()`` and
       ``Redis.from_env()`` (using ``REDIS_URL`` and ``key_prefix``).
     - ``probe()``: checks both PostgreSQL and Redis and returns a combined ``ProbeResult``.
@@ -160,6 +174,12 @@ class Auth:
         reset_path: str = "/reset-password",
         verify_path: str = "/verify-email",
         require_verified: bool = False,
+        google_client_id: str | Callable[[], str] | None = None,
+        google_client_secret: str | Callable[[], str] | None = None,
+        github_client_id: str | Callable[[], str] | None = None,
+        github_client_secret: str | Callable[[], str] | None = None,
+        oauth_landing_path: str = "/",
+        oauth_provider_urls: Mapping[str, str] | None = None,
     ) -> None:
         if postgres is None and database_url is None:
             raise ValueError("pass postgres or database_url")
@@ -200,6 +220,12 @@ class Auth:
             reset_path=reset_path,
             verify_path=verify_path,
             require_verified=require_verified,
+            google_client_id=google_client_id,
+            google_client_secret=google_client_secret,
+            github_client_id=github_client_id,
+            github_client_secret=github_client_secret,
+            oauth_landing_path=oauth_landing_path,
+            oauth_provider_urls=oauth_provider_urls,
         )
 
     async def send_account_mail(self, kind: str, user_id: uuid.UUID) -> None:
@@ -408,9 +434,21 @@ def _rate(value: str) -> Any:
     return rates[0]
 
 
+def _clean_oauth_display_name(raw: str | None, email: str) -> str:
+    """Derive a valid ``users.display_name`` from a provider name or email local-part."""
+    for candidate in (raw or "", email.split("@", 1)[0]):
+        cleaned = "".join(ch for ch in candidate if _is_text(ch) and ch.isprintable()).strip()
+        cleaned = " ".join(cleaned.split())
+        if cleaned:
+            truncated = cleaned[:_NAME_MAX].strip()
+            if truncated:
+                return truncated
+    return "User"
+
+
 @functools.lru_cache(maxsize=1)
-def _tables() -> tuple[Any, Any]:
-    """The ORM models for ``users`` and ``api_keys`` on one declarative base."""
+def _tables() -> tuple[Any, Any, Any]:
+    """The ORM models for ``users``, ``api_keys``, and ``oauth_accounts`` on one base."""
     library = require_optional("fastapi_users.db", extra="auth")
     generics = require_optional("fastapi_users_db_sqlalchemy.generics", extra="auth")
     orm = require_optional("sqlalchemy.orm", extra="auth")
@@ -467,7 +505,30 @@ def _tables() -> tuple[Any, Any]:
 
     sql.Index("ix_api_keys_key_hash", ApiKey.__table__.c.key_hash, unique=True)
 
-    return Account, ApiKey
+    class OAuthAccount(Base):
+        __tablename__ = "oauth_accounts"
+
+        id: orm.Mapped[uuid.UUID] = orm.mapped_column(
+            generics.GUID, primary_key=True, default=uuid.uuid4
+        )
+        user_id: orm.Mapped[uuid.UUID] = orm.mapped_column(
+            generics.GUID,
+            sql.ForeignKey("users.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+        oauth_name: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
+        account_id: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
+        account_email: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
+
+    sql.Index(
+        "ix_oauth_accounts_oauth_name_account_id",
+        OAuthAccount.__table__.c.oauth_name,
+        OAuthAccount.__table__.c.account_id,
+        unique=True,
+    )
+
+    return Account, ApiKey, OAuthAccount
 
 
 def _account_table() -> Any:
@@ -476,6 +537,10 @@ def _account_table() -> Any:
 
 def _api_key_table() -> Any:
     return _tables()[1]
+
+
+def _oauth_account_table() -> Any:
+    return _tables()[2]
 
 
 def _build(
@@ -502,6 +567,12 @@ def _build(
     reset_path: str,
     verify_path: str,
     require_verified: bool,
+    google_client_id: str | Callable[[], str] | None,
+    google_client_secret: str | Callable[[], str] | None,
+    github_client_id: str | Callable[[], str] | None,
+    github_client_secret: str | Callable[[], str] | None,
+    oauth_landing_path: str,
+    oauth_provider_urls: Mapping[str, str] | None,
 ) -> tuple[
     Any,
     Callable[..., Any],
@@ -525,7 +596,7 @@ def _build(
     require_optional("psycopg", extra="auth")
     require_optional("redis.exceptions", extra="auth")
     Depends, HTTPException, Request = fastapi.Depends, fastapi.HTTPException, fastapi.Request
-    Account, ApiKey = _tables()
+    Account, ApiKey, OAuthAccount = _tables()
     _rate(login_limit)
     if account_login_limit is not None:
         _rate(account_login_limit)
@@ -541,6 +612,20 @@ def _build(
         raise ValueError("token_ttl_seconds must be a positive integer")
     reset_path = _clean_route_path(reset_path, name="reset_path")
     verify_path = _clean_route_path(verify_path, name="verify_path")
+    oauth_landing_path = _clean_route_path(oauth_landing_path, name="oauth_landing_path")
+    provider_url_overrides: dict[str, str] = {}
+    if oauth_provider_urls is not None:
+        for provider_name, raw_url in oauth_provider_urls.items():
+            if provider_name not in _OAUTH_PROVIDERS:
+                raise ValueError(
+                    f"oauth_provider_urls keys must be among {', '.join(_OAUTH_PROVIDERS)}, "
+                    f"not {provider_name!r}"
+                )
+            cleaned_base = raw_url.strip().rstrip("/")
+            validate_http_url(
+                cleaned_base, label=f"oauth_provider_urls[{provider_name!r}]", allow_fragment=False
+            )
+            provider_url_overrides[provider_name] = cleaned_base
 
     def resolve_public_url() -> str:
         raw = (
@@ -849,6 +934,84 @@ def _build(
                 return await self.session.scalar(sql.select(Account.id).limit(1)) is not None
 
             return await self._guard(ask())
+
+        async def get_by_oauth_account(self, oauth: str, account_id: str) -> Any:
+            statement = (
+                sql.select(Account)
+                .join(OAuthAccount, OAuthAccount.user_id == Account.id)
+                .where(
+                    OAuthAccount.oauth_name == oauth,
+                    OAuthAccount.account_id == account_id,
+                )
+            )
+            return await self._guard(self.session.scalar(statement))
+
+        async def update_oauth_email(self, oauth: str, account_id: str, account_email: str) -> None:
+            statement = (
+                sql.update(OAuthAccount)
+                .where(
+                    OAuthAccount.oauth_name == oauth,
+                    OAuthAccount.account_id == account_id,
+                    OAuthAccount.account_email != account_email,
+                )
+                .values(account_email=account_email)
+            )
+
+            async def _run() -> None:
+                await self.session.execute(statement)
+                await self.session.commit()
+
+            await self._guard(_run())
+
+        async def create_with_oauth_account(
+            self,
+            *,
+            email: str,
+            display_name: str,
+            is_verified: bool,
+            oauth_name: str,
+            account_id: str,
+            first_only: bool = False,
+        ) -> Any:
+            """Create a passwordless user and its token-free ``oauth_accounts`` link atomically."""
+            if first_only and await self.any_account():
+                _event("registration_refused")
+                raise HTTPException(403, detail="Registration is closed")
+            if await self.get_by_email(email) is not None:
+                raise users.exceptions.UserAlreadyExists()
+            user = Account(
+                email=email,
+                hashed_password=_UNUSABLE_OAUTH_PASSWORD,
+                is_active=True,
+                is_superuser=False,
+                is_verified=is_verified,
+                display_name=display_name,
+            )
+            link = OAuthAccount(
+                oauth_name=oauth_name,
+                account_id=account_id,
+                account_email=email,
+            )
+
+            async def _insert() -> Any:
+                self.session.add(user)
+                await self.session.flush()
+                link.user_id = user.id
+                self.session.add(link)
+                await self.session.commit()
+                await self.session.refresh(user)
+                return user, True
+
+            try:
+                return await self._guard(_insert())
+            except sql_errors.IntegrityError as exc:
+                await self.session.rollback()
+                existing = await self.get_by_oauth_account(oauth_name, account_id)
+                if existing is not None:
+                    return existing, False
+                if await self.get_by_email(email) is not None:
+                    raise users.exceptions.UserAlreadyExists() from None
+                raise refused_by_table(exc) from None
 
     async def off_loop(
         work: Callable[[Any], Coroutine[Any, Any, Any]], *, first_only: bool = False
@@ -1375,7 +1538,7 @@ def _build(
             async with database()() as session:
                 dialect = session.get_bind().dialect.name
                 missing: list[str] = []
-                for table_name in ("users", "api_keys"):
+                for table_name in ("users", "api_keys", "oauth_accounts"):
                     if dialect == "postgresql":
                         exists = await session.scalar(
                             sql.text("SELECT to_regclass(:name)"), {"name": table_name}
@@ -1560,6 +1723,285 @@ def _build(
 
     router.include_router(cookie_router)
 
+    def _resolve_oauth_pair(
+        cid_source: str | Callable[[], str] | None,
+        secret_source: str | Callable[[], str] | None,
+        cid_env: RuntimeEnvKey,
+        secret_env: RuntimeEnvKey,
+    ) -> tuple[str, str] | None:
+        raw_id = (
+            os.environ.get(cid_env.value, "")
+            if cid_source is None
+            else (cid_source() if callable(cid_source) else cid_source)
+        ).strip()
+        raw_secret = (
+            os.environ.get(secret_env.value, "")
+            if secret_source is None
+            else (secret_source() if callable(secret_source) else secret_source)
+        ).strip()
+        if not raw_id or not raw_secret:
+            return None
+        return raw_id, raw_secret
+
+    oauth_providers_enabled: list[tuple[str, str, str]] = []
+    if configured_public_url and configured_secret:
+        for _prov_name, _cid_src, _sec_src, _cid_env, _sec_env in (
+            (
+                "google",
+                google_client_id,
+                google_client_secret,
+                RuntimeEnvKey.GOOGLE_OAUTH_CLIENT_ID,
+                RuntimeEnvKey.GOOGLE_OAUTH_CLIENT_SECRET,
+            ),
+            (
+                "github",
+                github_client_id,
+                github_client_secret,
+                RuntimeEnvKey.GITHUB_OAUTH_CLIENT_ID,
+                RuntimeEnvKey.GITHUB_OAUTH_CLIENT_SECRET,
+            ),
+        ):
+            _pair = _resolve_oauth_pair(_cid_src, _sec_src, _cid_env, _sec_env)
+            if _pair is not None:
+                oauth_providers_enabled.append((_prov_name, _pair[0], _pair[1]))
+
+    if oauth_providers_enabled:
+        oauth_router_mod = require_optional("fastapi_users.router.oauth", extra="auth")
+        oauth_jwt_mod = require_optional("fastapi_users.jwt", extra="auth")
+        jwt_mod = require_optional("jwt", extra="auth")
+        httpx_mod = require_optional("httpx", extra="auth")
+        oauth_errors_mod = require_optional("httpx_oauth.oauth2", extra="auth")
+        oauth_state_secret = _derive_library_secret(configured_secret, b"oauth-state")
+
+        def _mount_oauth_provider(provider: str, client_id: str, client_secret: str) -> None:
+            base_override = provider_url_overrides.get(provider)
+            if provider == "google":
+                google_mod = require_optional("httpx_oauth.clients.google", extra="auth")
+                oauth_client = google_mod.GoogleOAuth2(client_id, client_secret)
+                if base_override is not None:
+                    oauth_client.authorize_endpoint = f"{base_override}/o/oauth2/v2/auth"
+                    oauth_client.access_token_endpoint = f"{base_override}/token"
+                    profile_endpoint = f"{base_override}/v1/people/me"
+                else:
+                    profile_endpoint = google_mod.PROFILE_ENDPOINT
+                oauth_scopes = list(google_mod.BASE_SCOPES)
+            else:
+                github_mod = require_optional("httpx_oauth.clients.github", extra="auth")
+                oauth_client = github_mod.GitHubOAuth2(
+                    client_id, client_secret, scopes=["read:user", "user:email"]
+                )
+                if base_override is not None:
+                    oauth_client.authorize_endpoint = f"{base_override}/login/oauth/authorize"
+                    oauth_client.access_token_endpoint = f"{base_override}/login/oauth/access_token"
+                    profile_endpoint = f"{base_override}/user"
+                    emails_endpoint = f"{base_override}/user/emails"
+                else:
+                    profile_endpoint = github_mod.PROFILE_ENDPOINT
+                    emails_endpoint = github_mod.EMAILS_ENDPOINT
+                oauth_scopes = ["read:user", "user:email"]
+
+            csrf_cookie = f"{cookie_name}_oauth_{provider}"
+            callback_route_name = f"oauth:{provider}.{backend.name}.callback"
+            provider_router = fastapi.APIRouter(prefix=f"/oauth/{provider}")
+
+            async def _fetch_identity(access_token: str) -> tuple[str, str, str, bool]:
+                """Return ``(account_id, email, display_name, email_verified)``; drop token."""
+                async with httpx_mod.AsyncClient(timeout=10.0) as http:
+                    if provider == "google":
+                        resp = await http.get(
+                            profile_endpoint,
+                            params={"personFields": "emailAddresses,names"},
+                            headers={"Authorization": f"Bearer {access_token}"},
+                        )
+                        if resp.status_code >= 400:
+                            raise HTTPException(400, detail="OAUTH_NOT_AVAILABLE_EMAIL")
+                        profile = resp.json()
+                        account_id = str(profile.get("resourceName") or "").strip()
+                        addresses = profile.get("emailAddresses") or []
+                        primary = next(
+                            (
+                                addr
+                                for addr in addresses
+                                if isinstance(addr, dict)
+                                and isinstance(addr.get("metadata"), dict)
+                                and addr["metadata"].get("primary") is True
+                            ),
+                            None,
+                        )
+                        if not account_id or not primary:
+                            raise HTTPException(400, detail="OAUTH_NOT_AVAILABLE_EMAIL")
+                        email = str(primary.get("value") or "").strip()
+                        verified = primary["metadata"].get("verified") is True
+                        names = profile.get("names") or []
+                        raw_name = (
+                            str(names[0].get("displayName") or "")
+                            if names and isinstance(names[0], dict)
+                            else ""
+                        )
+                    else:
+                        headers = {
+                            "Authorization": f"token {access_token}",
+                            "Accept": "application/json",
+                        }
+                        prof_resp = await http.get(profile_endpoint, headers=headers)
+                        if prof_resp.status_code >= 400:
+                            raise HTTPException(400, detail="OAUTH_NOT_AVAILABLE_EMAIL")
+                        profile = prof_resp.json()
+                        account_id = str(profile.get("id") or "").strip()
+                        raw_name = str(profile.get("name") or profile.get("login") or "")
+                        emails_resp = await http.get(emails_endpoint, headers=headers)
+                        if emails_resp.status_code >= 400:
+                            raise HTTPException(400, detail="OAUTH_NOT_AVAILABLE_EMAIL")
+                        emails = emails_resp.json()
+                        primary = next(
+                            (
+                                item
+                                for item in (emails if isinstance(emails, list) else [])
+                                if isinstance(item, dict)
+                                and item.get("primary") is True
+                                and item.get("verified") is True
+                            ),
+                            None,
+                        )
+                        if not account_id or not primary:
+                            raise HTTPException(400, detail="OAUTH_NOT_AVAILABLE_EMAIL")
+                        email = str(primary.get("email") or "").strip()
+                        verified = True
+                if not email or not _is_text(email) or "\x00" in email or not verified:
+                    raise HTTPException(400, detail="OAUTH_NOT_AVAILABLE_EMAIL")
+                display_name = _clean_oauth_display_name(raw_name, email)
+                return account_id, email, display_name, verified
+
+            def _callback_redirect_uri(request: Request) -> str:
+                # Built strictly from APP_PUBLIC_URL + FastAPI route path; never Host/Origin.
+                base = resolve_public_url()
+                if not base:
+                    raise HTTPException(503, detail="OAuth is not configured")
+                path = request.app.url_path_for(callback_route_name)
+                return f"{base}{path}"
+
+            @provider_router.get(
+                "/authorize",
+                name=f"oauth:{provider}.{backend.name}.authorize",
+                response_model=oauth_router_mod.OAuth2AuthorizeResponse,
+            )
+            async def oauth_authorize(request: Request, response: fastapi.Response) -> Any:
+                redirect_uri = _callback_redirect_uri(request)
+                csrf_token = secrets.token_urlsafe(32)
+                state = oauth_router_mod.generate_state_token(
+                    {oauth_router_mod.CSRF_TOKEN_KEY: csrf_token, "provider": provider},
+                    oauth_state_secret,
+                )
+                authorization_url = await oauth_client.get_authorization_url(
+                    redirect_uri, state, oauth_scopes
+                )
+                response.headers["Cache-Control"] = "no-store"
+                response.set_cookie(
+                    csrf_cookie,
+                    csrf_token,
+                    max_age=3600,
+                    path="/",
+                    secure=True,
+                    httponly=True,
+                    samesite="lax",
+                )
+                return oauth_router_mod.OAuth2AuthorizeResponse(authorization_url=authorization_url)
+
+            @provider_router.get("/callback", name=callback_route_name)
+            async def oauth_callback(
+                request: Request,
+                code: str | None = None,
+                state: str | None = None,
+                error: str | None = None,
+                accounts: Annotated[Any, Depends(manager)] = None,
+                stored: Annotated[Any, Depends(sessions)] = None,
+            ) -> Any:
+                if error is not None or not code or not state:
+                    raise HTTPException(400, detail=error or "OAUTH_INVALID_STATE")
+                try:
+                    state_data = oauth_jwt_mod.decode_jwt(
+                        state, oauth_state_secret, [oauth_router_mod.STATE_TOKEN_AUDIENCE]
+                    )
+                except jwt_mod.ExpiredSignatureError:
+                    raise HTTPException(400, detail="ACCESS_TOKEN_ALREADY_EXPIRED") from None
+                except jwt_mod.DecodeError:
+                    raise HTTPException(400, detail="ACCESS_TOKEN_DECODE_ERROR") from None
+                cookie_csrf = request.cookies.get(csrf_cookie)
+                state_csrf = state_data.get(oauth_router_mod.CSRF_TOKEN_KEY)
+                if (
+                    not cookie_csrf
+                    or not state_csrf
+                    or state_data.get("provider") != provider
+                    or not secrets.compare_digest(cookie_csrf, state_csrf)
+                ):
+                    raise HTTPException(400, detail="OAUTH_INVALID_STATE")
+
+                redirect_uri = _callback_redirect_uri(request)
+                try:
+                    token = await oauth_client.get_access_token(code, redirect_uri)
+                except oauth_errors_mod.GetAccessTokenError:
+                    raise HTTPException(400, detail="OAUTH_INVALID_CODE") from None
+                access_token = token.get("access_token") if isinstance(token, Mapping) else None
+                if not isinstance(access_token, str) or not access_token:
+                    raise HTTPException(400, detail="OAUTH_INVALID_CODE")
+                # Fetch identity and discard provider tokens immediately; zero tokens are stored.
+                account_id, account_email, display_name, verified = await _fetch_identity(
+                    access_token
+                )
+                del token, access_token
+
+                user = await accounts.user_db.get_by_oauth_account(provider, account_id)
+                if user is not None:
+                    if user.is_active:
+                        await accounts.user_db.update_oauth_email(
+                            provider, account_id, account_email
+                        )
+                else:
+                    # associate_by_email=False: never link or take over an existing account.
+                    if await accounts.user_db.get_by_email(account_email) is not None:
+                        _event("oauth_email_collision")
+                        raise HTTPException(400, detail="OAUTH_USER_ALREADY_EXISTS")
+                    if registration == "closed":
+                        _event("registration_refused")
+                        raise HTTPException(403, detail="Registration is closed")
+                    await count_sign_up(request)
+                    try:
+                        user, created = await accounts.user_db.create_with_oauth_account(
+                            email=account_email,
+                            display_name=display_name,
+                            is_verified=verified,
+                            oauth_name=provider,
+                            account_id=account_id,
+                            first_only=registration == "first",
+                        )
+                    except users.exceptions.UserAlreadyExists:
+                        _event("oauth_email_collision")
+                        raise HTTPException(400, detail="OAUTH_USER_ALREADY_EXISTS") from None
+                    if created:
+                        await accounts.on_after_register(user, request)
+
+                if not user.is_active:
+                    raise HTTPException(400, detail="LOGIN_BAD_CREDENTIALS")
+                if require_verified and not user.is_verified:
+                    raise HTTPException(400, detail="LOGIN_USER_NOT_VERIFIED")
+
+                login_response = await backend.login(stored, user)
+                await accounts.on_after_login(user, request, login_response)
+                landing_url = f"{resolve_public_url()}{oauth_landing_path}"
+                redirect = fastapi.responses.RedirectResponse(url=landing_url, status_code=302)
+                redirect.headers["Cache-Control"] = "no-store"
+                for cookie_header in login_response.headers.getlist("set-cookie"):
+                    redirect.headers.append("set-cookie", cookie_header)
+                redirect.delete_cookie(
+                    csrf_cookie, path="/", secure=True, httponly=True, samesite="lax"
+                )
+                return redirect
+
+            router.include_router(provider_router)
+
+        for _prov_name, _cid, _sec in oauth_providers_enabled:
+            _mount_oauth_provider(_prov_name, _cid, _sec)
+
     # Refuse cross-site browser requests (no Bearer header) before authenticate() counts them;
     # non-browser clients (no Sec-Fetch-Site/Origin) and Bearer calls still pass.
     router.include_router(
@@ -1585,6 +2027,8 @@ def _build(
         """The account, if ``password`` is its password: a session alone does not do what cannot
         be undone. Counted in its own signed-in buckets so outsider sign-in failures cannot lock
         out an active session while a stolen session rotating IPs still hits an account ceiling."""
+        if not user.hashed_password or user.hashed_password.startswith("!"):
+            raise HTTPException(400, detail=_PASSWORDLESS_DETAIL)
         confirm_attempt = await spend(login_limit, "confirm", str(user.id), client_address(request))
         confirm_account_attempt = (
             await spend(account_login_limit, "confirm_account", str(user.id))

@@ -89,7 +89,7 @@ def test_storage_doc_example_compiles(tmp_path: Path) -> None:
 
 
 def test_auth_doc_examples_run_and_declare_metadata(tmp_path: Path) -> None:
-    """`docs/auth.md` examples compile and expose `Auth.metadata` (`users`, `api_keys`) (#501)."""
+    """`docs/auth.md` examples compile and expose `Auth.metadata` (#501, #503)."""
     text = (ROOT / "docs/auth.md").read_text(encoding="utf-8")
     assert "CREATE TABLE" not in text
     assert "api_keys=" not in text
@@ -99,7 +99,7 @@ def test_auth_doc_examples_run_and_declare_metadata(tmp_path: Path) -> None:
     driver = (
         "import example\n"
         "tables = list(example.metadata.tables)\n"
-        "assert tables == ['users', 'api_keys'], tables\n"
+        "assert tables == ['users', 'api_keys', 'oauth_accounts'], tables\n"
         "assert 'avatar_key' in example.metadata.tables['users'].columns\n"
         "print('RESULT', ','.join(tables))\n"
     )
@@ -111,7 +111,7 @@ def test_auth_doc_examples_run_and_declare_metadata(tmp_path: Path) -> None:
         REDIS_URL="redis://:p@127.0.0.1:1/0",
     )
     assert done.returncode == 0, done.stderr[-500:]
-    assert _result(done) == "users,api_keys"
+    assert _result(done) == "users,api_keys,oauth_accounts"
 
 
 def test_the_worker_reads_its_url_and_finishes(tmp_path: Path) -> None:
