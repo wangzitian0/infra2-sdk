@@ -52,13 +52,13 @@ from infra2_sdk.config import (
     resolve_tier,
 )
 from infra2_sdk.http import (
-    KeyedRateLimiter,  # noqa: F401
+    KeyedRateLimiter,
     RateLimitWindow,
     create_async_http_client,
 )
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.service import (
-    HealthVerdict,  # noqa: F401
+    HealthVerdict,
     ProbeResult,
     init_service,
     serve,
@@ -126,7 +126,26 @@ TODO_SUMMARY_DECODING = DecodingSpec(
 SUMMARY_RATE_LIMIT = RateLimitWindow(max_requests=30, window_seconds=60.0)
 # Anyone can register, so one account does not get the whole budget of the model.
 SUMMARY_USER_REQUESTS = 5
-_SUMMARY_USER_LIMITS: dict[uuid.UUID, RateLimitWindow] = {}
+_SUMMARY_USER_LIMITER_MAX_KEYS = 1024
+_SUMMARY_USER_LIMITER: KeyedRateLimiter | None = None
+_SUMMARY_USER_LIMITER_CAP: int | None = None
+_SUMMARY_USER_LIMITER_LOCK = threading.Lock()
+
+
+def _summary_user_limiter() -> KeyedRateLimiter:
+    """Return a bounded per-account limiter matching the current ``SUMMARY_USER_REQUESTS``."""
+    global _SUMMARY_USER_LIMITER, _SUMMARY_USER_LIMITER_CAP
+    with _SUMMARY_USER_LIMITER_LOCK:
+        if _SUMMARY_USER_LIMITER is None or _SUMMARY_USER_LIMITER_CAP != SUMMARY_USER_REQUESTS:
+            _SUMMARY_USER_LIMITER = KeyedRateLimiter(
+                max_requests=SUMMARY_USER_REQUESTS,
+                window_seconds=60.0,
+                max_keys=_SUMMARY_USER_LIMITER_MAX_KEYS,
+            )
+            _SUMMARY_USER_LIMITER_CAP = SUMMARY_USER_REQUESTS
+        return _SUMMARY_USER_LIMITER
+
+
 # An avatar is a small picture: the page scales it down before it sends it.
 AVATAR_PREFIX = "avatars/"
 AVATAR_MAX_BYTES = 256 * 1024
@@ -943,6 +962,13 @@ def _todo_health_extra() -> dict[str, Any]:
         "configuration_sha256": cfg.configuration_sha256 or "unknown",
         "sdk_version": _SDK_VERSION,
         "uptime_seconds": round(time.time() - SERVER_START_TIME, 1),
+        "verdicts": [
+            HealthVerdict(
+                name="llm_configured",
+                ok=True if cfg.llm_api_key else None,
+                critical=False,
+            )
+        ],
     }
 
 
@@ -1675,10 +1701,7 @@ async def fastapi_summarize_todos(
     payload: TodoSummaryRequest | None = Body(default=None),
     user: AuthUser = Depends(AUTH.current_user),
 ) -> Response:
-    own_limit = _SUMMARY_USER_LIMITS.setdefault(
-        user.id, RateLimitWindow(max_requests=SUMMARY_USER_REQUESTS, window_seconds=60.0)
-    )
-    allowed, retry_after = own_limit.acquire()
+    allowed, retry_after = _summary_user_limiter().hit(str(user.id))
     if allowed:  # a refused account takes nothing from the budget of the others
         allowed, retry_after = SUMMARY_RATE_LIMIT.acquire()
     if not allowed:
@@ -1798,17 +1821,34 @@ def _s3_unconfigured_response(cfg: CanarySettings) -> JSONResponse | None:
     )
 
 
-def _set_avatar(user_id: uuid.UUID, key: str | None) -> str | None:
-    """Name the new avatar of a user in the table. Returns the key that it replaces."""
+async def _set_avatar_async(user_id: uuid.UUID, key: str | None) -> str | None:
+    """Name the new avatar of a user via the SQLAlchemy session. Returns the replaced key."""
+    raw = CanarySettings.read(os.environ, "database_url").strip()
+    if not raw:
+        raise _TodoStoreUnavailable("Missing PostgreSQL todo storage configuration")
+    try:
+        pg = _get_postgres(raw)
+    except ValueError as exc:
+        raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
+    from sqlalchemy import text
+    from sqlalchemy.exc import SQLAlchemyError
 
-    def _update(conn: Any) -> str | None:
-        row = conn.execute(
-            "SELECT avatar_key FROM users WHERE id = %s FOR UPDATE", (user_id,)
-        ).fetchone()
-        conn.execute("UPDATE users SET avatar_key = %s WHERE id = %s RETURNING id", (key, user_id))
-        return row[0] if row else None
-
-    return _with_todo_conn(_update)
+    try:
+        async with pg.async_session() as session, session.begin():
+            lock_clause = " FOR UPDATE" if session.get_bind().dialect.name == "postgresql" else ""
+            row = (
+                await session.execute(
+                    text(f"SELECT avatar_key FROM users WHERE id = :user_id{lock_clause}"),
+                    {"user_id": str(user_id)},
+                )
+            ).first()
+            await session.execute(
+                text("UPDATE users SET avatar_key = :key WHERE id = :user_id"),
+                {"key": key, "user_id": str(user_id)},
+            )
+    except SQLAlchemyError as exc:
+        raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
+    return row[0] if row else None
 
 
 def _avatar_key(user_id: uuid.UUID) -> str | None:
@@ -1909,12 +1949,15 @@ async def fastapi_put_avatar(
     except S3UnavailableError as exc:
         return _s3_unavailable(cfg, exc)
 
-    def _finish() -> Response:
-        _delete_object(cfg, _set_avatar(user.id, key))
-        _feed_changed()
-        return JSONResponse(status_code=200, content={"avatar": _avatar_url(user.id, key)})
-
-    return await asyncio.to_thread(_run_todo_db, _finish)
+    try:
+        old_key = await _set_avatar_async(user.id, key)
+    except Exception as exc:  # noqa: BLE001
+        if (resp := _db_unavailable_response(exc)) is not None:
+            return resp
+        raise
+    await asyncio.to_thread(_delete_object, cfg, old_key)
+    await asyncio.to_thread(_feed_changed)
+    return JSONResponse(status_code=200, content={"avatar": _avatar_url(user.id, key)})
 
 
 @fastapi_app.get("/api/users/me/avatar", tags=["Users"])
@@ -1928,13 +1971,16 @@ def fastapi_get_my_avatar(user: AuthUser = Depends(AUTH.current_user)) -> Respon
 
 
 @fastapi_app.delete("/api/users/me/avatar", tags=["Users"])
-def fastapi_delete_avatar(user: AuthUser = Depends(AUTH.current_user)) -> Response:
-    def _do() -> Response:
-        _delete_object(_settings(), _set_avatar(user.id, None))
-        _feed_changed()
-        return JSONResponse(status_code=200, content={"avatar": None})
-
-    return _run_todo_db(_do)
+async def fastapi_delete_avatar(user: AuthUser = Depends(AUTH.current_user)) -> Response:
+    try:
+        old_key = await _set_avatar_async(user.id, None)
+    except Exception as exc:  # noqa: BLE001
+        if (resp := _db_unavailable_response(exc)) is not None:
+            return resp
+        raise
+    await asyncio.to_thread(_delete_object, _settings(), old_key)
+    await asyncio.to_thread(_feed_changed)
+    return JSONResponse(status_code=200, content={"avatar": None})
 
 
 @fastapi_app.get("/api/users/{user_id}/avatar", tags=["Users"])

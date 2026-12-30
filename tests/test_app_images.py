@@ -297,6 +297,72 @@ def test_plan_refuses_a_compose_file_that_does_not_exist(app: App) -> None:
     assert "no compose file gone.yml" in result.stderr
 
 
+def test_plan_auto_includes_compose_override_yaml_when_present(app: App) -> None:
+    (app.path / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    result = app.run(
+        "plan",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "compose.yaml",
+        "--dir",
+        "state",
+    )
+    assert result.returncode == 0, result.stderr
+    pin = app.path / "state" / "compose.images.json"
+    assert (app.path / "github_env").read_text().splitlines() == [
+        f"COMPOSE_FILE={app.path / 'compose.yaml'}:{pin}",
+        "SERVICE_VERSION=abcdef1",
+        f"GIT_COMMIT_SHA={SHA}",
+    ]
+
+    # When compose.override.yaml exists and no explicit --override-file is given, include it.
+    override = app.path / "compose.override.yaml"
+    override.write_text("services: {backend: {environment: {FOO: bar}}}\n", encoding="utf-8")
+    (app.path / "github_env").unlink()
+    result = app.run(
+        "plan",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "compose.yaml",
+        "--dir",
+        "state",
+    )
+    assert result.returncode == 0, result.stderr
+    assert (app.path / "github_env").read_text().splitlines() == [
+        f"COMPOSE_FILE={app.path / 'compose.yaml'}:{override}:{pin}",
+        "SERVICE_VERSION=abcdef1",
+        f"GIT_COMMIT_SHA={SHA}",
+    ]
+
+    # Explicit --override-file disables automatic compose.override.yaml inclusion.
+    (app.path / "github_env").unlink()
+    result = app.run(
+        "plan",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "compose.yaml",
+        "--override-file",
+        "override.yml",
+        "--dir",
+        "state",
+    )
+    assert result.returncode == 0, result.stderr
+    assert (app.path / "github_env").read_text().splitlines() == [
+        f"COMPOSE_FILE={app.path / 'compose.yaml'}:{app.path / 'override.yml'}:{pin}",
+        "SERVICE_VERSION=abcdef1",
+        f"GIT_COMMIT_SHA={SHA}",
+    ]
+
+
 def _build(app: App, *extra: str) -> dict[str, Any]:
     (app.path / "deploy").mkdir(exist_ok=True)
     (app.path / "deploy" / "compose.yaml").write_text("services: {}\n", "utf-8")
@@ -462,6 +528,63 @@ def test_build_fails_when_compose_config_fails_for_oci_include(app: App) -> None
     assert result.returncode == 1
     assert "docker compose config failed" in result.stderr
     assert not [c for c in app.calls() if c["args"][:2] == ["buildx", "bake"]]
+
+
+def test_build_includes_compose_override_yaml_when_present(app: App) -> None:
+    deploy = app.path / "deploy"
+    deploy.mkdir(exist_ok=True)
+    (deploy / "compose.yaml").write_text(
+        "include:\n  - path: oci://ghcr.io/wangzitian0/infra2-testkit-app:v4.19.0\n",
+        encoding="utf-8",
+    )
+    (deploy / "compose.override.yaml").write_text("services: {}\n", encoding="utf-8")
+
+    result = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "deploy/compose.yaml",
+    )
+
+    assert result.returncode == 0, result.stderr
+    (cfg,) = [c for c in app.calls() if c["args"][0] == "compose" and "config" in c["args"]]
+    assert cfg["args"] == [
+        "compose",
+        "-f",
+        "compose.yaml",
+        "-f",
+        "compose.override.yaml",
+        "config",
+        "--no-interpolate",
+        "--no-normalize",
+    ]
+
+    plain = app.path / "plain"
+    plain.mkdir()
+    (plain / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    (plain / "compose.override.yaml").write_text("services: {}\n", encoding="utf-8")
+    result = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "plain/compose.yaml",
+    )
+    assert result.returncode == 0, result.stderr
+    bake = [c for c in app.calls() if c["args"][:2] == ["buildx", "bake"]][-1]
+    assert bake["args"][:6] == [
+        "buildx",
+        "bake",
+        "-f",
+        "compose.yaml",
+        "-f",
+        "compose.override.yaml",
+    ]
 
 
 # --- verify ------------------------------------------------------------------------------------

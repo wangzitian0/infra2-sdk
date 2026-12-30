@@ -88,6 +88,10 @@ class StepError(Exception):
     """A step of the promotion failed."""
 
 
+class _NoReleaseTagError(StepError):
+    """The branch or repository has no release tag yet."""
+
+
 class WorkflowPermissionTagError(StepError):
     """GitHub refused tag creation with HTTP 403 requiring the `workflows` permission."""
 
@@ -191,7 +195,9 @@ def newest_tag(checkout: Path, branch: str) -> tuple[str, str]:
     merged = _git(checkout, "tag", "--merged", f"origin/{branch}", "--list", "v*").split()
     versions = sorted((t for t in merged if parse_tag(t)), key=lambda t: parse_tag(t) or (0, 0, 0))
     if not versions:
-        raise StepError(f"origin/{branch} has no release tag: the first tag is cut by hand")
+        raise _NoReleaseTagError(
+            f"origin/{branch} has no release tag: the first tag is cut by hand"
+        )
     tag = versions[-1]
     return tag, _git(checkout, "rev-parse", f"{tag}^{{commit}}")
 
@@ -260,7 +266,7 @@ def highest_tag(checkout: Path) -> str:
     """The release tag of the highest version in the repository, as infra2 does."""
     tags = [t for t in _git(checkout, "tag", "--list", "v*").split() if parse_tag(t)]
     if not tags:
-        raise StepError("the repository has no release tag: the first tag is cut by hand")
+        raise _NoReleaseTagError("the repository has no release tag: the first tag is cut by hand")
     return max(tags, key=lambda t: parse_tag(t) or (0, 0, 0))
 
 
@@ -359,8 +365,22 @@ def run(
     create_tag: CreateTag,
     tag_exists_remote: RefExists,
 ) -> dict[str, Any]:
-    base_tag, base_commit = newest_tag(checkout, branch)
-    version = bump_version(highest_tag(checkout), bump)
+    try:
+        base_tag, base_commit = newest_tag(checkout, branch)
+        version = bump_version(highest_tag(checkout), bump)
+    except _NoReleaseTagError:
+        return {
+            "action": "none",
+            "base": "",
+            "reason": (
+                f"origin/{branch} has no release tag yet; cut the initial tag (for example "
+                "v0.1.0) manually or via workflow_dispatch after promoting its <sha7> image "
+                "before automatic tagging starts"
+            ),
+            "warning": (
+                f"origin/{branch} has no release tag yet; skipping automatic release tagging"
+            ),
+        }
     candidates = commits_after(checkout, branch, base_commit)
     tagged = tagged_commits(checkout)
     untagged = [sha for sha in candidates if sha not in tagged]

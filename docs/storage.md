@@ -47,6 +47,25 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
   `db.connection()` yields a pooled transactional connection, and `db.read_connection()` yields a
   pooled autocommit (non-transactional) connection (both falling back to `.connect()` when
   `direct=True` or `psycopg.connect` is monkeypatched).
+
+```python
+from sqlalchemy import text
+
+from infra2_sdk.storage import Postgres
+
+db = Postgres.from_env()
+
+
+async def create_and_fetch_item(title: str) -> tuple[int, str]:
+    async with db.async_session() as session, session.begin():
+        row = (
+            await session.execute(
+                text("INSERT INTO items (title) VALUES (:title) RETURNING id, title"),
+                {"title": title},
+            )
+        ).one()
+    return int(row[0]), str(row[1])
+```
 - `Redis.client()`, `Redis.async_client()`, and `Redis.probe()` lazily cache and reuse
   client instances (`with Redis.from_env() as rds:` / `rds.close()` closes cached clients cleanly).
 - `S3.client()` keeps one client; `client(**kwargs)` with arguments makes a new one. `with

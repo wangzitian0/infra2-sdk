@@ -82,9 +82,24 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
     ):
         assert forbidden not in ci_text, forbidden
 
-    ci_pre_runs = "\n".join(str(s.get("run", "")) for s in jobs["ci-pre"]["steps"])
+    ci_pre = jobs["ci-pre"]
+    pg = ci_pre["services"]["postgres"]
+    assert pg["image"] == "postgres:16-alpine"
+    assert "25432:5432" in pg["ports"]
+    ci_pre_runs = "\n".join(str(s.get("run", "")) for s in ci_pre["steps"])
     assert "infra2_sdk.delivery doctor" in ci_pre_runs
     assert "infra2_sdk.delivery run ci.pre" in ci_pre_runs
+    ci_pre_step = next(s for s in ci_pre["steps"] if "delivery run ci.pre" in str(s.get("run", "")))
+    assert (
+        ci_pre_step["env"]["DATABASE_URL"]
+        == "postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit"
+    )
+
+    assert doc[True]["workflow_dispatch"]["inputs"]["bump"]["options"] == [
+        "patch",
+        "minor",
+        "major",
+    ]
 
     compose_text = (STARTER / "compose.yaml").read_text(encoding="utf-8")
     tag_match = re.search(r"infra2-testkit-app:(v[0-9.]+)", compose_text)
@@ -134,6 +149,7 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
     )
     assert json.loads(release_tag["with"]["images"]) == ["ghcr.io/OWNER/starter-app"]
     assert release_tag["with"]["ci_workflow"] == "ci.yml"
+    assert release_tag["with"]["bump"] == "${{ inputs.bump || 'patch' }}"
     assert "github.event_name == 'push' && needs.publish.result == 'success'" in release_tag["if"]
     assert (
         "github.event_name == 'workflow_dispatch' && needs.publish.result == 'skipped'"

@@ -32,7 +32,19 @@ replace the three placeholder names of step 2.
    which presets the stand-in environment variables), use `.devcontainer/` with
    `devcontainer up --workspace-folder .` (runs `uv sync` and `alembic upgrade head`) and
    `devcontainer exec --workspace-folder . uv run pytest`.
-5. Push `main` and tag `v0.1.0` on `main`. For `infra2` deploy wiring, see `docs/onboarding/07.new-service-sop.md`.
+5. Push `main` so CI verifies the App and publishes `<image>:<sha7>`. Until a release tag exists,
+   the `release-tag` job skips cleanly instead of failing `main`. Cut the first release by
+   promoting the verified `<image>:<sha7>` image and pushing `v0.1.0`:
+
+   ```bash
+   docker buildx imagetools create --prefer-index=false -t <image>:v0.1.0 <image>:<sha7>
+   git tag v0.1.0 && git push origin v0.1.0
+   ```
+
+   After `v0.1.0` exists, `release-tag` automatically tags and promotes patch releases from green
+   `main` commits (with no extra image build). To cut a `minor` or `major` release, run the `CI`
+   workflow via `workflow_dispatch` on `main` with `bump` set to `minor` or `major`.
+   For `infra2` deploy wiring, see `docs/onboarding/07.new-service-sop.md`.
 
 For a complete platform-probe reference App rather than a clean Starter, see [canary/todo/README.md](../canary/todo/README.md).
 For the optional minimal Next.js frontend (no Node or Redis needed if you delete `web/`), see

@@ -5,6 +5,12 @@ name: CI
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Release version bump for release-tag"
+        type: choice
+        options: [patch, minor, major]
+        default: patch
   push:
     branches: [main]
 
@@ -19,6 +25,20 @@ jobs:
   ci-pre:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: testkit
+          POSTGRES_PASSWORD: testkit-postgres
+          POSTGRES_DB: testkit
+        ports:
+          - 25432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U testkit -d testkit"
+          --health-interval=2s
+          --health-timeout=3s
+          --health-retries=30
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -28,7 +48,9 @@ jobs:
       - run: uv sync --frozen --group dev
       - run: uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
       - run: uv run --no-sync python -m infra2_sdk.delivery doctor
-      - run: uv run --no-sync python -m infra2_sdk.delivery run ci.pre --json ci-pre.json
+      - env:
+          DATABASE_URL: postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit
+        run: uv run --no-sync python -m infra2_sdk.delivery run ci.pre --json ci-pre.json
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -123,3 +145,4 @@ jobs:
     with:
       images: '["ghcr.io/OWNER/starter-app"]'
       ci_workflow: ci.yml
+      bump: ${{ inputs.bump || 'patch' }}
