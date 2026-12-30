@@ -28,6 +28,10 @@ replace the three placeholder names of step 2.
    `compose.yaml` includes the App template of the testkit
    ([docs/testkit.md](../docs/testkit.md)): it starts the stand-ins, checks them, and builds and
    starts the App with its migrations. Settings of the App go into `compose.override.yaml`.
+   Like Docker Compose itself, `compose.override.yaml` is auto-loaded only when the base file uses
+   a default Compose filename (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, or
+   `docker-compose.yml`). For a non-default compose file (such as `compose.prod.yaml`), pass
+   `override_file` explicitly to apply a run-only override.
    To develop inside one container beside the stand-ins (using `ghcr.io/wangzitian0/infra2-devenv`,
    which presets the stand-in environment variables), use `.devcontainer/` with
    `devcontainer up --workspace-folder .` (runs `uv sync` and `alembic upgrade head`) and

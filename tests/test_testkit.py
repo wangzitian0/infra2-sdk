@@ -831,7 +831,7 @@ def test_devenv_env_defaults_match_testkit_app_and_devcontainers_avoid_copies() 
     # infra2_sdk.notify line splitting.
     assert set(devenv_env) == (set(x_settings) - {"NOTIFY_URLS"}) | {"NO_PROXY"}
     overrides = {
-        "S3_PUBLIC_ENDPOINT": "http://s3:9000",
+        "S3_PUBLIC_ENDPOINT": "http://127.0.0.1:29000",
         "OPENPANEL_CLIENT_ID": "testkit-client",
         "LLM_API_KEY": "testkit-llm-key",
         "NO_PROXY": "*",

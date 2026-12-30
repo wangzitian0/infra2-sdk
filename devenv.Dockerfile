@@ -47,14 +47,15 @@ WORKDIR /workspace
 # Default local testkit stand-in settings (mirroring src/infra2_sdk/data/testkit_app.yaml
 # x-settings plus NO_PROXY="*"). NOTIFY_URLS is omitted because Dockerfile ENV cannot hold a
 # literal newline for multi-line <tag>=<url> values without breaking infra2_sdk.notify.
-# S3_PUBLIC_ENDPOINT uses the in-network service address so presigned URLs work inside the
-# devcontainer; OPENPANEL_CLIENT_ID and LLM_API_KEY use literal defaults because Dockerfile ENV
-# expands ${...} at build time.
+# S3_PUBLIC_ENDPOINT uses the host-mapped stand-in address so presigned URLs work from the host
+# browser; compose files override it to http://s3:9000 when a container opens them in-network.
+# OPENPANEL_CLIENT_ID and LLM_API_KEY use literal defaults because Dockerfile ENV expands ${...}
+# at build time.
 ENV ENVIRONMENT=local_test \
     DATABASE_URL=postgresql://testkit:testkit-postgres@postgres:5432/testkit \
     REDIS_URL=redis://:testkit-redis@redis:6379/0 \
     S3_ENDPOINT=http://s3:9000 \
-    S3_PUBLIC_ENDPOINT=http://s3:9000 \
+    S3_PUBLIC_ENDPOINT=http://127.0.0.1:29000 \
     S3_BUCKET=testkit \
     S3_ACCESS_KEY=testkit-s3 \
     S3_SECRET_KEY=testkit-s3-secret \

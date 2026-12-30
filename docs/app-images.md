@@ -55,7 +55,7 @@ jobs:
 |---|---|---|
 | `images` | required | JSON object from a compose service **with a `build`** to its lowercase `ghcr.io` repository. Each one is built and tagged `<repository>:<sha7>` |
 | `compose_file` | `docker-compose.yml` | Builds and runs the images |
-| `override_file` | none | Added for the run only, for example to stub the model. The build does not read it |
+| `override_file` | none | Added for the run only, for example to stub the model. The build does not read it, and setting it disables automatic `compose.override.yaml` loading |
 | `start_command` | required | Starts the stack and returns only when it is healthy |
 | `journey_command` | required | Runs the journeys and writes a JUnit report to `$JOURNEY_JUNIT` |
 | `publish` | `false` | Keeps the verified images for `app-images-publish.yml`. Without it this workflow writes the report |
@@ -71,7 +71,12 @@ journeys, record.
   before the build: install a language, dependencies, a browser, or make a build input.
 - **Compose.** `COMPOSE_FILE` names the compose file, the override and a file that sets the
   `image` of each service of `images`, so a plain `docker compose up` runs the images of this
-  commit. A command that passes `-f` leaves them out. `SERVICE_VERSION` (`<sha7>`) and
+  commit. A command that passes `-f` leaves them out. Matching Docker Compose, a sibling
+  `compose.override.yaml` is auto-loaded by both `plan` and `build` only when `compose_file` uses a
+  default Compose filename (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, or
+  `docker-compose.yml`) and `override_file` is unset; non-default compose files (such as
+  `compose.prod.yaml`) ignore `compose.override.yaml`, and passing `override_file` applies that
+  file to the run only. `SERVICE_VERSION` (`<sha7>`) and
   `GIT_COMMIT_SHA` are set for interpolation, in the build too: declare the build argument in
   the compose file when the image needs it. A service of the override that reuses an image
   names it with these variables. Use `--no-build`, so the journeys meet the images that were

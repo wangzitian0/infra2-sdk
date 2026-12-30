@@ -12,7 +12,7 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 | `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a direct `psycopg` connection; `.pool(row_factory=None)`: cached `psycopg_pool.ConnectionPool`; `.connection(row_factory=None, timeout=None, direct=False)`: pooled transaction context manager; `.read_connection(row_factory=None, timeout=None, direct=False)`: pooled autocommit context manager; `.async_engine()`: loop-scoped pooled SQLAlchemy `AsyncEngine` (`postgresql+psycopg://`); `.thread_async_engine()`: per-thread `NullPool` `AsyncEngine`; `.async_session_factory(unpooled=False)`; `.async_session(unpooled=False)`; `.close()` / `Postgres.close_pools()` / `await Postgres.aclose_engines()`; `.probe(write=False, pooled=False)` |
 | `Redis` | `REDIS_URL` | `.client(**kwargs)`: cached `redis.Redis` (uncached on overrides); `.async_client(**kwargs)` (loop-scoped cache); `.close()` / context manager; `.probe(write=False, pooled=True)` |
 | `S3` | `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION`, `S3_USE_PATH_STYLE` | `.client(public=False, **kwargs)`: a `boto3` client; `.put_bytes(key, data, content_type="application/octet-stream")`; `.get_bytes(key)`; `.aput_bytes(key, data, content_type="application/octet-stream")`; `.aget_bytes(key)`; `.ensure_bucket()`; `.presign_get(key, expires_in=3600, public=True)`; `.probe(write=False)` |
-| `S3NotFoundError` | — | `LookupError` raised by `get_bytes`/`aget_bytes` only on a missing object key (`NoSuchKey`, or HTTP `404` with code `404` or `NotFound`) |
+| `S3NotFoundError` | — | `LookupError` raised by `get_bytes`/`aget_bytes` only on a missing object key (`NoSuchKey`, or HTTP `404` with code `NotFound`); a bare HTTP `404` (`Code == "404"`) raises `S3UnavailableError` |
 | `S3UnavailableError` | — | `RuntimeError` raised by `put_bytes`/`aput_bytes` on any failure, and by `get_bytes`/`aget_bytes` on `NoSuchBucket`, unreachable endpoints, timeouts, or other failures; messages are redacted of `access_key_id` and `secret_access_key` |
 | `unavailable_store(exc)` | — | Returns `"postgres"`, `"redis"`, `"s3"`, or `None` when `exc` represents an unreachable, lost, or timed-out store (or an S3 5xx error); unwraps SQLAlchemy `DBAPIError.orig` and excludes schema errors, constraint violations, statement timeouts, deadlocks, missing S3 keys, and auth errors |
 
@@ -74,9 +74,10 @@ async def create_and_fetch_item(title: str) -> tuple[int, str]:
 - `S3.put_bytes(key, data, *, content_type="application/octet-stream")` and `S3.get_bytes(key)`
   store and read object bytes in `s3.bucket`; `S3.aput_bytes(...)` and `S3.aget_bytes(...)` run
   them in a worker thread via `asyncio.to_thread`. Only a missing object key on a read
-  (`NoSuchKey`, or HTTP `404` with code `404` or `NotFound`) raises `S3NotFoundError`; a missing
-  bucket (`NoSuchBucket`), any failure on a write (`put_bytes` / `aput_bytes`), unreachable
-  endpoints, timeouts, and other client or botocore failures raise `S3UnavailableError`. Both
+  (`NoSuchKey`, or HTTP `404` with code `NotFound`) raises `S3NotFoundError`; a bare HTTP `404`
+  (`Code == "404"`), a missing bucket (`NoSuchBucket`), any failure on a write
+  (`put_bytes` / `aput_bytes`), unreachable endpoints, timeouts, and other client or botocore
+  failures raise `S3UnavailableError`. Both
   errors redact `access_key_id`, `secret_access_key`, and other secret patterns and drop raw
   exception chains (`from None`).
 

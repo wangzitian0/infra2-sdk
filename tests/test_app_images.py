@@ -604,6 +604,152 @@ def test_build_includes_compose_override_yaml_when_present(app: App) -> None:
     assert "compose.override.yaml" not in bake["args"]
 
 
+@pytest.mark.parametrize(
+    "default_name",
+    ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"],
+)
+def test_default_compose_names_auto_include_override(app: App, default_name: str) -> None:
+    base_dir = app.path / f"default-{default_name.replace('.', '-')}"
+    base_dir.mkdir()
+    compose = base_dir / default_name
+    override = base_dir / "compose.override.yaml"
+    compose.write_text("services:\n  backend:\n    build:\n      target: prod\n", "utf-8")
+    override.write_text("services:\n  backend:\n    build:\n      target: dev\n", "utf-8")
+
+    plan_res = app.run(
+        "plan",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        f"{base_dir.name}/{default_name}",
+        "--dir",
+        "state",
+    )
+    assert plan_res.returncode == 0, plan_res.stderr
+    pin = app.path / "state" / "compose.images.json"
+    assert (app.path / "github_env").read_text().splitlines()[0] == (
+        f"COMPOSE_FILE={compose}:{override}:{pin}"
+    )
+
+    build_res = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        f"{base_dir.name}/{default_name}",
+    )
+    assert build_res.returncode == 0, build_res.stderr
+    bake = [c for c in app.calls() if c["args"][:2] == ["buildx", "bake"]][-1]
+    assert bake["args"][:6] == [
+        "buildx",
+        "bake",
+        "-f",
+        default_name,
+        "-f",
+        "compose.override.yaml",
+    ]
+
+
+def test_non_default_compose_file_excludes_compose_override_yaml(app: App) -> None:
+    prod_dir = app.path / "prod"
+    prod_dir.mkdir()
+    prod_compose = prod_dir / "compose.prod.yaml"
+    prod_compose.write_text(
+        "services:\n  backend:\n    build:\n      target: prod\n",
+        encoding="utf-8",
+    )
+    (prod_dir / "compose.override.yaml").write_text(
+        "services:\n  backend:\n    build:\n      target: dev\n",
+        encoding="utf-8",
+    )
+
+    plan_res = app.run(
+        "plan",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "prod/compose.prod.yaml",
+        "--dir",
+        "state",
+    )
+    assert plan_res.returncode == 0, plan_res.stderr
+    pin = app.path / "state" / "compose.images.json"
+    compose_env = (app.path / "github_env").read_text().splitlines()[0]
+    assert compose_env == f"COMPOSE_FILE={prod_compose}:{pin}"
+    assert "compose.override.yaml" not in compose_env
+
+    build_res = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "prod/compose.prod.yaml",
+    )
+    assert build_res.returncode == 0, build_res.stderr
+    bake = [c for c in app.calls() if c["args"][:2] == ["buildx", "bake"]][-1]
+    assert bake["args"][:4] == ["buildx", "bake", "-f", "compose.prod.yaml"]
+    assert "compose.override.yaml" not in bake["args"]
+
+    # OCI-include resolution also excludes compose.override.yaml for non-default compose files.
+    oci_dir = app.path / "prod-oci"
+    oci_dir.mkdir()
+    (oci_dir / "compose.prod.yaml").write_text(
+        "include:\n  - path: oci://ghcr.io/wangzitian0/infra2-testkit-app:v4.19.0\n",
+        encoding="utf-8",
+    )
+    (oci_dir / "compose.override.yaml").write_text(
+        "services:\n  backend:\n    build:\n      target: dev\n",
+        encoding="utf-8",
+    )
+    oci_res = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "prod-oci/compose.prod.yaml",
+    )
+    assert oci_res.returncode == 0, oci_res.stderr
+    cfg = [c for c in app.calls() if c["args"][0] == "compose" and "config" in c["args"]][-1]
+    assert cfg["args"] == [
+        "compose",
+        "-f",
+        "compose.prod.yaml",
+        "config",
+        "--no-interpolate",
+        "--no-normalize",
+    ]
+
+    # Explicit --override-file still works on non-default compose files in plan().
+    (app.path / "github_env").unlink()
+    explicit_res = app.run(
+        "plan",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "prod/compose.prod.yaml",
+        "--override-file",
+        "override.yml",
+        "--dir",
+        "state",
+    )
+    assert explicit_res.returncode == 0, explicit_res.stderr
+    assert (app.path / "github_env").read_text().splitlines()[0] == (
+        f"COMPOSE_FILE={prod_compose}:{app.path / 'override.yml'}:{pin}"
+    )
+
+
 # --- verify ------------------------------------------------------------------------------------
 
 
