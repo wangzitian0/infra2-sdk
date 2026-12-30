@@ -373,7 +373,11 @@ def test_schema_gate_cli_scoping_alembic_and_redaction(
         (),
         {
             "from_config": staticmethod(
-                lambda _c: type("_S", (), {"get_heads": lambda self: ["rev-2"]})()
+                lambda _c: type(
+                    "_S",
+                    (),
+                    {"get_heads": lambda self: ["rev-2"], "walk_revisions": lambda self: ()},
+                )()
             )
         },
     )
@@ -551,7 +555,16 @@ def _install_gate_fakes(
         (),
         {
             "from_config": staticmethod(
-                lambda _cfg: type("_Script", (), {"get_heads": lambda self: state["heads"]})()
+                lambda _cfg: type(
+                    "_Script",
+                    (),
+                    {
+                        "get_heads": lambda self: state["heads"],
+                        "walk_revisions": lambda self: [
+                            type("_R", (), {"revision": rev})() for rev in state["heads"]
+                        ],
+                    },
+                )()
             )
         },
     )
@@ -3472,6 +3485,209 @@ def test_schema_gate_live_postgres_16_unique_index_shapes(
     finally:
         engine.dispose()
         cleanup = [f'DROP SCHEMA IF EXISTS "{schema}" CASCADE']
+        if saved_revs is None:
+            cleanup.append("DROP TABLE IF EXISTS public.alembic_version")
+        else:
+            cleanup.append("DELETE FROM public.alembic_version")
+            for rev in saved_revs:
+                cleanup.append(f"INSERT INTO public.alembic_version (version_num) VALUES ('{rev}')")
+        _exec(cleanup)
+
+
+def test_schema_gate_live_postgres_16_enum_default_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#645: unqualified sa.Enum on a non-public table resolves to default_schema ('public'),
+    inherit_schema=True resolves to the table's schema, and missing/mismatched enums block.
+    """
+    import importlib
+    import os
+    import uuid
+
+    dsn = os.environ.get("SCHEMA_GATE_TEST_DATABASE_URL") or os.environ.get("DATABASE_URL") or ""
+    if not dsn:
+        pytest.skip("SCHEMA_GATE_TEST_DATABASE_URL / DATABASE_URL not set")
+
+    tag = uuid.uuid4().hex[:10]
+    app_schema = f"app_{tag}"
+    enum_name = f"kind_{tag}"
+    pub_table = f"t_{tag}"
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
+    mod_file = tmp_path / "live_645_meta.py"
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    ignore_args: list[str] = []
+    saved_revs: list[str] | None = None
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+            "AND tablename <> 'alembic_version'"
+        )
+        for (tbl_name,) in cur.fetchall():
+            if tbl_name != pub_table:
+                ignore_args.extend(["--ignore-table", f"public.{tbl_name}"])
+        cur.execute("SELECT to_regclass('public.alembic_version')")
+        if cur.fetchone()[0] is not None:
+            cur.execute("SELECT version_num FROM public.alembic_version")
+            saved_revs = [str(r[0]) for r in cur.fetchall()]
+
+    def _exec(stmts: Sequence[str]) -> None:
+        with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+            for stmt in stmts:
+                cur.execute(stmt)
+
+    def _write_model(
+        *, table_schema: str | None, labels: Sequence[str], inherit_schema: bool = False
+    ) -> None:
+        tbl_name = pub_table if table_schema is None else "t"
+        members = "\n".join(f"    {lbl.upper()} = {lbl!r}" for lbl in labels)
+        schema_arg = f", schema={table_schema!r}" if table_schema is not None else ""
+        inherit_arg = ", inherit_schema=True" if inherit_schema else ""
+        mod_file.write_text(
+            "\n".join(
+                [
+                    "import enum",
+                    "import sqlalchemy as sa",
+                    "class K(enum.Enum):",
+                    members,
+                    "METADATA = sa.MetaData()",
+                    "sa.Table(",
+                    f"    {tbl_name!r}, METADATA,",
+                    "    sa.Column('id', sa.Integer, primary_key=True),",
+                    f"    sa.Column('kind', sa.Enum(K, name={enum_name!r}{inherit_arg}, "
+                    "values_callable=lambda e: [m.value for m in e])),",
+                    f"    comment='645'{schema_arg},",
+                    ")",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        importlib.invalidate_caches()
+        if "live_645_meta" in sys.modules:
+            importlib.reload(sys.modules["live_645_meta"])
+
+    def _run(cmd: str) -> tuple[int, str]:
+        capsys.readouterr()
+        rc = _run_delivery_cli(
+            monkeypatch,
+            [
+                cmd,
+                "--database-url",
+                dsn,
+                "--alembic-config",
+                alembic_ini,
+                "--metadata",
+                "live_645_meta:METADATA",
+                "--json",
+                *ignore_args,
+            ],
+        )
+        cap = capsys.readouterr()
+        return rc, cap.err + cap.out
+
+    def _set_rev(rev: str) -> None:
+        _exec(
+            [
+                "DELETE FROM public.alembic_version",
+                f"INSERT INTO public.alembic_version (version_num) VALUES ('{rev}')",
+            ]
+        )
+
+    def _reset_db(stmts: Sequence[str]) -> None:
+        _exec(
+            [
+                f'DROP TABLE IF EXISTS public."{pub_table}"',
+                f'DROP TYPE IF EXISTS public."{enum_name}" CASCADE',
+                f'DROP SCHEMA IF EXISTS "{app_schema}" CASCADE',
+                *stmts,
+            ]
+        )
+
+    def _assert_both(expected_rc: int, must_contain: str = "") -> None:
+        _set_rev("0001_init")
+        rc, out = _run("check-schema")
+        assert rc == expected_rc and must_contain in out, f"check-schema: rc={rc} out={out}"
+        _set_rev("0002_future")
+        rc, out = _run("start-schema")
+        assert rc == expected_rc and must_contain in out, f"start-schema: rc={rc} out={out}"
+
+    try:
+        _exec(
+            [
+                "CREATE TABLE IF NOT EXISTS public.alembic_version "
+                "(version_num varchar(32) NOT NULL PRIMARY KEY)"
+            ]
+        )
+
+        # 1. Non-public table with unqualified Enum matches public.<enum>.
+        _write_model(table_schema=app_schema, labels=("a",), inherit_schema=False)
+        _reset_db(
+            [
+                f'CREATE SCHEMA "{app_schema}"',
+                f'''CREATE TYPE public."{enum_name}" AS ENUM ('a')''',
+                f'CREATE TABLE "{app_schema}"."t" (id serial PRIMARY KEY, '
+                f'kind public."{enum_name}")',
+            ]
+        )
+        _assert_both(0)
+
+        # 2. Non-public table with inherit_schema=True matches <app>.<enum>.
+        _write_model(table_schema=app_schema, labels=("a",), inherit_schema=True)
+        _reset_db(
+            [
+                f'CREATE SCHEMA "{app_schema}"',
+                f'''CREATE TYPE "{app_schema}"."{enum_name}" AS ENUM ('a')''',
+                f'CREATE TABLE "{app_schema}"."t" (id serial PRIMARY KEY, '
+                f'kind "{app_schema}"."{enum_name}")',
+            ]
+        )
+        _assert_both(0)
+
+        # 3. Missing enum type and label mismatches (missing & extra in DB) block for both schemas.
+        for _label, table_schema, inherit_schema, enum_schema in (
+            ("public", None, False, "public"),
+            ("app_default_public_enum", app_schema, False, "public"),
+            ("app_inherit", app_schema, True, app_schema),
+        ):
+            qual_enum = f'"{enum_schema}"."{enum_name}"'
+            tbl_ddl = (
+                f'CREATE TABLE public."{pub_table}" (id serial PRIMARY KEY)'
+                if table_schema is None
+                else f'CREATE TABLE "{app_schema}"."t" (id serial PRIMARY KEY)'
+            )
+            setup_schema = [f'CREATE SCHEMA "{app_schema}"'] if table_schema is not None else []
+            # Missing enum type in DB.
+            _write_model(table_schema=table_schema, labels=("a",), inherit_schema=inherit_schema)
+            _reset_db([*setup_schema, tbl_ddl])
+            _assert_both(1, enum_name)
+
+            # Missing label in DB (code has 'a','b'; DB has 'a').
+            _write_model(
+                table_schema=table_schema, labels=("a", "b"), inherit_schema=inherit_schema
+            )
+            col_tbl_ddl = tbl_ddl[:-1] + f", kind {qual_enum})"
+            _reset_db([*setup_schema, f"CREATE TYPE {qual_enum} AS ENUM ('a')", col_tbl_ddl])
+            _assert_both(1, enum_name)
+
+            # Extra label in DB (code has 'a'; DB has 'a','extra').
+            _write_model(table_schema=table_schema, labels=("a",), inherit_schema=inherit_schema)
+            _reset_db(
+                [*setup_schema, f"CREATE TYPE {qual_enum} AS ENUM ('a', 'extra')", col_tbl_ddl]
+            )
+            _assert_both(1, enum_name)
+
+            # Unqualified model enum must not match an enum in the non-public table schema.
+            if table_schema is not None and not inherit_schema:
+                wrong_enum = f'"{app_schema}"."{enum_name}"'
+                wrong_col_ddl = tbl_ddl[:-1] + f", kind {wrong_enum})"
+                _reset_db([*setup_schema, f"CREATE TYPE {wrong_enum} AS ENUM ('a')", wrong_col_ddl])
+                _assert_both(1, enum_name)
+    finally:
+        cleanup = [
+            f'DROP TABLE IF EXISTS public."{pub_table}"',
+            f'DROP TYPE IF EXISTS public."{enum_name}" CASCADE',
+            f'DROP SCHEMA IF EXISTS "{app_schema}" CASCADE',
+        ]
         if saved_revs is None:
             cleanup.append("DROP TABLE IF EXISTS public.alembic_version")
         else:
