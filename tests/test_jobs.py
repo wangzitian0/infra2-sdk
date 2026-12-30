@@ -1316,9 +1316,16 @@ class _TempPrefectServer:
             if self.backend == "podman":
                 base = ["podman", "--cgroup-manager=cgroupfs"]
                 volume = f"{self.prefect_home}:/prefect-home:Z"
+                user_flags: list[str] = []
             else:
                 base = ["docker"]
                 volume = f"{self.prefect_home}:/prefect-home"
+                user_flags = [
+                    "-u",
+                    f"{os.getuid()}:{os.getgid()}",
+                    "-e",
+                    "HOME=/prefect-home",
+                ]
             subprocess.run(
                 [*base, "rm", "-f", self._container],
                 capture_output=True,
@@ -1328,6 +1335,7 @@ class _TempPrefectServer:
                 *base,
                 "run",
                 "-d",
+                *user_flags,
                 "--name",
                 self._container,
                 "-p",
