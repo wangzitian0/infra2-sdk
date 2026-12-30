@@ -10,6 +10,7 @@ that a request which changes data comes from the App's own page, and a command f
 
 import argparse
 import asyncio
+import contextlib
 import contextvars
 import functools
 import getpass
@@ -18,21 +19,22 @@ import hmac
 import importlib
 import logging
 import math
+import os
 import secrets
 import sys
 import time
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt
+from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, StrictInt
 
-from infra2_sdk._core import ContractModel, ProbeResult, redact_value, require_optional
+from infra2_sdk._core import ContractModel, ProbeResult, RuntimeEnvKey, redact_value, require_optional
 from infra2_sdk.http import KeyedRateLimiter
 from infra2_sdk.storage import Postgres, Redis, unavailable_store
 
@@ -93,6 +95,10 @@ class Auth:
       only), ``POST /me/password``, ``DELETE /me``, ``POST /api-keys``, ``GET /api-keys``, and
       ``DELETE /api-keys/{key_id}``. On startup, when a database is configured, it checks that both
       ``users`` and ``api_keys`` tables exist and raises ``RuntimeError`` naming any missing table.
+      When ``APP_PUBLIC_URL``, ``AUTH_TOKEN_SECRET``, and a mail channel in ``NOTIFY_URLS`` (or
+      ``notify``) are all set, ``router`` also mounts ``POST /forgot-password``,
+      ``POST /reset-password``, ``POST /request-verify-token``, and ``POST /verify``, and
+      ``POST /register`` sends a verification mail.
     - ``current_user``: a dependency that gives the signed-in ``AuthUser`` from the session
       cookie or an ``Authorization: Bearer`` token (never falling back to the cookie when a
       ``Bearer`` header is present). It answers 401 without a session, and 403 to a cookie-backed
@@ -137,6 +143,16 @@ class Auth:
         register_limit: str = "20/hour",
         client_address: Callable[[Any], str] | None = None,
         hooks: type | None = None,
+        public_url: str | Callable[[], str] | None = None,
+        token_secret: str | Callable[[], str] | None = None,
+        notify: Any | Callable[[], Any | None] | None = None,
+        mail_tag: str = "mail",
+        mail_dispatch: Callable[[str, uuid.UUID], Awaitable[None]] | None = None,
+        mail_limit: str = "5/hour",
+        token_ttl_seconds: int = 3600,
+        reset_path: str = "/reset-password",
+        verify_path: str = "/verify-email",
+        require_verified: bool = False,
     ) -> None:
         if postgres is None and database_url is None:
             raise ValueError("pass postgres or database_url")
@@ -153,6 +169,7 @@ class Auth:
             self.current_api_key,
             self.library,
             self._manage,
+            self._send_account_mail,
         ) = _build(
             postgres=postgres,
             database_url=database_url,
@@ -166,7 +183,21 @@ class Auth:
             register_limit=register_limit,
             client_address=client_address or _peer,
             hooks=hooks,
+            public_url=public_url,
+            token_secret=token_secret,
+            notify=notify,
+            mail_tag=mail_tag,
+            mail_dispatch=mail_dispatch,
+            mail_limit=mail_limit,
+            token_ttl_seconds=token_ttl_seconds,
+            reset_path=reset_path,
+            verify_path=verify_path,
+            require_verified=require_verified,
         )
+
+    async def send_account_mail(self, kind: str, user_id: uuid.UUID) -> None:
+        """Mint a single-use token in Redis and send a ``reset`` or ``verify`` mail."""
+        await self._send_account_mail(kind, user_id)
 
     @classmethod
     def from_env(
@@ -313,6 +344,55 @@ def _mark(user: Any) -> str:
     return hashlib.sha256(user.hashed_password.encode()).hexdigest()[:32]
 
 
+def _clean_public_url(value: str) -> str:
+    """Validate and normalize ``APP_PUBLIC_URL``; empty means account mails are off."""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("public_url must be an http or https URL without whitespace")
+    parts = urlsplit(cleaned)
+    if (
+        parts.scheme.lower() not in {"http", "https"}
+        or not parts.netloc
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError("public_url must be an http or https URL without query or fragment")
+    return cleaned.rstrip("/")
+
+
+def _clean_route_path(value: str, *, name: str) -> str:
+    """Validate a path appended to ``APP_PUBLIC_URL`` in account mail links."""
+    if not isinstance(value, str) or not value.startswith("/") or value.startswith("//"):
+        raise ValueError(f"{name} must start with a single '/'")
+    if "\\" in value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError(f"{name} must not contain whitespace, control characters, or '\\'")
+    parts = urlsplit(value)
+    if parts.scheme or parts.netloc or parts.query or parts.fragment:
+        raise ValueError(f"{name} must be a path only without scheme, host, query, or fragment")
+    return value
+
+
+def _token_digest(secret: str, kind: str, token: str) -> str:
+    """HMAC-SHA256 digest of a reset/verify token with domain separation by ``kind``."""
+    return hmac.new(
+        secret.encode("utf-8"),
+        f"{kind}:{token}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _email_digest(email: str) -> str:
+    return hashlib.sha256(email.strip().lower().encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _derive_library_secret(secret: str, purpose: bytes) -> str:
+    return hmac.new(secret.encode("utf-8"), purpose, hashlib.sha256).hexdigest()
+
+
 def _rate(value: str) -> Any:
     """One limit, such as ``10/5minutes``: ``limits`` would drop all but the first of several."""
     rates = require_optional("limits", extra="auth").parse_many(value)
@@ -405,7 +485,24 @@ def _build(
     register_limit: str,
     client_address: Callable[[Any], str],
     hooks: type | None,
-) -> tuple[Any, Callable[..., Any], Callable[..., Any], Any, Callable[..., Any]]:
+    public_url: str | Callable[[], str] | None,
+    token_secret: str | Callable[[], str] | None,
+    notify: Any | Callable[[], Any | None] | None,
+    mail_tag: str,
+    mail_dispatch: Callable[[str, uuid.UUID], Awaitable[None]] | None,
+    mail_limit: str,
+    token_ttl_seconds: int,
+    reset_path: str,
+    verify_path: str,
+    require_verified: bool,
+) -> tuple[
+    Any,
+    Callable[..., Any],
+    Callable[..., Any],
+    Any,
+    Callable[..., Any],
+    Callable[[str, uuid.UUID], Coroutine[Any, Any, None]],
+]:
     fastapi = require_optional("fastapi", extra="auth")
     forms = require_optional("fastapi.security", extra="auth")
     security_utils = require_optional("fastapi.security.utils", extra="auth")
@@ -426,6 +523,64 @@ def _build(
     if account_login_limit is not None:
         _rate(account_login_limit)
     _rate(register_limit)
+    _rate(mail_limit)
+    if not isinstance(mail_tag, str) or not mail_tag.strip() or any(c.isspace() for c in mail_tag):
+        raise ValueError("mail_tag must be a non-empty tag name without whitespace")
+    if (
+        not isinstance(token_ttl_seconds, int)
+        or isinstance(token_ttl_seconds, bool)
+        or token_ttl_seconds < 1
+    ):
+        raise ValueError("token_ttl_seconds must be a positive integer")
+    reset_path = _clean_route_path(reset_path, name="reset_path")
+    verify_path = _clean_route_path(verify_path, name="verify_path")
+
+    def resolve_public_url() -> str:
+        raw = (
+            os.environ.get(RuntimeEnvKey.APP_PUBLIC_URL.value, "")
+            if public_url is None
+            else (public_url() if callable(public_url) else public_url)
+        )
+        return _clean_public_url(raw)
+
+    def resolve_token_secret() -> str:
+        raw = (
+            os.environ.get(RuntimeEnvKey.AUTH_TOKEN_SECRET.value, "")
+            if token_secret is None
+            else (token_secret() if callable(token_secret) else token_secret)
+        )
+        return raw if raw.strip() else ""
+
+    def resolve_notifier() -> Any | None:
+        if notify is not None:
+            return notify() if callable(notify) else notify
+        raw = os.environ.get(RuntimeEnvKey.NOTIFY_URLS.value, "")
+        if not raw.strip():
+            return None
+        from infra2_sdk.notify import Notify
+
+        return Notify(raw)
+
+    def has_mail_channel(notifier: Any | None) -> bool:
+        if notifier is None or mail_tag not in notifier.tags:
+            return False
+        if hasattr(notifier, "_is_mail_channel"):
+            return bool(notifier._is_mail_channel(mail_tag))
+        return True
+
+    configured_public_url = resolve_public_url()
+    configured_secret = resolve_token_secret()
+    configured_mail = has_mail_channel(resolve_notifier())
+    account_mails_enabled = bool(configured_public_url and configured_secret and configured_mail)
+    if require_verified and not account_mails_enabled:
+        missing: list[str] = []
+        if not configured_public_url:
+            missing.append("APP_PUBLIC_URL (or public_url=)")
+        if not configured_secret:
+            missing.append("AUTH_TOKEN_SECRET (or token_secret=)")
+        if not configured_mail:
+            missing.append(f"a mail channel tagged {mail_tag!r} in NOTIFY_URLS (or notify=)")
+        raise ValueError(f"require_verified=True requires {', '.join(missing)}")
 
     def extract_bearer(request: Any) -> str | None:
         """Return a single ``Bearer`` token, ``""`` for duplicate headers with Bearer, or None."""
@@ -693,6 +848,108 @@ def _build(
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(hashing, context.run, asyncio.run, run())
 
+    pending_mail_tasks: set[asyncio.Task[Any]] = set()
+
+    async def deliver_account_mail(kind: str, user: Any, *, raise_on_error: bool) -> None:
+        base_url = resolve_public_url()
+        secret = resolve_token_secret()
+        notifier = resolve_notifier()
+        if not base_url or not secret or not has_mail_channel(notifier):
+            if raise_on_error:
+                raise RuntimeError("account mail is not configured")
+            _LOGGER.warning("account mail skipped: missing configuration kind=%s", kind)
+            return
+        token = secrets.token_urlsafe(32)
+        redis_key = f"{key_prefix()}token:{kind}:{_token_digest(secret, kind, token)}"
+        stored_value = f"{user.id} {_email_digest(user.email)}"
+        client = redis_client()
+        try:
+            await client.set(redis_key, stored_value, ex=token_ttl_seconds)
+        except Exception as exc:
+            if raise_on_error:
+                raise unavailable(exc) from None
+            _LOGGER.warning("account mail token store failed: kind=%s", kind)
+            return
+        path = reset_path if kind == "reset" else verify_path
+        link = f"{base_url}{path}?token={quote(token, safe='')}"
+        if kind == "reset":
+            subject = "Reset your password"
+            body = f"Use this link to reset your password:\n\n{link}\n"
+            event_name = "password_reset_sent"
+        else:
+            subject = "Verify your email address"
+            body = f"Use this link to verify your email address:\n\n{link}\n"
+            event_name = "verify_mail_sent"
+        try:
+            await asyncio.to_thread(
+                notifier.send,
+                mail_tag,
+                subject,
+                body,
+                recipient=user.email,
+            )
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                await client.delete(redis_key)
+            scrubbed = redact_value(exc, extra_secrets=(secret, token, link, user.email))
+            _LOGGER.warning("account mail send failed: kind=%s error=%s", kind, scrubbed)
+            if raise_on_error:
+                raise RuntimeError(f"account mail send failed: {scrubbed}") from None
+            return
+        _event(event_name, user.id)
+
+    async def send_account_mail(kind: str, user_id: uuid.UUID) -> None:
+        if kind not in ("reset", "verify"):
+            raise ValueError("kind must be 'reset' or 'verify'")
+        async with database()() as session:
+            user = await Table(session, Account).get(user_id)
+        if user is None or not user.is_active:
+            return
+        if kind == "verify" and user.is_verified:
+            return
+        await deliver_account_mail(kind, user, raise_on_error=True)
+
+    async def dispatch_account_mail(kind: str, raw_email: str) -> None:
+        try:
+            if not _is_text(raw_email) or "\x00" in raw_email:
+                return
+            email = raw_email.strip()
+            if not email:
+                return
+            if email.isascii():
+                normalized = email.lower()
+            else:
+                normalized = await off_loop(lambda on_thread: on_thread.user_db.folded(email))
+            digest = hashlib.sha256(normalized.encode("utf-8", "surrogatepass")).hexdigest()
+            allowed, _retry_after = await limiter("account_mail", mail_limit).async_hit(
+                f"account_mail/{digest}"
+            )
+            if not allowed:
+                _event("account_mail_limited")
+                return
+            async with database()() as session:
+                user = await Table(session, Account).get_by_email(email)
+            if user is None or not user.is_active:
+                return
+            if kind == "verify" and user.is_verified:
+                return
+            if mail_dispatch is not None:
+                await mail_dispatch(kind, user.id)
+                return
+            await deliver_account_mail(kind, user, raise_on_error=False)
+        except Exception as exc:
+            scrubbed = redact_value(exc, extra_secrets=(raw_email, resolve_token_secret()))
+            _LOGGER.warning("account mail dispatch failed: kind=%s error=%s", kind, scrubbed)
+
+    def schedule_account_mail(kind: str, raw_email: str) -> None:
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(dispatch_account_mail(kind, raw_email))
+        pending_mail_tasks.add(task)
+        task.add_done_callback(pending_mail_tasks.discard)
+
+    async def spawn_account_mail(kind: str, raw_email: str) -> None:
+        schedule_account_mail(kind, raw_email)
+
     class Events:
         """The hooks of the library, before those of the App. A hook belongs to the loop of the
         request, so the manager on a hashing thread calls none."""
@@ -702,6 +959,8 @@ def _build(
         async def on_after_register(self, user: Any, request: Any = None) -> None:
             if not self.worker:
                 _event("registered", user.id)
+                if account_mails_enabled and request is not None and not user.is_verified:
+                    schedule_account_mail("verify", user.email)
                 await super().on_after_register(user, request)
 
         async def on_after_update(self, user: Any, changes: Any, request: Any = None) -> None:
@@ -740,10 +999,18 @@ def _build(
     safe_password_helper = _SafePasswordHelper()
 
     class Accounts(users.UUIDIDMixin, users.BaseUserManager):
-        # `router` sends no reset and no verification token; a process secret keeps them unusable.
-        # An App that mounts those routers of the library sets its own secrets in `hooks`.
-        reset_password_token_secret = secrets.token_urlsafe(32)
-        verification_token_secret = secrets.token_urlsafe(32)
+        # Derived from AUTH_TOKEN_SECRET when set so library tokens survive restarts/replicas;
+        # otherwise a process secret keeps them unusable unless overridden in `hooks`.
+        reset_password_token_secret = (
+            _derive_library_secret(configured_secret, b"reset-password")
+            if configured_secret
+            else secrets.token_urlsafe(32)
+        )
+        verification_token_secret = (
+            _derive_library_secret(configured_secret, b"verify-email")
+            if configured_secret
+            else secrets.token_urlsafe(32)
+        )
 
         def __init__(
             self,
@@ -1022,7 +1289,7 @@ def _build(
             return
         same_origin(request)
 
-    signed_in = library.current_user(active=True)
+    signed_in = library.current_user(active=True, verified=require_verified)
 
     def current_user(request: Request, user: Annotated[Any, Depends(signed_in)]) -> Any:
         same_origin_or_bearer(request)
@@ -1125,14 +1392,145 @@ def _build(
             library.get_register_router(Read, Create), dependencies=[Depends(count_sign_up)]
         )
     cookie_router.include_router(
-        auth_router.get_auth_router(backend, manager, cookie_authenticator)
+        auth_router.get_auth_router(
+            backend, manager, cookie_authenticator, requires_verification=require_verified
+        )
     )
+    if account_mails_enabled:
+
+        class EmailPayload(ContractModel):
+            email: EmailStr
+
+        class ResetPasswordPayload(ContractModel):
+            token: str = Field(repr=False)
+            password: str = Field(repr=False)
+
+        class VerifyTokenPayload(ContractModel):
+            token: str = Field(repr=False)
+
+        @cookie_router.post("/forgot-password", status_code=202)
+        async def forgot_password(payload: EmailPayload) -> Any:
+            tasks = fastapi.BackgroundTasks()
+            tasks.add_task(spawn_account_mail, "reset", str(payload.email))
+            return fastapi.responses.JSONResponse(
+                status_code=202,
+                content={"detail": "Accepted"},
+                background=tasks,
+            )
+
+        @cookie_router.post("/reset-password", status_code=200, response_model=None)
+        async def reset_password(
+            payload: ResetPasswordPayload,
+            request: Request,
+            accounts: Annotated[Any, Depends(manager)],
+            stored: Annotated[Any, Depends(sessions)],
+        ) -> None:
+            secret = resolve_token_secret()
+            if not secret or not payload.token or not _is_text(payload.token):
+                raise HTTPException(400, detail="RESET_PASSWORD_BAD_TOKEN")
+            redis_key = f"{key_prefix()}token:reset:{_token_digest(secret, 'reset', payload.token)}"
+            client = redis_client()
+            try:
+                raw = await client.get(redis_key)
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
+                raise unavailable(exc) from None
+            if raw is None:
+                raise HTTPException(400, detail="RESET_PASSWORD_BAD_TOKEN")
+            decoded = raw.decode() if isinstance(raw, bytes) else raw
+            raw_user_id, _, stored_email_digest = decoded.partition(" ")
+            try:
+                user = await accounts.get(accounts.parse_id(raw_user_id))
+            except (users.exceptions.UserNotExists, users.exceptions.InvalidID):
+                raise HTTPException(400, detail="RESET_PASSWORD_BAD_TOKEN") from None
+            if (
+                user is None
+                or not user.is_active
+                or not hmac.compare_digest(stored_email_digest, _email_digest(user.email))
+            ):
+                raise HTTPException(400, detail="RESET_PASSWORD_BAD_TOKEN")
+            try:
+                await accounts.validate_password(payload.password, user)
+            except users.InvalidPasswordException as exc:
+                detail = {"code": "RESET_PASSWORD_INVALID_PASSWORD", "reason": exc.reason}
+                raise HTTPException(400, detail=detail) from None
+            try:
+                consumed = await client.getdel(redis_key)
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
+                raise unavailable(exc) from None
+            if consumed is None or consumed != raw:
+                raise HTTPException(400, detail="RESET_PASSWORD_BAD_TOKEN")
+            # End sessions before writing the password so a Redis outage changes nothing.
+            await stored.end_all(user.id)
+            try:
+                changed = await accounts.change_password(
+                    user, payload.password, request, read=user.hashed_password
+                )
+            except Moved:
+                raise HTTPException(400, detail="RESET_PASSWORD_BAD_TOKEN") from None
+            await accounts.on_after_reset_password(changed, request)
+
+        @cookie_router.post("/request-verify-token", status_code=202)
+        async def request_verify_token(payload: EmailPayload) -> Any:
+            tasks = fastapi.BackgroundTasks()
+            tasks.add_task(spawn_account_mail, "verify", str(payload.email))
+            return fastapi.responses.JSONResponse(
+                status_code=202,
+                content={"detail": "Accepted"},
+                background=tasks,
+            )
+
+        @cookie_router.post("/verify", status_code=200, response_model=Read)
+        async def verify_email(
+            payload: VerifyTokenPayload,
+            request: Request,
+            accounts: Annotated[Any, Depends(manager)],
+        ) -> Any:
+            secret = resolve_token_secret()
+            if not secret or not payload.token or not _is_text(payload.token):
+                raise HTTPException(400, detail="VERIFY_USER_BAD_TOKEN")
+            redis_key = (
+                f"{key_prefix()}token:verify:{_token_digest(secret, 'verify', payload.token)}"
+            )
+            client = redis_client()
+            try:
+                consumed = await client.getdel(redis_key)
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
+                raise unavailable(exc) from None
+            if consumed is None:
+                raise HTTPException(400, detail="VERIFY_USER_BAD_TOKEN")
+            decoded = consumed.decode() if isinstance(consumed, bytes) else consumed
+            raw_user_id, _, stored_email_digest = decoded.partition(" ")
+            try:
+                user = await accounts.get(accounts.parse_id(raw_user_id))
+            except (users.exceptions.UserNotExists, users.exceptions.InvalidID):
+                raise HTTPException(400, detail="VERIFY_USER_BAD_TOKEN") from None
+            if (
+                user is None
+                or not user.is_active
+                or not hmac.compare_digest(stored_email_digest, _email_digest(user.email))
+            ):
+                raise HTTPException(400, detail="VERIFY_USER_BAD_TOKEN")
+            if user.is_verified:
+                raise HTTPException(400, detail="VERIFY_USER_ALREADY_VERIFIED")
+            updated = await accounts.user_db.update(user, {"is_verified": True})
+            await accounts.on_after_verify(updated, request)
+            _event("email_verified", updated.id)
+            return Read.model_validate(updated)
+
     router.include_router(cookie_router)
 
     # Refuse cross-site browser requests (no Bearer header) before authenticate() counts them;
     # non-browser clients (no Sec-Fetch-Site/Origin) and Bearer calls still pass.
     router.include_router(
-        auth_router.get_auth_router(bearer_backend, manager, bearer_authenticator),
+        auth_router.get_auth_router(
+            bearer_backend, manager, bearer_authenticator, requires_verification=require_verified
+        ),
         prefix="/bearer",
         dependencies=[Depends(same_origin_or_bearer)],
     )
@@ -1372,13 +1770,21 @@ def _build(
     router.include_router(api_key_router)
 
     async def manage(action: str, email: str, *, name: str = "", password: str = "") -> uuid.UUID:
-        """What the operator does: ``create``, ``password``, ``disable`` or ``enable``."""
+        """Operator actions: ``create``, ``password``, ``disable``, ``enable`` or ``verify``."""
         async with database()() as session:
             accounts = Manager(Table(session, Account))
             if action == "create":
                 made = Create(email=email, password=password, display_name=name)
-                return (await accounts.create(made)).id
+                created = await accounts.create(made)
+                if require_verified and not created.is_verified:
+                    created = await accounts.user_db.update(created, {"is_verified": True})
+                return created.id
             user = await accounts.get_by_email(email)
+            if action == "verify":
+                if not user.is_verified:
+                    await accounts.user_db.update(user, {"is_verified": True})
+                _event("account_verify", user.id)
+                return user.id
             stored = await sessions()
             if action == "disable":  # first, so that it holds also when Redis does not answer
                 await accounts.user_db.update(user, {"is_active": False})
@@ -1392,7 +1798,7 @@ def _build(
             _event(f"account_{action}", user.id)
             return user.id
 
-    return router, current_user, current_api_key, library, manage
+    return router, current_user, current_api_key, library, manage, send_account_mail
 
 
 def _new_password() -> str:
@@ -1409,7 +1815,7 @@ def _main(argv: list[str] | None = None) -> None:
     """``python -m infra2_sdk.auth module:auth <action> --email ...``, run where the App runs."""
     parser = argparse.ArgumentParser(prog="python -m infra2_sdk.auth")
     parser.add_argument("app", help="the Auth of the App, as module:name")
-    parser.add_argument("action", choices=("create", "password", "disable", "enable"))
+    parser.add_argument("action", choices=("create", "password", "disable", "enable", "verify"))
     parser.add_argument("--email", required=True)
     parser.add_argument("--name", help="the display name of a new account")
     args = parser.parse_args(argv)

@@ -15,8 +15,8 @@ Node.js and no Redis dependency.
 - **Generated OpenAPI types** (`src/lib/api/schema.ts`, `src/lib/api/client.ts`): generated
   from the backend's OpenAPI JSON with `openapi-typescript`, with a drift check script.
 - **Minimal pages**: `/` lists items (`GET /api/items`, read-only until you add authenticated
-  writes); `/login`, `/register`, and the sign-out button call `/api/auth/*` and degrade cleanly
-  when `auth` is not mounted.
+  writes); `/login`, `/register`, `/reset-password`, `/verify-email`, and the sign-out button call
+  `/api/auth/*` and degrade cleanly when `auth` or account mails are not mounted.
 - **Optional browser telemetry** (`src/components/BrowserTelemetry.tsx`, `src/lib/telemetry.ts`,
   `src/proxy.ts`): sends page-load spans via the official OpenTelemetry web packages when
   `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT` is set, and screen views via `@openpanel/nextjs` when

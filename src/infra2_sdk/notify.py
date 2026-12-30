@@ -212,6 +212,20 @@ class Notify:
         """Sorted names of configured channels."""
         return tuple(sorted(self._channels))
 
+    def _is_mail_channel(self, tag: str) -> bool:
+        """True when ``tag`` exists and every URL configured under it is a mail plugin."""
+        urls = self._channels.get(tag)
+        if not urls:
+            return False
+        apprise_mod = require_optional("apprise", extra="notify")
+        for url in urls:
+            checker = apprise_mod.Apprise()
+            if not checker.add(url) or len(checker) != 1:
+                return False
+            if not _is_mail_plugin(list(checker)[0]):
+                return False
+        return True
+
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Notify:
         """Build a ``Notify`` adapter from ``NOTIFY_URLS`` in ``environ``."""
