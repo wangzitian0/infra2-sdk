@@ -1109,3 +1109,188 @@ elif args[:1] == ["inspect"]:
     assert '"host_ip": "0.0.0.0"' in ov_text
     assert '"published": "45433", "target": 5432, "protocol": "udp"' in ov_text
     assert json.loads(out)["TESTKIT_PUBLIC_HOST"] == "100.64.0.5"
+
+
+def test_prefect_healthcheck_fails_when_variable_write_returns_503() -> None:
+    """Prefect healthcheck must fail when /api/health is 200 but variable write returns 503."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    root = Path(__file__).resolve().parents[1]
+    compose = yaml.safe_load(
+        (root / "src/infra2_sdk/data/testkit.yaml").read_text(encoding="utf-8")
+    )
+    raw_cmd = compose["services"]["prefect"]["healthcheck"]["test"]
+    assert raw_cmd[:3] == ["CMD", "python", "-c"]
+    assert not any(ch.isspace() for ch in raw_cmd[3])
+    assert "$" not in raw_cmd[3]
+    assert raw_cmd[3].count("4200") == 1
+
+    fail_write = [True]
+    calls: list[tuple[str, str]] = []
+    stored: dict[str, Any] = {}
+    lock = threading.Lock()
+
+    class _PrefectHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            with lock:
+                calls.append(("GET", self.path))
+            if self.path == "/api/health":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"true")
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            with lock:
+                calls.append(("POST", self.path))
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length) if length else b"{}"
+            if self.path == "/api/variables/":
+                if fail_write[0]:
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"detail": "database is locked"}')
+                    return
+                payload = json.loads(raw_body)
+                with lock:
+                    stored[payload["name"]] = payload["value"]
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            with lock:
+                calls.append(("DELETE", self.path))
+            prefix = "/api/variables/name/"
+            if self.path.startswith(prefix):
+                name = self.path.removeprefix(prefix)
+                with lock:
+                    removed = stored.pop(name, None)
+                self.send_response(204 if removed is not None else 404)
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _PrefectHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cmd = [
+            sys.executable if i == 1 and part == "python" else part.replace("4200", str(port))
+            for i, part in enumerate(raw_cmd)
+        ][1:]
+        failed = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        assert failed.returncode != 0, failed.stdout + failed.stderr
+        assert calls == [("GET", "/api/health"), ("POST", "/api/variables/")]
+
+        calls.clear()
+        fail_write[0] = False
+        healthy = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        assert healthy.returncode == 0, healthy.stdout + healthy.stderr
+        assert [method for method, _ in calls] == ["GET", "POST", "DELETE"]
+        assert calls[2][1].startswith("/api/variables/name/testkit_health_")
+        assert stored == {}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_testkit_check_prints_redacted_status_and_body_on_http_503() -> None:
+    """_testkit_check reports HTTP status and redacted body preview on HTTPError."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    response_body = [b""]
+
+    class _LockedHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            body = response_body[0]
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LockedHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    nowhere = "127.0.0.1:1"
+    base_env = os.environ | {
+        "DATABASE_URL": f"postgresql://u:p@{nowhere}/d",
+        "REDIS_URL": f"redis://{nowhere}/0",
+        "S3_ENDPOINT": f"http://{nowhere}",
+        "S3_BUCKET": "testkit",
+        "S3_ACCESS_KEY": "k",
+        "S3_SECRET_KEY": "s",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://{nowhere}",
+        "TESTKIT_OTLP_SIGNALS_URL": f"http://{nowhere}",
+        "OPENPANEL_API_URL": "http://openpanel:4400",
+        "LLM_BASE_URL": "http://llm:8081/v1",
+        "PREFECT_API_URL": f"http://127.0.0.1:{port}/api",
+        "TESTKIT_MAIL_URL": "http://mail:8025",
+        "TESTKIT_OAUTH_URL": "http://oauth:8085",
+        "TESTKIT_APP_TEMPLATE": "1",
+        "COMPOSE_PROFILES": "prefect",
+        "NO_PROXY": "*",
+    }
+    cases = [
+        (
+            '{"detail": "database is locked Authorization: Bearer sk-secret-token-1234567890"}',
+            "sk-secret-token-1234567890",
+            False,
+        ),
+        (
+            '{"detail": "database is locked '
+            + ("x" * 138)
+            + " Authorization: Bearer sk-straddle-secret-1234567890 "
+            + ("y" * 30)
+            + '"}',
+            "sk-straddle",
+            True,
+        ),
+    ]
+    try:
+        for body_text, secret_fragment, expect_truncated in cases:
+            response_body[0] = body_text.encode("utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-m", "infra2_sdk._testkit_check"],
+                capture_output=True,
+                text=True,
+                env=base_env,
+                timeout=120,
+                check=False,
+            )
+            assert proc.returncode == 1, proc.stderr
+            prefect_line = next(
+                line for line in proc.stdout.splitlines() if line.startswith("FAIL prefect")
+            )
+            assert "HTTP 503" in prefect_line, prefect_line
+            assert "database is locked" in prefect_line, prefect_line
+            assert secret_fragment not in prefect_line, prefect_line
+            assert "[REDACTED]" in prefect_line, prefect_line
+            if expect_truncated:
+                assert prefect_line.endswith("..."), prefect_line
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)

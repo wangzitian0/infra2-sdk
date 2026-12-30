@@ -7,8 +7,8 @@
   },
   "scripts": {
     "dev": "next dev",
-    "build": "next build && cp -r .next/static .next/standalone/.next/static",
-    "start": "node .next/standalone/server.js",
+    "build": "next build && cp -r .next/static .next/standalone/.next/static && cp proxy-peer.mjs .next/standalone/proxy-peer.mjs",
+    "start": "node --import ./proxy-peer.mjs .next/standalone/server.js",
     "typecheck": "next typegen && tsc --noEmit",
     "lint": "eslint . --max-warnings 0",
     "types": "sh scripts/check_types.sh --write",

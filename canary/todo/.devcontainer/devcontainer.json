@@ -5,5 +5,5 @@
   "runServices": ["dev", "reminders"],
   "workspaceFolder": "/workspace/canary/todo",
   "remoteUser": "dev",
-  "postCreateCommand": "uv sync --project /workspace --locked --group dev"
+  "postCreateCommand": "uv sync --project /workspace --locked --group dev && uv run --project /workspace --no-sync playwright install chromium"
 }

@@ -180,7 +180,7 @@ class Auth:
         github_client_id: str | Callable[[], str] | None = None,
         github_client_secret: str | Callable[[], str] | None = None,
         oauth_landing_path: str = "/",
-        oauth_provider_urls: Mapping[str, str] | None = None,
+        oauth_provider_urls: Mapping[str, str | tuple[str, str]] | None = None,
     ) -> None:
         if postgres is None and database_url is None:
             raise ValueError("pass postgres or database_url")
@@ -539,18 +539,6 @@ def _tables() -> tuple[Any, Any, Any]:
     return Account, ApiKey, OAuthAccount
 
 
-def _account_table() -> Any:
-    return _tables()[0]
-
-
-def _api_key_table() -> Any:
-    return _tables()[1]
-
-
-def _oauth_account_table() -> Any:
-    return _tables()[2]
-
-
 def _build(
     *,
     postgres: Postgres | Callable[[], Postgres | None] | None,
@@ -580,7 +568,7 @@ def _build(
     github_client_id: str | Callable[[], str] | None,
     github_client_secret: str | Callable[[], str] | None,
     oauth_landing_path: str,
-    oauth_provider_urls: Mapping[str, str] | None,
+    oauth_provider_urls: Mapping[str, str | tuple[str, str]] | None,
 ) -> tuple[
     Any,
     Callable[..., Any],
@@ -621,7 +609,7 @@ def _build(
     reset_path = _clean_route_path(reset_path, name="reset_path")
     verify_path = _clean_route_path(verify_path, name="verify_path")
     oauth_landing_path = _clean_route_path(oauth_landing_path, name="oauth_landing_path")
-    provider_url_overrides: dict[str, str] = {}
+    provider_url_overrides: dict[str, tuple[str, str]] = {}
     if oauth_provider_urls is not None:
         for provider_name, raw_url in oauth_provider_urls.items():
             if provider_name not in _OAUTH_PROVIDERS:
@@ -629,11 +617,38 @@ def _build(
                     f"oauth_provider_urls keys must be among {', '.join(_OAUTH_PROVIDERS)}, "
                     f"not {provider_name!r}"
                 )
-            cleaned_base = raw_url.strip().rstrip("/")
-            validate_http_url(
-                cleaned_base, label=f"oauth_provider_urls[{provider_name!r}]", allow_fragment=False
-            )
-            provider_url_overrides[provider_name] = cleaned_base
+            if isinstance(raw_url, str):
+                cleaned_base = raw_url.strip().rstrip("/")
+                validate_http_url(
+                    cleaned_base,
+                    label=f"oauth_provider_urls[{provider_name!r}]",
+                    allow_fragment=False,
+                )
+                provider_url_overrides[provider_name] = (cleaned_base, cleaned_base)
+            elif isinstance(raw_url, tuple) and len(raw_url) == 2:
+                raw_internal, raw_public = raw_url
+                if not isinstance(raw_internal, str) or not isinstance(raw_public, str):
+                    raise ValueError(
+                        f"oauth_provider_urls[{provider_name!r}] tuple items must be http(s) URLs"
+                    )
+                internal_base = raw_internal.strip().rstrip("/")
+                public_base = raw_public.strip().rstrip("/")
+                validate_http_url(
+                    internal_base,
+                    label=f"oauth_provider_urls[{provider_name!r}][0]",
+                    allow_fragment=False,
+                )
+                validate_http_url(
+                    public_base,
+                    label=f"oauth_provider_urls[{provider_name!r}][1]",
+                    allow_fragment=False,
+                )
+                provider_url_overrides[provider_name] = (internal_base, public_base)
+            else:
+                raise ValueError(
+                    f"oauth_provider_urls[{provider_name!r}] must be a URL string or "
+                    "(internal_url, public_url) tuple"
+                )
 
     def resolve_public_url() -> str:
         raw = (
@@ -1804,14 +1819,15 @@ def _build(
         oauth_state_secret = _derive_library_secret(configured_secret, b"oauth-state")
 
         def _mount_oauth_provider(provider: str, client_id: str, client_secret: str) -> None:
-            base_override = provider_url_overrides.get(provider)
+            url_override = provider_url_overrides.get(provider)
             if provider == "google":
                 google_mod = require_optional("httpx_oauth.clients.google", extra="auth")
                 oauth_client = google_mod.GoogleOAuth2(client_id, client_secret)
-                if base_override is not None:
-                    oauth_client.authorize_endpoint = f"{base_override}/o/oauth2/v2/auth"
-                    oauth_client.access_token_endpoint = f"{base_override}/token"
-                    profile_endpoint = f"{base_override}/v1/people/me"
+                if url_override is not None:
+                    internal_base, public_base = url_override
+                    oauth_client.authorize_endpoint = f"{public_base}/o/oauth2/v2/auth"
+                    oauth_client.access_token_endpoint = f"{internal_base}/token"
+                    profile_endpoint = f"{internal_base}/v1/people/me"
                 else:
                     profile_endpoint = google_mod.PROFILE_ENDPOINT
                 oauth_scopes = list(google_mod.BASE_SCOPES)
@@ -1820,11 +1836,12 @@ def _build(
                 oauth_client = github_mod.GitHubOAuth2(
                     client_id, client_secret, scopes=["read:user", "user:email"]
                 )
-                if base_override is not None:
-                    oauth_client.authorize_endpoint = f"{base_override}/login/oauth/authorize"
-                    oauth_client.access_token_endpoint = f"{base_override}/login/oauth/access_token"
-                    profile_endpoint = f"{base_override}/user"
-                    emails_endpoint = f"{base_override}/user/emails"
+                if url_override is not None:
+                    internal_base, public_base = url_override
+                    oauth_client.authorize_endpoint = f"{public_base}/login/oauth/authorize"
+                    oauth_client.access_token_endpoint = f"{internal_base}/login/oauth/access_token"
+                    profile_endpoint = f"{internal_base}/user"
+                    emails_endpoint = f"{internal_base}/user/emails"
                 else:
                     profile_endpoint = github_mod.PROFILE_ENDPOINT
                     emails_endpoint = github_mod.EMAILS_ENDPOINT

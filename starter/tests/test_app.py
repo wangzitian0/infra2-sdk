@@ -36,7 +36,7 @@ def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
         async def execute(self, _stmt: object) -> SimpleNamespace:
             return SimpleNamespace(all=lambda: list(rows))
 
-    closed = False
+    closed: list[str] = []
 
     class _Postgres:
         @classmethod
@@ -45,8 +45,11 @@ def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
 
         @classmethod
         async def aclose_engines(cls) -> None:
-            nonlocal closed
-            closed = True
+            closed.append("engines")
+
+        @classmethod
+        def close_pools(cls) -> None:
+            closed.append("pools")
 
         def probe(self, *, pooled: bool = False) -> ProbeResult:
             assert pooled is True
@@ -68,7 +71,7 @@ def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
             assert items.json() == [{"id": 1, "title": "hello"}]
             rejected = client.post("/api/items", json={"title": "second"})
             assert rejected.status_code == 405
-        assert closed is True
+        assert closed == ["engines", "pools"]
     finally:
         starter_app.get_db.cache_clear()
 
@@ -132,6 +135,9 @@ def test_migrate_write_and_read_on_standin(monkeypatch: pytest.MonkeyPatch) -> N
                 listed = client.get("/api/items")
                 assert listed.status_code == 200
                 assert listed.json() == [body]
+                pool = starter_app.get_db().pool()
+                assert pool.closed is False
+            assert pool.closed is True
         finally:
             starter_app.get_db.cache_clear()
             Postgres.close_pools()

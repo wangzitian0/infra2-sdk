@@ -11,9 +11,12 @@ in the checkout of the App. It adds no Python name to the SDK.
    order of the line, not the date of a commit. The next version is the highest version of any
    release tag in the repository plus one (the rule of `infra2`), so a tag off `main` never collides.
 2. Queries the GitHub Actions API (`GET /repos/{repo}/actions/runs?event=push&branch=main`) and
-   requires every completed push workflow run on `main` (excluding the release-tag workflow itself,
+   requires every push workflow run on `main` (excluding the standalone release-tag workflow,
    or filtered strictly to `ci_workflow` when set) to finish with `success` or `skipped` (with at
-   least one `success`). Commits with in-progress runs are skipped until completed.
+   least one `success`). When the tagger runs inside the caller's `ci.yml` (`GITHUB_RUN_ID`), it
+   inspects that run's paginated sibling jobs so a green merged commit is tagged immediately once
+   all check jobs complete (excluding the in-progress tagger job itself and the completed
+   `write the image build cache` job). Other in-progress runs are skipped until completed.
 3. Picks the newest commit that has no tag and whose own verdict is `pass`. A record of a later
    commit never covers an earlier one. No such commit: it exits 0 and writes nothing.
 4. If an image already carries the next version, a stopped run left it: the run finishes the

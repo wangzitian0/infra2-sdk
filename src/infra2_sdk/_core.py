@@ -160,6 +160,7 @@ class RuntimeEnvKey(StrEnum):
     RELEASE_ID = "RELEASE_ID"
     INFRA_SERVICE_ID = "INFRA_SERVICE_ID"
     GITHUB_ACTIONS = "GITHUB_ACTIONS"
+    FORWARDED_ALLOW_IPS = "FORWARDED_ALLOW_IPS"
     OTEL_SERVICE_NAME = "OTEL_SERVICE_NAME"
     OTEL_EXPORTER_OTLP_ENDPOINT = "OTEL_EXPORTER_OTLP_ENDPOINT"
     OTEL_EXPORTER_OTLP_HEADERS = "OTEL_EXPORTER_OTLP_HEADERS"
@@ -1204,7 +1205,6 @@ def redact_value(
     value: str | BaseException,
     *,
     extra_secrets: Collection[str] = (),
-    environ: Mapping[str, str] | None = None,
     config_tier: bool = True,
 ) -> str:
     """Scrub URLs, protocol secrets, emails, extra values, and the values of declared variables.
@@ -1216,15 +1216,6 @@ def redact_value(
     text = f"{type(value).__name__}: {value}" if isinstance(value, BaseException) else str(value)
     with _REDACTION_LOCK:
         snapshot = _snapshot_locked()
-        sensitive, declared = set(_REGISTERED_SENSITIVE_KEYS), set(_REGISTERED_DECLARED_KEYS)
-    if environ is not None:
-        secrets, config = _collect_redaction_values(
-            environ, explicit_keys=sensitive, declared_keys=declared
-        )
-        snapshot = _build_redaction(
-            _by_value([*snapshot.secrets.items(), *secrets.items()]),
-            _by_value([*snapshot.config.items(), *config.items()]),
-        )
     expanded_extra: set[str] = set()
     for raw_sec in extra_secrets:
         if raw_sec:
@@ -1269,19 +1260,14 @@ def sanitize_headers(headers: Mapping[str, Any]) -> dict[str, Any]:
 def read_runtime_env(
     key: str | RuntimeEnvKey,
     environ: Mapping[str, str] | None = None,
-    *,
-    default: str = "",
-    required: bool = False,
 ) -> str:
-    """Read one canonical runtime variable from ``environ``."""
+    """Read one canonical runtime variable from ``environ`` (or ``""`` when unset/blank)."""
     canonical = RuntimeEnvKey(key)
     values = os.environ if environ is None else environ
     raw = values.get(canonical.value)
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
-    if required:
-        raise ValueError(f"{canonical.value} is required")
-    return default
+    return ""
 
 
 def merged_log_context() -> dict[str, Any]:

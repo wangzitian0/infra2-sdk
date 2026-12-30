@@ -3467,3 +3467,63 @@ def test_oauth_full_http_redirect_lands_signed_in_on_app_page(stores: Stores) ->
             server.should_exit = True
             thread.join(timeout=5.0)
             sock.close()
+
+
+def test_oauth_provider_urls_split_internal_and_public_endpoints(stores: Stores) -> None:
+    """Tuple (internal, public) sends browser redirects to public and exchanges to internal."""
+    with pytest.raises(ValueError, match="oauth_provider_urls"):
+        _auth(stores, oauth_provider_urls={"google": ("", "https://public.example")})
+    with pytest.raises(ValueError, match="oauth_provider_urls"):
+        _auth(stores, oauth_provider_urls={"google": ("http://internal:8085", "ftp://bad")})
+
+    with _oauth_standin() as oauth_url:
+        public_origin = "https://oauth-public.example"
+        auth = _auth(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            google_client_id=_GOOGLE_CID,
+            google_client_secret=_GOOGLE_SECRET,
+            github_client_id=_GITHUB_CID,
+            github_client_secret=_GITHUB_SECRET,
+            oauth_provider_urls={
+                "google": (f"{oauth_url}/google/", f"{public_origin}/google/"),
+                "github": (f"{oauth_url}/github", f"{public_origin}/github"),
+            },
+        )
+        app = _app(stores, auth=auth)
+        with _browser(app) as client:
+            for provider, auth_path, expected_email in (
+                ("google", "/google/o/oauth2/v2/auth", "ada@oauth.example.com"),
+                ("github", "/github/login/oauth/authorize", "grace@oauth.example.com"),
+            ):
+                if provider == "github":
+                    _set_oauth_identity(oauth_url, id="gh-split-2", email=expected_email)
+                auth_resp = client.get(f"/api/users/oauth/{provider}/authorize")
+                assert auth_resp.status_code == 200, auth_resp.text
+                auth_url = auth_resp.json()["authorization_url"]
+                assert auth_url.startswith(f"{public_origin}{auth_path}"), auth_url
+
+                # Rewrite the browser-facing origin back to the stand-in to obtain code/state,
+                # then verify the server exchanges code and fetches profile against internal_url.
+                internal_auth_url = auth_url.replace(public_origin, oauth_url, 1)
+                prov_resp = httpx.get(internal_auth_url, follow_redirects=False, timeout=5.0)
+                assert prov_resp.status_code == 302, prov_resp.text
+                from urllib.parse import parse_qs
+
+                params = parse_qs(urlsplit(prov_resp.headers["location"]).query)
+                cb = client.get(
+                    f"/api/users/oauth/{provider}/callback",
+                    params={"code": params["code"][0], "state": params["state"][0]},
+                    follow_redirects=False,
+                )
+                assert cb.status_code == 302, cb.text
+                me = client.get("/api/users/me")
+                assert me.status_code == 200
+                assert me.json()["email"] == expected_email
+                client.post("/api/users/logout")
+
+            seen = _oauth_received(oauth_url)["accepted"]
+            steps = {(r.get("provider"), r.get("step")) for r in seen}
+            assert ("google", "token") in steps
+            assert ("github", "token") in steps

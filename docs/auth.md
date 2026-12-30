@@ -54,7 +54,7 @@ factor, and any other field of a user, such as an avatar (the App adds its own c
 | `google_client_id`, `google_client_secret` | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` env | Google OAuth client credentials; Google routes mount only when both, `APP_PUBLIC_URL`, and `AUTH_TOKEN_SECRET` are set |
 | `github_client_id`, `github_client_secret` | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` env | GitHub OAuth client credentials; GitHub routes mount only when both, `APP_PUBLIC_URL`, and `AUTH_TOKEN_SECRET` are set |
 | `oauth_landing_path` | `"/"` | path appended to `APP_PUBLIC_URL` for the `302` redirect after a successful OAuth callback |
-| `oauth_provider_urls` | `None` | optional mapping (`{"google": url, "github": url}`) overriding provider base URLs for stand-in testing |
+| `oauth_provider_urls` | `None` | optional mapping (`{"google": url, "github": url}` or `(internal_url, public_url)` 2-tuple so server-side token/profile calls use `internal_url` while browser redirects use `public_url`) overriding provider base URLs for stand-in testing |
 
 ```python
 from fastapi import Depends, FastAPI
@@ -303,15 +303,17 @@ caller cannot.
 
 **Do not trust a client-supplied `X-Forwarded-For`.** Next.js keeps an incoming
 `X-Forwarded-For` header (`x-forwarded-for ??=` in `request-origin.ts`). If you pass requests
-through a Next.js `/api/*` proxy, either:
+through a Next.js `/api/*` proxy:
 
-- **Replace at the edge proxy:** terminate client traffic at a reverse proxy that unconditionally
-  overwrites (never appends to) `X-Forwarded-For`, and restrict `FORWARDED_ALLOW_IPS` or
-  `client_address` to that proxy's address; or
-- **Strip in Next.js and do not trust it in the API:** delete `X-Forwarded-For` (along with
-  `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, and `Forwarded`) before forwarding, as
-  `starter/web/src/app/api/[...path]/proxy.ts` does, and leave the API trusting only the peer
-  address or a header overwritten by a trusted edge proxy.
+- **Capture the socket peer before Next.js normalizes headers:** preload `proxy-peer.mjs`
+  (`node --import ./proxy-peer.mjs server.js`), strip untrusted forwarding headers, and leave
+  `FORWARDED_ALLOW_IPS` empty (`""`) when no trusted edge proxy sits in front of `web`.
+  `starter/web/src/app/api/[...path]/proxy.ts` then emits `X-Forwarded-For: <peerIp>` from the
+  real TCP socket and ignores client-supplied `X-Forwarded-For`.
+- **Replace at the edge proxy:** when a trusted reverse proxy terminates client traffic, set
+  `FORWARDED_ALLOW_IPS` on `web` to that proxy's address or CIDR (and on `app` to `web`, which
+  `serve()` resolves lazily via DNS with a short TTL). Both hops walk `X-Forwarded-For`
+  right-to-left and pick the rightmost untrusted address.
 
 Never append a client's `X-Forwarded-For` or forward it untouched: a caller could send a new value
 on each request to bypass `login_limit` and `register_limit`.

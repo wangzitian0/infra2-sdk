@@ -104,7 +104,6 @@ def _poll_until_healthy(
     expected_sha: str | None = None,
     expected_digest: str | None = None,
     timeout_seconds: float = 60.0,
-    request_timeout_seconds: float = 5.0,
     interval_seconds: float = 2.0,
 ) -> dict[str, Any]:
     res = _probe_surface(
@@ -113,7 +112,6 @@ def _poll_until_healthy(
         expected_sha=expected_sha,
         expected_digest=expected_digest,
         timeout_seconds=timeout_seconds,
-        request_timeout_seconds=request_timeout_seconds,
         interval_seconds=interval_seconds,
         quiet=True,
     )
@@ -134,16 +132,14 @@ def _default_http_request(
     timeout_seconds: float,
     *,
     method: str = "GET",
-    body: bytes | None = None,
 ) -> tuple[int, bytes, Mapping[str, str]]:
     headers: dict[str, str] = {
         "User-Agent": default_user_agent(),
         "Accept": "application/json",
     }
-    data = body
+    data: bytes | None = None
     if method in {"POST", "PUT", "PATCH"}:
-        if data is None:
-            data = b"{}"
+        data = b"{}"
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
         url,

@@ -26,4 +26,4 @@ USER 65532:65532
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "python -m infra2_sdk.delivery start-schema --metadata schema:METADATA --alembic-config alembic.ini && exec python /app/app.py"]
+CMD ["sh", "-c", "python -m infra2_sdk.config assert env.manifest.json && python -m infra2_sdk.delivery start-schema --metadata schema:METADATA --alembic-config alembic.ini && exec python /app/app.py"]

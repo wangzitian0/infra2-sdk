@@ -53,8 +53,9 @@ LOGGER = logging.getLogger("platform-todo-reminder")
 REMINDER_SWEEP_KIND = "reminder-sweep"
 REMINDER_SWEEP_SCHEDULE = JobSchedule(
     kind=REMINDER_SWEEP_KIND,
-    cron="0 * * * *",
+    cron=os.environ.get("REMINDER_SWEEP_CRON", "0 * * * *").strip() or "0 * * * *",
     timezone="UTC",
+    max_lateness_seconds=30.0,
 )
 
 
@@ -172,12 +173,18 @@ def main(argv: list[str] | None = None) -> int:
     manifest = EnvironmentManifest.from_model(CanarySettings, source="canary/todo")
     assert_env(manifest, environ=os.environ)
     jobs = jobs_client(cfg)
+    sweep_schedule = JobSchedule(
+        kind=REMINDER_SWEEP_KIND,
+        cron=cfg.reminder_sweep_cron,
+        timezone="UTC",
+        max_lateness_seconds=30.0,
+    )
     jobs.run(
         {
             REMINDER_FLOW: handle_reminder,
             REMINDER_SWEEP_KIND: handle_reminder_sweep,
         },
-        schedules=(REMINDER_SWEEP_SCHEDULE,),
+        schedules=(sweep_schedule,),
         timeouts={
             REMINDER_FLOW: 60.0,
             REMINDER_SWEEP_KIND: 60.0,

@@ -6,8 +6,10 @@ import asyncio
 import copy
 import dataclasses
 import inspect
+import ipaddress
 import json
 import logging
+import socket
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
@@ -47,6 +49,8 @@ from infra2_sdk.telemetry import redact
 
 _HTTP_OK = 200
 _REQUEST_ID_HEADER = REQUEST_ID_HEADER.lower().encode("ascii")  # as ASGI names it
+_X_FORWARDED_FOR_HEADER = b"x-forwarded-for"
+_DNS_CACHE_TTL_SECONDS = 2.0
 _LOGGER = logging.getLogger("infra2_sdk.service")
 #: The default time of one check of ``/health``. A container check gets a few seconds.
 _DEFAULT_CHECK_TIMEOUT_SECONDS = 2.0
@@ -826,6 +830,145 @@ async def sse_response(
     )
 
 
+_IpAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+_IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _normalize_ip(raw: str) -> _IpAddress | None:
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+class _ProxyClientMiddleware:
+    """Resolve ``scope['client']`` from ``X-Forwarded-For`` only for trusted proxies.
+
+    Supports ``*``, IPv4/IPv6 literals, CIDR ranges, and lazy short-TTL (2s) DNS hostnames.
+    Trusts no proxy when ``forwarded_allow_ips`` is empty.
+    """
+
+    def __init__(self, app: Any, forwarded_allow_ips: str) -> None:
+        self.app = app
+        self._trust_all = False
+        literals: set[_IpAddress] = set()
+        networks: list[_IpNetwork] = []
+        hostnames: list[str] = []
+        for raw_entry in forwarded_allow_ips.split(","):
+            entry = raw_entry.strip()
+            if not entry:
+                continue
+            if entry == "*":
+                self._trust_all = True
+                continue
+            addr = _normalize_ip(entry)
+            if addr is not None:
+                literals.add(addr)
+                continue
+            if "/" in entry:
+                try:
+                    networks.append(ipaddress.ip_network(entry, strict=False))
+                except ValueError:
+                    continue
+                continue
+            hostnames.append(entry)
+        self._literal_ips = frozenset(literals)
+        self._networks = tuple(networks)
+        self._hostnames = tuple(dict.fromkeys(hostnames))
+        self._has_rules = bool(
+            self._trust_all or self._literal_ips or self._networks or self._hostnames
+        )
+        self._dns_lock = Lock()
+        self._dns_cache: dict[str, tuple[float, frozenset[_IpAddress]]] = {}
+
+    def _is_trusted_static(self, addr: _IpAddress) -> bool:
+        if self._trust_all or addr in self._literal_ips:
+            return True
+        return any(addr.version == net.version and addr in net for net in self._networks)
+
+    def _resolve_hostnames_sync(self) -> frozenset[_IpAddress]:
+        now = time.monotonic()
+        found: set[_IpAddress] = set()
+        with self._dns_lock:
+            for host in self._hostnames:
+                cached = self._dns_cache.get(host)
+                if cached is not None and cached[0] > now:
+                    found.update(cached[1])
+                    continue
+                resolved: set[_IpAddress] = set()
+                try:
+                    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+                except OSError:
+                    infos = []
+                for info in infos:
+                    sockaddr = info[4]
+                    if sockaddr and isinstance(sockaddr[0], str):
+                        addr = _normalize_ip(sockaddr[0])
+                        if addr is not None:
+                            resolved.add(addr)
+                frozen = frozenset(resolved)
+                self._dns_cache[host] = (now + _DNS_CACHE_TTL_SECONDS, frozen)
+                found.update(frozen)
+        return frozenset(found)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if not self._has_rules or scope.get("type") not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client")
+        if not client or not client[0]:
+            await self.app(scope, receive, send)
+            return
+        peer_ip = _normalize_ip(str(client[0]))
+        if peer_ip is None:
+            await self.app(scope, receive, send)
+            return
+        resolved_ips: frozenset[_IpAddress] | None = None
+        trusted_peer = self._is_trusted_static(peer_ip)
+        if not trusted_peer and self._hostnames:
+            resolved_ips = await asyncio.to_thread(self._resolve_hostnames_sync)
+            trusted_peer = peer_ip in resolved_ips
+        if not trusted_peer:
+            await self.app(scope, receive, send)
+            return
+        raw_lines = [
+            v.decode("latin1")
+            for k, v in (scope.get("headers") or ())
+            if k.lower() == _X_FORWARDED_FOR_HEADER
+        ]
+        if not raw_lines:
+            await self.app(scope, receive, send)
+            return
+        joined = ", ".join(raw_lines)
+        candidates = [part.strip() for part in joined.split(",") if part.strip()]
+        chosen: _IpAddress | None = None
+        last_valid: _IpAddress | None = None
+        for part in reversed(candidates):
+            addr = _normalize_ip(part)
+            if addr is None:
+                break
+            last_valid = addr
+            is_trusted = self._is_trusted_static(addr)
+            if not is_trusted and self._hostnames:
+                if resolved_ips is None:
+                    resolved_ips = await asyncio.to_thread(self._resolve_hostnames_sync)
+                is_trusted = addr in resolved_ips
+            if not is_trusted:
+                chosen = addr
+                break
+        target_ip = chosen if chosen is not None else last_valid
+        if target_ip is not None:
+            port = client[1] if len(client) > 1 else 0
+            scope = {**scope, "client": (str(target_ip), port)}
+        await self.app(scope, receive, send)
+
+
 def serve(
     app: Any,
     *,
@@ -853,6 +996,10 @@ def serve(
     run_kwargs.setdefault("log_config", None)
     if log_level is not None:
         run_kwargs["log_level"] = log_level
+    if "forwarded_allow_ips" not in run_kwargs:
+        forwarded_allow_ips = read_runtime_env(RuntimeEnvKey.FORWARDED_ALLOW_IPS, environ)
+        app = _ProxyClientMiddleware(app, forwarded_allow_ips)
+        run_kwargs["proxy_headers"] = False
     uvicorn.run(app, host=host, port=resolved_port, **run_kwargs)
 
 

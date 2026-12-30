@@ -156,6 +156,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <input id="nameInput" placeholder="Your name (to register)" maxlength="40" onkeydown="if (event.key === 'Enter' &amp;&amp; !event.isComposing) { event.preventDefault(); this.form.requestSubmit(this.form.elements.register); }">
       <button type="submit" name="signIn">Sign in</button>
       <button type="submit" name="register">Register</button>
+      <button type="button" onclick="oauthSignIn('google')">Sign in with Google</button>
     </form>
     <div id="account" style="display:none">
       <div class="row">
@@ -258,7 +259,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       $('tabMine').style.display = me ? '' : 'none';
       closeForms();
       if (!me) { waiting.clear(); $('todoSummaryBox').style.display = 'none'; if (tab === 'mine') return chooseTab('all'); }
-      else $('me').innerHTML = `${face(me.avatar, me.display_name)} <strong>${esc(me.display_name)}</strong>`;
+      else $('me').innerHTML = `${face(me.avatar, me.display_name)} <strong>${esc(me.display_name)}</strong> <span class="meta">${esc(me.email || '')}</span>`;
       return loadTodos();
     }
     async function loadAccount() {
@@ -289,6 +290,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (!res.ok) return notify('Sign-in does not work just now: ' + await errorText(res));
       $('passwordInput').value = '';
       await loadAccount();
+    }
+    async function oauthSignIn(provider) {
+      const res = await api(`/api/users/oauth/${provider}/authorize`);
+      if (!res.ok) return notify('OAuth sign-in does not work just now: ' + await errorText(res));
+      const body = await res.json();
+      window.location.assign(body.authorization_url);
     }
     async function signOut() { await api('/api/users/logout', 'POST'); await showAccount(null); }
     async function signOutEverywhere() {

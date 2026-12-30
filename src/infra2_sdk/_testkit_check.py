@@ -25,6 +25,24 @@ from infra2_sdk.telemetry import Telemetry, redact
 
 # The receivers keep what carries this name apart from what an App test reads (testkit.py).
 _CHECK = "testkit-check"
+_ERROR_BODY_LIMIT = 200
+
+
+def _format_error(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            raw = exc.read(4096)
+        except Exception:  # noqa: BLE001 - body is best-effort context for the status line
+            raw = b""
+        finally:
+            exc.close()
+        body = " ".join(redact(raw.decode("utf-8", errors="replace")).split())
+        if len(body) > _ERROR_BODY_LIMIT:
+            body = f"{body[:_ERROR_BODY_LIMIT]}..."
+        reason = " ".join(redact(str(exc.reason)).split())
+        headline = f"HTTP {exc.code} {reason}".strip()
+        return f"{headline}: {body}" if body else headline
+    return " ".join(redact(exc).split())
 
 
 def _call(method: str, url: str, body: Any = None) -> Any:
@@ -144,7 +162,9 @@ def _oauth() -> str:
         raise RuntimeError("expected 302 from oauth authorize")
     except urllib.error.HTTPError as err:
         if err.code != 302:
-            raise RuntimeError(f"expected 302 from oauth authorize, got {err.code}") from None
+            raise RuntimeError(
+                f"expected 302 from oauth authorize, got {_format_error(err)}"
+            ) from None
         location = err.headers.get("Location") or ""
     if "code=" not in location:
         raise RuntimeError("oauth authorize redirect missing code")
@@ -211,7 +231,7 @@ def _main() -> int:
             line, did = "ok  ", check()
         except Exception as exc:  # noqa: BLE001 - each component reports, then the exit code
             failed.append(name)
-            line, did = "FAIL", " ".join(redact(exc).split())  # one line for each
+            line, did = "FAIL", _format_error(exc)  # one line for each
         print(f"{line} {name} ({time.perf_counter() - started:.2f}s): {did}", flush=True)
     verdict = f"FAILED: {', '.join(failed)}" if failed else f"passed: {ran} components"
     print(f"testkit check {verdict}", flush=True)

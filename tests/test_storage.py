@@ -2332,3 +2332,59 @@ finally:
     for mode in ("sync", "async"):
         assert payload[mode]["store"] == "postgres", payload
         assert payload[mode]["elapsed"] < 3.5, payload
+
+
+async def test_live_postgres_session_round_trip() -> None:
+    """Exercise Postgres async_session commit, rollback, and sync connection on a live DB."""
+    import os
+    import secrets
+
+    from sqlalchemy import text
+
+    url = os.environ.get("POSTGRES_TEST_DATABASE_URL", "").strip()
+    if not url:
+        pytest.skip("POSTGRES_TEST_DATABASE_URL is not set")
+
+    table = f"sdk_live_session_{secrets.token_hex(4)}"
+    pg = Postgres(url=url)
+    try:
+        async with pg.async_session() as session, session.begin():
+            await session.execute(
+                text(f'CREATE TABLE "{table}" (id INTEGER PRIMARY KEY, note TEXT NOT NULL)')
+            )
+            await session.execute(
+                text(f'INSERT INTO "{table}" (id, note) VALUES (:id, :note)'),
+                {"id": 1, "note": "committed"},
+            )
+
+        async with pg.async_session() as session:
+            row = (
+                await session.execute(
+                    text(f'SELECT id, note FROM "{table}" WHERE id = :id'),
+                    {"id": 1},
+                )
+            ).one()
+            assert row == (1, "committed")
+
+        with pytest.raises(RuntimeError, match="rollback check"):
+            async with pg.async_session() as session, session.begin():
+                await session.execute(
+                    text(f'INSERT INTO "{table}" (id, note) VALUES (:id, :note)'),
+                    {"id": 2, "note": "rolled-back"},
+                )
+                raise RuntimeError("rollback check")
+
+        async with pg.async_session() as session:
+            count = (await session.execute(text(f'SELECT COUNT(*) FROM "{table}"'))).scalar_one()
+            assert count == 1
+
+        with pg.connection() as conn, conn.cursor() as cur:
+            cur.execute(f'SELECT id, note FROM "{table}" ORDER BY id')
+            assert cur.fetchall() == [(1, "committed")]
+    finally:
+        try:
+            async with pg.async_session() as session, session.begin():
+                await session.execute(text(f'DROP TABLE IF EXISTS "{table}"'))
+        finally:
+            await Postgres.aclose_engines()
+            pg.close()

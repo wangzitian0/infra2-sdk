@@ -524,3 +524,42 @@ async def test_request_with_retry_sync_async_and_validation() -> None:
 
     with create_http_client() as c, pytest.raises(ValueError, match="max_attempts"):
         request_with_retry(c, "GET", "https://api.example.test", max_attempts=0)
+
+
+async def test_live_redis_keyed_rate_limiter() -> None:
+    """Exercise KeyedRateLimiter shared budget and clear against a live Redis server."""
+    from infra2_sdk.storage import Redis
+
+    url = os.environ.get("REDIS_TEST_URL", "").strip()
+    if not url:
+        pytest.skip("REDIS_TEST_URL is not set")
+
+    prefix = f"sdk-live-rl-{uuid.uuid4().hex[:8]}"
+    r1 = Redis(url=url)
+    r2 = Redis(url=url)
+    c1 = r1.async_client()
+    c2 = r2.async_client()
+    try:
+        lim1 = KeyedRateLimiter(
+            max_requests=2, window_seconds=5.0, redis_client=c1, key_prefix=prefix
+        )
+        lim2 = KeyedRateLimiter(
+            max_requests=2, window_seconds=5.0, redis_client=c2, key_prefix=prefix
+        )
+        assert await lim1.async_hit("user-1") == (True, 0.0)
+        assert await lim2.async_hit("user-1") == (True, 0.0)
+        assert await c1.keys(f"{prefix}*")
+        allowed, retry_after = await lim1.async_hit("user-1")
+        assert allowed is False and retry_after > 0.0
+        await lim2.async_clear("user-1")
+        assert await lim1.async_hit("user-1") == (True, 0.0)
+    finally:
+        try:
+            keys = await c1.keys(f"{prefix}*")
+            if keys:
+                await c1.delete(*keys)
+        finally:
+            await c1.aclose()
+            await c2.aclose()
+            r1.close()
+            r2.close()

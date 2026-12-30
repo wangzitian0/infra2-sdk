@@ -1228,6 +1228,175 @@ def test_ci_evidence_filters_by_ci_workflow_and_uses_head_sha_fallback(app, monk
     assert verdict_of[app["c2"]][1] == "pass"
 
 
+def _mock_runs_and_jobs_api(
+    monkeypatch,
+    runs_by_sha: dict[str, dict[str, Any]],
+    jobs_by_run: dict[int, dict[str, Any]],
+) -> None:
+    class _JsonResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self.status = 200
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _JsonResp:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+    def fake_open(request, timeout=30):
+        url = request.full_url
+        if "/jobs?" in url:
+            run_id = int(url.split("/actions/runs/", 1)[1].split("/jobs?", 1)[0])
+            page = int(url.split("&page=", 1)[1].split("&", 1)[0]) if "&page=" in url else 1
+            key = f"{run_id}:{page}"
+            if key in jobs_by_run:
+                return _JsonResp(jobs_by_run[key])  # type: ignore[index]
+            return _JsonResp(jobs_by_run.get(run_id, {"jobs": []}))
+        if "head_sha=" in url:
+            sha = url.split("head_sha=", 1)[1].split("&", 1)[0]
+            return _JsonResp(runs_by_sha.get(sha, {"workflow_runs": []}))
+        return _JsonResp({"workflow_runs": []})
+
+    monkeypatch.setattr(art.urllib.request, "urlopen", fake_open)
+
+
+def test_ci_evidence_evaluates_in_progress_caller_run_via_sibling_jobs(app, monkeypatch) -> None:
+    # c3 is the current in-progress CI run (run_id=300); c2 is an earlier green run.
+    runs_by_sha = {
+        app["c2"]: {
+            "workflow_runs": [
+                _ci_run(
+                    app["c2"], workflow_id=1, run_id=200, status="completed", conclusion="success"
+                )
+            ]
+        },
+        app["c3"]: {
+            "workflow_runs": [
+                _ci_run(app["c3"], workflow_id=1, run_id=300, status="in_progress", conclusion=None)
+            ]
+        },
+    }
+    green_jobs = [
+        {"name": "checks", "status": "completed", "conclusion": "success"},
+        {"name": "images / journey", "status": "completed", "conclusion": "success"},
+        {
+            "name": "images / write the image build cache",
+            "status": "completed",
+            "conclusion": "failure",
+        },
+        {"name": "verdict", "status": "completed", "conclusion": "success"},
+        {"name": "publish", "status": "completed", "conclusion": "success"},
+        {
+            "name": "release-tag / tag (newest commit with passing CI)",
+            "status": "in_progress",
+            "conclusion": None,
+            "steps": [{"name": "Cut the tag"}],
+        },
+    ]
+    _mock_runs_and_jobs_api(monkeypatch, runs_by_sha, {300: {"jobs": green_jobs}})
+    verdict_of = art.read_ci_verdicts_from_api(
+        "o/app",
+        "main",
+        "tok",
+        [app["c3"], app["c2"]],
+        ci_workflow="ci.yml",
+        self_workflow=".github/workflows/ci.yml",
+        current_run_id=300,
+    )
+    assert verdict_of[app["c3"]][1] == "pass"
+    world = World({**sources(app["c2"], prefix=""), **sources(app["c3"], prefix="")})
+    result = art.run(
+        checkout=app["path"],
+        branch="main",
+        images=IMAGES,
+        source_prefix="",
+        bump="patch",
+        dry_run=False,
+        read_verdicts=lambda _commits: verdict_of,
+        digest_of=world.digest_of,
+        retag=world.retag,
+        create_tag=world.create_tag,
+        tag_exists_remote=world.remote_exists,
+    )
+    assert (result["action"], result["tag"], result["commit"]) == ("tagged", "v0.3.2", app["c3"])
+
+    # Negative control 1: sibling check job still in_progress -> falls back to c2.
+    pending_jobs = [
+        {"name": "checks", "status": "in_progress", "conclusion": None},
+        {"name": "release-tag / tag", "status": "in_progress", "conclusion": None},
+    ]
+    _mock_runs_and_jobs_api(monkeypatch, runs_by_sha, {300: {"jobs": pending_jobs}})
+    verdict_pending = art.read_ci_verdicts_from_api(
+        "o/app", "main", "tok", [app["c3"], app["c2"]], ci_workflow="ci.yml", current_run_id=300
+    )
+    assert app["c3"] not in verdict_pending
+    assert verdict_pending[app["c2"]][1] == "pass"
+
+    # Negative control 2: sibling check job failed -> c3 marked fail, falls back to c2.
+    failed_jobs = [
+        {"name": "checks", "status": "completed", "conclusion": "failure"},
+        {"name": "release-tag / tag", "status": "in_progress", "conclusion": None},
+    ]
+    _mock_runs_and_jobs_api(monkeypatch, runs_by_sha, {300: {"jobs": failed_jobs}})
+    verdict_failed = art.read_ci_verdicts_from_api(
+        "o/app", "main", "tok", [app["c3"], app["c2"]], ci_workflow="ci.yml", current_run_id=300
+    )
+    assert verdict_failed[app["c3"]][1] == "fail"
+    assert verdict_failed[app["c2"]][1] == "pass"
+
+    # Negative control 3: mismatched current_run_id does not inspect jobs.
+    verdict_other = art.read_ci_verdicts_from_api(
+        "o/app", "main", "tok", [app["c3"], app["c2"]], ci_workflow="ci.yml", current_run_id=999
+    )
+    assert app["c3"] not in verdict_other
+    assert verdict_other[app["c2"]][1] == "pass"
+
+    # Negative control 4: ambiguous multiple self tagger jobs fail closed.
+    ambig_jobs = [
+        {"name": "checks", "status": "completed", "conclusion": "success"},
+        {"name": "release-tag-a", "status": "in_progress", "conclusion": None},
+        {"name": "release-tag-b", "status": "in_progress", "conclusion": None},
+    ]
+    _mock_runs_and_jobs_api(monkeypatch, runs_by_sha, {300: {"jobs": ambig_jobs}})
+    with pytest.raises(art.EvidenceError, match="ambiguous"):
+        art.read_ci_verdicts_from_api(
+            "o/app", "main", "tok", [app["c3"]], ci_workflow="ci.yml", current_run_id=300
+        )
+
+
+def test_ci_evidence_does_not_skip_caller_ci_workflow_when_ci_workflow_empty(
+    app, monkeypatch
+) -> None:
+    _mock_runs_and_jobs_api(
+        monkeypatch,
+        {
+            app["c2"]: {
+                "workflow_runs": [
+                    _ci_run(
+                        app["c2"],
+                        workflow_id=1,
+                        run_id=10,
+                        name="CI",
+                        path=".github/workflows/ci.yml",
+                        status="completed",
+                        conclusion="failure",
+                    )
+                ]
+            }
+        },
+        {},
+    )
+    # self_workflow is ci.yml (does NOT end with release-tag suffix), so it must NOT be skipped.
+    verdict_of = art.read_ci_verdicts_from_api(
+        "o/app", "main", "tok", [app["c2"]], self_workflow=".github/workflows/ci.yml"
+    )
+    assert verdict_of[app["c2"]][1] == "fail"
+
+
 # --- the reusable workflow ---------------------------------------------------------------------
 
 

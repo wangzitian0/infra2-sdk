@@ -71,6 +71,7 @@ COMPONENT_STEPS = {
     "llm": ("summary",),
     "prefect": ("remind", "reminder"),
     "mail": ("remind", "reminder"),
+    "oauth": ("oauth_login",),
 }
 # The smallest PNG: one pixel.
 PICTURE = base64.b64decode(
@@ -176,7 +177,7 @@ def run(
     other_email = f"journey-other-{trace_id}@example.com"
     name = f"Journey {trace_id[:6]}"
 
-    def send(
+    def send_full(
         method: str,
         url: str,
         data: bytes | None = None,
@@ -184,9 +185,9 @@ def run(
         timeout: float = TIMEOUT_SECONDS,
         extra: Mapping[str, str] | None = None,
         opener: urllib.request.OpenerDirector | None = None,
-    ) -> tuple[int, bytes]:
+    ) -> tuple[int, Any, bytes]:
         # The session cookie and the gate headers go to the App only, not to the object store of a
-        # presigned URL. No redirect is followed, so none of them travels on.
+        # presigned URL or an OAuth provider. No redirect is followed, so none of them travels on.
         to_app = _origin(url) == _origin(base)
         headers = {
             "User-Agent": USER_AGENT,
@@ -200,10 +201,30 @@ def run(
         opener = (opener or app_opener) if to_app else _OPENER
         try:
             with opener.open(request, timeout=timeout) as response:
-                return response.status, response.read()
+                return response.status, response.headers, response.read()
         except urllib.error.HTTPError as error:
             with error:
-                return error.code, error.read()
+                return error.code, error.headers, error.read()
+
+    def send(
+        method: str,
+        url: str,
+        data: bytes | None = None,
+        content_type: str = "",
+        timeout: float = TIMEOUT_SECONDS,
+        extra: Mapping[str, str] | None = None,
+        opener: urllib.request.OpenerDirector | None = None,
+    ) -> tuple[int, bytes]:
+        status, _headers, body = send_full(
+            method,
+            url,
+            data=data,
+            content_type=content_type,
+            timeout=timeout,
+            extra=extra,
+            opener=opener,
+        )
+        return status, body
 
     def call(method: str, path: str, *, status: int = 200, json_body: Any = None, **kw: Any) -> Any:
         """One API request: the JSON body of an answer that has the wanted status."""
@@ -598,6 +619,30 @@ def run(
         _check(got == 401, f"HTTP {got}: revoked API key still works")
         return "created, read todo, separated from session, revoked"
 
+    def oauth_login() -> str:
+        oauth_opener = _app_opener()
+        auth_body = call("GET", "/api/users/oauth/google/authorize", opener=oauth_opener)
+        authorization_url = auth_body.get("authorization_url", "")
+        _check(bool(authorization_url), "no authorization_url returned")
+        got, headers, body = send_full("GET", authorization_url, opener=_OPENER)
+        _check(
+            got == 302,
+            f"provider authorize HTTP {got}: {body[:200].decode('utf-8', 'replace')}",
+        )
+        callback_url = headers.get("Location", "")
+        _check(bool(callback_url), "provider authorize missing Location header")
+        cb_status, _cb_headers, cb_body = send_full("GET", callback_url, opener=oauth_opener)
+        _check(
+            cb_status == 302,
+            f"oauth callback HTTP {cb_status}: {cb_body[:200].decode('utf-8', 'replace')}",
+        )
+        me = call("GET", "/api/users/me", opener=oauth_opener)
+        _check(bool(me.get("email")) and me.get("is_verified") is True, f"unexpected /me: {me}")
+        token = session_token(oauth_opener)
+        call("POST", "/api/users/logout", status=204, opener=oauth_opener)
+        _check(answers(token) == 401, "signed-out OAuth session cookie still works")
+        return f"signed in as {me['email']} and signed out"
+
     def logout() -> str:
         token = session_token(app_opener)
         call("POST", "/api/users/logout", status=204)
@@ -679,6 +724,7 @@ def run(
         step("sign_out_everywhere", sign_out_everywhere)
         step("sign_in_limit", sign_in_limit)
         step("bearer_auth", bearer_auth)
+        step("oauth_login", oauth_login)
         step("logout", logout)
         step("account_delete", account_delete)
 

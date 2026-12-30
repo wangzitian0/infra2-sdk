@@ -41,7 +41,7 @@ def test_canary_endpoints_and_probes(monkeypatch) -> None:
     store = wire_fake_todo_pg(monkeypatch)
     signed_in(todo_mod, store)
     wire_fake_redis(monkeypatch, todo_mod)
-    client = TestClient(todo_mod.fastapi_app)
+    client = TestClient(todo_mod.fastapi_app, base_url="https://testserver")
 
     # Probes return HTTP 200 when gating dependencies pass, with first 128 bytes holding verdict.
     monkeypatch.setattr(
@@ -892,7 +892,8 @@ def test_the_image_runs_as_the_user_of_the_platform_and_migrates_before_the_app(
     assert "\nUSER 65532:65532\n" in dockerfile
     assert "chown" not in dockerfile, "a chown of /app copies the 150 MB venv into a new layer"
     assert (
-        'CMD ["sh", "-c", "python -m infra2_sdk.delivery start-schema '
+        'CMD ["sh", "-c", "python -m infra2_sdk.config assert /app/env.manifest.json '
+        "&& python -m infra2_sdk.delivery start-schema "
         '--manifest /app/runtime-hooks.manifest.json && exec python /app/app.py"]' in dockerfile
     )
 
@@ -1149,3 +1150,146 @@ def test_storage_singletons_reuse_pooled_adapters_and_close_on_lifespan_shutdown
     assert pg_closed == pg_created
     assert rds_closed == rds_created
     assert pg_pools_closed == 1
+
+
+def test_store_outages_bubble_to_init_service_503_handler(monkeypatch) -> None:
+    import psycopg
+    import sqlalchemy.exc
+
+    todo_mod = load_todo_module("todo_app_store_outage_503")
+    store = wire_fake_todo_pg(monkeypatch)
+    wire_fake_redis(monkeypatch, todo_mod)
+    client = TestClient(todo_mod.fastapi_app, base_url="https://testserver")
+    signed_in(todo_mod, store)
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_PROVIDER", "zai")
+    monkeypatch.setenv("LLM_SMALL_MODEL", "glm-4.5-air")
+    monkeypatch.setenv("S3_ENDPOINT", "http://s3:9000")
+    monkeypatch.setenv("S3_BUCKET", "canary")
+    monkeypatch.setenv("S3_ACCESS_KEY", "ak")
+    monkeypatch.setenv("S3_SECRET_KEY", "sk")
+
+    class _DownPg:
+        def connection(self) -> Any:
+            raise psycopg.OperationalError("connection refused")
+
+        def async_session(self) -> Any:
+            raise sqlalchemy.exc.OperationalError(
+                "SELECT 1", {}, psycopg.OperationalError("connection refused")
+            )
+
+    monkeypatch.setattr(todo_mod, "_get_postgres", lambda _url: _DownPg())
+
+    for resp in (
+        client.get("/api/todos"),
+        client.post("/api/todos/summary", json={"limit": 5, "stream": False}),
+    ):
+        assert resp.status_code == 503, (resp.status_code, resp.text)
+        assert resp.json() == {"detail": "postgres_unavailable"}, resp.json()
+
+    class _FakeS3:
+        bucket = "canary"
+
+        @classmethod
+        def from_env(cls, *_a: Any, **_k: Any) -> _FakeS3:
+            return cls()
+
+        def __enter__(self) -> _FakeS3:
+            return self
+
+        def __exit__(self, *_a: object) -> bool:
+            return False
+
+        async def aput_bytes(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+    monkeypatch.setattr(todo_mod, "S3", _FakeS3)
+    png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00"
+        b"\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    avatar_resp = client.put(
+        "/api/users/me/avatar", content=png, headers={"Content-Type": "image/png"}
+    )
+    assert avatar_resp.status_code == 503, (avatar_resp.status_code, avatar_resp.text)
+    assert avatar_resp.json() == {"detail": "postgres_unavailable"}, avatar_resp.json()
+
+    # DELETE /api/users/me invokes _AccountHooks.on_before_delete -> _avatar_key -> psycopg error.
+    todo_mod.fastapi_app.dependency_overrides.clear()
+    import asyncio
+
+    user = type("_U", (), {"id": store.add_user("del@example.com", "Del")})()
+    with pytest.raises(psycopg.OperationalError):
+        asyncio.run(todo_mod._AccountHooks().on_before_delete(user))
+
+
+def test_delete_me_returns_503_on_postgres_outage_via_hook(monkeypatch) -> None:
+    import psycopg
+
+    todo_mod = load_todo_module("todo_app_delete_me_503")
+    wire_fake_todo_pg(monkeypatch)
+    wire_fake_redis(monkeypatch, todo_mod)
+    client = TestClient(todo_mod.fastapi_app, base_url="https://testserver")
+    account = {"email": "down@example.com", "password": "correct horse", "display_name": "Down"}
+    assert client.post("/api/users/register", json=account).status_code == 201
+    assert (
+        client.post(
+            "/api/users/login", data={"username": account["email"], "password": account["password"]}
+        ).status_code
+        == 204
+    )
+
+    def _boom(_user_id: Any) -> str | None:
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(todo_mod, "_avatar_key", _boom)
+    resp = client.request("DELETE", "/api/users/me", json={"password": account["password"]})
+    assert resp.status_code == 503, (resp.status_code, resp.text)
+    assert resp.json() == {"detail": "postgres_unavailable"}, resp.json()
+
+
+def test_check_scheduled_job_fails_when_runs_stay_scheduled(monkeypatch) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "todo_stack_check_sched", TODO_DIR / "stack_check.py"
+    )
+    assert spec is not None and spec.loader is not None
+    stack_check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stack_check)
+
+    monkeypatch.setattr(stack_check, "_json_get", lambda _url: {"id": "dep-1"})
+    monkeypatch.setattr(
+        stack_check,
+        "_json_post",
+        lambda _url, _body: [
+            {"id": "run-1", "auto_scheduled": True, "state": {"type": "SCHEDULED"}}
+        ],
+    )
+    with pytest.raises(SystemExit, match="did not complete"):
+        stack_check.check_scheduled_job(["docker", "compose"], timeout_seconds=0.01)
+
+    monkeypatch.setattr(
+        stack_check,
+        "_json_post",
+        lambda _url, _body: [
+            {"id": "run-1", "auto_scheduled": False, "state": {"type": "COMPLETED"}}
+        ],
+    )
+    with pytest.raises(SystemExit, match="did not complete"):
+        stack_check.check_scheduled_job(["docker", "compose"], timeout_seconds=0.01)
+
+    monkeypatch.setattr(
+        stack_check,
+        "_json_post",
+        lambda _url, _body: [
+            {"id": "run-1", "auto_scheduled": True, "state": {"type": "COMPLETED"}}
+        ],
+    )
+    seen = stack_check.check_scheduled_job(["docker", "compose"], timeout_seconds=0.1)
+    assert seen == {"run-1"}
+    with pytest.raises(SystemExit, match="did not complete"):
+        stack_check.check_scheduled_job(
+            ["docker", "compose"], timeout_seconds=0.01, seen_completed_ids=seen
+        )

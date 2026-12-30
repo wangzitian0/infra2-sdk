@@ -20,6 +20,8 @@ groups:
       sensitive: false
     - name: GITHUB_ACTIONS
       sensitive: false
+    - name: FORWARDED_ALLOW_IPS
+      sensitive: false
   telemetry:
     - name: OTEL_SERVICE_NAME
       sensitive: false
