@@ -40,6 +40,7 @@ step (`COMPONENT_STEPS`).
 | S3 | upload an avatar, download it through the App, open its signed URL, compare, delete | `avatar_upload`, `avatar_download`, `avatar_link`, `avatar_delete`, `avatar_gone` |
 | LLM | ask for the weekly report over the demo | `seed`, `summary` (`--summary`) |
 | Prefect | "remind me in ten seconds"; the page shows the message | `remind`, `reminder` |
+| Mail | receive the reminder email | `remind`, `reminder` |
 | OTLP and OpenPanel | nothing: they watch | `stack_check.py` finds each action of the journey in a product event, a log line and a metric |
 
 The LLM answer can be recorded and replayed (`llm.LlmReplayServer`): the report names days

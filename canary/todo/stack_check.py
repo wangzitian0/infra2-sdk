@@ -55,6 +55,7 @@ _DEFAULTS = standin_env({})
 LLM = _DEFAULTS["LLM_BASE_URL"].removesuffix("/v1")
 OPENPANEL = _DEFAULTS["OPENPANEL_API_URL"]
 OTLP_SIGNALS = "http://127.0.0.1:24319"
+MAIL = "http://127.0.0.1:28025"
 # The App and the SDK image of the template.
 IMAGES = ("infra2-canary-todo:local", "infra2-testkit:local")
 MANIFEST = "canary/todo/runtime-hooks.manifest.json"
@@ -528,6 +529,17 @@ def check_journey(compose: list[str]) -> None:
                 missing[signal] = sorted(lost)
         if "canary.reminder.deliver" not in seen["spans"]:
             missing["spans"] = ["canary.reminder.deliver"]
+        try:
+            mail_received = _json_get(f"{MAIL}/received")
+        except OSError:
+            missing["mail"] = ["mail receiver unreachable"]
+        else:
+            if mail_received.get("refused"):
+                missing["mail"] = [f"refused: {mail_received['refused']}"]
+            elif not any(
+                "Reminder: todo #" in json.dumps(msg) for msg in mail_received.get("messages", [])
+            ):
+                missing["mail"] = ["reminder email"]
         return not missing
 
     try:

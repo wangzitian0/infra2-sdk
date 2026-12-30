@@ -59,6 +59,8 @@ services:
     depends_on:
       prefect:
         condition: service_healthy
+      mail:
+        condition: service_healthy
       app:
         condition: service_healthy
     environment:
@@ -69,6 +71,7 @@ services:
       # A delivered reminder clears the list that the page reads.
       REDIS_URL: redis://:testkit-redis@redis:6379/0
       PREFECT_API_URL: http://prefect:4200/api
+      NOTIFY_URLS: reminder=mailto://mail:1025?from=todo@example.test&to=reminder@example.test
       JOBS_QUEUE: ${JOBS_QUEUE:-platform-todo}
       PREFECT_RUNNER_POLL_FREQUENCY: "2"
       OPENPANEL_CLIENT_ID: local-canary-client
