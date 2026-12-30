@@ -549,7 +549,11 @@ def _build(
             if token_secret is None
             else (token_secret() if callable(token_secret) else token_secret)
         )
-        return raw if raw.strip() else ""
+        if not raw.strip():
+            return ""
+        if len(raw) < 32:
+            raise ValueError("AUTH_TOKEN_SECRET (or token_secret=) must be at least 32 characters")
+        return raw
 
     def resolve_notifier() -> Any | None:
         if notify is not None:
@@ -922,7 +926,7 @@ def _build(
                 normalized = await off_loop(lambda on_thread: on_thread.user_db.folded(email))
             digest = hashlib.sha256(normalized.encode("utf-8", "surrogatepass")).hexdigest()
             allowed, _retry_after = await limiter("account_mail", mail_limit).async_hit(
-                f"account_mail/{digest}"
+                f"account_mail/{kind}/{digest}"
             )
             if not allowed:
                 _event("account_mail_limited")
@@ -1325,6 +1329,8 @@ def _build(
             raise HTTPException(401, detail="Unauthorized")
         if not account_row.is_active:
             raise HTTPException(401, detail="Unauthorized")
+        if require_verified and not account_row.is_verified:
+            raise HTTPException(403, detail="EMAIL_NOT_VERIFIED")
         return _ApiKeyPrincipal(
             user=AuthUser.model_validate(account_row, from_attributes=True),
             scope=key_row.scope,

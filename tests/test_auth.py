@@ -2401,6 +2401,8 @@ def test_public_url_and_path_validation(stores: Stores) -> None:
             _auth(stores, reset_path=bad_path)
         with pytest.raises(ValueError, match="verify_path"):
             _auth(stores, verify_path=bad_path)
+    with pytest.raises(ValueError, match="at least 32 characters"):
+        _auth(stores, token_secret="too-short")
 
 
 def test_password_reset_flow_revokes_sessions_bearer_and_api_keys_and_ignores_host(
@@ -2691,7 +2693,7 @@ def test_account_mail_limit_holds_across_rotating_ips(stores: Stores) -> None:
         )
         with _browser(app) as client:
             _register(client)
-            # Registration consumed 1 of 2 mails in the window.
+            # Registration consumed 1 of 2 mails in the verify bucket.
             _wait_for_mails(http_url, 1)
             for idx in range(4):
                 resp = client.post(
@@ -2700,10 +2702,19 @@ def test_account_mail_limit_holds_across_rotating_ips(stores: Stores) -> None:
                     headers={"X-Forwarded-For": f"198.51.100.{idx}"},
                 )
                 assert (resp.status_code, resp.json()) == (202, {"detail": "Accepted"})
-            # Wait briefly for all background tasks to complete.
+            # Wait briefly for all background tasks to complete: reset bucket caps at 2.
             time.sleep(0.5)
-            mails = _wait_for_mails(http_url, 2, timeout=2.0)
-            assert len(mails) == 2
+            mails = _wait_for_mails(http_url, 3, timeout=2.0)
+            assert len(mails) == 3
+            # Reset exhaustion must NOT block verify bucket (1 of 2 used by registration).
+            verify_resp = client.post(
+                "/api/users/request-verify-token",
+                json={"email": ACCOUNT["email"]},
+                headers={"X-Forwarded-For": "198.51.100.99"},
+            )
+            assert (verify_resp.status_code, verify_resp.json()) == (202, {"detail": "Accepted"})
+            mails = _wait_for_mails(http_url, 4, timeout=2.0)
+            assert len(mails) == 4
 
 
 def test_mail_dispatch_hook_receives_only_kind_and_user_id(stores: Stores) -> None:
@@ -2763,3 +2774,40 @@ def test_account_mails_configured_from_shared_env_vars(
             assert len(mails) == 1
             token = _extract_token(mails[0]["body"], f"{_TEST_PUBLIC_URL}/verify-email?token=")
             assert client.post("/api/users/verify", json={"token": token}).status_code == 200
+
+
+def test_current_api_key_refuses_unverified_user_when_require_verified(stores: Stores) -> None:
+    _enable_api_keys_table(stores)
+    with _mail_standin() as (smtp_port, http_url):
+        notifier = _make_mail_notifier(smtp_port)
+        # First register & mint a key while require_verified is False (unverified account).
+        setup_app, _setup_auth = _api_key_app(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+        )
+        with _browser(setup_app) as client:
+            assert _register(client).status_code == 201
+            mails = _wait_for_mails(http_url, 1)
+            verify_token = _extract_token(
+                mails[0]["body"], f"{_TEST_PUBLIC_URL}/verify-email?token="
+            )
+            _login(client)
+            raw_key = _create_key(client, password=ACCOUNT["password"]).json()["key"]
+            key_header = {"Authorization": f"Bearer {raw_key}"}
+            assert client.get("/api/key-only", headers=key_header).status_code == 200
+
+        # With require_verified=True, the pre-existing API key is refused with 403 until verified.
+        strict_app, _strict_auth = _api_key_app(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+            require_verified=True,
+        )
+        with _browser(strict_app) as client:
+            denied = client.get("/api/key-only", headers=key_header)
+            assert (denied.status_code, denied.json()["detail"]) == (403, "EMAIL_NOT_VERIFIED")
+            assert client.post("/api/users/verify", json={"token": verify_token}).status_code == 200
+            assert client.get("/api/key-only", headers=key_header).status_code == 200
