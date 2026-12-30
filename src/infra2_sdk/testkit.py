@@ -717,18 +717,54 @@ def _serve(
     server.serve_forever()
 
 
+def _format_url_host(host: str) -> str:
+    stripped = host.strip()
+    if ":" in stripped and not (stripped.startswith("[") and stripped.endswith("]")):
+        return f"[{stripped}]"
+    return stripped
+
+
+def _sanitize_cors_origins(raw_items: Sequence[str]) -> list[str]:
+    """Validate and deduplicate exact origins or ``<scheme>://<host>:*`` patterns.
+
+    Rejects bare ``*``, wildcard hostnames, credentials (including empty ``user@``), paths,
+    queries, fragments, quotes/control characters, and invalid ports.
+    """
+    valid: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        for item in raw.split(","):
+            origin = item.strip().rstrip("/")
+            if not origin or origin == "*":
+                continue
+            if any(ord(ch) <= 32 or ch in {'"', "'", "\\"} for ch in origin):
+                continue
+            is_port_wildcard = origin.endswith(":*")
+            check_url = origin[:-2] if is_port_wildcard else origin
+            try:
+                parsed = urlsplit(check_url)
+                hostname = parsed.hostname
+                port = parsed.port
+            except ValueError:
+                continue
+            if parsed.scheme not in {"http", "https"} or not hostname or "*" in hostname:
+                continue
+            if parsed.username is not None or parsed.password is not None:
+                continue
+            if parsed.path or parsed.query or parsed.fragment:
+                continue
+            if is_port_wildcard and port is not None:
+                continue
+            if origin not in seen:
+                seen.add(origin)
+                valid.append(origin)
+    return valid
+
+
 def _parse_cors_patterns(raw: str) -> tuple[re.Pattern[str], ...]:
-    """Compile comma-separated exact origins or ``<scheme>://<host>:*`` patterns (no bare ``*``)."""
+    """Compile validated origins into anchored regular expressions."""
     patterns: list[re.Pattern[str]] = []
-    for item in raw.split(","):
-        origin = item.strip().rstrip("/")
-        if not origin or origin == "*":
-            continue
-        parsed = urlsplit(origin)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            continue
-        if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
-            continue
+    for origin in _sanitize_cors_origins([raw]):
         if origin.endswith(":*"):
             base = origin[:-2]
             patterns.append(re.compile(rf"^{re.escape(base)}(:\d+)?\Z"))
@@ -779,11 +815,19 @@ def _parse_ttl(raw: str) -> int:
 
 
 def _allocate_free_ports(bind_host: str, count: int) -> list[int]:
-    probe_host = "127.0.0.1" if bind_host in {"", "0.0.0.0"} else bind_host
+    cleaned = bind_host.strip()
+    if cleaned in {"", "0.0.0.0"}:
+        family, probe_host = socket.AF_INET, "127.0.0.1"
+    elif cleaned in {"::", "[::]"}:
+        family, probe_host = socket.AF_INET6, "::1"
+    elif ":" in cleaned:
+        family, probe_host = socket.AF_INET6, cleaned.strip("[]")
+    else:
+        family, probe_host = socket.AF_INET, cleaned
     sockets: list[socket.socket] = []
     try:
         for _ in range(count):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock = socket.socket(family, socket.SOCK_STREAM)
             sock.bind((probe_host, 0))
             sockets.append(sock)
         return [int(sock.getsockname()[1]) for sock in sockets]
@@ -828,6 +872,14 @@ def _sandbox_volumes(runtime: str, *, project: str | None = None) -> list[dict[s
     return _docker_inspect_json(runtime, "volume", names)
 
 
+def _sandbox_networks(runtime: str, *, project: str | None = None) -> list[dict[str, Any]]:
+    label_filter = (
+        f"label={_COMPOSE_PROJECT_LABEL}={project}" if project else f"label={_SANDBOX_ID_LABEL}"
+    )
+    ids = _docker_lines(runtime, "network", "ls", "-q", "--filter", label_filter)
+    return _docker_inspect_json(runtime, "network", ids)
+
+
 def _extract_published_ports(containers: Sequence[dict[str, Any]]) -> dict[str, str]:
     ports: dict[str, str] = {}
     for container in containers:
@@ -846,22 +898,29 @@ def _extract_published_ports(containers: Sequence[dict[str, Any]]) -> dict[str, 
 
 def _read_sandbox_env(runtime: str, sandbox_id: str) -> dict[str, str] | None:
     project = _sandbox_project(sandbox_id)
-    containers = [
-        item
-        for item in _sandbox_containers(runtime, project=project)
-        if (item.get("State") or {}).get("Running")
-    ]
+    containers = sorted(
+        (
+            item
+            for item in _sandbox_containers(runtime, project=project)
+            if (item.get("State") or {}).get("Running")
+        ),
+        key=lambda item: str(item.get("Name") or item.get("Id") or ""),
+    )
     if not containers:
         return None
     ports = _extract_published_ports(containers)
     public_host = "127.0.0.1"
-    expires_at = ""
+    public_host_seen = False
+    expires_at = 0
     for container in containers:
         labels = (container.get("Config") or {}).get("Labels") or {}
-        if not expires_at and labels.get(_SANDBOX_EXPIRES_LABEL):
-            expires_at = str(labels[_SANDBOX_EXPIRES_LABEL])
-        if labels.get(_SANDBOX_PUBLIC_HOST_LABEL):
+        raw_exp = str(labels.get(_SANDBOX_EXPIRES_LABEL) or "").strip()
+        if raw_exp.isdigit():
+            expires_at = max(expires_at, int(raw_exp))
+        if not public_host_seen and labels.get(_SANDBOX_PUBLIC_HOST_LABEL):
             public_host = str(labels[_SANDBOX_PUBLIC_HOST_LABEL])
+            public_host_seen = True
+    url_host = _format_url_host(public_host)
     values = standin_env({**ports, "TESTKIT_PUBLIC_HOST": public_host})
     values.update(ports)
     values["ENVIRONMENT"] = "sandbox"
@@ -869,18 +928,18 @@ def _read_sandbox_env(runtime: str, sandbox_id: str) -> dict[str, str] | None:
     values["COMPOSE_PROJECT_NAME"] = project
     values["TESTKIT_PUBLIC_HOST"] = public_host
     if expires_at:
-        values["SANDBOX_EXPIRES_AT"] = expires_at
+        values["SANDBOX_EXPIRES_AT"] = str(expires_at)
     if "TESTKIT_S3_PORT" in ports:
-        values["S3_PUBLIC_ENDPOINT"] = f"http://{public_host}:{ports['TESTKIT_S3_PORT']}"
+        values["S3_PUBLIC_ENDPOINT"] = f"http://{url_host}:{ports['TESTKIT_S3_PORT']}"
     if "TESTKIT_OTLP_PORT" in ports:
         values["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"] = (
-            f"http://{public_host}:{ports['TESTKIT_OTLP_PORT']}"
+            f"http://{url_host}:{ports['TESTKIT_OTLP_PORT']}"
         )
     values["NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT"] = "sandbox"
     values["OPENPANEL_ENVIRONMENT"] = "sandbox"
     app_port = ports.get("WEB_PORT") or ports.get("TESTKIT_APP_PORT")
     if app_port:
-        values["APP_PUBLIC_URL"] = f"http://{public_host}:{app_port}"
+        values["APP_PUBLIC_URL"] = f"http://{url_host}:{app_port}"
     return values
 
 
@@ -903,43 +962,51 @@ def _list_sandboxes(runtime: str, *, now: int | None = None) -> list[dict[str, A
             },
         )
 
+    def _record_meta(
+        item: dict[str, Any], labels: Mapping[str, Any], *, update_timestamps: bool = True
+    ) -> None:
+        if update_timestamps:
+            for field, label in (
+                ("created_at", _SANDBOX_CREATED_LABEL),
+                ("expires_at", _SANDBOX_EXPIRES_LABEL),
+            ):
+                raw_ts = str(labels.get(label) or "").strip()
+                if raw_ts.isdigit():
+                    item[field] = max(item[field], int(raw_ts))
+        if not item["public_host"] and labels.get(_SANDBOX_PUBLIC_HOST_LABEL):
+            item["public_host"] = str(labels[_SANDBOX_PUBLIC_HOST_LABEL])
+
+    def _safe_project(sandbox_id: str, labels: Mapping[str, Any]) -> str:
+        raw = str(labels.get(_COMPOSE_PROJECT_LABEL) or "")
+        return raw if raw.startswith("infra2-sandbox-") else _sandbox_project(sandbox_id)
+
     for container in _sandbox_containers(runtime):
         labels = (container.get("Config") or {}).get("Labels") or {}
         sandbox_id = str(labels.get(_SANDBOX_ID_LABEL) or "")
         if not sandbox_id:
             continue
-        project = str(labels.get(_COMPOSE_PROJECT_LABEL) or _sandbox_project(sandbox_id))
-        item = _entry(sandbox_id, project)
+        item = _entry(sandbox_id, _safe_project(sandbox_id, labels))
         item["containers"] += 1
         if (container.get("State") or {}).get("Running"):
             item["running"] += 1
-        for field, label in (
-            ("created_at", _SANDBOX_CREATED_LABEL),
-            ("expires_at", _SANDBOX_EXPIRES_LABEL),
-        ):
-            raw_ts = str(labels.get(label) or "").strip()
-            if raw_ts.isdigit():
-                item[field] = max(item[field], int(raw_ts))
-        if not item["public_host"] and labels.get(_SANDBOX_PUBLIC_HOST_LABEL):
-            item["public_host"] = str(labels[_SANDBOX_PUBLIC_HOST_LABEL])
+        _record_meta(item, labels)
 
     for volume in _sandbox_volumes(runtime):
         labels = volume.get("Labels") or {}
         sandbox_id = str(labels.get(_SANDBOX_ID_LABEL) or "")
         if not sandbox_id:
             continue
-        project = str(labels.get(_COMPOSE_PROJECT_LABEL) or _sandbox_project(sandbox_id))
-        item = _entry(sandbox_id, project)
+        item = _entry(sandbox_id, _safe_project(sandbox_id, labels))
         item["volumes"] += 1
-        for field, label in (
-            ("created_at", _SANDBOX_CREATED_LABEL),
-            ("expires_at", _SANDBOX_EXPIRES_LABEL),
-        ):
-            raw_ts = str(labels.get(label) or "").strip()
-            if raw_ts.isdigit():
-                item[field] = max(item[field], int(raw_ts))
-        if not item["public_host"] and labels.get(_SANDBOX_PUBLIC_HOST_LABEL):
-            item["public_host"] = str(labels[_SANDBOX_PUBLIC_HOST_LABEL])
+        _record_meta(item, labels, update_timestamps=(item["containers"] == 0))
+
+    for network in _sandbox_networks(runtime):
+        labels = network.get("Labels") or {}
+        sandbox_id = str(labels.get(_SANDBOX_ID_LABEL) or "")
+        if not sandbox_id:
+            continue
+        item = _entry(sandbox_id, _safe_project(sandbox_id, labels))
+        _record_meta(item, labels, update_timestamps=(item["containers"] == 0))
 
     results: list[dict[str, Any]] = []
     for sandbox_id in sorted(grouped):
@@ -950,14 +1017,23 @@ def _list_sandboxes(runtime: str, *, now: int | None = None) -> list[dict[str, A
 
 
 def _destroy_sandbox_project(runtime: str, project: str) -> None:
-    label_filter = f"label={_COMPOSE_PROJECT_LABEL}={project}"
-    cids = _docker_lines(runtime, "ps", "-aq", "--filter", label_filter)
+    if not project.startswith("infra2-sandbox-"):
+        raise ValueError(f"refusing to destroy non-sandbox project {project!r}")
+    project_filter = f"label={_COMPOSE_PROJECT_LABEL}={project}"
+    sandbox_filter = f"label={_SANDBOX_ID_LABEL}"
+    cids = _docker_lines(
+        runtime, "ps", "-aq", "--filter", project_filter, "--filter", sandbox_filter
+    )
     if cids:
         subprocess.run([runtime, "rm", "-f", "-v", *cids], check=False, stdout=sys.stderr)
-    nids = _docker_lines(runtime, "network", "ls", "-q", "--filter", label_filter)
+    nids = _docker_lines(
+        runtime, "network", "ls", "-q", "--filter", project_filter, "--filter", sandbox_filter
+    )
     if nids:
         subprocess.run([runtime, "network", "rm", *nids], check=False, stdout=sys.stderr)
-    vols = _docker_lines(runtime, "volume", "ls", "-q", "--filter", label_filter)
+    vols = _docker_lines(
+        runtime, "volume", "ls", "-q", "--filter", project_filter, "--filter", sandbox_filter
+    )
     if vols:
         subprocess.run([runtime, "volume", "rm", *vols], check=False, stdout=sys.stderr)
 
@@ -1045,7 +1121,12 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
     else:
         file_args = [item for path in explicit_files for item in ("--file", path)]
         services = names
-        profiles = list(dict.fromkeys(args.profile))
+        raw_profiles = (
+            list(args.profile)
+            if args.profile
+            else [p.strip() for p in os.environ.get("COMPOSE_PROFILES", "").split(",") if p.strip()]
+        )
+        profiles = list(dict.fromkeys(raw_profiles))
     profile_args = [item for name in profiles for item in ("--profile", name)]
 
     existing_ports = _extract_published_ports(_sandbox_containers(runtime, project=project))
@@ -1061,28 +1142,27 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
     for key, port in zip(need_alloc, _allocate_free_ports(bind_host, len(need_alloc)), strict=True):
         ports[key] = str(port)
 
-    cors_origins = [origin.strip() for origin in args.cors_origin if origin.strip()]
+    url_host = _format_url_host(public_host)
+    raw_cors: list[str] = list(args.cors_origin)
     if env_cors := os.environ.get("TESTKIT_CORS_ORIGINS", "").strip():
-        cors_origins.extend(item.strip() for item in env_cors.split(",") if item.strip())
+        raw_cors.append(env_cors)
     if public_host not in {"127.0.0.1", "localhost"}:
-        auto_origin = f"http://{public_host}:*"
-        if auto_origin not in cors_origins:
-            cors_origins.append(auto_origin)
-    cors_origins = list(dict.fromkeys(cors_origins))
+        raw_cors.append(f"http://{url_host}:*")
+    cors_origins = _sanitize_cors_origins(raw_cors)
 
     run_env = dict(os.environ)
     run_env.update(
         {
             "ENVIRONMENT": "sandbox",
             "COMPOSE_PROJECT_NAME": project,
+            "COMPOSE_PROFILES": ",".join(profiles),
             "TESTKIT_BIND_HOST": bind_host,
             "TESTKIT_PUBLIC_HOST": public_host,
-            "S3_PUBLIC_ENDPOINT": f"http://{public_host}:{ports['S3']}",
-            "NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT": f"http://{public_host}:{ports['OTLP']}",
+            "S3_PUBLIC_ENDPOINT": f"http://{url_host}:{ports['S3']}",
+            "NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT": f"http://{url_host}:{ports['OTLP']}",
             "NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT": "sandbox",
             "OPENPANEL_ENVIRONMENT": "sandbox",
             "TESTKIT_CORS_ORIGINS": ",".join(cors_origins),
-            "TESTKIT_CORS_ORIGIN": cors_origins[0] if cors_origins else "http://localhost:*",
         }
     )
     for key, port in ports.items():
@@ -1113,26 +1193,92 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
         _SANDBOX_PUBLIC_HOST_LABEL: public_host,
     }
     override_services: dict[str, Any] = {}
-    for svc_name in config_data.get("services") or {}:
+    port_overrides: dict[str, list[dict[str, Any]]] = {}
+    for svc_name, svc_cfg in (config_data.get("services") or {}).items():
         svc_override: dict[str, Any] = {"labels": labels}
         if svc_name == "dev":
             svc_override["environment"] = {
                 "ENVIRONMENT": "sandbox",
                 "S3_PUBLIC_ENDPOINT": run_env["S3_PUBLIC_ENDPOINT"],
             }
+        elif svc_name == "otlp" and cors_origins:
+            orig_otel = str(((svc_cfg or {}).get("environment") or {}).get("TESTKIT_OTELCOL") or "")
+            if orig_otel and "allowed_origins:" in orig_otel:
+                updated_otel = re.sub(
+                    r'(?m)^(?P<indent>\s*)-\s*"http://localhost:\*"',
+                    lambda m: (
+                        m.group(0)
+                        + "\n"
+                        + "\n".join(f"{m.group('indent')}- {json.dumps(o)}" for o in cors_origins)
+                    ),
+                    orig_otel,
+                    count=1,
+                )
+                svc_override["environment"] = {"TESTKIT_OTELCOL": updated_otel}
+        if bind_host != "127.0.0.1":
+            raw_ports = (svc_cfg or {}).get("ports") or []
+            rewritten: list[dict[str, Any]] = []
+            for entry in raw_ports:
+                if not isinstance(entry, Mapping):
+                    continue
+                target = entry.get("target")
+                published = str(entry.get("published") or "")
+                env_key = _SANDBOX_SERVICE_PORT_MAP.get((svc_name, f"{target}/tcp"))
+                if env_key and env_key in run_env:
+                    published = run_env[env_key]
+                rewritten.append(
+                    {
+                        "host_ip": bind_host.strip("[]"),
+                        "published": published,
+                        "target": target,
+                        "protocol": str(entry.get("protocol") or "tcp"),
+                    }
+                )
+            if rewritten:
+                port_overrides[svc_name] = rewritten
         override_services[svc_name] = svc_override
     override: dict[str, Any] = {"services": override_services}
-    if vols := config_data.get("volumes") or {}:
-        override["volumes"] = {name: {"labels": labels} for name in vols}
-    if nets := config_data.get("networks") or {}:
-        override["networks"] = {name: {"labels": labels} for name in nets}
+    vols = {
+        name: {"labels": labels}
+        for name, cfg in (config_data.get("volumes") or {}).items()
+        if not (isinstance(cfg, Mapping) and cfg.get("external"))
+    }
+    if vols:
+        override["volumes"] = vols
+    nets = {
+        name: {"labels": labels}
+        for name, cfg in (config_data.get("networks") or {}).items()
+        if not (isinstance(cfg, Mapping) and cfg.get("external"))
+    }
+    if nets:
+        override["networks"] = nets
 
     override_path = ""
     try:
+        if port_overrides:
+            # Emit YAML with `!override` on `ports` so Compose replaces the default 127.0.0.1
+            # bindings instead of appending duplicate port mappings. Every scalar uses json.dumps.
+            lines = ["services:"]
+            for svc_name, svc_override in override_services.items():
+                lines.append(f"  {json.dumps(svc_name)}:")
+                for field, value in svc_override.items():
+                    lines.append(f"    {field}: {json.dumps(value)}")
+                if svc_name in port_overrides:
+                    lines.append("    ports: !override")
+                    for entry in port_overrides[svc_name]:
+                        lines.append(f"      - {json.dumps(entry)}")
+            for section in ("volumes", "networks"):
+                if section in override:
+                    lines.append(f"{section}: {json.dumps(override[section])}")
+            suffix = ".yaml"
+            payload = "\n".join(lines) + "\n"
+        else:
+            suffix = ".json"
+            payload = json.dumps(override)
         with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", prefix=f"{project}-", encoding="utf-8", delete=False
+            mode="w", suffix=suffix, prefix=f"{project}-", encoding="utf-8", delete=False
         ) as handle:
-            json.dump(override, handle)
+            handle.write(payload)
             override_path = handle.name
         up_flags = ["--build"] if args.build else ["--force-recreate"]
         up_cmd = [
@@ -1271,7 +1417,7 @@ def standin_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     env = os.environ if environ is None else environ
     public_host = env.get("TESTKIT_PUBLIC_HOST", "").strip() or "127.0.0.1"
     s3_endpoint = f"http://127.0.0.1:{_env_port(env, 'S3', 29000)}"
-    s3_public_endpoint = f"http://{public_host}:{_env_port(env, 'S3', 29000)}"
+    s3_public_endpoint = f"http://{_format_url_host(public_host)}:{_env_port(env, 'S3', 29000)}"
     values: dict[str, str] = {
         "ENVIRONMENT": "local_test",
         "DATABASE_URL": (
