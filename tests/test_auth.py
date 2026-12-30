@@ -1993,3 +1993,27 @@ def test_logout_all_revokes_api_keys_before_redis_end_all(
         assert client.post("/api/users/logout-all").status_code == 503
         # API key was already revoked in Postgres before Redis failed.
         assert client.get("/api/key-only", headers=header).status_code == 401
+
+
+def test_bcrypt_password_over_72_bytes_returns_400_not_500(stores: Stores) -> None:
+    """Legacy bcrypt hashes must return 400 (never 500) for >72-byte passwords or `!` hashes."""
+    from pwdlib.hashers.bcrypt import BcryptHasher
+
+    legacy_hash = BcryptHasher().hash("correct-horse-battery-staple")
+    app = _app(stores)
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+        stores.rows(f"UPDATE users SET hashed_password = '{legacy_hash}'")
+        overlong = _login(client, password="x" * 100)
+        assert overlong.status_code == 400
+
+        # Counter-example: valid password still logs in and upgrades hash to argon2.
+        ok = _login(client, password="correct-horse-battery-staple")
+        assert ok.status_code == 204
+        ((upgraded,),) = stores.rows("SELECT hashed_password FROM users")
+        assert upgraded.startswith("$argon2id$")
+
+        # Unusable `!` hash returns 400 rather than 500.
+        stores.rows("UPDATE users SET hashed_password = '!unusable'")
+        unusable = _login(client, password="correct-horse-battery-staple")
+        assert unusable.status_code == 400
