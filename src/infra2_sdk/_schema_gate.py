@@ -234,29 +234,7 @@ def _fetch_db_blocking_fks(cur: Any) -> list[tuple[str, str, str, str, str]]:
 
 
 _SQL_STRING_LIT_RE = re.compile(r"('(?:''|[^'])*')")
-_PG_CAST_RE = re.compile(
-    r"::\s*(?:"
-    r"character\s+varying|double\s+precision|"
-    r"timestamp(?:\s*\([^)]*\))?\s+with(?:out)?\s+time\s+zone|"
-    r"time(?:\s*\([^)]*\))?\s+with(?:out)?\s+time\s+zone|"
-    r"[a-z_][a-z0-9_.]*"
-    r")(?:\s*\([^)]*\))?(?:\s*\[\s*\])*"
-)
-_LIT_TOKEN = r"\x00lit\d+\x00"
 _LIT_TOKEN_RE = re.compile(r"\x00lit(\d+)\x00")
-_ANY_ARRAY_RE = re.compile(
-    r"([a-z_][a-z0-9_.]*)\s*=\s*any\s*\(\s*"
-    r"(?:\(\s*array\s*\[([^\]']+)\]\s*\)|array\s*\[([^\]']+)\])"
-    r"\s*\)"
-)
-_WRAPPED_ATOM_RE = re.compile(
-    rf"(?<![a-z0-9_])\(\s*(-?\d+(?:\.\d+)?|{_LIT_TOKEN}|[a-z_][a-z0-9_.]*)\s*\)"
-)
-_WRAPPED_CMP_RE = re.compile(
-    rf"(?<![a-z0-9_])\(\s*"
-    rf"([a-z_][a-z0-9_.]*\s*(?:>=|<=|<>|!=|=|>|<)\s*(?:{_LIT_TOKEN}|-?\d+(?:\.\d+)?|true|false|null))"
-    rf"\s*\)"
-)
 
 _PG_DIALECT_CACHE: list[Any] = []
 
@@ -271,38 +249,8 @@ def _pg_dialect() -> Any | None:
     return _PG_DIALECT_CACHE[0]
 
 
-def _strip_outer_parens(expr: str) -> str:
-    text = expr.strip()
-    while text.startswith("(") and text.endswith(")"):
-        depth = 0
-        in_quote = False
-        matches_end = False
-        i = 0
-        while i < len(text):
-            ch = text[i]
-            if ch == "'":
-                if in_quote and i + 1 < len(text) and text[i + 1] == "'":
-                    i += 2
-                    continue
-                in_quote = not in_quote
-            elif not in_quote:
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                    if depth == 0:
-                        matches_end = i == len(text) - 1
-                        break
-            i += 1
-        if matches_end:
-            text = text[1:-1].strip()
-        else:
-            break
-    return text
-
-
 def _normalize_sql_expr(raw: str, *, table_name: str = "") -> str:
-    """Normalize a CHECK or index expression while preserving single-quoted string literals."""
+    """Normalize SQL identifier quoting, whitespace, and table prefix; keep string literals."""
     table_prefix_re = re.compile(rf"\b{re.escape(table_name.lower())}\.") if table_name else None
     literals: list[str] = []
 
@@ -313,23 +261,8 @@ def _normalize_sql_expr(raw: str, *, table_name: str = "") -> str:
 
     text = _SQL_STRING_LIT_RE.sub(_stash_literal, raw.strip()).lower()
     text = re.sub(r'"([a-z_][a-z0-9_]*)"', r"\1", text)
-    text = _PG_CAST_RE.sub("", text)
-    text = re.sub(r"\bbtrim\s*\(", "trim(", text)
-    text = re.sub(r"\btrim\s*\(\s*both\s+from\s+", "trim(", text)
     if table_prefix_re is not None:
         text = table_prefix_re.sub("", text)
-    text = " ".join(text.split())
-    text = re.sub(r"\Acheck\s+", "", text)
-    for _ in range(4):
-        prev = text
-        text = _strip_outer_parens(text)
-        text = _WRAPPED_ATOM_RE.sub(r"\1", text)
-        text = _WRAPPED_CMP_RE.sub(r"\1", text)
-        text = _ANY_ARRAY_RE.sub(
-            lambda m: f"{m.group(1)} in ({(m.group(2) or m.group(3)).strip()})", text
-        )
-        if text == prev:
-            break
     text = " ".join(text.split())
     return _LIT_TOKEN_RE.sub(lambda m: literals[int(m.group(1))], text)
 
@@ -347,8 +280,12 @@ def _is_pg_auto_not_null_check(
     col_name = con_name[len(prefix) : -len(suffix)]
     if not col_name or col_name.lower() in {c.lower() for c in nullable_columns}:
         return False
+    norm = _normalize_sql_expr(definition, table_name=table_name)
     return (
-        _normalize_sql_expr(definition, table_name=table_name) == f"{col_name.lower()} is not null"
+        re.fullmatch(
+            rf"(?:check\s+)?\(+\s*{re.escape(col_name.lower())}\s+is\s+not\s+null\s*\)+", norm
+        )
+        is not None
     )
 
 
@@ -371,6 +308,53 @@ def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+_PG_TEMP_IDX_SQL = (
+    "SELECT ARRAY("
+    "SELECT COALESCE(a.attname, pg_catalog.pg_get_indexdef(i.indexrelid, u.ord::int, false)) "
+    "FROM pg_catalog.unnest(i.indkey::smallint[]) WITH ORDINALITY AS u(attnum, ord) "
+    "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = u.attnum "
+    "WHERE u.ord <= i.indnkeyatts ORDER BY u.ord), "
+    "COALESCE(pg_catalog.pg_get_expr(i.indpred, i.indrelid), ''), "
+    "(pg_catalog.pg_get_indexdef(i.indexrelid) ILIKE '%nulls not distinct%') "
+    "FROM pg_catalog.pg_index i "
+    "JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid "
+    "WHERE i.indrelid = pg_catalog.to_regclass('pg_temp.\"_sdk_check_cmp\"') "
+    "AND ic.relname = '_sdk_idx'"
+)
+
+
+def _compile_pg_temp_unique_indexes(orig_table: Any, indices: Sequence[Any]) -> list[str]:
+    """Compile declared unique indexes targeting ``pg_temp._sdk_check_cmp``."""
+    try:
+        sa = importlib.import_module("sqlalchemy")
+    except ImportError:
+        return []
+    dialect = _pg_dialect()
+    if dialect is None:
+        return []
+    target_names = {idx.name for idx in indices if getattr(idx, "name", None)}
+    need_unnamed = any(not getattr(idx, "name", None) for idx in indices)
+    tmp_t = orig_table.to_metadata(sa.MetaData(), schema="pg_temp", name="_sdk_check_cmp")
+    ddls: list[str] = []
+    for idx in sorted(tmp_t.indexes, key=lambda item: str(getattr(item, "name", "") or "")):
+        if not getattr(idx, "unique", False):
+            continue
+        idx_name = getattr(idx, "name", None)
+        if idx_name not in target_names and not (need_unnamed and not idx_name):
+            continue
+        idx.name = "_sdk_idx"
+        try:
+            ddl = str(
+                sa.schema.CreateIndex(idx).compile(
+                    dialect=dialect, compile_kwargs={"literal_binds": True}
+                )
+            )
+        except (AttributeError, NotImplementedError, TypeError):
+            continue
+        ddls.append(ddl)
+    return ddls
+
+
 def _canonicalize_checks_with_pg(
     database_url: str,
     connect_timeout: float,
@@ -378,14 +362,20 @@ def _canonicalize_checks_with_pg(
     additive_checks_by_table: Mapping[
         tuple[str, str], tuple[Mapping[str, str], Sequence[tuple[str, str]]]
     ] = (),  # type: ignore[assignment]
-) -> tuple[dict[tuple[str, str], set[str]], dict[tuple[str, str], set[str]]]:
-    """Verify unmatched CHECKs inside rolled-back savepoints on ``pg_temp``.
+    pending_indexes_by_table: Mapping[tuple[str, str], tuple[Any, Sequence[Any]]] = (),  # type: ignore[assignment]
+) -> tuple[
+    dict[tuple[str, str], set[str]],
+    dict[tuple[str, str], set[str]],
+    dict[tuple[str, str], set[tuple[frozenset[str], str]]],
+    dict[tuple[str, str], set[tuple[frozenset[str], str]]],
+]:
+    """Verify unmatched CHECKs and unique indexes inside rolled-back savepoints on ``pg_temp``.
 
-    Returns ``(deparsed_declared_by_table, compatible_additive_names_by_table)``.
-    Never commits; read-only/restricted DB errors fall back leaving unmatched checks blocking.
+    Returns ``(deparsed_checks, compat_checks, deparsed_unique, deparsed_nnd_unique)``.
+    Never commits; read-only/restricted DB errors fall back leaving unmatched items blocking.
     """
-    if not pending_by_table and not additive_checks_by_table:
-        return {}, {}
+    if not pending_by_table and not additive_checks_by_table and not pending_indexes_by_table:
+        return {}, {}, {}, {}
     psycopg = require_optional("psycopg", extra="postgres")
     dsn = normalize_postgres_dsn(database_url)
     timeout_arg = ceil_min_one(connect_timeout)
@@ -404,9 +394,11 @@ def _canonicalize_checks_with_pg(
     try:
         conn = psycopg.connect(target_dsn, connect_timeout=timeout_arg, options=opts)
     except Exception:  # noqa: BLE001
-        return {}, {}
+        return {}, {}, {}, {}
     out: dict[tuple[str, str], set[str]] = {}
     compat: dict[tuple[str, str], set[str]] = {}
+    idx_out: dict[tuple[str, str], set[tuple[frozenset[str], str]]] = {}
+    nnd_out: dict[tuple[str, str], set[tuple[frozenset[str], str]]] = {}
     aborted = False
 
     def _in_sp(cur: Any, stmts: Sequence[str], *, fetch: bool = False) -> Any:
@@ -455,6 +447,41 @@ def _canonicalize_checks_with_pg(
                     out[(schema_name, table_name)] = deparsed
                 if aborted:
                     break
+            for tk, (orig_table, idx_list) in sorted(dict(pending_indexes_by_table).items()):
+                if aborted:
+                    break
+                schema_name, table_name = tk
+                qual = f"{_quote_ident(schema_name)}.{_quote_ident(table_name)}"
+                u_sigs: set[tuple[frozenset[str], str]] = set()
+                n_sigs: set[tuple[frozenset[str], str]] = set()
+                for ddl in _compile_pg_temp_unique_indexes(orig_table, idx_list):
+                    row = _in_sp(
+                        cur,
+                        (
+                            f'CREATE TEMP TABLE pg_temp."_sdk_check_cmp" (LIKE {qual}) '
+                            "ON COMMIT DROP",
+                            ddl,
+                            "SET LOCAL search_path TO pg_catalog",
+                            _PG_TEMP_IDX_SQL,
+                        ),
+                        fetch=True,
+                    )
+                    if row and row[0]:
+                        expr_sig = frozenset(
+                            _normalize_sql_expr(str(e), table_name=table_name) for e in row[0]
+                        )
+                        pred_sig = (
+                            _normalize_sql_expr(str(row[1]), table_name=table_name)
+                            if row[1]
+                            else ""
+                        )
+                        (n_sigs if row[2] else u_sigs).add((expr_sig, pred_sig))
+                    if aborted:
+                        break
+                if u_sigs:
+                    idx_out[tk] = u_sigs
+                if n_sigs:
+                    nnd_out[tk] = n_sigs
             for tk, (col_types, check_defs) in sorted(dict(additive_checks_by_table).items()):
                 if aborted or not col_types:
                     break
@@ -481,13 +508,13 @@ def _canonicalize_checks_with_pg(
                 if ok_names:
                     compat[tk] = ok_names
     except Exception:  # noqa: BLE001
-        return out, compat
+        return out, compat, idx_out, nnd_out
     finally:
         with contextlib.suppress(Exception):
             conn.rollback()
         with contextlib.suppress(Exception):
             conn.close()
-    return out, compat
+    return out, compat, idx_out, nnd_out
 
 
 def _is_sqlalchemy_metadata(metadata: Any) -> bool:
@@ -722,16 +749,19 @@ def _metadata_table_facts(
     dict[tuple[str, str], set[str]],
     dict[tuple[str, str], tuple[set[str], list[str]]],
     dict[tuple[str, str], set[str]],
+    dict[tuple[str, str], tuple[Any, tuple[Any, ...]]],
 ]:
     """Collect metadata facts that Alembic compare_metadata does not cover directly:
     unique keys (for name-independent matching), NULLS NOT DISTINCT unique keys,
-    nullable columns, CHECK constraints, and NOT NULL columns with server defaults/SERIAL.
+    nullable columns, CHECK constraints, NOT NULL columns with server defaults/SERIAL,
+    and expression/partial unique indexes requiring PostgreSQL deparsing.
     """
     unique_keys: dict[tuple[str, str], set[tuple[frozenset[str], str]]] = {}
     nnd_unique_keys: dict[tuple[str, str], set[tuple[frozenset[str], str]]] = {}
     nullable_cols: dict[tuple[str, str], set[str]] = {}
     checks_by_table: dict[tuple[str, str], tuple[set[str], list[str]]] = {}
     defaulted_cols: dict[tuple[str, str], set[str]] = {}
+    expr_indexes_by_table: dict[tuple[str, str], tuple[Any, tuple[Any, ...]]] = {}
 
     for table_key, table in metadata.tables.items():
         schema_name = str(getattr(table, "schema", None) or default_schema)
@@ -758,6 +788,7 @@ def _metadata_table_facts(
         nnd_keys: set[tuple[frozenset[str], str]] = set()
         ck_norms: set[str] = set()
         ck_raws: list[str] = []
+        expr_indices: list[Any] = []
         table_col_ids = {id(col) for col in table.columns}
         for constraint in getattr(table, "constraints", ()):
             cname = type(constraint).__name__
@@ -785,8 +816,9 @@ def _metadata_table_facts(
             if not getattr(index, "unique", False):
                 continue
             where_clause = _where_clause_from_dialect_options(index)
+            exprs = tuple(getattr(index, "expressions", ()))
             sig = _unique_key_signature(
-                getattr(index, "expressions", ()),
+                exprs,
                 table_name=table_name,
                 table_col_ids=table_col_ids,
                 where_clause=where_clause,
@@ -796,11 +828,22 @@ def _metadata_table_facts(
                 pg_opts = getattr(index, "dialect_options", {}).get("postgresql", {})
                 if bool(pg_opts.get("nulls_not_distinct")):
                     nnd_keys.add(sig)
+                if where_clause is not None or any(id(e) not in table_col_ids for e in exprs):
+                    expr_indices.append(index)
         unique_keys[key] = u_keys
         nnd_unique_keys[key] = nnd_keys
         checks_by_table[key] = (ck_norms, ck_raws)
+        if expr_indices:
+            expr_indexes_by_table[key] = (table, tuple(expr_indices))
 
-    return unique_keys, nnd_unique_keys, nullable_cols, checks_by_table, defaulted_cols
+    return (
+        unique_keys,
+        nnd_unique_keys,
+        nullable_cols,
+        checks_by_table,
+        defaulted_cols,
+        expr_indexes_by_table,
+    )
 
 
 def _is_nnd_opt(obj: Any) -> bool:
@@ -838,6 +881,7 @@ def _diffs_from_compare_metadata(
     needs_value: Collection[tuple[str, str, str]],
     declared_cols_by_table: Mapping[tuple[str, str], Collection[str]] = (),  # type: ignore[assignment]
     null_on_omit: Collection[tuple[str, str, str]] = (),
+    live_unique_names: Mapping[tuple[str, str], Collection[str]] = (),  # type: ignore[assignment]
 ) -> list[str]:
     """Translate ``alembic.autogenerate.compare_metadata`` output into blocking drift messages."""
     issues: list[str] = []
@@ -911,6 +955,9 @@ def _diffs_from_compare_metadata(
                 str(getattr(table, "schema", None) or default_schema),
                 str(getattr(table, "name", "") or ""),
             )
+            obj_name = getattr(obj, "name", None)
+            if obj_name and obj_name in dict(live_unique_names).get(tk, ()):
+                return
             exprs = list(getattr(obj, "expressions" if is_idx else "columns", ()))
             names = [str(e.name) if getattr(e, "name", None) else "" for e in exprs]
             if not _is_nnd_opt(obj) and _all_unknown_null_on_omit(
@@ -1489,8 +1536,12 @@ def check_schema(
             nullable_cols,
             checks_by_table,
             defaulted_cols,
+            expr_indexes_by_table,
         ) = _metadata_table_facts(metadata, default_schema=default_schema)
 
+        live_unique_names = {
+            tk: {entry[0] for entry in entries} for tk, entries in live_nnd_unique.items()
+        }
         cmp_issues: list[str] = []
         if declared_model_tables:
             sa_diffs = _run_compare_metadata(
@@ -1507,10 +1558,15 @@ def check_schema(
                 needs_value=needs_value,
                 declared_cols_by_table=declared,
                 null_on_omit=null_on_omit,
+                live_unique_names=live_unique_names,
             )
             extra_breaks_code.extend(cmp_issues)
 
         pending_checks_by_table: dict[tuple[str, str], tuple[str, ...]] = {}
+        pending_indexes_by_table: dict[tuple[str, str], tuple[Any, tuple[Any, ...]]] = {}
+        unmatched_unique_by_table: dict[
+            tuple[str, str], list[tuple[str, tuple[str, ...], str, bool, frozenset[str], str]]
+        ] = {}
         additive_checks_by_table: dict[
             tuple[str, str], tuple[dict[str, str], list[tuple[str, str]]]
         ] = {}
@@ -1527,6 +1583,9 @@ def check_schema(
                         f"dropped server default on NOT NULL column "
                         f"{schema_name}.{table_name}.{cname}"
                     )
+            unmatched_uniques: list[
+                tuple[str, tuple[str, ...], str, bool, frozenset[str], str]
+            ] = []
             for idx_name, key_exprs, predicate, is_nnd in live_nnd_unique.get(table_key, ()):
                 expr_sig = frozenset(
                     _normalize_sql_expr(e, table_name=table_name) for e in key_exprs
@@ -1534,7 +1593,6 @@ def check_schema(
                 pred_sig = (
                     _normalize_sql_expr(predicate, table_name=table_name) if predicate else ""
                 )
-                where_desc = f" WHERE {predicate}" if predicate else ""
                 allowed = nnd_unique_keys if is_nnd else unique_keys
                 if _sig_matches(expr_sig, pred_sig, allowed.get(table_key, ())):
                     continue
@@ -1542,16 +1600,13 @@ def check_schema(
                     key_exprs, table_key, declared_cols, null_on_omit
                 ):
                     continue
-                label = "UNIQUE NULLS NOT DISTINCT" if is_nnd else "unique index"
-                pfx = (
-                    f"unique index {idx_name} on {schema_name}.{table_name} ",
-                    f"UNIQUE constraint {idx_name} on {schema_name}.{table_name} ",
+                unmatched_uniques.append(
+                    (idx_name, key_exprs, predicate, is_nnd, expr_sig, pred_sig)
                 )
-                if is_nnd or not any(msg.startswith(pfx) for msg in cmp_issues):
-                    extra_breaks_code.append(
-                        f"{label} {idx_name} on {schema_name}.{table_name} "
-                        f"({', '.join(key_exprs)}){where_desc}"
-                    )
+            if unmatched_uniques:
+                unmatched_unique_by_table[table_key] = unmatched_uniques
+                if table_key in expr_indexes_by_table:
+                    pending_indexes_by_table[table_key] = expr_indexes_by_table[table_key]
             ck_norms, ck_raws = checks_by_table.get(table_key, (set(), []))
             unmatched_checks: list[tuple[str, str, str, tuple[str, ...]]] = []
             matched_norms: set[str] = set()
@@ -1590,9 +1645,37 @@ def check_schema(
                 if extra_null_types and scoped:
                     additive_checks_by_table[table_key] = (extra_null_types, scoped)
 
-        deparsed_by_table, compat_by_table = _canonicalize_checks_with_pg(
-            database_url, connect_timeout, pending_checks_by_table, additive_checks_by_table
+        (
+            deparsed_by_table,
+            compat_by_table,
+            deparsed_idx_by_table,
+            deparsed_nnd_by_table,
+        ) = _canonicalize_checks_with_pg(
+            database_url,
+            connect_timeout,
+            pending_checks_by_table,
+            additive_checks_by_table,
+            pending_indexes_by_table,
         )
+        for table_key, unmatched_uniques in sorted(unmatched_unique_by_table.items()):
+            schema_name, table_name = table_key
+            u_extra = deparsed_idx_by_table.get(table_key, set())
+            n_extra = deparsed_nnd_by_table.get(table_key, set())
+            for idx_name, key_exprs, predicate, is_nnd, expr_sig, pred_sig in unmatched_uniques:
+                allowed_extra = n_extra if is_nnd else u_extra
+                if _sig_matches(expr_sig, pred_sig, allowed_extra):
+                    continue
+                where_desc = f" WHERE {predicate}" if predicate else ""
+                label = "UNIQUE NULLS NOT DISTINCT" if is_nnd else "unique index"
+                pfx = (
+                    f"unique index {idx_name} on {schema_name}.{table_name} ",
+                    f"UNIQUE constraint {idx_name} on {schema_name}.{table_name} ",
+                )
+                if is_nnd or not any(msg.startswith(pfx) for msg in cmp_issues):
+                    extra_breaks_code.append(
+                        f"{label} {idx_name} on {schema_name}.{table_name} "
+                        f"({', '.join(key_exprs)}){where_desc}"
+                    )
         for table_key, unmatched_checks in sorted(unmatched_checks_by_table.items()):
             deparsed = deparsed_by_table.get(table_key, set())
             compat = compat_by_table.get(table_key, set())
