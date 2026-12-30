@@ -321,6 +321,7 @@ def _normalize_sql_expr(raw: str, *, table_name: str = "") -> str:
     text = re.sub(r'"([a-z_][a-z0-9_]*)"', r"\1", text)
     text = _PG_CAST_RE.sub("", text)
     text = re.sub(r"\bbtrim\s*\(", "trim(", text)
+    text = re.sub(r"\btrim\s*\(\s*both\s+from\s+", "trim(", text)
     if table_prefix_re is not None:
         text = table_prefix_re.sub("", text)
     text = " ".join(text.split())
@@ -364,7 +365,7 @@ def _compile_sa_expr(expr: Any, *, literal_binds: bool = False) -> str:
         if dialect is not None:
             kwargs["dialect"] = dialect
         if literal_binds:
-            kwargs["compile_kwargs"] = {"literal_binds": True}
+            kwargs["compile_kwargs"] = {"literal_binds": True, "include_table": False}
         try:
             return str(expr.compile(**kwargs))
         except (AttributeError, NotImplementedError, TypeError):
