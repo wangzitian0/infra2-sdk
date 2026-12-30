@@ -479,6 +479,9 @@ def _register_store_error_handlers(
         _LOGGER.warning("store unavailable (%s): %s", store, redact(said))
         detail = f"{store}_unavailable"
         http_exc = http_exception_cls(status_code=503, detail=detail)
+        status_handler = handlers.get(503)
+        if status_handler is not None:
+            return await _call_handler(status_handler, request, http_exc)
         for cls in type(http_exc).__mro__:
             if cls in (Exception, BaseException):
                 break
