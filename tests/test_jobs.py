@@ -650,9 +650,7 @@ def test_live_prefect_concurrent_enqueue_keeps_schedule(tmp_path: Path) -> None:
         _LIVE_PREFECT_URL,
         queue,
         """
-from infra2_sdk._core import LOG_CONTEXT_VAR
-from infra2_sdk.jobs import Jobs, JobSchedule, _invoke_handler
-from infra2_sdk.telemetry import bind_log_context
+from infra2_sdk.jobs import Jobs, JobSchedule
 
 async def handle_noop(payload: dict[str, str]) -> None:
     return None
