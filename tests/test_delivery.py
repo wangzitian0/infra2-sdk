@@ -2998,6 +2998,9 @@ def test_schema_gate_live_postgres_16(
                 "    Column('a', Text, nullable=True),",
                 "    Column('p', Text, nullable=True),",
                 "    CheckConstraint(\"mail LIKE '%@%'\", name='ck_mail_like'),",
+                "    CheckConstraint(\"p IN ('open', 'closed')\", name='ck_p_in'),",
+                "    CheckConstraint('num10 BETWEEN 0 AND 100', name='ck_num10_between'),",
+                "    CheckConstraint('char_length(mail) <= 120', name='ck_mail_len'),",
                 "    Index('ix_u_part', 'a', unique=True, postgresql_where=text('a IS NOT NULL')),",
                 "    Index('ix_plain_p', 'p', unique=False),",
                 "    schema=SCHEMA,",
@@ -3076,7 +3079,10 @@ def test_schema_gate_live_postgres_16(
                     fv text NOT NULL,
                     a text,
                     p text,
-                    CONSTRAINT ck_mail_like CHECK (mail LIKE '%@%')
+                    CONSTRAINT ck_mail_like CHECK (mail LIKE '%@%'),
+                    CONSTRAINT ck_p_in CHECK (p IN ('open', 'closed')),
+                    CONSTRAINT ck_num10_between CHECK (num10 BETWEEN 0 AND 100),
+                    CONSTRAINT ck_mail_len CHECK (char_length(mail) <= 120)
                 )''',
                 f'CREATE UNIQUE INDEX uq_b_norm ON "{schema}"."items" (lower(trim(b)))',
                 f'CREATE UNIQUE INDEX ix_u_part ON "{schema}"."items" (a) WHERE a IS NOT NULL',
