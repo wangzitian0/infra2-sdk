@@ -43,7 +43,7 @@ from pydantic import AfterValidator, BaseModel, Field, StrictBool, StrictStr
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from infra2_sdk import __version__ as _SDK_VERSION
-from infra2_sdk.analytics import flush_analytics, track_event
+from infra2_sdk.analytics import track_event
 from infra2_sdk.auth import Auth, AuthUser
 from infra2_sdk.config import (
     EnvironmentManifest,
@@ -1000,7 +1000,6 @@ async def _canary_lifespan(_app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await asyncio.to_thread(flush_analytics, 1.0)
         await asyncio.to_thread(_close_storage_clients)
 
 

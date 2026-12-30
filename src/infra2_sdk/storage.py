@@ -840,40 +840,6 @@ class Postgres(ContractModel):
             return psycopg.connect(dsn, **connect_kw)
 
     @contextmanager
-    def _borrow_connection(
-        self,
-        *,
-        row_factory: Any = None,
-        timeout: float | None = None,
-        direct: bool = False,
-        autocommit: bool = False,
-    ) -> Iterator[Any]:
-        psycopg = require_optional("psycopg", extra="postgres")
-        if direct or not _is_unpatched_psycopg_connect(psycopg):
-            kw: dict[str, Any] = {"row_factory": row_factory} if row_factory is not None else {}
-            if autocommit:
-                kw["autocommit"] = True
-            with self.connect(**kw) as conn:
-                yield conn
-            return
-        pool = self.pool(row_factory=row_factory)
-        conn_ctx = pool.connection(timeout=timeout) if timeout is not None else pool.connection()
-        if not autocommit:
-            with conn_ctx as conn, conn.transaction():
-                yield conn
-            return
-        with conn_ctx as conn:
-            prev_autocommit = getattr(conn, "autocommit", False)
-            if not prev_autocommit and hasattr(conn, "autocommit"):
-                conn.autocommit = True
-            try:
-                yield conn
-            finally:
-                if not prev_autocommit and hasattr(conn, "autocommit"):
-                    with contextlib.suppress(Exception):
-                        conn.autocommit = prev_autocommit
-
-    @contextmanager
     def connection(
         self,
         *,
@@ -882,29 +848,15 @@ class Postgres(ContractModel):
         direct: bool = False,
     ) -> Iterator[Any]:
         """Yield a pooled transactional connection, or direct connect on bypass."""
-        with self._borrow_connection(
-            row_factory=row_factory,
-            timeout=timeout,
-            direct=direct,
-            autocommit=False,
-        ) as conn:
-            yield conn
-
-    @contextmanager
-    def read_connection(
-        self,
-        *,
-        row_factory: Any = None,
-        timeout: float | None = None,
-        direct: bool = False,
-    ) -> Iterator[Any]:
-        """Yield a pooled autocommit (non-transactional) connection, or direct connect on bypass."""
-        with self._borrow_connection(
-            row_factory=row_factory,
-            timeout=timeout,
-            direct=direct,
-            autocommit=True,
-        ) as conn:
+        psycopg = require_optional("psycopg", extra="postgres")
+        if direct or not _is_unpatched_psycopg_connect(psycopg):
+            kw: dict[str, Any] = {"row_factory": row_factory} if row_factory is not None else {}
+            with self.connect(**kw) as conn:
+                yield conn
+            return
+        pool = self.pool(row_factory=row_factory)
+        conn_ctx = pool.connection(timeout=timeout) if timeout is not None else pool.connection()
+        with conn_ctx as conn, conn.transaction():
             yield conn
 
     def probe(

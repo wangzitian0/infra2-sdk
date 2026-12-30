@@ -20,6 +20,22 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `scripts/app_release_tag.py`). An App deletes the input.
 - `validate_offline()` and `assert_env` no longer refuse the variable names `APP_ENV`,
   `IMAGE_TAG` and `SERVICE_NAME`. An App changes nothing.
+- **Incompatible**: `create_http_client`, `create_async_http_client` and `request_with_retry` take
+  no `around_attempt` and no `should_retry_response`; an App that passed one wraps its own call
+  (#511).
+- **Incompatible**: `analytics.flush_analytics` is no longer public. Queued events are still sent
+  at FastAPI shutdown and at process exit; a job or a script that must have an event sent before it
+  goes on passes `track_event(..., background=False)` (#511).
+- **Incompatible**: `Postgres.read_connection` is removed; use `Postgres.connection()` (a
+  transaction) or `Postgres.connect(autocommit=True)` (#505).
+- **Incompatible**: `Notify.send` is a coroutine and `Notify.asend` is removed: call
+  `await notify.send(...)`, or `asyncio.run(notify.send(...))` where no event loop runs. A call
+  without `await`, also through `asyncio.to_thread(notify.send, ...)`, sends nothing (#500).
+- **Incompatible**: `analytics.track_event` no longer drops a property by itself because its name
+  holds `amount`, `balance`, `account_number`, `acct`, `iban`, `card_number`, `ssn` or `phone`, nor
+  a string value or a `profile_id` of 8 or more digits. An App passes its own names in
+  `sensitive_keys=(...)`; only case is ignored, so it names `account_number` and `accountNumber`
+  both (#512).
 
 `delivery` holds no stage of a platform (#509). An App runs its checks as plain steps of its CI.
 

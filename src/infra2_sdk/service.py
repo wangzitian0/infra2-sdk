@@ -39,7 +39,7 @@ from infra2_sdk._core import (
     validate_positive_float,
 )
 from infra2_sdk._telemetry_runtime import flush_pipeline, process_identity, start_process
-from infra2_sdk.analytics import flush_analytics
+from infra2_sdk.analytics import _flush_analytics
 from infra2_sdk.config import EnvironmentManifest, _redaction_keys
 from infra2_sdk.storage import S3UnavailableError, unavailable_store
 from infra2_sdk.telemetry import redact
@@ -567,7 +567,7 @@ def init_service(
         finally:
             await asyncio.gather(
                 asyncio.to_thread(flush_pipeline),
-                asyncio.to_thread(flush_analytics),
+                asyncio.to_thread(_flush_analytics),
             )
 
     app.router.lifespan_context = _lifespan

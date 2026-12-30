@@ -42,7 +42,7 @@ class _Ok200Handler(BaseHTTPRequestHandler):
 
 def _check_core() -> None:
     import infra2_sdk
-    from infra2_sdk.analytics import flush_analytics, track_event
+    from infra2_sdk.analytics import track_event
     from infra2_sdk.config import (
         EnvironmentManifest,
         EnvironmentTier,
@@ -91,7 +91,6 @@ def _check_core() -> None:
         {RuntimeEnvKey.OTEL_SERVICE_NAME.value: "wheel-smoke", "API_SECRET": "wheel-secret-1"},
     )
     assert track_event("smoke_noop", client_id="", api_url="") is False
-    assert flush_analytics(timeout_seconds=1.0) is True
     from infra2_sdk.telemetry import redact
 
     assert "wheel-secret-1" not in redact("leaked: wheel-secret-1")

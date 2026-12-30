@@ -10,7 +10,7 @@ alert rules (those stay in infra2).
 
 | Name | What it gives |
 |---|---|
-| `Notify` | Parses `<tag>=<url>` lines from `channels_text`; `Notify.from_env(environ=None)` reads `NOTIFY_URLS`; `tags` lists sorted tag names; `probe()` validates all URLs with Apprise without exposing tokens; `send(to, title, body, *, recipient=None)` and `asend(to, title, body, *, recipient=None)` deliver one message |
+| `Notify` | Parses `<tag>=<url>` lines from `channels_text`; `Notify.from_env(environ=None)` reads `NOTIFY_URLS`; `tags` lists sorted tag names; `probe()` validates all URLs with Apprise without exposing tokens; `await send(to, title, body, *, recipient=None)` delivers one message from a worker thread, so the event loop is not blocked (code with no event loop uses `asyncio.run`) |
 
 ## Configuration
 
@@ -24,7 +24,7 @@ alerts=discord://123456789012345678/example-token
 webhook=json://127.0.0.1:28025/received
 ```
 
-- `apprise` is imported lazily only when `probe()`, `send()`, or `asend()` runs.
+- `apprise` is imported lazily only when `probe()` or `send()` runs.
 - `repr(Notify(...))`, `probe()`, and all errors omit channel URLs, passwords, and tokens.
 - An unknown `to` tag raises `ValueError` naming the tag.
 - A failed delivery raises `RuntimeError` with a redacted message containing no URL or secret.

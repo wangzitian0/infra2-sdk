@@ -22,7 +22,7 @@ from opentelemetry import metrics as otel_metrics
 from opentelemetry import trace as otel_trace
 from opentelemetry.propagate import extract
 
-from infra2_sdk.analytics import flush_analytics, track_event
+from infra2_sdk.analytics import track_event
 from infra2_sdk.config import EnvironmentManifest, RuntimeEnvKey, assert_env
 from infra2_sdk.jobs import Jobs, JobSchedule
 from infra2_sdk.notify import Notify
@@ -105,10 +105,12 @@ def deliver(todo_id: int, remind_at: datetime, traceparent: str = "") -> bool:
             if delivered:
                 notifier = Notify.from_env(os.environ)
                 if "reminder" in notifier.tags:
-                    notifier.send(
-                        "reminder",
-                        f"Reminder: todo #{todo_id}",
-                        f"Todo #{todo_id} is due at {remind_at.isoformat()}.",
+                    asyncio.run(
+                        notifier.send(
+                            "reminder",
+                            f"Reminder: todo #{todo_id}",
+                            f"Todo #{todo_id} is due at {remind_at.isoformat()}.",
+                        )
                     )
                 context = span.get_span_context()
                 track_event(
@@ -117,8 +119,8 @@ def deliver(todo_id: int, remind_at: datetime, traceparent: str = "") -> bool:
                         "service": cfg.canary_service_name,
                         "trace_id": format(context.trace_id, "032x"),
                     },
+                    background=False,  # the run can end with its process: send it now
                 )
-        flush_analytics(5.0)
     return delivered
 
 

@@ -76,7 +76,9 @@ def test_a_reminder_is_delivered_once_in_the_trace_of_its_request(app, monkeypat
 
     assert client.get("/api/todos").json()[0]["reminded_at"] is None  # now in the feed
     events: list[tuple[str, dict[str, Any]]] = []
-    monkeypatch.setattr(reminders, "track_event", lambda name, props: events.append((name, props)))
+    monkeypatch.setattr(
+        reminders, "track_event", lambda name, props, **_: events.append((name, props))
+    )
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))

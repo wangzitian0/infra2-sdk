@@ -179,23 +179,16 @@ def _ensure_worker_locked() -> None:
         threading.Thread(target=_worker_loop, name="infra2-openpanel-worker", daemon=True).start()
         _WORKER_STARTED = True
     if not _ATEXIT_REGISTERED:
-        atexit.register(flush_analytics)
+        atexit.register(_flush_analytics)
         _ATEXIT_REGISTERED = True
 
 
-def flush_analytics(timeout_seconds: float = 5.0) -> bool:
-    """Block up to ``timeout_seconds`` until queued background analytics events finish sending."""
-    timeout = _core.validate_positive_float(
-        timeout_seconds, label="timeout_seconds", allow_zero=True
-    )
-    deadline = time.monotonic() + timeout
+def _flush_analytics() -> None:
+    """Block up to 5 s until queued background events are sent: at exit and at shutdown."""
+    deadline = time.monotonic() + 5.0
     with _COND:
-        while _QUEUE or _IN_FLIGHT > 0:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
+        while (_QUEUE or _IN_FLIGHT > 0) and (remaining := deadline - time.monotonic()) > 0:
             _COND.wait(timeout=remaining)
-    return True
 
 
 def track_event(
@@ -263,7 +256,4 @@ def __dir__() -> list[str]:
     return sorted(__all__)
 
 
-__all__ = (
-    "flush_analytics",
-    "track_event",
-)
+__all__ = ("track_event",)

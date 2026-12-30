@@ -9,7 +9,7 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
 
 | Name | Reads | Gives |
 |---|---|---|
-| `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a direct `psycopg` connection; `.pool(row_factory=None)`: cached `psycopg_pool.ConnectionPool`; `.connection(row_factory=None, timeout=None, direct=False)`: pooled transaction context manager; `.read_connection(row_factory=None, timeout=None, direct=False)`: pooled autocommit context manager; `.async_engine()`: loop-scoped pooled SQLAlchemy `AsyncEngine` (`postgresql+psycopg://`); `.thread_async_engine()`: per-thread `NullPool` `AsyncEngine`; `.async_session_factory(unpooled=False)`; `.async_session(unpooled=False)`; `.close()` / `Postgres.close_pools()` / `await Postgres.aclose_engines()`; `.probe(write=False, pooled=False)` |
+| `Postgres` | `DATABASE_URL` | `.dsn`; `.connect(**kwargs)`: a direct `psycopg` connection; `.pool(row_factory=None)`: cached `psycopg_pool.ConnectionPool`; `.connection(row_factory=None, timeout=None, direct=False)`: pooled transaction context manager; `.async_engine()`: loop-scoped pooled SQLAlchemy `AsyncEngine` (`postgresql+psycopg://`); `.thread_async_engine()`: per-thread `NullPool` `AsyncEngine`; `.async_session_factory(unpooled=False)`; `.async_session(unpooled=False)`; `.close()` / `Postgres.close_pools()` / `await Postgres.aclose_engines()`; `.probe(write=False, pooled=False)` |
 | `Redis` | `REDIS_URL` | `.client(**kwargs)`: cached `redis.Redis` (uncached on overrides); `.async_client(**kwargs)` (loop-scoped cache); `.close()` / context manager; `.probe(write=False, pooled=True)` |
 | `S3` | `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION`, `S3_USE_PATH_STYLE` | `.client(public=False, **kwargs)`: a `boto3` client; `.put_bytes(key, data, content_type="application/octet-stream")`; `.get_bytes(key)`; `.aput_bytes(key, data, content_type="application/octet-stream")`; `.aget_bytes(key)`; `.ensure_bucket()`; `.presign_get(key, expires_in=3600, public=True)`; `.probe(write=False)` |
 | `S3NotFoundError` | — | `LookupError` raised by `get_bytes`/`aget_bytes` only on a missing object key (`NoSuchKey`, or HTTP `404` with code `NotFound`); a bare HTTP `404` (`Code == "404"`) raises `S3UnavailableError` |
@@ -44,8 +44,7 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
   engines for that `Postgres` configuration; `Postgres.close_pools()` closes all cached pools and
   disposes all cached async engines across the process; `await Postgres.aclose_engines()`
   asynchronously disposes all cached async engines on shutdown.
-  `db.connection()` yields a pooled transactional connection, and `db.read_connection()` yields a
-  pooled autocommit (non-transactional) connection (both falling back to `.connect()` when
+  `db.connection()` yields a pooled transactional connection (falling back to `.connect()` when
   `direct=True` or `psycopg.connect` is monkeypatched).
 
 ```python

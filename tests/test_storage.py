@@ -699,17 +699,11 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
             return (1,)
 
     class _FakePooledConn:
-        def __init__(self) -> None:
-            self.autocommit = False
-            self.autocommit_history: list[bool] = []
-
         def transaction(self) -> _FakeTx:
             return _FakeTx()
 
         def cursor(self) -> _FakeCur:
             return _FakeCur()
-
-    pooled_conns: list[_FakePooledConn] = []
 
     class _FakePool:
         def __init__(self, dsn: str, **kwargs: Any) -> None:
@@ -719,12 +713,9 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
         @contextmanager
         def connection(self, timeout: float | None = None):
             events.append(f"borrow:{timeout}")
-            conn = _FakePooledConn()
-            pooled_conns.append(conn)
             try:
-                yield conn
+                yield _FakePooledConn()
             finally:
-                conn.autocommit_history.append(conn.autocommit)
                 events.append("return")
 
         def close(self) -> None:
@@ -755,10 +746,8 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
         with pg.connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT 42")
 
-        with pg.read_connection(timeout=1.0) as rconn, rconn.cursor() as cur:
-            assert rconn.autocommit is True
+        with pg.connection(timeout=1.0) as conn, conn.cursor() as cur:
             cur.execute("SELECT 99")
-        assert pooled_conns[-1].autocommit_history == [False]
 
         res = pg.probe(pooled=True, name="database")
         assert res.ok is True and res.name == "database" and res.detail == "ok"
@@ -769,6 +758,8 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
             "tx_exit",
             "return",
             "borrow:1.0",
+            "tx_enter",
+            "tx_exit",
             "return",
             "borrow:2.5",
             "tx_enter",
@@ -799,15 +790,9 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
     )
     with pg.connection(direct=True) as conn:
         assert isinstance(conn, _FakeDirectConn)
-    with pg.read_connection(direct=True) as conn:
-        assert isinstance(conn, _FakeDirectConn)
     with pg.connection() as conn:
         assert isinstance(conn, _FakeDirectConn)
-    with pg.read_connection() as conn:
-        assert isinstance(conn, _FakeDirectConn)
-    assert len(direct_calls) == 4
-    assert direct_calls[1][1]["autocommit"] is True
-    assert direct_calls[3][1]["autocommit"] is True
+    assert len(direct_calls) == 2
     assert len(pool_inits) == 2
 
     # Unpooled Postgres.probe merges existing ?options=... instead of overwriting it.

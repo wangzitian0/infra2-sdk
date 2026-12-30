@@ -3,15 +3,17 @@
 An App emits product analytics events (OpenPanel `/track`) without blocking request paths or
 leaking PII/secrets. No extra is needed (pure Python stdlib).
 
-**Not here:** engineering logs, OpenTelemetry traces/metrics, and secret redaction (`telemetry`;
-`service` calls `flush_analytics()` automatically on FastAPI shutdown).
+**Not here:** engineering logs, OpenTelemetry traces/metrics, and secret redaction (`telemetry`).
+
+Queued events are sent at FastAPI shutdown (`service.init_service`) and at process exit, with a
+5 s limit. A job or a script that must have the event sent before it goes on passes
+`background=False`.
 
 ## Public names
 
 | Name | What it gives |
 |---|---|
 | `track_event(name, properties=None, *, profile_id=None, client_id=None, api_url=None, environment=None, sensitive_keys=(), timeout_seconds=5.0, background=True)` | Enqueues or synchronously POSTs one OpenPanel `/track` product event after secret/email and caller `sensitive_keys` filtering; returns `False` when unconfigured |
-| `flush_analytics(timeout_seconds=5.0)` | Blocks up to `timeout_seconds` until queued background events finish sending; returns `False` on timeout |
 
 ## Configuration (`groups.analytics`)
 

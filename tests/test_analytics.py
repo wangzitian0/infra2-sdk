@@ -1,16 +1,19 @@
-"""Black-box tests for `infra2_sdk.analytics`: OpenPanel tracking, PII scrubbing, and flush."""
+"""Black-box tests for `infra2_sdk.analytics`: OpenPanel tracking, PII scrubbing, and delivery."""
 
 from __future__ import annotations
 
 import json
 import logging
+import subprocess
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
 
-from infra2_sdk.analytics import flush_analytics, track_event
+from infra2_sdk.analytics import track_event
 from infra2_sdk.config import EnvironmentManifest
 from infra2_sdk.telemetry import Telemetry
 
@@ -166,7 +169,7 @@ def test_the_logs_and_the_events_give_one_name_to_the_environment(
         assert properties["deployment_environment"] == name
 
 
-def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
+def test_track_event_sends_sanitized_payload_and_queues_in_the_background(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     secret = "analytics-secret-991"
@@ -193,10 +196,6 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_port}/api"
     try:
-        assert flush_analytics(timeout_seconds=0) is True
-        with pytest.raises(ValueError, match="timeout_seconds"):
-            flush_analytics(timeout_seconds=-1.0)
-
         # Missing client id or api url is a clean no-op.
         monkeypatch.delenv("OPENPANEL_CLIENT_ID", raising=False)
         monkeypatch.delenv("OPENPANEL_API_URL", raising=False)
@@ -303,8 +302,9 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
         assert track_event("env_empty", background=False) is True
         assert received[-1][2]["payload"]["properties"] == {"source": "backend"}
 
-        # Bounded background queue + flush_analytics() timeout/drain guarantees.
+        # The background queue: the call returns while the receiver still holds the event.
         block_event.clear()
+        sent = len(received)
         assert (
             track_event(
                 "entity_viewed",
@@ -314,10 +314,20 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
             )
             is True
         )
-        assert flush_analytics(timeout_seconds=0.05) is False
+        assert len(received) == sent
         block_event.set()
-        assert flush_analytics(timeout_seconds=5.0) is True
+        deadline = time.monotonic() + 5.0
+        while len(received) == sent and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert received[-1][2]["payload"]["profileId"] == "user-42"
+
+        # An event that is still queued when the process exits is sent before it ends.
+        code = (
+            "from infra2_sdk.analytics import track_event\n"
+            f"assert track_event('at_exit', client_id='cid-1', api_url={base_url!r})\n"
+        )
+        subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+        assert received[-1][2]["payload"]["name"] == "at_exit"
 
         # Secret/email profile_id values are omitted; plain digit strings are allowed.
         for unsafe_pid in (
@@ -337,7 +347,6 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
         assert track_event("failing_event", background=False) is False
     finally:
         block_event.set()
-        flush_analytics(timeout_seconds=2.0)
         server.shutdown()
         server.server_close()
 

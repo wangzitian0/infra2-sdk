@@ -3,6 +3,7 @@ stand-in, and a delete where it has one, with the adapters of the SDK where it h
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -111,8 +112,8 @@ def _prefect() -> str:
 def _mail() -> str:
     mark = f"m-{secrets.token_hex(4)}"
     notifier = Notify.from_env(os.environ)
-    notifier.send("webhook", _CHECK, mark)
-    notifier.send("mail", _CHECK, mark, recipient="check@example.test")
+    asyncio.run(notifier.send("webhook", _CHECK, mark))
+    asyncio.run(notifier.send("mail", _CHECK, mark, recipient="check@example.test"))
     checks_url = os.environ.get("TESTKIT_MAIL_URL", "http://mail:8025").rstrip("/")
     seen = json.dumps(_call("GET", f"{checks_url}/checks"))
     if mark not in seen or "check@example.test" not in seen:
