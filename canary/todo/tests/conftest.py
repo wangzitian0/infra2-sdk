@@ -9,6 +9,7 @@ import sys
 import tempfile
 import uuid
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -22,7 +23,9 @@ import sqlalchemy.ext.asyncio
 from fastapi_users.password import PasswordHelper
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
+from sqlalchemy.dialects import sqlite
 from sqlalchemy.pool import NullPool
+from sqlalchemy.schema import CreateIndex, CreateTable
 
 from infra2_sdk.auth import AuthUser
 from infra2_sdk.config import RuntimeEnvKey
@@ -113,25 +116,23 @@ sqlite3.register_adapter(uuid.UUID, str)
 sqlite3.register_converter("TIMESTAMPTZ", lambda raw: datetime.fromisoformat(raw.decode()))
 sqlite3.register_converter("FLAG", lambda raw: bool(int(raw)))
 
+
+@cache
+def _auth_sqlite_ddl() -> str:
+    import canary_schema
+
+    dialect = sqlite.dialect()
+    statements: list[str] = []
+    for table_name in ("users", "api_keys", "oauth_accounts"):
+        table = canary_schema.METADATA.tables[table_name]
+        statements.append(f"{CreateTable(table).compile(dialect=dialect)};")
+        for index in sorted(table.indexes, key=lambda idx: idx.name or ""):
+            statements.append(f"{CreateIndex(index).compile(dialect=dialect)};")
+    return "\n".join(statements)
+
+
 SCHEMA = f"""
-CREATE TABLE users (
-    id TEXT PRIMARY KEY, email TEXT NOT NULL, hashed_password TEXT NOT NULL,
-    is_active FLAG NOT NULL, is_superuser FLAG NOT NULL, is_verified FLAG NOT NULL,
-    display_name TEXT NOT NULL, avatar_key TEXT);
-CREATE UNIQUE INDEX users_email ON users (lower(email));
-CREATE TABLE api_keys (
-    id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    name TEXT NOT NULL, prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
-    scope TEXT, expires_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT '{CREATED_AT.isoformat()}',
-    revoked_at TIMESTAMPTZ);
-CREATE INDEX ix_api_keys_user_id ON api_keys (user_id);
-CREATE TABLE oauth_accounts (
-    id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    oauth_name TEXT NOT NULL, account_id TEXT NOT NULL, account_email TEXT NOT NULL);
-CREATE INDEX ix_oauth_accounts_user_id ON oauth_accounts (user_id);
-CREATE UNIQUE INDEX ix_oauth_accounts_oauth_name_account_id
-    ON oauth_accounts (oauth_name, account_id);
+{_auth_sqlite_ddl()}
 CREATE TABLE todos (
     id INTEGER PRIMARY KEY, title TEXT NOT NULL, completed FLAG NOT NULL DEFAULT 0,
     capability TEXT NOT NULL DEFAULT 'general',
@@ -248,7 +249,9 @@ class FakeTodoPgStore:
     def add_user(self, email: str = "owner@example.com", name: str = "Owner") -> uuid.UUID:
         user_id = uuid.uuid5(uuid.NAMESPACE_URL, email)
         self.db.execute(
-            "INSERT OR IGNORE INTO users VALUES (?, ?, 'unused', 1, 0, 0, ?, NULL)",
+            "INSERT OR IGNORE INTO users "
+            "(id, email, hashed_password, is_active, is_superuser, is_verified, display_name) "
+            "VALUES (?, ?, 'unused', 1, 0, 0, ?)",
             (user_id, email, name),
         )
         return user_id

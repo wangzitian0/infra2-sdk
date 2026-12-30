@@ -283,3 +283,17 @@ async def test_json_channel_redacts_hostname_in_errors(monkeypatch: pytest.Monke
     with pytest.raises(RuntimeError, match="hook") as exc_info:
         await notifier.send("hook", "Alert", "Body")
     assert "secret-hook.internal" not in str(exc_info.value)
+
+
+def test_client_returns_apprise_instance_and_rejects_invalid_url() -> None:
+    notifier = Notify("webhook=json://127.0.0.1:28025/received\nops=feishu://exampletoken123456\n")
+    client = notifier.client()
+    assert isinstance(client, apprise.Apprise)
+    assert len(client) == 2
+
+    bad = Notify("broken=not-a-valid-scheme://example")
+    with pytest.raises(ValueError, match="invalid channel URL for tag 'broken'"):
+        bad.client()
+    probe = bad.probe()
+    assert probe.ok is False
+    assert "invalid channel URL for tag 'broken'" in probe.detail

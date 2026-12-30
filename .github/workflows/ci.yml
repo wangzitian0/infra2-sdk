@@ -206,7 +206,10 @@ jobs:
           DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit uv run --no-sync pytest tests/test_testkit_fixtures.py -x
           SCHEMA_GATE_TEST_DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit uv run --no-sync pytest tests/test_delivery.py -k test_schema_gate_live_postgres_16 --junitxml="$RUNNER_TEMP/schema-gate-live.xml" -x
           python3 -c 'import sys, xml.etree.ElementTree as ET; s = ET.parse(sys.argv[1]).find(".//testsuite"); assert s is not None and int(s.attrib["tests"]) >= 2 and int(s.attrib["skipped"]) == 0 and int(s.attrib["failures"]) == 0 and int(s.attrib["errors"]) == 0, s.attrib if s is not None else "missing"' "$RUNNER_TEMP/schema-gate-live.xml"
-          uv run --no-sync pytest tests/test_jobs.py -q
+          uv run --no-sync pytest tests/test_jobs.py --junitxml="$RUNNER_TEMP/jobs-live.xml" -q
+          python3 -c 'import sys, xml.etree.ElementTree as ET; s = ET.parse(sys.argv[1]).find(".//testsuite"); assert s is not None and int(s.attrib["tests"]) >= 25 and int(s.attrib["skipped"]) == 0 and int(s.attrib["failures"]) == 0 and int(s.attrib["errors"]) == 0, s.attrib if s is not None else "missing"' "$RUNNER_TEMP/jobs-live.xml"
+          DATABASE_URL="$AUTH_TEST_DATABASE_URL" uv run --no-sync pytest tests/test_readme_examples.py --junitxml="$RUNNER_TEMP/readme-examples-live.xml" -x
+          python3 -c 'import sys, xml.etree.ElementTree as ET; s = ET.parse(sys.argv[1]).find(".//testsuite"); assert s is not None and int(s.attrib["tests"]) >= 6 and int(s.attrib["skipped"]) == 0 and int(s.attrib["failures"]) == 0 and int(s.attrib["errors"]) == 0, s.attrib if s is not None else "missing"' "$RUNNER_TEMP/readme-examples-live.xml"
           docker compose -f canary/todo/compose.yaml --profile prefect down --volumes
       - name: The environment manifest of the Canary
         working-directory: canary/todo

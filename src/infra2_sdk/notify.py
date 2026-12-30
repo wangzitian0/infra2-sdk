@@ -233,6 +233,17 @@ class Notify:
         raw = env.get(RuntimeEnvKey.NOTIFY_URLS.value, "")
         return cls(raw)
 
+    def client(self) -> Any:
+        """Return a fresh ``apprise.Apprise`` loaded with all configured channels."""
+        apprise_mod = require_optional("apprise", extra="notify")
+        instance = apprise_mod.Apprise()
+        for tag, urls in self._channels.items():
+            for url in urls:
+                before = len(instance)
+                if not instance.add(url, tag=tag) or len(instance) != before + 1:
+                    raise ValueError(f"invalid channel URL for tag {tag!r}")
+        return instance
+
     def probe(self) -> ProbeResult:
         """Check that ``NOTIFY_URLS`` parses cleanly with Apprise without revealing any URL."""
         started = time.perf_counter()
@@ -243,17 +254,15 @@ class Notify:
                 detail="NOTIFY_URLS is not configured",
                 duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
             )
-        apprise_mod = require_optional("apprise", extra="notify")
-        for tag, urls in self._channels.items():
-            for url in urls:
-                checker = apprise_mod.Apprise()
-                if not checker.add(url) or len(checker) != 1:
-                    return ProbeResult(
-                        name="notify",
-                        ok=False,
-                        detail=f"invalid channel URL for tag {tag!r}",
-                        duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                    )
+        try:
+            self.client()
+        except ValueError as exc:
+            return ProbeResult(
+                name="notify",
+                ok=False,
+                detail=str(exc),
+                duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
+            )
         tag_list = ", ".join(self.tags)
         return ProbeResult(
             name="notify",
@@ -312,12 +321,10 @@ def _main(argv: Sequence[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("probe", help="validate NOTIFY_URLS without sending a message")
-    args = parser.parse_args(argv)
-    if args.command == "probe":
-        result = Notify.from_env().probe()
-        print(result.to_json(), end="")
-        return 0 if result.ok else 1
-    return 2
+    parser.parse_args(argv)
+    result = Notify.from_env().probe()
+    print(result.to_json(), end="")
+    return 0 if result.ok else 1
 
 
 if __name__ == "__main__":  # pragma: no cover
