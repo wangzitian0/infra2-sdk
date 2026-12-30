@@ -508,12 +508,20 @@ def run(
         secret = password_of.get(email, password)
         form = urllib.parse.urlencode({"username": email, "password": secret}).encode()
         other_origin = {"Origin": "https://other.example"}
-        got, body = send(
+        got, _ = send(
             "POST",
             f"{base}/api/users/bearer/login",
             data=form,
             content_type="application/x-www-form-urlencoded",
             extra=other_origin,
+            opener=stranger,
+        )
+        _check(got == 403, f"HTTP {got}: cross-origin /bearer/login was not refused")
+        got, body = send(
+            "POST",
+            f"{base}/api/users/bearer/login",
+            data=form,
+            content_type="application/x-www-form-urlencoded",
             opener=stranger,
         )
         _check(got == 200, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
