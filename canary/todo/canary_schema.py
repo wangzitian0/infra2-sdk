@@ -47,12 +47,7 @@ def _build() -> dict[str, Any]:
     )
     # Borrow the SDK's own `users` and `api_keys` definitions so Canary Todo declares neither
     # table by hand (#501); add only the App's own `avatar_key` and `created_at` columns.
-    auth_metadata = Auth(
-        database_url=lambda: "",
-        redis_url=lambda: "",
-        key_prefix=lambda: "",
-        api_keys=True,
-    ).metadata
+    auth_metadata = Auth.metadata
     users = auth_metadata.tables["users"].to_metadata(metadata)
     users.append_column(Column("avatar_key", Text, nullable=True))
     users.append_column(

@@ -229,7 +229,6 @@ AUTH = Auth(
     # together.
     register_limit="60/hour",
     hooks=_AccountHooks,
-    api_keys=True,
 )
 
 

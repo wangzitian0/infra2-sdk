@@ -27,7 +27,7 @@ avatar (the App adds its own column).
 
 | Name | Takes | Gives |
 |---|---|---|
-| `Auth` | the arguments below | `.router`: the account routes; `.current_user`: a FastAPI dependency; `.current_api_key`: a FastAPI dependency for personal API keys (requires `api_keys=True`); `.cookie_name`; `.metadata`: SQLAlchemy `MetaData` for `users` and `api_keys`; `.library`: the `FastAPIUsers` object, for the other routers of the library; `.from_env(...)`: builds an `Auth` from `DATABASE_URL` and `REDIS_URL`; `.probe()`: checks both stores and returns a redacted `ProbeResult` |
+| `Auth` | the arguments below | `.router`: the account routes; `.current_user`: a FastAPI dependency; `.current_api_key`: a FastAPI dependency for personal API keys; `.cookie_name`; `.metadata`: SQLAlchemy `MetaData` for `users` and `api_keys` (class and instance attribute); `.library`: the `FastAPIUsers` object, for the other routers of the library; `.from_env(...)`: builds an `Auth` from `DATABASE_URL` and `REDIS_URL`; `.probe()`: checks both stores and returns a redacted `ProbeResult` |
 | `AuthUser` | — | one account: `id`, `email`, `hashed_password`, `is_active`, `is_superuser`, `is_verified`, `display_name` |
 
 | Argument of `Auth` | Default | Means |
@@ -43,7 +43,6 @@ avatar (the App adds its own column).
 | `register_limit` | `20/hour` | sign-ups from one client address; one rate |
 | `client_address` | the peer of the connection | a function of the request that names the caller |
 | `hooks` | none | a class with methods of the library's `UserManager` |
-| `api_keys` | `False` | when `True`, mounts personal API key routes and enables `.current_api_key` using the App's `api_keys` table |
 
 ```python
 from fastapi import Depends, FastAPI
@@ -82,9 +81,9 @@ App's job: put `owner_id = user.id` in the `WHERE` of each change.
 | `PATCH /me` | JSON `display_name`, nothing else | the account; 422 for any other field |
 | `POST /me/password` | JSON `old_password`, `new_password` | 204 and a new session cookie (or 200 with a new bearer token when called with `Bearer`); every other session and API key is gone; 400 for a wrong old password or a weak new one |
 | `DELETE /me` | JSON `password` | 204; the account, its sessions and its API keys are gone; 400 for a wrong password; 409 while a row of the App names the account |
-| `POST /api-keys` | JSON `name`, `password`, optional `scope`, `expires_at` | 201 with key metadata and plaintext `key` **once** (when `api_keys=True`); session-only (API key gets 403) |
-| `GET /api-keys` | — | 200 list of the user's keys without `key` or `key_hash` (when `api_keys=True`); session-only (API key gets 403) |
-| `DELETE /api-keys/{key_id}` | — | 204 revokes the key (404 if not owned; when `api_keys=True`); session-only (API key gets 403) |
+| `POST /api-keys` | JSON `name`, `password`, optional `scope`, `expires_in_days` (`1` to `365`) | 201 with key metadata and plaintext `key` **once**; session-only (API key gets 403) |
+| `GET /api-keys` | — | 200 list of the user's keys without `key` or `key_hash`; session-only (API key gets 403) |
+| `DELETE /api-keys/{key_id}` | — | 204 revokes the key (404 if not owned); session-only (API key gets 403) |
 
 `/register`, `/login`, `/bearer/login`, `/me/password`, `/api-keys` and `DELETE /me` answer 429
 with `Retry-After` after too many attempts.
@@ -96,9 +95,10 @@ neither.
 
 ## The table
 
-The App's migration makes the tables from `auth.metadata` (which defines `users` and
-`api_keys`); the module runs no DDL. Do not copy the table definitions by hand — pass
-`target_metadata = [Base.metadata, auth.metadata]` in Alembic `migrations/env.py`, or clone the
+The App's migration makes the tables from `Auth.metadata` (which defines `users` and
+`api_keys`, accessible on both the class and instances without constructing `Auth`); the module
+runs no DDL. Do not copy the table definitions by hand — pass
+`target_metadata = [Base.metadata, Auth.metadata]` in Alembic `migrations/env.py`, or clone the
 SDK tables with `.to_metadata(metadata)` when appending App-specific columns (each extra column
 needs a server default or allows NULL):
 
@@ -106,12 +106,14 @@ needs a server default or allows NULL):
 from sqlalchemy import Column, MetaData, Text
 from infra2_sdk.auth import Auth
 
-auth = Auth.from_env(key_prefix="app:auth:", api_keys=True)
 metadata = MetaData()
-users = auth.metadata.tables["users"].to_metadata(metadata)
+users = Auth.metadata.tables["users"].to_metadata(metadata)
 users.append_column(Column("avatar_key", Text, nullable=True))
-auth.metadata.tables["api_keys"].to_metadata(metadata)
+Auth.metadata.tables["api_keys"].to_metadata(metadata)
 ```
+
+At startup, when a database URL or adapter is configured, `auth.router`'s lifespan verifies that
+both `users` and `api_keys` exist and raises `RuntimeError` naming any missing table.
 
 A table of the App that names an account declares `REFERENCES users (id) ON DELETE CASCADE`, or
 the App removes its rows in `on_before_delete`. Otherwise `DELETE /me` answers 409 and the account
@@ -119,7 +121,7 @@ stays, after `on_before_delete` has run.
 
 ## Personal API keys
 
-When `api_keys=True`, users can mint personal API keys prefixed with `i2k_` (random 256-bit
+Users can mint personal API keys prefixed with `i2k_` (random 256-bit
 token, stored only as a SHA-256 hex digest in `api_keys.key_hash` with a short non-secret
 `prefix` for display). The plaintext key is returned once by `POST /api-keys` and never stored or
 logged.
@@ -133,15 +135,13 @@ logged.
 - **Session-only management:** `POST /api-keys`, `GET /api-keys`, and `DELETE /api-keys/{key_id}`
   require a cookie or bearer session. Calling any of them with `Authorization: Bearer i2k_...`
   returns 403. Creating a key requires the current `password` (counted in the signed-in user's
-  `confirm` bucket using `login_limit`, independent of `account_login_limit`). Out-of-range
-  `expires_at` values (outside `1970-01-01T00:00:00Z` through `9999-12-31T23:59:59.999999Z` in UTC)
-  are rejected with 422 before any row is stored.
+  `confirm` bucket using `login_limit`, independent of `account_login_limit`). Optional
+  `expires_in_days` accepts a strict integer from `1` to `365`; non-integers (including booleans
+  and floats) and values outside `1..365` are rejected with 422 before any row is stored.
 - **Automatic revocation:** every act that ends all sessions revokes every active key of the
   account: `POST /me/password`, password reset, `POST /logout-all`, operator `disable` and
   `password`, and `DELETE /me` (`ON DELETE CASCADE`). Keys of a disabled user are also refused
-  with 401 independently. If `api_keys=True` is deployed before the `api_keys` migration has run,
-  `POST /logout-all`, password changes/resets, and operator `disable` log a warning and still end
-  sessions or disable the account (using a savepoint).
+  with 401 independently.
 
 ```python
 from fastapi import Depends, FastAPI
@@ -153,7 +153,6 @@ auth = Auth(
     postgres=lambda: db,
     redis_url=lambda: settings().redis_url,
     key_prefix=lambda: "app:auth:",
-    api_keys=True,
 )
 app = FastAPI()
 app.include_router(auth.router, prefix="/api/users")

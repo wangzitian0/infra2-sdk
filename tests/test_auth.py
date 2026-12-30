@@ -47,6 +47,11 @@ USERS = (
     " is_active BOOLEAN NOT NULL, is_superuser BOOLEAN NOT NULL, is_verified BOOLEAN NOT NULL,"
     " display_name TEXT NOT NULL)",
     "CREATE UNIQUE INDEX users_email ON users (lower(email))",
+    "CREATE TABLE api_keys (id {uuid} PRIMARY KEY,"
+    " user_id {uuid} NOT NULL REFERENCES users (id) ON DELETE CASCADE,"
+    " name TEXT NOT NULL, prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,"
+    " scope TEXT, expires_at {ts}, created_at {ts} NOT NULL, revoked_at {ts})",
+    "CREATE INDEX ix_api_keys_user_id ON api_keys (user_id)",
 )
 
 
@@ -66,7 +71,12 @@ class Stores:
             self.database_url = "postgresql://app:secret@db:5432/app"
         self.redis_url = REAL_REDIS or "redis://redis:6379/0"
         for statement in USERS:
-            self.rows(statement.format(uuid="UUID" if REAL_DATABASE else "CHAR(36)"))
+            self.rows(
+                statement.format(
+                    uuid="UUID" if REAL_DATABASE else "CHAR(36)",
+                    ts="TIMESTAMPTZ" if REAL_DATABASE else "TIMESTAMP",
+                )
+            )
 
     def rows(self, sql: str) -> list[tuple[Any, ...]]:
         if REAL_DATABASE:
@@ -1633,19 +1643,8 @@ def test_auth_respects_timeout_options_in_database_url(
         assert "-c idle_in_transaction_session_timeout=60000" not in opts
 
 
-def _enable_api_keys_table(stores: Stores) -> None:
-    uid = "UUID" if REAL_DATABASE else "CHAR(36)"
-    stores.rows(
-        f"CREATE TABLE api_keys (id {uid} PRIMARY KEY, "
-        f"user_id {uid} NOT NULL REFERENCES users (id) ON DELETE CASCADE, "
-        "name TEXT NOT NULL, prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, "
-        "scope TEXT, expires_at TIMESTAMP, created_at TIMESTAMP NOT NULL, revoked_at TIMESTAMP)"
-    )
-    stores.rows("CREATE INDEX ix_api_keys_user_id ON api_keys (user_id)")
-
-
 def _api_key_app(stores: Stores, auth: Auth | None = None, **options: Any) -> tuple[FastAPI, Auth]:
-    auth = auth or _auth(stores, api_keys=True, **options)
+    auth = auth or _auth(stores, **options)
     app = _app(stores, auth)
 
     @app.get("/api/key-only")
@@ -1666,14 +1665,17 @@ def _create_key(
     name: str = "cli",
     scope: str | None = "todos:read",
     password: str = ACCOUNT["password"],
-    expires_at: str | None = None,
+    expires_in_days: Any = None,
+    extra: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
 ) -> Any:
     body: dict[str, Any] = {"name": name, "password": password}
     if scope is not None:
         body["scope"] = scope
-    if expires_at is not None:
-        body["expires_at"] = expires_at
+    if expires_in_days is not None:
+        body["expires_in_days"] = expires_in_days
+    if extra:
+        body.update(extra)
     return client.post("/api/users/api-keys", json=body, headers=headers)
 
 
@@ -1682,7 +1684,6 @@ def test_api_key_lifecycle_create_list_use_and_revoke(
 ) -> None:
     import hashlib
 
-    _enable_api_keys_table(stores)
     caplog.set_level(logging.INFO, logger="infra2_sdk.auth")
     app, _auth_obj = _api_key_app(stores)
     with _browser(app) as ada, _browser(app) as bob, _browser(app) as client:
@@ -1692,7 +1693,7 @@ def test_api_key_lifecycle_create_list_use_and_revoke(
         _login(bob, email="bob@example.com")
 
         # Create returns plaintext key once.
-        created = _create_key(ada, expires_at="2099-01-01T00:00:00Z")
+        created = _create_key(ada, expires_in_days=30)
         assert created.status_code == 201, created.text
         data = created.json()
         raw_key = data["key"]
@@ -1763,7 +1764,6 @@ def test_api_key_lifecycle_create_list_use_and_revoke(
 def test_api_key_refused_by_current_user_and_management_routes(
     stores: Stores, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _enable_api_keys_table(stores)
     app, _auth_obj = _api_key_app(stores)
     redis_gets: list[Any] = []
     real_get = redis.asyncio.Redis.get
@@ -1816,20 +1816,17 @@ def test_api_key_refused_by_current_user_and_management_routes(
         assert client.delete(f"/api/users/api-keys/{key_id}", headers=evil).status_code == 403
 
 
-def test_api_key_create_requires_password_future_expiry_and_rate_limit(stores: Stores) -> None:
-    _enable_api_keys_table(stores)
+def test_api_key_create_requires_password_and_rate_limit(stores: Stores) -> None:
     app, _auth_obj = _api_key_app(stores, login_limit="2/minute")
     with _browser(app) as client:
         _register(client)
         _login(client)
-        assert _create_key(client, expires_at="2000-01-01T00:00:00Z").status_code == 400
         assert _create_key(client, password="wrong horse").status_code == 400
         assert _create_key(client, password="wrong horse").status_code == 400
         assert _create_key(client, password=ACCOUNT["password"]).status_code == 429
 
 
 def test_api_key_expired_and_disabled_user_return_401(stores: Stores) -> None:
-    _enable_api_keys_table(stores)
     app, _auth_obj = _api_key_app(stores)
     with _browser(app) as client:
         _register(client)
@@ -1850,7 +1847,6 @@ def test_api_key_expired_and_disabled_user_return_401(stores: Stores) -> None:
 def test_api_key_revoked_by_password_change_reset_logout_all_operator_and_delete(
     stores: Stores, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _enable_api_keys_table(stores)
     mailed: list[str] = []
 
     class Hooks:
@@ -1932,23 +1928,11 @@ def test_api_key_revoked_by_password_change_reset_logout_all_operator_and_delete
         assert stores.rows("SELECT count(*) FROM api_keys") == [(0,)]
 
 
-def test_api_keys_disabled_by_default_without_table(stores: Stores) -> None:
-    app, _auth_obj = _api_key_app(stores, auth=_auth(stores))
-    with _browser(app) as client:
-        _register(client)
-        _login(client)
-        assert client.get("/api/users/api-keys").status_code == 404
-        assert _create_key(client).status_code == 404
-        with pytest.raises(RuntimeError, match="api_keys=True"):
-            client.get("/api/key-only")
-
-
 def test_create_api_key_refuses_toctou_password_change_or_disable(
     stores: Stores, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import secrets
 
-    _enable_api_keys_table(stores)
     app, _auth_obj = _api_key_app(stores)
     real_token = secrets.token_urlsafe
     other_hash = _hash("changed concurrently")
@@ -1980,7 +1964,6 @@ def test_create_api_key_refuses_toctou_password_change_or_disable(
 def test_logout_all_revokes_api_keys_before_redis_end_all(
     stores: Stores, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _enable_api_keys_table(stores)
     app, _auth_obj = _api_key_app(stores)
     with _browser(app) as client:
         _register(client)
@@ -2037,7 +2020,6 @@ def _run_operator(
 
 def test_outsider_wrong_sign_ins_do_not_lock_signed_in_actions(stores: Stores) -> None:
     """#611: 30 wrong passwords across 3 IPs block new sign-ins, not signed-in confirmations."""
-    _enable_api_keys_table(stores)
     app, _auth_obj = _api_key_app(
         stores,
         login_limit="10/5minutes",
@@ -2120,60 +2102,32 @@ def test_account_login_limit_none_disables_per_account_cap(stores: Stores) -> No
         assert ok.status_code == 204
 
 
-def test_api_keys_enabled_before_migration_allows_logout_all_password_change_and_disable(
-    stores: Stores, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """#612: api_keys=True without api_keys table still ends sessions and disables accounts."""
-    caplog.set_level(logging.WARNING, logger="infra2_sdk.auth")
-    app, auth = _api_key_app(stores)  # Intentionally do NOT create api_keys table.
+def test_startup_fails_fast_when_auth_tables_are_missing(stores: Stores) -> None:
+    """#612: auth.router lifespan raises RuntimeError naming any missing users/api_keys table."""
+    stores.rows("DROP TABLE api_keys")
+    with pytest.raises(RuntimeError, match="api_keys"), _browser(_app(stores)):
+        pass
+
+    stores.rows("DROP TABLE users")
+    with pytest.raises(RuntimeError, match=r"users.*api_keys"), _browser(_app(stores)):
+        pass
+
+
+def test_startup_skips_table_check_when_database_unconfigured(stores: Stores) -> None:
+    """#612: empty database URL skips the startup table check so 503 behavior stays intact."""
+    stores.database_url = ""
+    with _browser(_app(stores)) as client:
+        assert _login(client).status_code == 503
+
+    none_auth = Auth(
+        postgres=lambda: None,
+        redis_url=lambda: "",
+        key_prefix=lambda: "test:none:",
+    )
+    app = FastAPI()
+    app.include_router(none_auth.router, prefix="/api/users")
     with _browser(app) as client:
-        assert _register(client).status_code == 201
-        assert _login(client).status_code == 204
-
-        assert client.post("/api/users/logout-all").status_code == 204
-        assert client.get("/api/private").status_code == 401
-
-        assert _login(client).status_code == 204
-        assert _change(client, ACCOUNT["password"], "a longer secret").status_code == 204
-        assert _login(client, password="a longer secret").status_code == 204
-
-        _run_operator(monkeypatch, auth, "disable", ACCOUNT["email"])
-        assert client.get("/api/private").status_code == 401
-        assert _login(client, password="a longer secret").status_code == 400
-
-        _run_operator(monkeypatch, auth, "enable", ACCOUNT["email"])
-        assert _login(client, password="a longer secret").status_code == 204
-
-    assert "api_keys table missing" in caplog.text
-
-
-def test_pg_42p01_is_tolerated_only_for_missing_api_keys_table(
-    stores: Stores, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#612: PG 42P01 on logout-all is tolerated for api_keys only; other tables still raise."""
-    app, _auth_obj = _api_key_app(stores)
-    real_execute = sqlalchemy.ext.asyncio.AsyncSession.execute
-    relation = 'relation "public.api_keys" does not exist'
-
-    async def fail_update_api_keys(self: Any, stmt: Any, *args: Any, **kwargs: Any) -> Any:
-        if "UPDATE api_keys" in str(stmt):
-            raise sqlalchemy.exc.ProgrammingError(
-                str(stmt), {}, psycopg.errors.UndefinedTable(relation)
-            )
-        return await real_execute(self, stmt, *args, **kwargs)
-
-    with _browser(app) as client:
-        assert _register(client).status_code == 201
-        assert _login(client).status_code == 204
-        monkeypatch.setattr(sqlalchemy.ext.asyncio.AsyncSession, "execute", fail_update_api_keys)
-
-        assert client.post("/api/users/logout-all").status_code == 204
-        assert client.get("/api/private").status_code == 401
-
-        assert _login(client).status_code == 204
-        relation = 'relation "public.other_table" does not exist'
-        with pytest.raises(sqlalchemy.exc.ProgrammingError, match="other_table"):
-            client.post("/api/users/logout-all")
+        assert _login(client).status_code == 503
 
 
 def test_api_key_created_during_operator_disable_does_not_survive_enable(
@@ -2182,7 +2136,6 @@ def test_api_key_created_during_operator_disable_does_not_survive_enable(
     """#612: with the race window held open, no key minted during disable works after enable."""
     import secrets
 
-    _enable_api_keys_table(stores)
     app, auth = _api_key_app(stores)
     real_token = secrets.token_urlsafe
     minted: list[str] = []
@@ -2223,25 +2176,27 @@ def test_api_key_created_during_operator_disable_does_not_survive_enable(
         )
 
 
-def test_api_key_far_expires_at_returns_422_and_stores_no_row(stores: Stores) -> None:
-    """#613: out-of-range expires_at returns 422 before writing any row; normal expiry works."""
-    _enable_api_keys_table(stores)
+def test_api_key_expires_in_days_validation_and_computation(stores: Stores) -> None:
+    """#613: expires_in_days must be strict int in 1..365; caller-sent expires_at is 422."""
+    from datetime import UTC, datetime, timedelta
+
     app, _auth_obj = _api_key_app(stores)
     with _browser(app) as client:
         assert _register(client).status_code == 201
         assert _login(client).status_code == 204
 
-        for bad_expiry in (
-            "9999-12-31T23:59:59-01:00",
-            "0001-01-01T00:00:00+02:00",
-            "1969-12-31T23:59:59Z",
-        ):
-            resp = _create_key(client, expires_at=bad_expiry)
-            assert resp.status_code == 422, (bad_expiry, resp.text)
+        for bad_days in (0, -1, 366, True, False, 30.0, 30.5, "30"):
+            resp = _create_key(client, expires_in_days=bad_days)
+            assert resp.status_code == 422, (bad_days, resp.text)
+        assert _create_key(client, extra={"expires_at": "2099-01-01T00:00:00Z"}).status_code == 422
         assert stores.rows("SELECT count(*) FROM api_keys") == [(0,)]
 
-        ok = _create_key(client, expires_at="2099-01-01T00:00:00Z")
+        before = datetime.now(UTC)
+        ok = _create_key(client, expires_in_days=30)
+        after = datetime.now(UTC)
         assert ok.status_code == 201, ok.text
+        expires = datetime.fromisoformat(ok.json()["expires_at"])
+        assert before + timedelta(days=30) <= expires <= after + timedelta(days=30)
         listed = client.get("/api/users/api-keys")
         assert listed.status_code == 200
         assert len(listed.json()) == 1
@@ -2250,12 +2205,28 @@ def test_api_key_far_expires_at_returns_422_and_stores_no_row(stores: Stores) ->
 def test_auth_metadata_from_env_and_probe_redacts_secrets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#501: Auth exposes metadata, from_env(), and probe() with secret redaction."""
+    """#501: Auth.metadata works on class and instance; from_env() and probe() redact secrets."""
+    import concurrent.futures
+
+    created_executors = 0
+    real_executor = concurrent.futures.ThreadPoolExecutor
+
+    def _count_executor(*args: Any, **kwargs: Any) -> Any:
+        nonlocal created_executors
+        created_executors += 1
+        return real_executor(*args, **kwargs)
+
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", _count_executor)
+    class_meta = Auth.metadata
+    assert created_executors == 0
+    assert list(class_meta.tables) == ["users", "api_keys"]
+
     env = {
         "DATABASE_URL": "postgresql://user:super-secret-db-pw@127.0.0.1:1/app",
         "REDIS_URL": "redis://:super-secret-redis-pw@127.0.0.1:1/0",
     }
-    auth = Auth.from_env(key_prefix="test:auth:", environ=env, api_keys=True)
+    auth = Auth.from_env(key_prefix="test:auth:", environ=env)
+    assert auth.metadata is class_meta
     assert list(auth.metadata.tables) == ["users", "api_keys"]
     users_tbl = auth.metadata.tables["users"]
     assert users_tbl.c.is_active.server_default is not None

@@ -89,12 +89,13 @@ def test_storage_doc_example_compiles(tmp_path: Path) -> None:
 
 
 def test_auth_doc_examples_run_and_declare_metadata(tmp_path: Path) -> None:
-    """`docs/auth.md` examples compile and expose `auth.metadata` (`users`, `api_keys`) (#501)."""
+    """`docs/auth.md` examples compile and expose `Auth.metadata` (`users`, `api_keys`) (#501)."""
     text = (ROOT / "docs/auth.md").read_text(encoding="utf-8")
     assert "CREATE TABLE" not in text
+    assert "api_keys=" not in text
     blocks = re.findall(r"```python\n(.*?)```", text, flags=re.S)
     assert len(blocks) >= 3, "expected public, metadata, and api_key examples in docs/auth.md"
-    metadata_block = next(b for b in blocks if "auth.metadata" in b)
+    metadata_block = next(b for b in blocks if "Auth.metadata" in b)
     driver = (
         "import example\n"
         "tables = list(example.metadata.tables)\n"

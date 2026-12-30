@@ -18,19 +18,19 @@ import hmac
 import importlib
 import logging
 import math
-import re
 import secrets
 import sys
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt
 
 from infra2_sdk._core import ContractModel, redact_value, require_optional
 from infra2_sdk.http import KeyedRateLimiter
@@ -48,8 +48,6 @@ _API_KEY_PREFIX = "i2k_"
 _API_KEY_DISPLAY_CHARS = 8
 _API_KEY_NAME_MAX = 80
 _API_KEY_SCOPE_MAX = 256
-_UTC_MIN = datetime(1970, 1, 1, tzinfo=UTC)
-_UTC_MAX = datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
 # A password hash is slow on purpose and takes 64 MiB: this many run at once.
 _HASH_THREADS = 2
 _REGISTRATION = ("open", "first", "closed")
@@ -78,6 +76,13 @@ class _ApiKeyPrincipal(ContractModel):
     name: str
 
 
+class _AuthMetadata:
+    """Descriptor exposing the SDK ``MetaData`` on both ``Auth`` and its instances."""
+
+    def __get__(self, obj: Any, objtype: type | None = None) -> Any:
+        return _tables()[0].metadata
+
+
 class Auth:
     """The accounts of one App. Include ``router``; guard a route with ``current_user``.
 
@@ -86,26 +91,26 @@ class Auth:
 
     - ``router``: ``POST /register``, ``POST /login``, ``POST /logout``, ``POST /bearer/login``,
       ``POST /bearer/logout``, ``POST /logout-all``, ``GET /me``, ``PATCH /me`` (``display_name``
-      only), ``POST /me/password`` and ``DELETE /me``.
+      only), ``POST /me/password``, ``DELETE /me``, ``POST /api-keys``, ``GET /api-keys``, and
+      ``DELETE /api-keys/{key_id}``. On startup, when a database is configured, it checks that both
+      ``users`` and ``api_keys`` tables exist and raises ``RuntimeError`` naming any missing table.
     - ``current_user``: a dependency that gives the signed-in ``AuthUser`` from the session
       cookie or an ``Authorization: Bearer`` token (never falling back to the cookie when a
       ``Bearer`` header is present). It answers 401 without a session, and 403 to a cookie-backed
       request that changes data and names another origin; ``Bearer`` requests skip the origin check.
       Personal API keys (``i2k_...``) are always refused by ``current_user``.
-    - ``current_api_key``: a dependency (when ``api_keys=True``) that validates an
-      ``Authorization: Bearer i2k_...`` personal API key and returns an object with ``user``,
-      ``scope``, ``key_id`` and ``name``.
+    - ``current_api_key``: a dependency that validates an ``Authorization: Bearer i2k_...``
+      personal API key and returns an object with ``user``, ``scope``, ``key_id`` and ``name``.
     - ``cookie_name``: the session cookie. It is ``Secure`` and ``HttpOnly``.
     - ``library``: the ``FastAPIUsers`` object, for the routers of the library that ``router``
       does not include, such as the reset of a forgotten password.
     - ``metadata``: the SQLAlchemy ``MetaData`` holding the SDK ``users`` and ``api_keys``
-      tables so an App generates migrations from the SDK's own models.
+      tables (accessible on both ``Auth.metadata`` and instances) so an App generates migrations
+      from the SDK's own models.
     - ``from_env(...)``: builds an ``Auth`` wired to ``Postgres.from_env()`` and
       ``Redis.from_env()`` (using ``REDIS_URL`` and ``key_prefix``).
     - ``probe()``: checks both PostgreSQL and Redis and returns a combined ``ProbeResult``.
 
-    ``api_keys`` enables personal API keys (``POST /api-keys``, ``GET /api-keys``,
-    ``DELETE /api-keys/{key_id}`` and ``current_api_key``) backed by the App's ``api_keys`` table.
     ``registration`` is who may sign up: anyone (``open``), only while there is no account
     (``first``), or nobody (``closed``). ``login_limit`` counts attempts for one email from one
     client address, ``account_login_limit`` counts attempts for one email across all client
@@ -115,6 +120,8 @@ class Auth:
     ``hooks`` is a class with methods of the library's ``UserManager``, such as
     ``on_before_delete``.
     """
+
+    metadata = _AuthMetadata()
 
     def __init__(
         self,
@@ -131,7 +138,6 @@ class Auth:
         register_limit: str = "20/hour",
         client_address: Callable[[Any], str] | None = None,
         hooks: type | None = None,
-        api_keys: bool = False,
     ) -> None:
         if postgres is None and database_url is None:
             raise ValueError("pass postgres or database_url")
@@ -161,13 +167,7 @@ class Auth:
             register_limit=register_limit,
             client_address=client_address or _peer,
             hooks=hooks,
-            api_keys=api_keys,
         )
-
-    @property
-    def metadata(self) -> Any:
-        """Return the SQLAlchemy ``MetaData`` defining ``users`` and ``api_keys``."""
-        return _tables()[0].metadata
 
     @classmethod
     def from_env(
@@ -304,19 +304,6 @@ def _is_text(value: str) -> bool:
     return not any("\ud800" <= char <= "\udfff" for char in value)
 
 
-_MISSING_API_KEYS_RE = re.compile(r'(?:"|\.|^|\s)api_keys(?:"|\s|$)')
-_SQLITE_MISSING_API_KEYS_RE = re.compile(r"no such table:\s*(?:main\.)?api_keys(?:\s|$)")
-
-
-def _is_missing_api_keys_table(exc: BaseException) -> bool:
-    """True when a database error reports that the ``api_keys`` table does not exist yet."""
-    orig = getattr(exc, "orig", None)
-    orig_text = str(orig).lower() if orig is not None else str(exc).lower()
-    if getattr(orig, "sqlstate", None) == "42P01" and _MISSING_API_KEYS_RE.search(orig_text):
-        return True
-    return bool(_SQLITE_MISSING_API_KEYS_RE.search(orig_text))
-
-
 def _mark(user: Any) -> str:
     """Changes with the password. A session holds it, so a change ends every earlier session."""
     return hashlib.sha256(user.hashed_password.encode()).hexdigest()[:32]
@@ -414,7 +401,6 @@ def _build(
     register_limit: str,
     client_address: Callable[[Any], str],
     hooks: type | None,
-    api_keys: bool,
 ) -> tuple[Any, Callable[..., Any], Callable[..., Any], Any, Callable[..., Any]]:
     fastapi = require_optional("fastapi", extra="auth")
     forms = require_optional("fastapi.security", extra="auth")
@@ -579,8 +565,6 @@ def _build(
 
     async def revoke_all_api_keys(user_id: uuid.UUID) -> None:
         """Revoke every active personal API key belonging to ``user_id``."""
-        if not api_keys:
-            return
         now = datetime.now(UTC)
         try:
             async with database()() as session:
@@ -594,15 +578,6 @@ def _build(
                     .values(revoked_at=now)
                 )
                 await session.commit()
-        except (sql_errors.OperationalError, sql_errors.ProgrammingError) as exc:
-            if _is_missing_api_keys_table(exc):
-                _LOGGER.warning(
-                    "api_keys table missing; skipped API key revocation for user=%s", user_id
-                )
-                return
-            if not _is_unavailable(exc):
-                raise
-            raise unavailable(exc, resolve_db_url()) from None
         except Exception as exc:
             if not _is_unavailable(exc):
                 raise
@@ -668,23 +643,14 @@ def _build(
                     raise users.exceptions.UserNotExists()
                 user = held
             try:
-                if api_keys and (disabling or (changing_password and not self.upgrading_hash)):
-                    try:
-                        async with self.session.begin_nested():
-                            await self._guard(
-                                self.session.execute(
-                                    sql.update(ApiKey)
-                                    .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
-                                    .values(revoked_at=datetime.now(UTC))
-                                )
-                            )
-                    except (sql_errors.OperationalError, sql_errors.ProgrammingError) as exc:
-                        if not _is_missing_api_keys_table(exc):
-                            raise
-                        _LOGGER.warning(
-                            "api_keys table missing; skipped API key revocation for user=%s",
-                            user.id,
+                if disabling or (changing_password and not self.upgrading_hash):
+                    await self._guard(
+                        self.session.execute(
+                            sql.update(ApiKey)
+                            .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
+                            .values(revoked_at=datetime.now(UTC))
                         )
+                    )
                 return await self._guard(super().update(user, update_dict))
             except sql_errors.IntegrityError as exc:
                 raise refused_by_table(exc) from None
@@ -1060,8 +1026,6 @@ def _build(
 
     async def current_api_key(request: Request) -> _ApiKeyPrincipal:
         """Validate ``Authorization: Bearer i2k_...`` against hashed ``api_keys``."""
-        if not api_keys:
-            raise RuntimeError("pass api_keys=True to Auth to use current_api_key")
         raw_key = extract_bearer(request)
         if not raw_key or not raw_key.startswith(_API_KEY_PREFIX) or not _is_text(raw_key):
             raise HTTPException(401, detail="Unauthorized")
@@ -1097,7 +1061,56 @@ def _build(
             name=key_row.name,
         )
 
-    router = fastapi.APIRouter(tags=["Users"])
+    async def _verify_tables() -> None:
+        db_url = resolve_db_url()
+        if not db_url:
+            return
+        try:
+            async with database()() as session:
+                dialect = session.get_bind().dialect.name
+                missing: list[str] = []
+                for table_name in ("users", "api_keys"):
+                    if dialect == "postgresql":
+                        exists = await session.scalar(
+                            sql.text("SELECT to_regclass(:name)"), {"name": table_name}
+                        )
+                    elif dialect == "sqlite":
+                        exists = await session.scalar(
+                            sql.text(
+                                "SELECT name FROM sqlite_master "
+                                "WHERE type = 'table' AND name = :name"
+                            ),
+                            {"name": table_name},
+                        )
+                    else:
+                        conn = await session.connection()
+                        exists = await conn.run_sync(
+                            lambda sync_conn, name=table_name: sql.inspect(sync_conn).has_table(
+                                name
+                            )
+                        )
+                    if not exists:
+                        missing.append(table_name)
+        except Exception as exc:
+            if _is_unavailable(exc):
+                said = next(iter(str(exc).splitlines()), "")
+                _LOGGER.warning(
+                    "auth startup table check skipped; account store unavailable: %s",
+                    redact_value(said, extra_secrets=(db_url,)),
+                )
+                return
+            raise
+        if missing:
+            raise RuntimeError(
+                f"missing auth table(s): {', '.join(missing)}; run migrations before starting"
+            )
+
+    @asynccontextmanager
+    async def _lifespan(_app: Any) -> AsyncIterator[None]:
+        await _verify_tables()
+        yield
+
+    router = fastapi.APIRouter(tags=["Users"], lifespan=_lifespan)
 
     async def count_sign_up(request: Request) -> None:
         await spend(register_limit, "register", client_address(request))
@@ -1208,166 +1221,151 @@ def _build(
 
     router.include_router(dual_router)
 
-    if api_keys:
+    class ApiKeyCreate(ContractModel):
+        name: _ApiKeyName
+        scope: _ApiKeyScope = None
+        expires_in_days: Annotated[StrictInt, Field(ge=1, le=365)] | None = None
+        password: str = Field(repr=False)
 
-        class ApiKeyCreate(ContractModel):
-            name: _ApiKeyName
-            scope: _ApiKeyScope = None
-            expires_at: datetime | None = None
-            password: str = Field(repr=False)
+    class ApiKeyRead(ContractModel):
+        id: uuid.UUID
+        name: str
+        prefix: str
+        scope: str | None = None
+        expires_at: datetime | None = None
+        created_at: datetime
+        revoked_at: datetime | None = None
 
-            @field_validator("expires_at")
-            @classmethod
-            def _validate_expires_at(cls, value: datetime | None) -> datetime | None:
-                if value is None:
-                    return None
-                try:
-                    utc_val = (
-                        value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    class ApiKeyCreated(BaseModel):
+        model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+
+        id: uuid.UUID
+        name: str
+        prefix: str
+        scope: str | None = None
+        expires_at: datetime | None = None
+        created_at: datetime
+        key: str = Field(repr=False)
+
+    def refuse_api_key(request: Request) -> None:
+        if has_api_key_bearer(request):
+            raise HTTPException(403, detail="API keys cannot manage API keys")
+
+    api_key_router = fastapi.APIRouter(
+        dependencies=[Depends(same_origin_or_bearer), Depends(refuse_api_key)]
+    )
+
+    @api_key_router.post("/api-keys", status_code=201, response_model=ApiKeyCreated)
+    async def create_api_key(
+        payload: ApiKeyCreate, request: Request, user: Signed
+    ) -> ApiKeyCreated:
+        known = await confirmed(request, user, payload.password)
+        now = datetime.now(UTC)
+        expires = (
+            now + timedelta(days=payload.expires_in_days)
+            if payload.expires_in_days is not None
+            else None
+        )
+        raw_key = f"{_API_KEY_PREFIX}{secrets.token_urlsafe(32)}"
+        prefix = raw_key[: len(_API_KEY_PREFIX) + _API_KEY_DISPLAY_CHARS]
+        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        key_row = ApiKey(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            name=payload.name,
+            prefix=prefix,
+            key_hash=key_hash,
+            scope=payload.scope,
+            expires_at=expires,
+            created_at=now,
+            revoked_at=None,
+        )
+        try:
+            async with database()() as session:
+                # Lock the account row and re-check state to close the TOCTOU window
+                # against concurrent password change, disable, or delete.
+                held = (
+                    await session.execute(
+                        sql.select(Account).where(Account.id == user.id).with_for_update()
                     )
-                except (OverflowError, ValueError, OSError) as exc:
-                    raise ValueError("expires_at is out of range") from exc
-                if not (_UTC_MIN <= utc_val <= _UTC_MAX):
-                    raise ValueError("expires_at is out of range")
-                return utc_val
-
-        class ApiKeyRead(ContractModel):
-            id: uuid.UUID
-            name: str
-            prefix: str
-            scope: str | None = None
-            expires_at: datetime | None = None
-            created_at: datetime
-            revoked_at: datetime | None = None
-
-        class ApiKeyCreated(BaseModel):
-            model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
-
-            id: uuid.UUID
-            name: str
-            prefix: str
-            scope: str | None = None
-            expires_at: datetime | None = None
-            created_at: datetime
-            key: str = Field(repr=False)
-
-        def refuse_api_key(request: Request) -> None:
-            if has_api_key_bearer(request):
-                raise HTTPException(403, detail="API keys cannot manage API keys")
-
-        api_key_router = fastapi.APIRouter(
-            dependencies=[Depends(same_origin_or_bearer), Depends(refuse_api_key)]
+                ).scalar_one_or_none()
+                if (
+                    held is None
+                    or not held.is_active
+                    or held.hashed_password != known.hashed_password
+                ):
+                    raise HTTPException(401, detail="Unauthorized")
+                session.add(key_row)
+                await session.commit()
+                await session.refresh(key_row)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if not _is_unavailable(exc):
+                raise
+            raise unavailable(exc, resolve_db_url()) from None
+        _event("api_key_created", user.id)
+        return ApiKeyCreated(
+            id=key_row.id,
+            name=key_row.name,
+            prefix=key_row.prefix,
+            scope=key_row.scope,
+            expires_at=_as_utc(key_row.expires_at),
+            created_at=_as_utc(key_row.created_at) or now,
+            key=raw_key,
         )
 
-        @api_key_router.post("/api-keys", status_code=201, response_model=ApiKeyCreated)
-        async def create_api_key(
-            payload: ApiKeyCreate, request: Request, user: Signed
-        ) -> ApiKeyCreated:
-            expires = _as_utc(payload.expires_at)
-            now = datetime.now(UTC)
-            if expires is not None and expires <= now:
-                raise HTTPException(400, detail="expires_at must be in the future")
-            known = await confirmed(request, user, payload.password)
-            raw_key = f"{_API_KEY_PREFIX}{secrets.token_urlsafe(32)}"
-            prefix = raw_key[: len(_API_KEY_PREFIX) + _API_KEY_DISPLAY_CHARS]
-            key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
-            key_row = ApiKey(
-                id=uuid.uuid4(),
-                user_id=user.id,
-                name=payload.name,
-                prefix=prefix,
-                key_hash=key_hash,
-                scope=payload.scope,
-                expires_at=expires,
-                created_at=datetime.now(UTC),
-                revoked_at=None,
+    @api_key_router.get("/api-keys", response_model=list[ApiKeyRead])
+    async def list_api_keys(user: Signed) -> list[ApiKeyRead]:
+        stmt = (
+            sql.select(ApiKey)
+            .where(ApiKey.user_id == user.id)
+            .order_by(ApiKey.created_at.desc(), ApiKey.id.desc())
+        )
+        try:
+            async with database()() as session:
+                rows = (await session.execute(stmt)).scalars().all()
+        except Exception as exc:
+            if not _is_unavailable(exc):
+                raise
+            raise unavailable(exc, resolve_db_url()) from None
+        return [
+            ApiKeyRead(
+                id=row.id,
+                name=row.name,
+                prefix=row.prefix,
+                scope=row.scope,
+                expires_at=_as_utc(row.expires_at),
+                created_at=_as_utc(row.created_at) or datetime.now(UTC),
+                revoked_at=_as_utc(row.revoked_at),
             )
-            try:
-                async with database()() as session:
-                    # Lock the account row and re-check state to close the TOCTOU window
-                    # against concurrent password change, disable, or delete.
-                    held = (
-                        await session.execute(
-                            sql.select(Account).where(Account.id == user.id).with_for_update()
-                        )
-                    ).scalar_one_or_none()
-                    if (
-                        held is None
-                        or not held.is_active
-                        or held.hashed_password != known.hashed_password
-                    ):
-                        raise HTTPException(401, detail="Unauthorized")
-                    session.add(key_row)
+            for row in rows
+        ]
+
+    @api_key_router.delete("/api-keys/{key_id}", status_code=204, response_model=None)
+    async def revoke_api_key(key_id: uuid.UUID, user: Signed) -> Any:
+        try:
+            async with database()() as session:
+                row = (
+                    await session.execute(
+                        sql.select(ApiKey).where(ApiKey.id == key_id, ApiKey.user_id == user.id)
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    raise HTTPException(404, detail="API key not found")
+                if row.revoked_at is None:
+                    row.revoked_at = datetime.now(UTC)
                     await session.commit()
-                    await session.refresh(key_row)
-            except HTTPException:
+                    _event("api_key_revoked", user.id)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if not _is_unavailable(exc):
                 raise
-            except Exception as exc:
-                if not _is_unavailable(exc):
-                    raise
-                raise unavailable(exc, resolve_db_url()) from None
-            _event("api_key_created", user.id)
-            return ApiKeyCreated(
-                id=key_row.id,
-                name=key_row.name,
-                prefix=key_row.prefix,
-                scope=key_row.scope,
-                expires_at=_as_utc(key_row.expires_at),
-                created_at=_as_utc(key_row.created_at) or now,
-                key=raw_key,
-            )
+            raise unavailable(exc, resolve_db_url()) from None
+        return fastapi.Response(status_code=204)
 
-        @api_key_router.get("/api-keys", response_model=list[ApiKeyRead])
-        async def list_api_keys(user: Signed) -> list[ApiKeyRead]:
-            stmt = (
-                sql.select(ApiKey)
-                .where(ApiKey.user_id == user.id)
-                .order_by(ApiKey.created_at.desc(), ApiKey.id.desc())
-            )
-            try:
-                async with database()() as session:
-                    rows = (await session.execute(stmt)).scalars().all()
-            except Exception as exc:
-                if not _is_unavailable(exc):
-                    raise
-                raise unavailable(exc, resolve_db_url()) from None
-            return [
-                ApiKeyRead(
-                    id=row.id,
-                    name=row.name,
-                    prefix=row.prefix,
-                    scope=row.scope,
-                    expires_at=_as_utc(row.expires_at),
-                    created_at=_as_utc(row.created_at) or datetime.now(UTC),
-                    revoked_at=_as_utc(row.revoked_at),
-                )
-                for row in rows
-            ]
-
-        @api_key_router.delete("/api-keys/{key_id}", status_code=204, response_model=None)
-        async def revoke_api_key(key_id: uuid.UUID, user: Signed) -> Any:
-            try:
-                async with database()() as session:
-                    row = (
-                        await session.execute(
-                            sql.select(ApiKey).where(ApiKey.id == key_id, ApiKey.user_id == user.id)
-                        )
-                    ).scalar_one_or_none()
-                    if row is None:
-                        raise HTTPException(404, detail="API key not found")
-                    if row.revoked_at is None:
-                        row.revoked_at = datetime.now(UTC)
-                        await session.commit()
-                        _event("api_key_revoked", user.id)
-            except HTTPException:
-                raise
-            except Exception as exc:
-                if not _is_unavailable(exc):
-                    raise
-                raise unavailable(exc, resolve_db_url()) from None
-            return fastapi.Response(status_code=204)
-
-        router.include_router(api_key_router)
+    router.include_router(api_key_router)
 
     async def manage(action: str, email: str, *, name: str = "", password: str = "") -> uuid.UUID:
         """What the operator does: ``create``, ``password``, ``disable`` or ``enable``."""
