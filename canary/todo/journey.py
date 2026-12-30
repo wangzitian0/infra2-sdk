@@ -69,6 +69,7 @@ COMPONENT_STEPS = {
     "s3": ("avatar_upload", "avatar_download", "avatar_link", "avatar_delete", "avatar_gone"),
     "llm": ("summary",),
     "prefect": ("remind", "reminder"),
+    "mail": ("remind", "reminder"),
 }
 # The smallest PNG: one pixel.
 PICTURE = base64.b64decode(
