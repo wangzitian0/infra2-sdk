@@ -229,6 +229,7 @@ AUTH = Auth(
     # together.
     register_limit="60/hour",
     hooks=_AccountHooks,
+    api_keys=True,
 )
 
 
@@ -1090,6 +1091,11 @@ async def _observe_account(request: Request) -> AsyncIterator[None]:
     """`_ObservedRoute` for the account routes of the SDK, which it does not build."""
     operation = OPERATIONS.get((request.method, request.url.path))
     if operation is None:
+        route = request.scope.get("route")
+        route_path = getattr(route, "path", "")
+        if route_path and not route_path.startswith("/api/users"):
+            operation = OPERATIONS.get((request.method, f"/api/users{route_path}"))
+    if operation is None:
         yield
         return
     try:
@@ -1224,6 +1230,36 @@ def fastapi_get_my_todos(user: AuthUser = Depends(AUTH.current_user)) -> Respons
     return _run_todo_db(
         lambda: JSONResponse(status_code=200, content=_list_todos_db(owner=user.id))
     )
+
+
+@fastapi_app.get(
+    "/api/key/todos/{todo_id}",
+    tags=["Todos"],
+    response_model=TodoItem,
+    responses={
+        401: {"model": TodoErrorResponse},
+        404: {"model": TodoErrorResponse},
+        503: {"model": TodoErrorResponse},
+    },
+)
+def fastapi_get_todo_by_api_key(
+    todo_id: int, principal: Any = Depends(AUTH.current_api_key)
+) -> Response:
+    """Read one todo belonging to the API key owner."""
+
+    def _do() -> Response:
+        def _read(conn: Any) -> dict[str, Any] | None:
+            todo = _todo_by_id(conn, todo_id)
+            if todo is None or todo["author_id"] != str(principal.user.id):
+                return None
+            return todo
+
+        found = _with_todo_conn(_read)
+        if found is None:
+            return JSONResponse(status_code=404, content={"error": "Todo not found"})
+        return JSONResponse(status_code=200, content=found)
+
+    return _run_todo_db(_do)
 
 
 @fastapi_app.post(

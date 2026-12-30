@@ -52,6 +52,7 @@ FULL_JOURNEY = [
     "avatar_link",
     "avatar_delete",
     "reminder",
+    "api_key_auth",
     "delete_todo",
     "avatar_gone",
     "todo_gone",
@@ -463,10 +464,12 @@ def test_each_route_that_does_something_has_a_name_in_the_table(stack) -> None:
     reads = {
         "/api/todos",
         "/api/todos/mine",
+        "/api/key/todos/{todo_id}",
         "/api/canary/status",
         "/api/auth/me",
         "/api/health",
         "/api/users/me",
+        "/api/users/api-keys",
         "/api/users/me/avatar",
         "/api/users/{user_id}/avatar",
     }

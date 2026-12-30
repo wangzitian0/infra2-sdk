@@ -18,6 +18,8 @@ OPERATIONS: dict[tuple[str, str], str] = {
     ("POST", "/api/users/bearer/login"): "canary_user_signed_in",
     ("POST", "/api/users/bearer/logout"): "canary_user_signed_out",
     ("POST", "/api/users/logout-all"): "canary_user_signed_out_everywhere",
+    ("POST", "/api/users/api-keys"): "canary_api_key_created",
+    ("DELETE", "/api/users/api-keys/{key_id}"): "canary_api_key_revoked",
     ("POST", "/api/users/me/password"): "canary_password_changed",
     ("PATCH", "/api/users/me"): "canary_user_updated",
     ("DELETE", "/api/users/me"): "canary_user_deleted",
