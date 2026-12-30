@@ -10,15 +10,10 @@ from fastapi import FastAPI
 from infra2_sdk.config import EnvironmentManifest, assert_env
 from infra2_sdk.service import ProbeResult, init_service, serve
 from infra2_sdk.storage import Postgres
-from pydantic import BaseModel
 
 from settings import Settings
 
 MANIFEST = EnvironmentManifest.from_model(Settings)
-
-
-class ItemCreate(BaseModel):
-    title: str
 
 
 @functools.cache
@@ -53,20 +48,6 @@ async def list_items() -> list[dict[str, object]]:
         result = await session.execute(select(ITEMS.c.id, ITEMS.c.title).order_by(ITEMS.c.id))
         rows = result.all()
     return [{"id": row[0], "title": row[1]} for row in rows]
-
-
-@app.post("/api/items", status_code=201)
-async def create_item(payload: ItemCreate) -> dict[str, object]:
-    from sqlalchemy import insert
-
-    from schema import ITEMS
-
-    async with get_db().async_session() as session, session.begin():
-        result = await session.execute(
-            insert(ITEMS).values(title=payload.title).returning(ITEMS.c.id, ITEMS.c.title)
-        )
-        row = result.one()
-    return {"id": row[0], "title": row[1]}
 
 
 def validate_startup_environment(environ: Mapping[str, str] | None = None) -> None:

@@ -14,8 +14,7 @@ export interface paths {
         /** List Items */
         get: operations["list_items_api_items_get"];
         put?: never;
-        /** Create Item */
-        post: operations["create_item_api_items_post"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -60,11 +59,6 @@ export interface components {
             /** Ok */
             ok: boolean;
         };
-        /** HTTPValidationError */
-        HTTPValidationError: {
-            /** Detail */
-            detail?: components["schemas"]["ValidationError"][];
-        };
         /**
          * HealthResponse
          * @description Response body of ``/health`` and ``/api/health``.
@@ -108,24 +102,6 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** ItemCreate */
-        ItemCreate: {
-            /** Title */
-            title: string;
-        };
-        /** ValidationError */
-        ValidationError: {
-            /** Context */
-            ctx?: Record<string, never>;
-            /** Input */
-            input?: unknown;
-            /** Location */
-            loc: (string | number)[];
-            /** Message */
-            msg: string;
-            /** Error Type */
-            type: string;
-        };
     };
     responses: never;
     parameters: never;
@@ -153,41 +129,6 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     }[];
-                };
-            };
-        };
-    };
-    create_item_api_items_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ItemCreate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

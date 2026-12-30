@@ -5,7 +5,8 @@
 #   2. Brings up starter/ + starter/web/ on the testkit stand-ins (Postgres + Redis) with
 #      infra2_sdk.auth mounted at /api/auth in a temporary copy outside the repo.
 #   3. Playwright browser journey against http://localhost:<web_port>:
-#      register -> sign in -> add & see item (persists across reload) -> sign out.
+#      anonymous POST /api/items is 401 -> register -> sign in -> authenticated POST /api/items
+#      (persists across reload and renders in UI) -> sign out -> POST /api/items is 401.
 #   4. Forged X-Forwarded-For check through web (/api/auth/login): 10 failed logins with distinct
 #      forged X-Forwarded-For headers return 400, the 11th returns 429 with Retry-After, and a
 #      different email still returns 400.
@@ -130,7 +131,11 @@ anchor = "\ndef main() -> None:\n"
 assert source.count(anchor) == 1, "starter/app.py: one def main() anchor"
 auth_block = """
 import os  # noqa: E402
-from infra2_sdk.auth import Auth  # noqa: E402
+from typing import Annotated  # noqa: E402
+
+from fastapi import Depends  # noqa: E402
+from infra2_sdk.auth import Auth, AuthUser  # noqa: E402
+from pydantic import BaseModel, Field  # noqa: E402
 
 auth = Auth(
     postgres=get_db,
@@ -138,6 +143,27 @@ auth = Auth(
     key_prefix=lambda: "starter-web:auth:",
 )
 app.include_router(auth.router, prefix="/api/auth")
+
+
+class ItemCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/items", status_code=201)
+async def create_item(
+    payload: ItemCreate,
+    _user: Annotated[AuthUser, Depends(auth.current_user)],
+) -> dict[str, object]:
+    from sqlalchemy import insert
+
+    from schema import ITEMS
+
+    async with get_db().async_session() as session, session.begin():
+        result = await session.execute(
+            insert(ITEMS).values(title=payload.title).returning(ITEMS.c.id, ITEMS.c.title)
+        )
+        row = result.one()
+    return {"id": row[0], "title": row[1]}
 """
 # Insert before `def main()` / `if __name__ == "__main__":` so `python app.py` mounts /api/auth.
 app_py.write_text(source.replace(anchor, auth_block + anchor), encoding="utf-8")
@@ -247,6 +273,19 @@ with sync_playwright() as p:
     page.get_by_text("No items yet.").wait_for(timeout=10000)
     page.get_by_role("link", name="Register").wait_for(timeout=10000)
 
+    # Unauthenticated write must be rejected
+    anon_status = page.evaluate(
+        """async () => {
+            const resp = await fetch("/api/items", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ title: "Anon" }),
+            });
+            return resp.status;
+        }"""
+    )
+    assert anon_status == 401, f"expected anonymous POST /api/items 401, got {anon_status}"
+
     # Register
     page.get_by_role("link", name="Register").click()
     page.get_by_label("Display name").fill("Alice")
@@ -263,10 +302,19 @@ with sync_playwright() as p:
     page.get_by_text("Alice").wait_for(timeout=10000)
     page.get_by_role("button", name="Sign out").wait_for(timeout=10000)
 
-    # Create and see item, then confirm persistence across reload
-    page.get_by_label("New item title").fill("Hello Web")
-    page.get_by_role("button", name="Add").click()
-    page.get_by_text("Hello Web").wait_for(timeout=10000)
+    # Authenticated write via session cookie persists across reload and renders in UI
+    created = page.evaluate(
+        """async () => {
+            const resp = await fetch("/api/items", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ title: "Hello Web" }),
+            });
+            return { status: resp.status, body: await resp.json() };
+        }"""
+    )
+    assert created["status"] == 201, f"expected authenticated POST /api/items 201, got {created}"
+    assert created["body"]["title"] == "Hello Web", created
     page.reload(wait_until="networkidle")
     page.get_by_text("Alice").wait_for(timeout=10000)
     page.get_by_text("Hello Web").wait_for(timeout=10000)
@@ -274,6 +322,21 @@ with sync_playwright() as p:
     # Sign out
     page.get_by_role("button", name="Sign out").click()
     page.get_by_role("link", name="Sign in").wait_for(timeout=10000)
+
+    # Signed-out write must be rejected again
+    signed_out_status = page.evaluate(
+        """async () => {
+            const resp = await fetch("/api/items", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ title: "After Logout" }),
+            });
+            return resp.status;
+        }"""
+    )
+    assert signed_out_status == 401, (
+        f"expected signed-out POST /api/items 401, got {signed_out_status}"
+    )
 
     browser.close()
 

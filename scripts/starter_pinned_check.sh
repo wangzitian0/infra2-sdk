@@ -179,17 +179,13 @@ port="${port##*:}"
 [ -n "$port" ] || fail "no host port for the App container"
 echo "::endgroup::"
 
-echo "::group::verify /health, POST /api/items, GET /api/items"
+echo "::group::verify /health, GET /api/items, and POST /api/items rejected"
 code="$(curl -sS --max-time 10 -o "$work/health.json" -w '%{http_code}' "http://127.0.0.1:${port}/health" || true)"
 [ "$code" = 200 ] || fail "GET /health gave HTTP $code, not 200"
 status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("status"))' "$work/health.json")" \
   || fail "GET /health returned invalid JSON: $(cat "$work/health.json" 2>/dev/null || true)"
 [ "$status" = healthy ] || fail "GET /health body status is '$status', not 'healthy': $(cat "$work/health.json")"
 echo "GET /health: HTTP 200, status healthy"
-
-code="$(curl -sS --max-time 10 -X POST -H 'Content-Type: application/json' -d '{"title":"pinned"}' -o "$work/created.json" -w '%{http_code}' "http://127.0.0.1:${port}/api/items" || true)"
-[ "$code" = 201 ] || fail "POST /api/items gave HTTP $code, not 201: $(cat "$work/created.json" 2>/dev/null || true)"
-echo "POST /api/items: HTTP 201 $(cat "$work/created.json")"
 
 code="$(curl -sS --max-time 10 -o "$work/items.json" -w '%{http_code}' "http://127.0.0.1:${port}/api/items" || true)"
 [ "$code" = 200 ] || fail "GET /api/items gave HTTP $code, not 200: $(cat "$work/items.json" 2>/dev/null || true)"
@@ -198,10 +194,14 @@ import json
 import sys
 
 data = json.load(open(sys.argv[1], encoding="utf-8"))
-expected = [{"id": 1, "title": "pinned"}]
+expected = []
 if data != expected:
     raise SystemExit(f"expected {expected!r}, got {data!r}")
 PY
-echo 'GET /api/items: HTTP 200 [{"id": 1, "title": "pinned"}]'
+echo 'GET /api/items: HTTP 200 []'
+
+code="$(curl -sS --max-time 10 -X POST -H 'Content-Type: application/json' -d '{"title":"pinned"}' -o "$work/created.json" -w '%{http_code}' "http://127.0.0.1:${port}/api/items" || true)"
+[ "$code" = 405 ] || fail "POST /api/items gave HTTP $code, not 405: $(cat "$work/created.json" 2>/dev/null || true)"
+echo "POST /api/items: HTTP 405 (read-only starter)"
 echo "::endgroup::"
 echo "starter-pinned: passed (${tag})"

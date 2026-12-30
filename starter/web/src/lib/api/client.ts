@@ -7,12 +7,7 @@ type Json<Answer> = Answer extends { content: { "application/json": infer Body }
 type Answer<Operation> = Operation extends { responses: infer Responses }
   ? Json<Responses[Extract<keyof Responses, 200 | 201 | 204>]>
   : never;
-type Body<Operation> = Operation extends { requestBody: { content: { "application/json": infer Sent } } }
-  ? Sent
-  : never;
-
 export type ItemRecord = Answer<paths["/api/items"]["get"]>[number];
-export type ItemCreate = Body<paths["/api/items"]["post"]>;
 
 export interface AuthUser {
   id: string;
@@ -58,15 +53,6 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
 export async function listItems(): Promise<ItemRecord[]> {
   const response = await request("/api/items");
   return (await response.json()) as ItemRecord[];
-}
-
-export async function createItem(payload: ItemCreate): Promise<ItemRecord> {
-  const response = await request("/api/items", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return (await response.json()) as ItemRecord;
 }
 
 export async function getAuthState(): Promise<AuthState> {
