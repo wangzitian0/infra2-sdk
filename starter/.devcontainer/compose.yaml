@@ -1,6 +1,6 @@
 services:
   dev:
-    image: ${TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v4.19.7}
+    image: ${TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v4.19.8}
     command: ["sleep", "infinity"]
     init: true
     volumes:
