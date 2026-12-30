@@ -9,7 +9,7 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 - **`config` / `testkit` / `docs`**: added `EnvironmentTier.SANDBOX` (`ENVIRONMENT=sandbox`, treated
   alongside `local_dev` and `local_test` for local CORS, code defaults, and non-deployed clamping)
   and `python -m infra2_sdk.testkit sandbox {up|down|env|list|reap}` with isolated dynamic host
-  ports, isolated Compose project names (`infra2-sbx-<id>`), and a 2-hour TTL reaper (#649, #653).
+  ports, isolated Compose project names (`infra2-sandbox-<id>`), and a 2-hour TTL reaper (#649, #653).
 
 ### Fixed
 
@@ -33,6 +33,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   (without bypassing failing `TypeDecorator.process_bind_param` errors) while failing closed with
   `predicate not compared` on unrenderable index predicates (#646, #661); and removed unused
   internal schema-gate shims to keep `_schema_gate.py` below `2,066` lines (#489, #658).
+- **Incompatible**: `assert_env` and `python -m infra2_sdk.config assert` now enforce
+  `shared_env.yaml` co-required variable rules (`requires` and `requires_when`) whenever any
+  variable in an optional shared group is set (#634, #657). Apps setting `LLM_API_KEY` (or
+  `LLM_BASE_URL` / `LLM_*_MODEL`) must also bind `LLM_PROVIDER` (and `LLM_BASE_URL` when
+  `LLM_PROVIDER=openai-compatible`); apps setting `OPENPANEL_CLIENT_ID` must also set
+  `OPENPANEL_API_URL`; and partial `GOOGLE_OAUTH_CLIENT_*` / `GITHUB_OAUTH_CLIENT_*` configs fail
+  `assert_env` (while `Auth.from_env` logs a `WARNING`). Completely unset optional groups still
+  boot normally.
 - **`config` / `llm` / `auth` / `docs`**: declared co-required shared variable rules (`requires`
   and `requires_when`) once in `shared_env.yaml` and enforced them from a single evaluator across
   `assert_env` and `LlmSettings.from_env` (with a startup warning in `Auth.from_env` on incomplete
