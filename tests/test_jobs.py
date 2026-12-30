@@ -11,7 +11,6 @@ import signal
 import socket
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,7 +30,6 @@ from prefect.exceptions import ObjectNotFound
 from prefect.states import Scheduled
 
 from infra2_sdk.jobs import Jobs, JobSchedule
-from infra2_sdk.telemetry import Telemetry
 
 
 def test_from_env_requires_api_url_and_queue_and_never_falls_back(monkeypatch) -> None:
@@ -117,199 +115,31 @@ def test_in_process_queue_and_run_with_at_start_and_no_server() -> None:
     assert events == ["start", "work:1", "work:4"]
 
 
-def test_sync_handler_timeout_fails_promptly_and_frees_slot(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    started = threading.Event()
-    release = threading.Event()
-    finished = threading.Event()
-    observed: dict[str, Any] = {}
-    events: list[str] = []
-    logger = logging.getLogger("test.jobs.sync")
+def test_plain_sync_handler_rejected_at_start() -> None:
+    async def handle_ok(_payload: dict[str, str]) -> None:
+        return None
 
-    def handle_blocking(payload: dict[str, str]) -> None:
-        observed["thread_is_main"] = threading.current_thread() is threading.main_thread()
-        observed["thread_daemon"] = threading.current_thread().daemon
-        observed["payload"] = payload
-        logger.warning("sync-blocking-started")
-        started.set()
-        release.wait(timeout=5.0)
-        finished.set()
+    def handle_plain(_payload: dict[str, str]) -> None:
+        return None
 
-    def handle_fast(payload: dict[str, str]) -> None:
-        events.append(f"fast:{payload['id']}:blocked={not finished.is_set()}")
+    with pytest.raises(TypeError, match="plain_sync"):
+        Jobs.in_process(
+            "sync-refuse-ctor",
+            handlers={"ok": handle_ok, "plain_sync": handle_plain},  # type: ignore[dict-item]
+        )
 
-    jobs = Jobs.in_process("sync-timeout")
-    slow_id = jobs.enqueue_sync("blocking", {"job": "slow"})
-    jobs.enqueue_sync("fast", {"id": "next"})
+    with pytest.raises(TypeError, match="plain_sync"):
+        Jobs.in_process("sync-refuse-run").run(
+            {"ok": handle_ok, "plain_sync": lambda p: None}  # type: ignore[dict-item]
+        )
 
-    t0 = time.monotonic()
-    try:
-        with Telemetry.init("sync-timeout-test"):
-            jobs.run(
-                {"blocking": handle_blocking, "fast": handle_fast},
-                timeouts={"blocking": 0.1, "fast": 2.0},
-            )
-        elapsed = time.monotonic() - t0
-    finally:
-        release.set()
-
-    assert started.is_set()
-    assert elapsed < 1.5, f"sync timeout blocked event loop: {elapsed:.2f}s"
-    assert observed["thread_is_main"] is False
-    assert observed["thread_daemon"] is True
-    assert observed["payload"] == {"job": "slow"}
-    # Next job ran immediately while the timed-out sync thread was still blocked.
-    assert events == ["fast:next:blocked=True"]
-
-    log_lines = [
-        json.loads(line)
-        for line in capsys.readouterr().out.splitlines()
-        if line.strip().startswith("{")
-    ]
-    handler_log = next(line for line in log_lines if line["message"] == "sync-blocking-started")
-    assert handler_log["kind"] == "blocking"
-    assert handler_log["run_id"] == slow_id
-    timeout_log = next(line for line in log_lines if "job timed out" in line["message"])
-    assert timeout_log["kind"] == "blocking"
-    assert timeout_log["run_id"] == slow_id
-
-    # Immediate in-process mode also raises TimeoutError promptly and frees the caller.
-    release_immediate = threading.Event()
-    finished_immediate = threading.Event()
-    immediate_seen: list[str] = []
-
-    def handle_blocking_immediate(_payload: dict[str, str]) -> None:
-        release_immediate.wait(timeout=5.0)
-        finished_immediate.set()
-
-    def handle_ok_immediate(payload: dict[str, str]) -> None:
-        immediate_seen.append(f"{payload['id']}:blocked={not finished_immediate.is_set()}")
-
-    immediate = Jobs.in_process(
-        "sync-timeout-immediate",
-        handlers={"blocking": handle_blocking_immediate, "ok": handle_ok_immediate},
-        timeouts={"blocking": 0.1, "ok": 2.0},
-    )
-    t1 = time.monotonic()
-    try:
-        with pytest.raises(TimeoutError, match="timed out"):
-            immediate.enqueue_sync("blocking", {})
-        assert time.monotonic() - t1 < 1.5
-        immediate.enqueue_sync("ok", {"id": "after"})
-    finally:
-        release_immediate.set()
-    assert immediate_seen == ["after:blocked=True"]
+    with pytest.raises(TypeError, match="plain_sync"):
+        Jobs(queue="sync-refuse-prefect", api_url="http://127.0.0.1:4299/api").run(
+            {"plain_sync": lambda p: None}  # type: ignore[dict-item]
+        )
 
 
-def test_sync_handler_within_timeout_completes_and_propagates_errors() -> None:
-    seen: list[dict[str, str]] = []
-
-    def handle_ok(payload: dict[str, str]) -> str:
-        seen.append(payload)
-        return f"done:{payload['item']}"
-
-    def handle_boom(_payload: dict[str, str]) -> None:
-        raise RuntimeError("sync boom")
-
-    def handle_returns_coro(payload: dict[str, str]) -> Any:
-        async def _inner() -> str:
-            await asyncio.sleep(0.5)
-            return f"coro:{payload['item']}"
-
-        return _inner()
-
-    immediate = Jobs.in_process(
-        "sync-ok-immediate",
-        handlers={"ok": handle_ok, "boom": handle_boom, "coro": handle_returns_coro},
-        timeouts={"ok": 2.0, "boom": 2.0, "coro": 0.05},
-    )
-    assert immediate.enqueue_sync("ok", {"item": "7"})
-
-    with pytest.raises(RuntimeError, match="sync boom"):
-        immediate.enqueue_sync("boom", {})
-
-    t0 = time.monotonic()
-    with pytest.raises(TimeoutError, match="timed out"):
-        immediate.enqueue_sync("coro", {"item": "x"})
-    assert time.monotonic() - t0 < 0.5
-    assert seen == [{"item": "7"}]
-
-    jobs = Jobs.in_process("sync-ok")
-    jobs.enqueue_sync("ok", {"item": "8"})
-    jobs.run({"ok": handle_ok}, timeouts={"ok": 2.0})
-    assert seen == [{"item": "7"}, {"item": "8"}]
-
-
-def test_in_process_sync_handler_stopiteration_fails_cleanly_and_redacts(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    fake_bearer = "sk-stopiter-secret-123456"
-    seen: list[str] = []
-
-    def handle_empty_iter(_payload: dict[str, str]) -> None:
-        next(iter([]))
-
-    def handle_secret_stopiter(_payload: dict[str, str]) -> None:
-        raise StopIteration(f"failed auth Bearer {fake_bearer}")
-
-    def handle_ok(payload: dict[str, str]) -> None:
-        seen.append(payload["id"])
-
-    immediate = Jobs.in_process(
-        "sync-stopiter-immediate",
-        handlers={
-            "empty": handle_empty_iter,
-            "secret": handle_secret_stopiter,
-            "ok": handle_ok,
-        },
-        timeouts={"empty": 2.0, "secret": 2.0, "ok": 2.0},
-    )
-
-    with caplog.at_level(logging.ERROR, logger="infra2_sdk.jobs"):
-        t0 = time.monotonic()
-        with pytest.raises(RuntimeError) as empty_info:
-            immediate.enqueue_sync("empty", {})
-        assert time.monotonic() - t0 < 1.0
-        assert str(empty_info.value) == "StopIteration"
-        assert empty_info.value.__cause__ is None
-        assert empty_info.value.__context__ is None
-        assert empty_info.value.__suppress_context__ is True
-
-        t1 = time.monotonic()
-        with pytest.raises(RuntimeError) as secret_info:
-            immediate.enqueue_sync("secret", {})
-        assert time.monotonic() - t1 < 1.0
-        assert "StopIteration" in str(secret_info.value)
-        assert fake_bearer not in str(secret_info.value)
-        assert secret_info.value.__cause__ is None
-        assert secret_info.value.__context__ is None
-        assert secret_info.value.__suppress_context__ is True
-
-        immediate.enqueue_sync("ok", {"id": "after-immediate"})
-
-    joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
-    assert fake_bearer not in joined_logs
-    assert "StopIteration" in joined_logs
-
-    queued = Jobs.in_process("sync-stopiter-queued")
-    queued.enqueue_sync("empty", {})
-    queued.enqueue_sync("secret", {})
-    queued.enqueue_sync("ok", {"id": "after-queued"})
-    t2 = time.monotonic()
-    queued.run(
-        {
-            "empty": handle_empty_iter,
-            "secret": handle_secret_stopiter,
-            "ok": handle_ok,
-        },
-        timeouts={"empty": 2.0, "secret": 2.0, "ok": 2.0},
-    )
-    assert time.monotonic() - t2 < 1.0
-    assert seen == ["after-immediate", "after-queued"]
-
-
-def test_async_handler_timeout_and_success_unchanged() -> None:
+def test_async_handler_timeout_frees_slot_and_within_limit_completes() -> None:
     seen: list[str] = []
 
     async def handle_fast(payload: dict[str, str]) -> str:
@@ -320,17 +150,30 @@ def test_async_handler_timeout_and_success_unchanged() -> None:
     async def handle_slow(_payload: dict[str, str]) -> None:
         await asyncio.sleep(2.0)
 
-    jobs = Jobs.in_process(
+    immediate = Jobs.in_process(
         "async-check",
         handlers={"fast": handle_fast, "slow": handle_slow},
         timeouts={"fast": 1.0, "slow": 0.05},
     )
-    assert jobs.enqueue_sync("fast", {"id": "a1"})
+    assert immediate.enqueue_sync("fast", {"id": "a1"})
     t0 = time.monotonic()
     with pytest.raises(TimeoutError, match="timed out"):
-        jobs.enqueue_sync("slow", {})
+        immediate.enqueue_sync("slow", {})
     assert time.monotonic() - t0 < 0.5
-    assert seen == ["a1"]
+    # Slot is free after timeout.
+    assert immediate.enqueue_sync("fast", {"id": "a2"})
+    assert seen == ["a1", "a2"]
+
+    queued = Jobs.in_process("async-queued")
+    queued.enqueue_sync("slow", {})
+    queued.enqueue_sync("fast", {"id": "a3"})
+    t1 = time.monotonic()
+    queued.run(
+        {"fast": handle_fast, "slow": handle_slow},
+        timeouts={"fast": 1.0, "slow": 0.05},
+    )
+    assert time.monotonic() - t1 < 0.5
+    assert seen == ["a1", "a2", "a3"]
 
 
 def test_schedule_validation_and_duplicate_or_missing_handler_rejected() -> None:
@@ -345,15 +188,21 @@ def test_schedule_validation_and_duplicate_or_missing_handler_rejected() -> None
     with pytest.raises(ValueError):
         JobSchedule(kind="sweep", cron="0 * * * *", timezone="Not/A_Zone")
 
+    async def _noop(_payload: dict[str, str]) -> None:
+        return None
+
     jobs = Jobs.in_process("sched-check")
     with pytest.raises(ValueError, match="no handler"):
         jobs.run({}, schedules=(sched,))
     with pytest.raises(ValueError, match="duplicate schedule kind"):
-        jobs.run({"sweep": lambda _p: None}, schedules=(sched, sched))
+        jobs.run({"sweep": _noop}, schedules=(sched, sched))
 
 
 def test_naive_scheduled_time_is_rejected() -> None:
-    jobs = Jobs.in_process("tz-check", handlers={"ping": lambda _p: None})
+    async def _ping(_payload: dict[str, str]) -> None:
+        return None
+
+    jobs = Jobs.in_process("tz-check", handlers={"ping": _ping})
     with pytest.raises(ValueError, match="timezone-aware"):
         jobs.enqueue_sync("ping", {}, at=datetime(2026, 12, 29, 12, 0, 0))
 
@@ -582,11 +431,14 @@ def test_worker_stale_cleanup_late_run_skip_and_concurrent_cancel(
     monkeypatch.setattr(pf_orch, "PrefectClient", _FakeClient)
     monkeypatch.setattr(pf_runner, "Runner", _FakeRunner)
 
+    async def _handle_tick(p: dict[str, str]) -> None:
+        handled.append(("tick", p))
+
     sched = JobSchedule(kind="tick", cron="* * * * *", timezone="America/New_York")
     jobs = Jobs(queue="app", api_url="http://127.0.0.1:4299/api")
     with caplog.at_level(logging.WARNING, logger="infra2_sdk.jobs"):
         jobs.run(
-            {"tick": lambda p: handled.append(("tick", p))},
+            {"tick": _handle_tick},
             at_start=lambda: started_flag.append(True),
             schedules=(sched,),
         )
@@ -640,16 +492,16 @@ def test_handler_exception_redaction_in_process_and_plain_error_preserved(
             super().__init__(message)
             self.raw_response = f"Bearer {fake_bearer}"
 
-    def handle_leaky(_payload: dict[str, str]) -> None:
+    async def handle_leaky(_payload: dict[str, str]) -> None:
         raise RuntimeError(
             f"failed auth Bearer {fake_bearer} and "
             f"postgresql://appuser:{fake_db_secret}@db.internal:5432/app"
         )
 
-    def handle_custom(_payload: dict[str, str]) -> None:
+    async def handle_custom(_payload: dict[str, str]) -> None:
         raise _LeakyError(f"upstream failed with Bearer {fake_bearer}")
 
-    def handle_plain(_payload: dict[str, str]) -> None:
+    async def handle_plain(_payload: dict[str, str]) -> None:
         raise ValueError("plain failure detail")
 
     jobs = Jobs.in_process(
@@ -739,12 +591,15 @@ def test_irregular_weekday_cron_and_dst_lateness_via_public_api(monkeypatch) -> 
     monkeypatch.setattr(pf_runner, "Runner", _FakeRunner)
     monkeypatch.setattr("infra2_sdk.jobs.datetime", _FakeDateTime)
 
+    async def _handle_case(p: dict[str, str]) -> None:
+        handled.append(p["case"])
+
     weekday = JobSchedule(kind="weekday", cron="0 9 * * 1-5", timezone="UTC")
     dst_daily = JobSchedule(kind="daily_ny", cron="0 9 * * *", timezone="America/New_York")
     Jobs(queue="cronq", api_url="http://127.0.0.1:4299/api").run(
         {
-            "weekday": lambda p: handled.append(p["case"]),
-            "daily_ny": lambda p: handled.append(p["case"]),
+            "weekday": _handle_case,
+            "daily_ny": _handle_case,
         },
         schedules=(weekday, dst_daily),
     )
@@ -831,7 +686,10 @@ def test_cancel_all_before_aenter_is_safe(monkeypatch) -> None:
     monkeypatch.setattr(pf_orch, "PrefectClient", _NoopClient)
     monkeypatch.setattr(pf_runner, "Runner", _BareRunner)
 
-    Jobs(queue="bare", api_url="http://127.0.0.1:4299/api").run({"noop": lambda _p: None})
+    async def _noop(_payload: dict[str, str]) -> None:
+        return None
+
+    Jobs(queue="bare", api_url="http://127.0.0.1:4299/api").run({"noop": _noop})
 
 
 # ---------------------------------------------------------------------------
@@ -1709,60 +1567,3 @@ if __name__ == "__main__":
                 active -= 1
         assert max_active == 1, f"overlapping executions observed: {lines}"
         assert not any("enter:r2:" in ln for ln in lines)
-
-
-def test_live_temp_prefect_sync_stopiteration_fails_and_next_job_completes(
-    tmp_path: Path,
-) -> None:
-    queue = f"live-stopiter-{uuid.uuid4().hex[:8]}"
-    marker_dir = tmp_path / "markers"
-    marker_dir.mkdir()
-
-    with _temp_prefect_server(tmp_path) as server:
-        jobs = Jobs(queue=queue, api_url=server.api_url)
-        proc = _start_worker(
-            tmp_path,
-            server.api_url,
-            queue,
-            f"""
-from pathlib import Path
-from infra2_sdk.jobs import Jobs
-
-MARKER_DIR = Path({str(marker_dir)!r})
-
-def handle_stopiter(_payload: dict[str, str]) -> None:
-    next(iter([]))
-
-def handle_ok(payload: dict[str, str]) -> None:
-    (MARKER_DIR / payload["token"]).write_text("done", encoding="utf-8")
-
-if __name__ == "__main__":
-    Jobs.from_env().run(
-        {{"stopiter": handle_stopiter, "ok": handle_ok}},
-        query_seconds=0.5,
-        limit=1,
-    )
-""",
-        )
-        try:
-            assert _wait_until(jobs.registered, timeout=60.0)
-            stop_id = asyncio.run(jobs.enqueue("stopiter", {}))
-            ok_id = asyncio.run(jobs.enqueue("ok", {"token": "after-stopiter"}))
-
-            t0 = time.monotonic()
-            assert _wait_until(
-                lambda: (
-                    asyncio.run(_read_flow_run_state(server.api_url, stop_id)) == "FAILED"
-                    and asyncio.run(_read_flow_run_state(server.api_url, ok_id)) == "COMPLETED"
-                ),
-                timeout=25.0,
-            ), "StopIteration job hung or blocked next job"
-            assert time.monotonic() - t0 < 25.0
-
-            stop_run = asyncio.run(_read_flow_run_full(server.api_url, stop_id))
-            stop_msg = str(stop_run.state.message or "")
-            assert "StopIteration" in stop_msg
-            assert "interacts badly" not in stop_msg
-            assert (marker_dir / "after-stopiter").read_text(encoding="utf-8") == "done"
-        finally:
-            _stop_worker(proc)

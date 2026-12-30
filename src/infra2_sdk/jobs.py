@@ -17,7 +17,6 @@ Two deployments keep ad-hoc jobs and cron schedules isolated:
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import inspect
 import logging
 import os
@@ -29,7 +28,7 @@ import urllib.request
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal, Self
 from zoneinfo import ZoneInfo
@@ -58,7 +57,7 @@ _DEFAULT_QUERY_SECONDS = 1.0
 # do not stampede a single-writer SQLite Prefect server into HTTP 503 contention.
 _DEFAULT_ENQUEUE_CONCURRENCY = 4
 
-JobHandler = Callable[[dict[str, str]], Awaitable[Any] | Any]
+JobHandler = Callable[[dict[str, str]], Awaitable[Any]]
 
 _CACHE_LOCK = threading.Lock()
 _DEPLOYMENT_CACHE: dict[tuple[str, str], Any] = {}
@@ -222,61 +221,13 @@ async def _ensure_queue_deployment(
         return deployment_id
 
 
-async def _run_sync_in_daemon_thread(
-    handler: Callable[[dict[str, str]], Any],
-    payload: dict[str, str],
-    *,
-    kind: str,
-) -> Any:
-    """Run a plain sync handler on a daemon thread wired back to an ``asyncio.Future``."""
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future[Any] = loop.create_future()
-    ctx = contextvars.copy_context()
-
-    def _set_result(value: Any) -> None:
-        if not future.done():
-            future.set_result(value)
-        elif inspect.iscoroutine(value):
-            value.close()
-
-    def _set_exception(exc: BaseException) -> None:
-        if future.done():
-            return
-        # Python 3.11/3.12 raise TypeError inside Future.set_exception(StopIteration) without
-        # marking the future done, hanging `await future` forever (and 3.13 drops the message).
-        target: BaseException = exc
-        if isinstance(exc, StopIteration):
-            detail = str(exc)
-            target = RuntimeError(f"StopIteration: {detail}" if detail else "StopIteration")
-        try:
-            future.set_exception(target)
-        except (TypeError, RuntimeError) as err:
-            if not future.done():
-                future.set_exception(RuntimeError(f"{type(exc).__name__}: {err}"))
-
-    def _target() -> None:
-        try:
-            result = ctx.run(handler, payload)
-        except BaseException as exc:
-            if not loop.is_closed():
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(_set_exception, exc)
-        else:
-            delivered = False
-            if not loop.is_closed():
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(_set_result, result)
-                    delivered = True
-            if not delivered and inspect.iscoroutine(result):
-                result.close()
-
-    thread = threading.Thread(
-        target=_target,
-        name=f"infra2-sdk-job-{kind}",
-        daemon=True,
-    )
-    thread.start()
-    return await future
+def _validate_handlers(handlers: Mapping[str, JobHandler]) -> dict[str, JobHandler]:
+    """Copy handler mapping and reject any handler that is not an ``async def`` coroutine."""
+    handler_map = dict(handlers)
+    for kind, handler in handler_map.items():
+        if not inspect.iscoroutinefunction(handler):
+            raise TypeError(f"job handler for kind {kind!r} must be async def")
+    return handler_map
 
 
 def _sanitize_handler_exception(kind: str, exc: Exception) -> Exception:
@@ -309,20 +260,13 @@ async def _invoke_handler(
     if handler is None:
         LOGGER.error("unknown job kind: %s", kind)
         raise ValueError(f"unknown job kind: {kind!r}")
+    if not inspect.iscoroutinefunction(handler):
+        raise TypeError(f"job handler for kind {kind!r} must be async def")
     timeout = timeouts.get(kind)
-
-    async def _call() -> Any:
-        if inspect.iscoroutinefunction(handler):
-            return await handler(payload)
-        result = await _run_sync_in_daemon_thread(handler, payload, kind=kind)
-        if inspect.isawaitable(result):
-            return await result
-        return result
-
     sanitized: Exception | None = None
     if timeout is not None:
         try:
-            return await asyncio.wait_for(_call(), timeout=timeout)
+            return await asyncio.wait_for(handler(payload), timeout=timeout)
         except TimeoutError:
             LOGGER.error("job timed out: kind=%s timeout_seconds=%s", kind, timeout)
             sanitized = TimeoutError(f"job {kind!r} timed out after {timeout}s")
@@ -330,7 +274,7 @@ async def _invoke_handler(
             sanitized = _sanitize_handler_exception(kind, exc)
     else:
         try:
-            return await _call()
+            return await handler(payload)
         except Exception as exc:  # noqa: BLE001 - scrub before leaving handler boundary
             sanitized = _sanitize_handler_exception(kind, exc)
     raise sanitized from None
@@ -667,7 +611,9 @@ class Jobs(ContractModel):
             for kind, sec in (timeouts or {}).items()
         }
         instance = cls(queue=queue, api_url="", mode="in_process")
-        instance._in_process_handlers = dict(handlers) if handlers is not None else None
+        instance._in_process_handlers = (
+            _validate_handlers(handlers) if handlers is not None else None
+        )
         instance._in_process_timeouts = validated_timeouts
         return instance
 
@@ -816,7 +762,7 @@ class Jobs(ContractModel):
         retrying, removes stale ``<queue>-sched-*`` deployments, and cancels running jobs
         concurrently on ``SIGTERM``.
         """
-        handler_map = dict(handlers)
+        handler_map = _validate_handlers(handlers)
         timeout_map = {
             kind: validate_positive_float(sec, label=f"timeout for {kind!r}")
             for kind, sec in (timeouts or {}).items()
