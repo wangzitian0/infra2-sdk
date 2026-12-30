@@ -25,7 +25,6 @@ from infra2_sdk.config import (
     assert_env,
     resolve_tier,
 )
-from infra2_sdk.delivery import CheckRow, RuntimeHooksManifest
 from infra2_sdk.http import create_http_client
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent
 from infra2_sdk.service import ProbeResult, init_service
@@ -234,28 +233,7 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
             llm_srv.shutdown()
             llm_srv.server_close()
 
-        # 7. delivery: manifest + resolve_cells + poll CLI reject leaked secrets & resolve cells.
-        hooks_manifest = RuntimeHooksManifest(
-            service="chain-svc",
-            required_env=("APP_URL",),
-            checks=(
-                CheckRow(id="smoke", argv=("echo", "ok"), needs=("running_service",)),
-                CheckRow(
-                    id="scheduled_audit",
-                    argv=("echo", "audit"),
-                    needs=("running_service",),
-                    cells={
-                        "remove": {
-                            "preview.post": {"reason": "schedule only"},
-                            "staging.post": {"reason": "schedule only"},
-                            "prod.post": {"reason": "schedule only"},
-                        }
-                    },
-                ),
-            ),
-        )
-        assert "staging.operation" in hooks_manifest.checks[0].resolve_cells()
-        assert hooks_manifest.checks[1].resolve_cells() == ("scheduled_audit",)
+        # 7. delivery: the poll CLI keeps a secret of the URL out of its output.
         poll_proc = subprocess.run(
             [
                 sys.executable,

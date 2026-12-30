@@ -1,11 +1,9 @@
 """The Canary Todo on its own stack: the integration check of the App (#324).
 
-`python -m infra2_sdk.delivery run ci.pre --manifest canary/todo/runtime-hooks.manifest.json`
-runs it as the check `stack` (or run `python3 canary/todo/stack_check.py` directly).
-From the repository root:
+CI runs it, from the repository root: `python3 canary/todo/stack_check.py`.
 
 1. Set `INFRA_SERVICE_ID` to the `service` of the hooks manifest, as infra2 sets the service
-   key in each App container and hook environment. The App and the gates read it.
+   key in each App container. The App and its gate read it.
    Start `canary/todo/compose.yaml` with `docker compose` or `podman compose`: the App
    template of the testkit (the stand-ins PostgreSQL, Redis, S3, an OpenTelemetry Collector,
    OpenPanel, the model and Prefect, then the SDK's check of them) and the App (its start
@@ -17,10 +15,8 @@ From the repository root:
    the LLM summary and its SSE stream, `journey.py --read-only` in the image, the worker,
    `alembic check`, `delivery check-schema`, and what the stand-ins received: OTLP signals by
    service name, OpenPanel events, model calls.
-3. Run the checks after a deploy against the stack, as in a preview: the command line of
-   `smoke`, a default check of the SDK (the platform runs it; `delivery run` refuses an
-   operation cell), and `delivery run preview.post --app-url ...` (the default check `health`,
-   then `preview_gate`).
+3. Check it as after a deploy: poll its health route for the release of the stack, then run each
+   task of `tasks.manifest.json` that needs a running service, as declared.
 The stack is removed at the end, also after a failure.
 """
 
@@ -40,7 +36,6 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from infra2_sdk.delivery import CELL_POLICIES, CellPolicy, CheckRow, RuntimeHooksManifest
 from infra2_sdk.llm import LlmReplayServer
 from infra2_sdk.service import CheckDetail, HealthResponse
 from infra2_sdk.testkit import standin_env, test_database
@@ -59,6 +54,7 @@ MAIL = "http://127.0.0.1:28025"
 # The App and the SDK image of the template.
 IMAGES = ("infra2-canary-todo:local", "infra2-testkit:local")
 MANIFEST = "canary/todo/runtime-hooks.manifest.json"
+TASKS = "canary/todo/tasks.manifest.json"
 # The release that the stack serves: `SERVICE_VERSION` of the App in `compose.yaml`.
 STACK_RELEASE = "local-standalone"
 DB_URL = "postgresql://testkit:testkit-postgres@postgres:5432/testkit"
@@ -594,52 +590,47 @@ def check_model_calls() -> None:
 
 
 def check_smoke() -> None:
-    """The `smoke` row as the platform runs it in each `*.operation` cell: its command line
-    from the repository root, with `APP_URL` and the release that the stack serves
-    (`APP_VERSION_REF`). The manifest inherits the row from the SDK (`inherit`). `delivery run`
-    refuses these cells."""
-    manifest = RuntimeHooksManifest.from_file(MANIFEST)
-    smoke: CheckRow = next(c for c in manifest.checks if c.id == "smoke")
-    assert smoke.resolve_cells() == ("staging.operation", "prod.operation"), smoke.resolve_cells()
-    env = os.environ | {"APP_URL": APP, "APP_VERSION_REF": STACK_RELEASE}
-    subprocess.run(list(smoke.argv), check=True, timeout=smoke.timeout_seconds, env=env)
-    print(f"stack: smoke ok (budget {smoke.timeout_seconds:g} s)")
-
-
-def check_gates() -> None:
-    """The gates of the App run as in a preview, through the pipeline of the SDK.
-
-    The time limit comes from the SDK standard, as `delivery run` computes it: the sum of the
-    timeouts of the gate rows (`CheckRow`), at most the budget of the cell (`CellPolicy`).
-    """
-    manifest = RuntimeHooksManifest.from_file(MANIFEST)
-    gates: list[CheckRow] = [c for c in manifest.checks if "preview.post" in c.resolve_cells()]
-    assert gates, f"{MANIFEST} has no gate for preview.post"
-    cell: CellPolicy = CELL_POLICIES["preview.post"]
-    budget = min(sum(g.timeout_seconds for g in gates), cell.budget_seconds)
+    """The App serves the release of the stack, as `delivery poll` reads it after a deploy."""
     subprocess.run(
         [
             sys.executable,
             "-m",
             "infra2_sdk.delivery",
-            "run",
-            "preview.post",
-            "--manifest",
-            MANIFEST,
-            "--app-url",
-            APP,
+            "poll",
+            "--url",
+            f"{APP}/api/health",
+            "--expected-version",
+            STACK_RELEASE,
+            "--timeout-seconds",
+            "50",
         ],
         check=True,
-        timeout=budget + 30,
+        timeout=60,
     )
-    ids = ", ".join(g.id for g in gates)
-    print(f"stack: delivery run preview.post ok ({ids}; budget {budget:g} s)")
+    print(f"stack: smoke ok ({STACK_RELEASE})")
+
+
+def check_tasks() -> None:
+    """Each declared task that needs a running service: its command from the App root, within its
+    time limit. `check_app` runs the schema check, inside the network of the database."""
+    path = os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"]))
+    for task in json.loads(Path(TASKS).read_text(encoding="utf-8"))["tasks"]:
+        if "running_service" not in task["needs"]:
+            continue
+        subprocess.run(
+            task["command"],
+            cwd=Path(TASKS).parent,
+            env=os.environ | {"APP_URL": APP, "PATH": path},
+            check=True,
+            timeout=task["timeout_seconds"],
+        )
+        print(f"stack: task {task['name']} ok")
 
 
 def main() -> int:
-    # The stack plays the platform: compose gives the key to the App container, and
-    # `delivery run preview.post` gives it to the gate rows.
-    os.environ["INFRA_SERVICE_ID"] = RuntimeHooksManifest.from_file(MANIFEST).service
+    # The stack plays the platform: compose gives the key to the App container, and `check_tasks`
+    # gives it to the tasks.
+    os.environ["INFRA_SERVICE_ID"] = json.loads(Path(MANIFEST).read_text("utf-8"))["service"]
     runtime, compose = _runtime()
     # A run that the pipeline killed at its timeout (SIGKILL) left its stack: remove it first,
     # so the ports are free. The `finally` below covers each run that ends in Python.
@@ -662,7 +653,7 @@ def main() -> int:
         check_journey(compose)
         check_llm_replay()
         check_smoke()
-        check_gates()
+        check_tasks()
         check_model_calls()
     finally:
         subprocess.run(

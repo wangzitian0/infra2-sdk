@@ -29,7 +29,6 @@ from opentelemetry.trace import Link, SpanKind, Status, StatusCode
 from pydantic import ValidationError
 
 from infra2_sdk.config import EnvironmentManifest
-from infra2_sdk.delivery import Step, run_checks
 from infra2_sdk.http import create_http_client
 from infra2_sdk.llm import LlmSettings
 from infra2_sdk.storage import Postgres, Redis
@@ -814,22 +813,6 @@ def test_the_redaction_hides_the_value_of_a_variable_that_has_a_secret_name(
         monkeypatch.setenv(name, value)
     Telemetry.init("env-rule", log_level=None)
     _check_the_names("redact", values, redact("\n".join(values.values())))
-
-
-def test_the_runner_hides_the_value_of_a_variable_that_has_a_secret_name(tmp_path: Path) -> None:
-    """The variables are in the ``env`` of the run only: the process holds none of them."""
-    values = _values_of_the_names()
-    code = f"print({chr(10).join(values.values())!r})"
-    (row,) = run_checks(
-        [Step("print", (sys.executable, "-c", code), 20)],
-        bootstrap=[],
-        bootstrap_cap_seconds=20.0,
-        budget_seconds=60,
-        stop_on_fail=False,
-        env={"PATH": os.environ["PATH"], **values},
-        cwd=tmp_path,
-    )
-    _check_the_names("run_checks", values, row.stdout_tail)
 
 
 def test_the_pattern_passes_take_linear_time_on_a_long_unbroken_value() -> None:

@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 jobs:
-  ci-pre:
+  checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -47,19 +47,14 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen --group dev
       - run: uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
-      - run: uv run --no-sync python -m infra2_sdk.delivery doctor
+      - run: uv run --no-sync python -m infra2_sdk.config check settings:Settings --json env.manifest.json
+      - run: uv run --no-sync python -m infra2_sdk.delivery check-tasks tasks.manifest.json
       - env:
           DATABASE_URL: postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit
-        run: uv run --no-sync python -m infra2_sdk.delivery run ci.pre --json ci-pre.json
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-pre
-          path: ci-pre.json
-          if-no-files-found: ignore
+        run: uv run --no-sync pytest tests -q -p no:cacheprovider
 
   images:
-    needs: ci-pre
+    needs: checks
     permissions:
       contents: read
       packages: write # for the cache job; the journey job itself gets packages: read
@@ -103,7 +98,7 @@ jobs:
       write_cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
   verdict:
-    needs: [ci-pre, images]
+    needs: [checks, images]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:

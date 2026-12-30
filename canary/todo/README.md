@@ -16,12 +16,13 @@ Staging, with a real LLM call, before an App moves to the release.
 | `demo_data.py` | The demo: a flat being renovated, eight weeks back and two ahead |
 | `worker.py` | A worker: `Telemetry.init`, a log context and one HTTP probe with `create_http_client` (`--once`, `--health-url`, `--validate-env`) |
 | `canary_settings.py` | `CanarySettings`: each variable that the Canary code reads, with the shared names from `RuntimeEnvKey`; the manifest comes from it at start |
-| `env.manifest.json` | The environment manifest of `CanarySettings`, from `python -m infra2_sdk.config export canary_settings:CanarySettings --json env.manifest.json --source canary/todo` in `canary/todo`; the check `env_manifest` keeps it current, and infra2 syncs and validates it for each Canary App |
+| `env.manifest.json` | The environment manifest of `CanarySettings`, from `python -m infra2_sdk.config export canary_settings:CanarySettings --json env.manifest.json --source canary/todo` in `canary/todo`; a CI step keeps it current, and infra2 syncs and validates it for each Canary App |
 | `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
-| `runtime-hooks.manifest.json` | The one hooks manifest: `env_manifest`, `unit` and `stack` for the pipeline of the repository (`delivery run local.pre`, `ci.pre`), and, for the stages after a deploy, `"inherit": "sdk"` (the default checks `smoke` and `health` of the SDK, [docs/delivery.md](../../docs/delivery.md)), the three gates and `scheduled_audit`. Its `schema_check` names the schema for `delivery check-schema` and for the infra2 schema gate before a deploy |
-| `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The check `health` of the SDK, which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
+| `tasks.manifest.json` | The tasks that the Canary declares, each with its command from this directory: `health_probe`, `schema_check`, `app_verify` (`journey.py`) and `readonly_smoke` (`gate.py`). `python -m infra2_sdk.delivery check-tasks` checks it |
+| `runtime-hooks.manifest.json` | What infra2 reads: `schema_check` names the schema for `delivery check-schema` and for the infra2 schema gate before a deploy; its rows are the three gates, `scheduled_audit` and `sso`, and `"inherit": "sdk"` adds the default checks of the SDK release that infra2 pins |
+| `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The health probe (`delivery poll`), which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
 | `journey.py` | One user journey against a running slot, under one trace id (below); it is in the image |
-| `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check that `stack` runs |
+| `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check of CI |
 | `compose.yaml`, `testkit.override.yaml`, `testkit.env` | The App template of [the testkit](../../docs/testkit.md) from the files of this tree, with the settings of the Canary (the override) and `s3-init`, `worker` and `reminders` on top; the client id, key and model answer that the Canary asks of the stand-ins |
 | `ui.py` | The page at `/` |
 
@@ -139,7 +140,7 @@ signed-in user, which the journey opens too, so set `S3_PUBLIC_ENDPOINT` when `S
   `/api/canary/status` reports that dependency as `unconfigured`.
 - **The service key comes from the platform.** The app, the worker and the gates read it only
   from `INFRA_SERVICE_ID`, which infra2 sets in each App container and hook environment.
-  Without it the app and the worker do not start, and each gate row stops. `/api/canary/status` reports it as `service`
+  Without it the app and the worker do not start, and each gate stops. `/api/canary/status` reports it as `service`
   and `/api/health` as `infra_service_id`; `service` of the SDK body is the telemetry name
   (`CANARY_SERVICE_NAME`), which the platform also sets for each instance. The image
   holds no key, so one image runs as each service of its SDK line, for example `todo_v4_16/app`.
@@ -151,28 +152,23 @@ signed-in user, which the journey opens too, so set `S3_PUBLIC_ENDPOINT` when `S
 
 ## Run it
 
-The Canary runs the default pipeline of the SDK, from the repository root:
+CI runs plain steps (`.github/workflows/ci.yml`); each runs the same from a checkout:
 
-| When | Command | Runs |
-|---|---|---|
-| Before a push (Git hook) | `python -m infra2_sdk.delivery run local.pre --manifest canary/todo/runtime-hooks.manifest.json` | `env_manifest`, `unit` |
-| By hand, the whole App | `python3 canary/todo/stack_check.py` | `stack` (and `preview.post`) |
-| CI (jobs `app-images`, `app-images-publish`) | the reusable workflows of [docs/app-images.md](../../docs/app-images.md), with `compose.images.yaml` | `journeys/`: `journey.py` against the image built in the job; only a manual run publishes it |
-| CI (job `canary-todo`) | `... run ci.pre --manifest canary/todo/runtime-hooks.manifest.json` | `env_manifest`, `unit`, `stack` |
+| What | Command, from the repository root |
+|---|---|
+| The environment manifest | `cd canary/todo && python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo` |
+| The declared tasks | `python -m infra2_sdk.delivery check-tasks canary/todo/tasks.manifest.json` |
+| The unit tests | `pytest canary/todo/tests -n 4` |
+| The whole App on its stack | `python3 canary/todo/stack_check.py` |
+| The images of a release (jobs `app-images`, `app-images-publish`) | the reusable workflows of [docs/app-images.md](../../docs/app-images.md), with `compose.images.yaml`: `journey.py` against the image built in the job; only a manual run publishes it |
 
-Run it with `uv run` (or an active virtual environment), so `python3` is the one with the SDK.
-From the repository root, `python -m infra2_sdk.delivery doctor --cwd canary/todo` checks the
-manifests of the Canary.
-The release gates check the version of the slot: against a deployed slot, give the release,
-for example `run staging.post --app-url https://... --version-ref v4.16.1`.
-CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
+Run them with `uv run` (or an active virtual environment), so `python3` is the one with the SDK.
 
-- `env_manifest`: `python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo`
-  (in `canary/todo`) fails when `env.manifest.json` is not the manifest of `CanarySettings`. To
-  update it, run the same command with `export`.
-- `unit`: `pytest canary/todo/tests`, four workers. PostgreSQL is a fake that refuses DDL; the LLM answers
-  are stubbed by an in-process HTTP stub.
-- `stack`: `stack_check.py` sets `INFRA_SERVICE_ID` to the manifest `service` (`todo/app`) and
+- The environment manifest: the command fails when `env.manifest.json` is not the manifest of
+  `CanarySettings`. To update it, run the same command with `export`.
+- The unit tests: PostgreSQL is a fake that refuses DDL; the LLM answers are stubbed by an
+  in-process HTTP stub.
+- The stack: `stack_check.py` sets `INFRA_SERVICE_ID` to the manifest `service` (`todo/app`) and
   starts `compose.yaml` with `docker compose` or `podman compose` (which runs Compose, not
   `podman-compose`):
   the stand-ins of [the testkit](../../docs/testkit.md) (PostgreSQL, Redis, S3, an
@@ -182,8 +178,9 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
   migrations (`alembic check`), `delivery check-schema --manifest` (class A, no pending migration), the
   health routes, Todo CRUD, the LLM summary and its SSE stream, the worker, and what the
   stand-ins received: OTLP signals by service name, OpenPanel events and model calls.
-  Then it runs the gates of the App against the stack as in a preview
-  (`delivery run preview.post --app-url http://127.0.0.1:8000`). It needs a container runtime and about 70 s with the image built (more with the build), so it is not in `local.pre`.
+  Then it polls the health route for the release of the stack and runs the declared tasks that
+  need a running service. It needs a container runtime and about 70 s with the image built (more
+  with the build).
 - Image: `Dockerfile` installs the built wheel from `dist/` (`uv build --wheel`), as an App
   installs the SDK, and the `canary` group from `uv.lock`. `.dockerignore` keeps `src/` out of
   the build context. `scripts/check_canary_image_sdk.sh` fails when the image runs another SDK
@@ -210,5 +207,4 @@ CI keeps the JSON result of `ci.pre` as the artifact `canary-ci-pre`.
 
 ## Not covered here
 
-- `STAGE_METADATA` of `delivery`: the infra2 runner reads it; an App does not.
 - A real LLM: only infra2 Staging calls one.

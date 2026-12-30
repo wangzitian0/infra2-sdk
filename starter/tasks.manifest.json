@@ -1,0 +1,42 @@
+{
+  "tasks": [
+    {
+      "name": "health_probe",
+      "command": [
+        "sh",
+        "-c",
+        "url=\"${APP_URL:?APP_URL is not set}\"; exec python3 -m infra2_sdk.delivery poll --url \"${url%/}/api/health\" --timeout-seconds 50"
+      ],
+      "writes": false,
+      "needs": ["running_service"],
+      "timeout_seconds": 60
+    },
+    {
+      "name": "schema_check",
+      "command": [
+        "python3",
+        "-m",
+        "infra2_sdk.delivery",
+        "check-schema",
+        "--metadata",
+        "schema:METADATA",
+        "--alembic-config",
+        "alembic.ini"
+      ],
+      "writes": false,
+      "needs": ["database"],
+      "timeout_seconds": 120
+    },
+    {
+      "name": "readonly_smoke",
+      "command": [
+        "sh",
+        "-c",
+        "set -- --url \"${APP_URL:?APP_URL is not set}\"; case \"${APP_VERSION_REF:-}\" in \"\"|local) ;; *) set -- \"$@\" --expected-version \"$APP_VERSION_REF\" ;; esac; case \"${APP_COMMIT_SHA:-}\" in \"\"|local|unknown) ;; *) set -- \"$@\" --expected-sha \"$APP_COMMIT_SHA\" ;; esac; exec python3 -m infra2_sdk.delivery surface \"$@\""
+      ],
+      "writes": false,
+      "needs": ["running_service"],
+      "timeout_seconds": 60
+    }
+  ]
+}

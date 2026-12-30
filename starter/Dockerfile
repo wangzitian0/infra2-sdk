@@ -14,7 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
 
-COPY app.py settings.py schema.py alembic.ini runtime-hooks.manifest.json env.manifest.json ./
+COPY app.py settings.py schema.py alembic.ini env.manifest.json ./
 COPY migrations ./migrations
 
 ARG GIT_COMMIT_SHA=unknown
@@ -26,4 +26,4 @@ USER 65532:65532
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "python -m infra2_sdk.delivery start-schema --manifest /app/runtime-hooks.manifest.json && exec python /app/app.py"]
+CMD ["sh", "-c", "python -m infra2_sdk.delivery start-schema --metadata schema:METADATA --alembic-config alembic.ini && exec python /app/app.py"]

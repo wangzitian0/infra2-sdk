@@ -1,13 +1,12 @@
 """The gate of the Canary Todo against a running slot: the checks that the App owns (#324).
 
-Each runtime hook after a deploy (`preview_gate`, `staging_gate`, `prod_gate`,
-`scheduled_audit`) runs this script through `python -m infra2_sdk.delivery run <cell>`:
+infra2 runs this script for each runtime hook after a deploy (`preview_gate`, `staging_gate`,
+`prod_gate`, `scheduled_audit`), and it is the task `readonly_smoke` of `tasks.manifest.json`:
 
     python3 gate.py <base_url> --service <key> [--expected-version vX.Y.Z]
 
-The gate reads the slot once. It does not wait: in each of these cells the check `health` that
-the manifest inherits from the SDK (`delivery poll`) runs first and waits until the slot answers
-200 with a healthy body.
+The gate reads the slot once. It does not wait: the health probe (`delivery poll`) runs first and
+waits until the slot answers 200 with a healthy body.
 
 - `GET /api/health` answers 200 with `status: healthy`. A failed check of a dependency gives
   `status: degraded`; the message names it from `reasons`.
@@ -17,9 +16,8 @@ the manifest inherits from the SDK (`delivery poll`) runs first and waits until 
 - `--expected-version vX.Y.Z`: the infra2-sdk release of the slot. The `version` of the answer
   equals `vX.Y.Z`, and its `sdk_version` (the installed infra2-sdk) equals `X.Y.Z`: the image
   runs the release that the slot names. Without the option the gate checks no release. Another
-  value fails, also an empty one: `local`, the default of `delivery run`, names no release, so a
-  release gate needs `--version-ref vX.Y.Z`. The release gates pass `APP_VERSION_REF`, and their
-  shell stops when it is not set.
+  value fails, also an empty one: `local` names no release. The release gates pass
+  `APP_VERSION_REF`, and their shell stops when it is not set.
 
 The row `sso` of the manifest reads the login wall of the platform: a `POST` without a gate login
 gets 301, 302, 303, 307, 308, 401 or 403 (`delivery surface --expect-status`, which tries again

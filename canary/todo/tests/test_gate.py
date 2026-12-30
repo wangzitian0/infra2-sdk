@@ -14,20 +14,18 @@ from pathlib import Path
 
 import pytest
 
-from infra2_sdk.delivery import CheckRow, RuntimeHooksManifest
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gate  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
 MANIFEST = REPO / "canary/todo/runtime-hooks.manifest.json"
-ROWS: dict[str, CheckRow] = {c.id: c for c in RuntimeHooksManifest.from_file(MANIFEST).checks}
-# The rows that the file writes. The other rows are the default checks of the SDK (`inherit`).
-OWN_ROWS = tuple(c["id"] for c in json.loads(MANIFEST.read_text(encoding="utf-8"))["checks"])
-# The rows that check a running service, and the ones among them that run `gate.py`, which needs
-# the service key. The row `sso` runs the SDK check `delivery surface`.
-SERVICE_ROWS = tuple(i for i in OWN_ROWS if "running_service" in ROWS[i].needs)
-GATE_ROWS = tuple(i for i in SERVICE_ROWS if "INFRA_SERVICE_ID" in ROWS[i].required_env)
+# The rows that the hooks manifest writes, as infra2 reads them.
+ROWS: dict[str, dict] = {
+    c["id"]: c for c in json.loads(MANIFEST.read_text(encoding="utf-8"))["checks"]
+}
+# The rows that run `gate.py`, which needs the service key. The row `sso` runs the SDK check
+# `delivery surface`.
+GATE_ROWS = tuple(i for i in ROWS if "INFRA_SERVICE_ID" in ROWS[i]["required_env"])
 # `POST /api/todos/summary` without a login: an SSO answer, never 200.
 SSO_STATUSES = frozenset({301, 302, 303, 307, 308, 401, 403})
 # The service key that the platform sets in the App and in the hook (`INFRA_SERVICE_ID`).
@@ -41,7 +39,7 @@ def _run_row(
 
     `deadline` replaces the 10 s of `--timeout-seconds` of a row, so that a failing row ends soon.
     """
-    argv = list(ROWS[row_id].argv)
+    argv = list(ROWS[row_id]["argv"])
     if deadline is not None:
         assert "--timeout-seconds 10 " in argv[-1], argv
         argv[-1] = argv[-1].replace("--timeout-seconds 10 ", f"--timeout-seconds {deadline} ")
@@ -56,7 +54,7 @@ def _run_row(
         },
         capture_output=True,
         text=True,
-        timeout=ROWS[row_id].timeout_seconds,
+        timeout=ROWS[row_id]["timeout_seconds"],
     )
 
 
@@ -213,21 +211,21 @@ def test_the_sso_row_is_the_sdk_check_of_the_login_wall() -> None:
     """The gate does not read the route: `delivery surface --expect-status` does, and tries again
     until its deadline, which a single request of the gate did not."""
     row = ROWS["sso"]
-    assert row.resolve_cells() == ("staging.post", "prod.post", "scheduled_audit")
-    assert "infra2_sdk.delivery surface" in row.argv[-1]
-    assert row.required_env == ("APP_URL",)
+    assert row["cells"] == ["staging.post", "prod.post", "scheduled_audit"]
+    assert "infra2_sdk.delivery surface" in row["argv"][-1]
+    assert row["required_env"] == ["APP_URL"]
     # An open route is POSTed again until the deadline of the check: few attempts, and the row
     # outlives its own deadline.
-    deadline = int(row.argv[-1].split("--timeout-seconds ")[1].split()[0])
-    interval = int(row.argv[-1].split("--interval-seconds ")[1].split()[0])
+    deadline = int(row["argv"][-1].split("--timeout-seconds ")[1].split()[0])
+    interval = int(row["argv"][-1].split("--interval-seconds ")[1].split()[0])
     assert deadline // interval <= 3, (deadline, interval)
-    assert row.timeout_seconds > deadline
-    expected = dict(a.split("=") for a in row.argv[-1].split("'") if a.startswith("POST:"))
-    assert set(expected) == {"POST:/api/users/register", "POST:/api/todos/summary"}, row.argv
+    assert row["timeout_seconds"] > deadline
+    expected = dict(a.split("=") for a in row["argv"][-1].split("'") if a.startswith("POST:"))
+    assert set(expected) == {"POST:/api/users/register", "POST:/api/todos/summary"}, row["argv"]
     for codes in expected.values():
         assert {int(c) for c in codes.split(",")} == SSO_STATUSES
     # No gate row reads it a second time.
-    assert all("--sso" not in " ".join(ROWS[i].argv) for i in GATE_ROWS)
+    assert all("--sso" not in " ".join(ROWS[i]["argv"]) for i in GATE_ROWS)
 
 
 def test_the_sso_row_passes_a_login_wall_and_fails_an_open_route() -> None:
@@ -261,18 +259,13 @@ def test_the_gate_needs_a_service_key() -> None:
     assert stop.value.code == 2, "argparse refuses a gate without --service"
 
 
-def test_the_rows_of_a_running_service_are_the_default_checks_and_the_four_gates() -> None:
+def test_the_rows_of_the_hooks_manifest_are_the_four_gates_and_the_login_wall() -> None:
     assert GATE_ROWS == ("preview_gate", "staging_gate", "prod_gate", "scheduled_audit")
-    assert (*GATE_ROWS, "sso") == SERVICE_ROWS
-    # The Canary writes no smoke: the two default checks of the SDK come with the one line.
-    assert [i for i in ROWS if i not in OWN_ROWS] == ["smoke", "health"]
-    assert all("infra2_sdk.delivery poll" in " ".join(ROWS[i].argv) for i in ("smoke", "health"))
+    assert tuple(ROWS) == (*GATE_ROWS, "sso")
 
 
 @pytest.mark.parametrize("row_id", GATE_ROWS)
 def test_a_row_of_a_running_service_stops_without_infra_service_id(row_id: str) -> None:
-    # The runner gives a row only the names that it lists (`hook_env`).
-    assert "INFRA_SERVICE_ID" in ROWS[row_id].required_env, row_id
     with _slot() as url:
         proc = _run_row(row_id, {"APP_URL": url, "APP_VERSION_REF": "v4.16.9"})
     assert proc.returncode != 0
@@ -290,12 +283,31 @@ def test_a_gate_row_checks_the_service_key_of_the_hook() -> None:
     )
 
 
-def test_each_cell_of_a_gate_runs_the_default_health_poll_of_the_sdk_first() -> None:
-    """The gate does not wait: the check `health` that the manifest inherits does, in each cell of
-    a gate and before it."""
-    order = list(ROWS)
-    health_cells = set(ROWS["health"].resolve_cells())
-    for row_id in SERVICE_ROWS:
-        assert set(ROWS[row_id].resolve_cells()) <= health_cells, row_id
-        assert order.index("health") < order.index(row_id), row_id
-        assert "--cold-start-seconds" not in " ".join(ROWS[row_id].argv), row_id
+@pytest.mark.parametrize("name", ["health_probe", "readonly_smoke"])
+def test_a_declared_read_task_judges_the_slot(name: str) -> None:
+    """The tasks of `tasks.manifest.json` that only read, run as declared from the App root."""
+    declared = json.loads((REPO / "canary/todo/tasks.manifest.json").read_text(encoding="utf-8"))
+    task = {t["name"]: t for t in declared["tasks"]}[name]
+
+    def run(url: str) -> subprocess.CompletedProcess[str]:
+        command = [
+            part.replace("--timeout-seconds 50", "--timeout-seconds 1") for part in task["command"]
+        ]
+        return subprocess.run(
+            command,
+            cwd=REPO / "canary/todo",
+            env={
+                "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
+                "APP_URL": url,
+                "INFRA_SERVICE_ID": KEY,
+            },
+            capture_output=True,
+            text=True,
+            timeout=task["timeout_seconds"],
+        )
+
+    with _slot() as url:
+        passed = run(url)
+    assert passed.returncode == 0, (passed.stdout, passed.stderr)
+    with _slot({"status": "unhealthy"}, health_status=503) as url:
+        assert run(url).returncode == 1

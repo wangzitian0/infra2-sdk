@@ -2,6 +2,38 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Added
+
+- **`delivery`**: `delivery check-tasks <tasks.manifest.json>` checks the tasks that an App
+  declares (`name`, `command`, `writes`, `needs`, `timeout_seconds`), with no network (#509).
+
+### Removed
+
+`delivery` holds no stage of a platform (#509). An App runs its checks as plain steps of its CI.
+
+- **Incompatible**: `delivery run <cell>` is removed. Run each check as a CI step.
+- **Incompatible**: `delivery doctor` is removed. Run
+  `config check <module>:<Settings> --json env.manifest.json` and `delivery check-tasks`.
+- **Incompatible**: `delivery check-hooks` is removed. Nothing replaces it.
+- **Incompatible**: `data/stages.yaml` is removed from the wheel. A runner keeps its own table.
+- **Incompatible**: `delivery.CELL_POLICIES` is removed. A runner keeps its own table.
+- **Incompatible**: `delivery.STAGE_METADATA` is removed. A runner keeps its own table.
+- **Incompatible**: `delivery.TRAIN_SLOT_CELLS` is removed. A runner keeps its own table.
+- **Incompatible**: `delivery.CellPolicy` is removed. A runner keeps its own model.
+- **Incompatible**: `delivery.CheckRow` is removed. Declare a task, or write a CI step.
+- **Incompatible**: `delivery.RuntimeHooksManifest` is removed. A reader of
+  `runtime-hooks.manifest.json` parses it itself.
+- **Incompatible**: `delivery.Step` is removed. A runner keeps its own model.
+- **Incompatible**: `delivery.StepResult` is removed. A runner keeps its own model.
+- **Incompatible**: `delivery.run_checks` is removed. A runner runs its own processes.
+- **Incompatible**: `delivery.run_hook_process` is removed. A runner runs its own processes.
+- **Incompatible**: of a hooks manifest the SDK reads only `schema_check` (`check-schema` and
+  `start-schema --manifest`). It no longer reads or checks `schema_version`, `service`,
+  `artifacts_dir`, `required_env`, `optional_env`, `inherit` or `checks`. An App that infra2 runs
+  keeps the file until infra2 reads its tasks.
+
 ## [4.19.3] - 2026-12-30
 
 ### Added

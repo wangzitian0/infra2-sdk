@@ -481,19 +481,6 @@ def validate_positive_float(value: float, *, label: str, allow_zero: bool = Fals
     return float(value)
 
 
-def parse_iso_utc(value: object) -> datetime:
-    """Parse an ISO-8601 timezone-aware timestamp or datetime and normalize to UTC."""
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, str) and value.strip():
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    else:
-        raise ValueError("expected non-empty ISO 8601 string or datetime")
-    if parsed.tzinfo is None:
-        raise ValueError("timestamp must have a time zone")
-    return parsed.astimezone(UTC)
-
-
 def ceil_min_one(value: float) -> int:
     """``value`` rounded up to a whole number, at least 1: a libpq timeout in seconds or ms."""
     return max(1, math.ceil(value))
@@ -1077,19 +1064,6 @@ def _sub_emails(text: str) -> str:
         last = end
     parts.append(text[last:])
     return "".join(parts)
-
-
-def pattern_redaction_spans(text: str) -> list[tuple[int, int, str]]:
-    """Raw-text spans ``(start, end, replacement)`` for every pattern rule in ``_core``."""
-    spans: list[tuple[int, int, str]] = [
-        (start, end, rep) for start, end, rep, _ in _scrub_pattern_entries(text)
-    ]
-    for match in _RANDOM_TOKEN_RE.finditer(text):
-        if _is_random_token(match.group(0)):
-            spans.append((match.start(), match.end(), "[REDACTED]"))
-    for start, end in _email_spans(text):
-        spans.append((start, end, "[EMAIL]"))
-    return spans
 
 
 def _secret_occurrences(text: str, values: Iterable[str]) -> list[tuple[int, int]]:

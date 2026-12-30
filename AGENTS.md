@@ -30,7 +30,7 @@ The `infra2-sdk` repository owns the public code contract between `infra2` and d
 
 New code and review follow these four rules (`infra2-sdk#413`):
 
-1. **Manifest:** manifests are read strictly; `from_dict` and `from_file` reject unknown keys and unknown cells.
+1. **Manifest:** manifests are read strictly; `from_dict` and `from_file` reject unknown keys.
 2. **Health:** health is read from the body (`status`). HTTP 200 means that the process answers.
 3. **Retry:** a retry lives in one layer.
 4. **Redaction:** redaction does not damage ordinary words. A log shows the key of a declared variable, not its value.
