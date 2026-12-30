@@ -44,6 +44,12 @@ _OWNED_BY_EXTENSION_SQL = (
     "AND d.objid = {oid} AND d.deptype = 'e')"
 )
 
+_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+
+_USER_SCHEMA_SQL = (
+    "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'"
+)
+
 _DB_ENUMS_SQL = f"""
 SELECT n.nspname AS schema_name,
        t.typname AS enum_name,
@@ -53,8 +59,7 @@ FROM pg_type t
 JOIN pg_namespace n ON n.oid = t.typnamespace
 JOIN pg_enum e ON e.enumtypid = t.oid
 WHERE t.typtype = 'e'
-  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg\\_%'
+  AND {_USER_SCHEMA_SQL}
 ORDER BY n.nspname, t.typname, e.enumsortorder;
 """
 
@@ -70,39 +75,14 @@ FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_attribute a ON a.attrelid = c.oid
 WHERE c.relkind IN ('r', 'p')
-  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg\\_%'
+  AND {_USER_SCHEMA_SQL}
   AND c.relname <> 'alembic_version'
   AND a.attnum > 0
   AND NOT a.attisdropped
 ORDER BY n.nspname, c.relname, a.attnum;
 """
 
-_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
-
-_USER_SCHEMA_SQL = (
-    "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'"
-)
-
-# The catalog snapshot: what an older release of the App needs from the database. Each query
-# leaves out the objects of an extension and the Alembic version table, as `_DB_TABLES_SQL` does.
-_CATALOG_RELATIONS_SQL = f"""
-SELECT n.nspname, c.relname, c.relkind::text, a.attname,
-       format_type(a.atttypid, a.atttypmod), a.attnotnull,
-       COALESCE(pg_get_expr(d.adbin, d.adrelid),
-                CASE WHEN a.attidentity <> '' THEN 'GENERATED AS IDENTITY' END, '')
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-WHERE c.relkind IN ('r', 'p', 'v', 'm')
-  AND {_USER_SCHEMA_SQL}
-  AND c.relname <> 'alembic_version'
-  AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
-ORDER BY n.nspname, c.relname, a.attnum;
-"""
-
-_CATALOG_CHECKS_SQL = f"""
+_DB_CHECKS_SQL = f"""
 SELECT n.nspname, c.relname, k.conname, pg_get_constraintdef(k.oid)
 FROM pg_constraint k
 JOIN pg_class c ON c.oid = k.conrelid
@@ -115,52 +95,8 @@ WHERE k.contype = 'c'
 ORDER BY n.nspname, c.relname, k.conname;
 """
 
-# One row per role and privilege. A NULL ACL means the default one (the owner holds every
-# privilege), so `acldefault` makes the owner's rows appear: an owner change then shows as the
-# old owner losing its privileges. A role that is NULL in `pg_roles` is PUBLIC.
-_CATALOG_GRANTS_SQL = f"""
-SELECT 'schema', n.nspname, '', COALESCE(g.rolname, 'PUBLIC'), x.privilege_type
-FROM pg_namespace n
-CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) x
-LEFT JOIN pg_roles g ON g.oid = x.grantee
-WHERE {_USER_SCHEMA_SQL}
-UNION ALL
-SELECT CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'matview' ELSE 'table' END,
-       n.nspname, c.relname, COALESCE(g.rolname, 'PUBLIC'), x.privilege_type
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) x
-LEFT JOIN pg_roles g ON g.oid = x.grantee
-WHERE c.relkind IN ('r', 'p', 'v', 'm')
-  AND {_USER_SCHEMA_SQL}
-  AND c.relname <> 'alembic_version'
-  AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
-ORDER BY 1, 2, 3, 4, 5;
-"""
-
-_DB_UNIQUE_CONSTRAINTS_SQL = f"""
-SELECT n.nspname,
-       c.relname,
-       k.conname,
-       ARRAY(
-           SELECT a.attname
-           FROM unnest(k.conkey) WITH ORDINALITY AS u(attnum, ord)
-           JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = u.attnum
-           ORDER BY u.ord
-       ) AS column_names,
-       pg_get_constraintdef(k.oid) AS definition
-FROM pg_constraint k
-JOIN pg_class c ON c.oid = k.conrelid
-JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE k.contype = 'u'
-  AND c.relkind IN ('r', 'p')
-  AND {_USER_SCHEMA_SQL}
-  AND c.relname <> 'alembic_version'
-  AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
-ORDER BY n.nspname, c.relname, k.conname;
-"""
-
-_DB_UNIQUE_INDEXES_SQL = f"""
+# Alembic compare_metadata (1.20) does not detect UNIQUE NULLS NOT DISTINCT upgrades on PG 15+.
+_DB_NND_UNIQUE_SQL = f"""
 SELECT n.nspname,
        t.relname,
        ic.relname,
@@ -171,7 +107,6 @@ SELECT n.nspname,
            WHERE u.ord <= i.indnkeyatts
            ORDER BY u.ord
        ) AS key_exprs,
-       pg_get_indexdef(i.indexrelid) AS definition,
        COALESCE(pg_get_expr(i.indpred, i.indrelid), '') AS predicate
 FROM pg_index i
 JOIN pg_class t ON t.oid = i.indrelid
@@ -183,31 +118,18 @@ WHERE i.indisunique
   AND {_USER_SCHEMA_SQL}
   AND t.relname <> 'alembic_version'
   AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="t.oid")}
-  AND NOT EXISTS (
-      SELECT 1 FROM pg_constraint k
-      WHERE k.conindid = i.indexrelid AND k.contype IN ('p', 'u', 'x')
-  )
+  AND pg_get_indexdef(i.indexrelid) ILIKE '%nulls not distinct%'
 ORDER BY n.nspname, t.relname, ic.relname;
 """
 
-_DB_FOREIGN_KEYS_SQL = f"""
+# Alembic compare_metadata ignores extra (non-model) tables, so it cannot see NO ACTION / RESTRICT
+# foreign keys from additive tables that block deletes on older model tables.
+_DB_BLOCKING_FKS_SQL = f"""
 SELECT n.nspname,
        c.relname,
        k.conname,
-       ARRAY(
-           SELECT a.attname
-           FROM unnest(k.conkey) WITH ORDINALITY AS u(attnum, ord)
-           JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = u.attnum
-           ORDER BY u.ord
-       ) AS local_cols,
        rn.nspname AS ref_schema,
        rc.relname AS ref_table,
-       ARRAY(
-           SELECT ra.attname
-           FROM unnest(k.confkey) WITH ORDINALITY AS u(attnum, ord)
-           JOIN pg_attribute ra ON ra.attrelid = rc.oid AND ra.attnum = u.attnum
-           ORDER BY u.ord
-       ) AS ref_cols,
        k.confdeltype::text AS on_delete
 FROM pg_constraint k
 JOIN pg_class c ON c.oid = k.conrelid
@@ -215,20 +137,13 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_class rc ON rc.oid = k.confrelid
 JOIN pg_namespace rn ON rn.oid = rc.relnamespace
 WHERE k.contype = 'f'
+  AND k.confdeltype IN ('a', 'r')
   AND c.relkind IN ('r', 'p')
   AND {_USER_SCHEMA_SQL}
   AND c.relname <> 'alembic_version'
   AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
 ORDER BY n.nspname, c.relname, k.conname;
 """
-
-_RELKIND_NAMES = {"r": "table", "p": "table", "v": "view", "m": "matview"}
-_KIND_LABELS = {
-    "table": "table",
-    "view": "view",
-    "matview": "materialized view",
-    "schema": "schema",
-}
 
 
 class GateNotEvaluated(RuntimeError):
@@ -276,119 +191,38 @@ def _fetch_db_columns(
     return tables, frozenset(needs_value), frozenset(owned)
 
 
-def _fetch_db_constraints(
-    cur: Any,
-) -> tuple[
-    dict[tuple[str, str], list[tuple[str, tuple[str, ...], str]]],
-    dict[tuple[str, str], list[tuple[str, tuple[str, ...], str, str]]],
-    dict[tuple[str, str], list[tuple[str, str]]],
-]:
-    """Read UNIQUE constraints, standalone unique indexes, and CHECK constraints per table."""
-    cur.execute(_DB_UNIQUE_CONSTRAINTS_SQL)
-    unique_constraints: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str]]] = {}
-    for schema_name, table_name, con_name, col_names, definition in cur.fetchall():
-        key = (str(schema_name), str(table_name))
-        cols = tuple(str(c) for c in (col_names or ()))
-        unique_constraints.setdefault(key, []).append((str(con_name), cols, str(definition or "")))
-
-    cur.execute(_DB_UNIQUE_INDEXES_SQL)
-    unique_indexes: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str, str]]] = {}
-    for schema_name, table_name, idx_name, key_exprs, definition, predicate in cur.fetchall():
-        key = (str(schema_name), str(table_name))
-        exprs = tuple(str(e) for e in (key_exprs or ()))
-        unique_indexes.setdefault(key, []).append(
-            (str(idx_name), exprs, str(definition or ""), str(predicate or ""))
-        )
-
-    cur.execute(_CATALOG_CHECKS_SQL)
+def _fetch_db_checks(cur: Any) -> dict[tuple[str, str], list[tuple[str, str]]]:
+    """Read live CHECK constraints per table."""
+    cur.execute(_DB_CHECKS_SQL)
     checks: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for schema_name, table_name, con_name, definition in cur.fetchall():
         key = (str(schema_name), str(table_name))
         checks.setdefault(key, []).append((str(con_name), str(definition or "")))
-
-    return unique_constraints, unique_indexes, checks
-
-
-_ForeignKeyRow = tuple[str, str, str, tuple[str, ...], str, str, tuple[str, ...], str]
+    return checks
 
 
-def _fetch_db_foreign_keys(cur: Any) -> list[_ForeignKeyRow]:
-    """Read live FOREIGN KEY constraints with resolved column names and ON DELETE action."""
-    cur.execute(_DB_FOREIGN_KEYS_SQL)
-    out: list[_ForeignKeyRow] = []
-    for (
-        schema_name,
-        table_name,
-        con_name,
-        local_cols,
-        ref_schema,
-        ref_table,
-        ref_cols,
-        on_delete,
-    ) in cur.fetchall():
-        out.append(
-            (
-                str(schema_name),
-                str(table_name),
-                str(con_name),
-                tuple(str(c) for c in (local_cols or ())),
-                str(ref_schema),
-                str(ref_table),
-                tuple(str(c) for c in (ref_cols or ())),
-                str(on_delete or ""),
-            )
-        )
+def _fetch_db_nnd_unique(
+    cur: Any,
+) -> dict[tuple[str, str], list[tuple[str, tuple[str, ...], str]]]:
+    """Read live UNIQUE indexes/constraints marked NULLS NOT DISTINCT per table."""
+    cur.execute(_DB_NND_UNIQUE_SQL)
+    out: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str]]] = {}
+    for schema_name, table_name, idx_name, key_exprs, predicate in cur.fetchall():
+        key = (str(schema_name), str(table_name))
+        exprs = tuple(str(e) for e in (key_exprs or ()))
+        out.setdefault(key, []).append((str(idx_name), exprs, str(predicate or "")))
     return out
 
 
-_TYPE_ALIASES: dict[str, str] = {
-    "int": "integer",
-    "int4": "integer",
-    "integer": "integer",
-    "serial": "integer",
-    "serial4": "integer",
-    "int2": "smallint",
-    "smallint": "smallint",
-    "smallserial": "smallint",
-    "serial2": "smallint",
-    "int8": "bigint",
-    "bigint": "bigint",
-    "bigserial": "bigint",
-    "serial8": "bigint",
-    "bool": "boolean",
-    "boolean": "boolean",
-    "varchar": "varchar",
-    "character varying": "varchar",
-    "nvarchar": "varchar",
-    "string": "varchar",
-    "text": "text",
-    "unicodetext": "text",
-    "char": "char",
-    "character": "char",
-    "bpchar": "char",
-    "float": "double precision",
-    "float8": "double precision",
-    "double precision": "double precision",
-    "double": "double precision",
-    "float4": "real",
-    "real": "real",
-    "numeric": "numeric",
-    "decimal": "numeric",
-    "timestamp": "timestamp without time zone",
-    "timestamp without time zone": "timestamp without time zone",
-    "datetime": "timestamp without time zone",
-    "timestamptz": "timestamp with time zone",
-    "timestamp with time zone": "timestamp with time zone",
-    "time": "time without time zone",
-    "time without time zone": "time without time zone",
-    "timetz": "time with time zone",
-    "time with time zone": "time with time zone",
-    "bytea": "bytea",
-    "blob": "bytea",
-    "largebinary": "bytea",
-}
+def _fetch_db_blocking_fks(cur: Any) -> list[tuple[str, str, str, str, str]]:
+    """Read live NO ACTION / RESTRICT foreign keys as (schema, table, name, ref_schema, ref)."""
+    cur.execute(_DB_BLOCKING_FKS_SQL)
+    return [
+        (str(s), str(t), str(name), str(rs), str(rt))
+        for s, t, name, rs, rt, *_rest in cur.fetchall()
+    ]
 
-_TYPE_ARGS_RE = re.compile(r"\A(.+?)\s*\(\s*([^)]+)\s*\)(?:\s+(with(?:out)?\s+time\s+zone))?\Z")
+
 _SQL_STRING_LIT_RE = re.compile(r"('(?:''|[^'])*')")
 _PG_CAST_RE = re.compile(
     r"::\s*(?:"
@@ -425,123 +259,6 @@ def _pg_dialect() -> Any | None:
         except ImportError:
             _PG_DIALECT_CACHE.append(None)
     return _PG_DIALECT_CACHE[0]
-
-
-def _compile_column_type(col_type: Any, *, table_schema: str = "public") -> str:
-    """Compile a SQLAlchemy column type (or stub) to a PostgreSQL-comparable type string."""
-    enum_type = _unwrap_native_enum(col_type)
-    if enum_type is not None and getattr(col_type, "item_type", None) is None:
-        enum_schema = str(getattr(enum_type, "schema", None) or table_schema)
-        return f"{enum_schema}.{enum_type.name}"
-    if hasattr(col_type, "compile"):
-        dialect = _pg_dialect()
-        try:
-            return str(col_type.compile(dialect=dialect) if dialect is not None else col_type)
-        except (AttributeError, NotImplementedError, TypeError):
-            pass
-    return str(getattr(col_type, "name", None) or type(col_type).__name__)
-
-
-def _parse_column_type(raw: str) -> tuple[str, tuple[int | str, ...], int]:
-    """Parse a SQL type string into ``(canonical_base, args, array_dims)``."""
-    text = " ".join(raw.strip().lower().split())
-    array_dims = 0
-    while text.endswith("[]"):
-        array_dims += 1
-        text = text[:-2].strip()
-    args: tuple[int | str, ...] = ()
-    match = _TYPE_ARGS_RE.fullmatch(text)
-    if match:
-        base_head, raw_args, tz_suffix = match.groups()
-        base = f"{base_head.strip()} {' '.join(tz_suffix.split())}" if tz_suffix else base_head
-        parsed_args: list[int | str] = []
-        for part in raw_args.split(","):
-            token = part.strip()
-            parsed_args.append(int(token) if token.isdigit() else token)
-        args = tuple(parsed_args)
-    else:
-        base = text
-    base = re.sub(r'"([a-z_][a-z0-9_]*)"', r"\1", base.strip())
-    if base == "float" and len(args) == 1 and isinstance(args[0], int):
-        return ("real" if args[0] <= 24 else "double precision"), (), array_dims
-    canonical = _TYPE_ALIASES.get(base, base)
-    return canonical, args, array_dims
-
-
-def _column_type_mismatch(
-    expected_raw: str, actual_raw: str, *, table_schema: str = "public"
-) -> str | None:
-    """Return a mismatch description if ``actual_raw`` is incompatible with ``expected_raw``."""
-    exp_base, exp_args, exp_dims = _parse_column_type(expected_raw)
-    act_base, act_args, act_dims = _parse_column_type(actual_raw)
-    if exp_dims != act_dims:
-        return f"{expected_raw} -> {actual_raw}"
-    # Unqualified enum name on the table's own schema matches the qualified form.
-    prefix = f"{table_schema.lower()}."
-    if exp_base.startswith(prefix) and "." not in act_base and exp_base == f"{prefix}{act_base}":
-        act_base = exp_base
-    elif act_base.startswith(prefix) and "." not in exp_base and act_base == f"{prefix}{exp_base}":
-        exp_base = act_base
-
-    string_family = {"varchar", "text"}
-    if exp_base in string_family and act_base in string_family:
-        exp_len = exp_args[0] if (exp_base == "varchar" and len(exp_args) == 1) else None
-        act_len = act_args[0] if (act_base == "varchar" and len(act_args) == 1) else None
-        if act_len is None:
-            return None
-        if exp_len is None:
-            return f"{expected_raw} -> {actual_raw} (string length narrowed)"
-        if isinstance(exp_len, int) and isinstance(act_len, int):
-            if act_len >= exp_len:
-                return None
-            return f"{expected_raw} -> {actual_raw} (string length narrowed)"
-        return None if exp_len == act_len else f"{expected_raw} -> {actual_raw}"
-
-    if exp_base != act_base:
-        return f"{expected_raw} -> {actual_raw}"
-
-    if exp_base == "char":
-        if not act_args:
-            return None
-        if not exp_args:
-            return f"{expected_raw} -> {actual_raw} (string length narrowed)"
-        if isinstance(exp_args[0], int) and isinstance(act_args[0], int):
-            return (
-                None
-                if act_args[0] >= exp_args[0]
-                else f"{expected_raw} -> {actual_raw} (string length narrowed)"
-            )
-    if exp_base == "numeric":
-        if not act_args:
-            return None
-        if not exp_args:
-            return f"{expected_raw} -> {actual_raw} (numeric precision narrowed)"
-        if all(isinstance(v, int) for v in (*exp_args, *act_args)):
-            exp_p = int(exp_args[0])
-            exp_s = int(exp_args[1]) if len(exp_args) > 1 else 0
-            act_p = int(act_args[0])
-            act_s = int(act_args[1]) if len(act_args) > 1 else 0
-            if act_s >= exp_s and (act_p - act_s) >= (exp_p - exp_s):
-                return None
-            return f"{expected_raw} -> {actual_raw} (numeric precision narrowed)"
-    if exp_base in {
-        "timestamp without time zone",
-        "timestamp with time zone",
-        "time without time zone",
-        "time with time zone",
-    }:
-        if (
-            exp_args
-            and act_args
-            and isinstance(exp_args[0], int)
-            and isinstance(act_args[0], int)
-            and act_args[0] < exp_args[0]
-        ):
-            return f"{expected_raw} -> {actual_raw} (precision narrowed)"
-        return None
-    if exp_args == act_args:
-        return None
-    return f"{expected_raw} -> {actual_raw}"
 
 
 def _strip_outer_parens(expr: str) -> str:
@@ -638,87 +355,6 @@ def _compile_sa_expr(expr: Any, *, literal_binds: bool = False) -> str:
     return str(expr)
 
 
-class _TableCompatExpectation:
-    __slots__ = (
-        "column_types",
-        "nullable_columns",
-        "columns_with_server_default",
-        "unique_keys",
-        "foreign_keys",
-        "checks",
-        "raw_checks",
-    )
-
-    def __init__(
-        self,
-        column_types: dict[str, str],
-        nullable_columns: set[str],
-        unique_keys: set[tuple[frozenset[str], bool, str]],
-        checks: set[str],
-        raw_checks: tuple[str, ...] = (),
-        columns_with_server_default: frozenset[str] = frozenset(),
-        foreign_keys: frozenset[tuple[tuple[str, ...], str, str, tuple[str, ...]]] = frozenset(),
-    ) -> None:
-        self.column_types = column_types
-        self.nullable_columns = nullable_columns
-        self.columns_with_server_default = columns_with_server_default
-        self.unique_keys = unique_keys
-        self.foreign_keys = foreign_keys
-        self.checks = checks
-        self.raw_checks = raw_checks
-
-
-def _has_pg_serial_default(table: Any, col: Any, col_type_raw: str) -> bool:
-    """Return True when SQLAlchemy compiles ``col`` to a PostgreSQL SERIAL/auto-increment column."""
-    if _parse_column_type(col_type_raw)[0] not in {"smallint", "integer", "bigint"}:
-        return False
-    if hasattr(table, "autoincrement_column"):
-        return getattr(table, "autoincrement_column", None) is col
-    if not getattr(col, "primary_key", False):
-        return False
-    if getattr(col, "autoincrement", "auto") in (False, "ignore_fk"):
-        return False
-    if getattr(col, "foreign_keys", ()):
-        return False
-    pk = getattr(table, "primary_key", None)
-    pk_cols = getattr(pk, "columns", ()) if pk is not None else ()
-    return len(pk_cols) <= 1
-
-
-def _parse_fk_element(
-    element: Any,
-    *,
-    table_schema: str,
-    default_schema: str,
-    metadata: Any,
-) -> tuple[str, str, str, str] | None:
-    """Extract lowercased ``(local_col, ref_schema, ref_table, ref_col)`` from a FK element."""
-    parent = getattr(element, "parent", None)
-    local_col = getattr(parent, "name", None)
-    target = getattr(element, "target_fullname", None)
-    if not local_col or not target:
-        return None
-    parts = str(target).split(".")
-    if len(parts) == 3:
-        ref_schema, ref_table, ref_col = parts
-    elif len(parts) == 2:
-        ref_table, ref_col = parts
-        meta_tables = getattr(metadata, "tables", None)
-        if isinstance(meta_tables, Mapping) and ref_table in meta_tables:
-            ref_obj_schema = getattr(meta_tables[ref_table], "schema", None)
-            ref_schema = str(ref_obj_schema or default_schema)
-        else:
-            ref_schema = table_schema
-    else:
-        return None
-    return (
-        str(local_col).lower(),
-        ref_schema.lower(),
-        ref_table.lower(),
-        ref_col.lower(),
-    )
-
-
 def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
@@ -812,319 +448,382 @@ def _canonicalize_checks_with_pg(
     return out
 
 
-def _extract_metadata_compat(
-    metadata: Any, *, default_schema: str = "public"
-) -> dict[tuple[str, str], _TableCompatExpectation]:
-    """Extract column types, nullability, defaults, unique keys, FKs, and CHECKs from metadata."""
-    out: dict[tuple[str, str], _TableCompatExpectation] = {}
-    if metadata is None or not hasattr(metadata, "tables"):
-        return out
+def _is_sqlalchemy_metadata(metadata: Any) -> bool:
+    if metadata is None:
+        return False
+    try:
+        sa = importlib.import_module("sqlalchemy")
+    except ImportError:
+        return False
+    return isinstance(metadata, sa.MetaData)
+
+
+def _same_enum_type(
+    db_type: Any,
+    model_type: Any,
+    *,
+    table_schema: str,
+) -> bool:
+    db_enum = _unwrap_native_enum(db_type)
+    model_enum = _unwrap_native_enum(model_type)
+    if db_enum is None or model_enum is None:
+        return False
+    db_schema = str(getattr(db_enum, "schema", None) or table_schema).lower()
+    model_schema = str(getattr(model_enum, "schema", None) or table_schema).lower()
+    return db_schema == model_schema and str(db_enum.name).lower() == str(model_enum.name).lower()
+
+
+def _is_safe_type_widening(db_type: Any, model_type: Any) -> bool:
+    """Return True when ``db_type`` is a backwards-compatible widening of ``model_type``."""
+    try:
+        sa = importlib.import_module("sqlalchemy")
+    except ImportError:
+        return False
+    if isinstance(db_type, sa.CHAR) or isinstance(model_type, sa.CHAR):
+        if not (isinstance(db_type, sa.CHAR) and isinstance(model_type, sa.CHAR)):
+            return False
+        if db_type.length is None:
+            return True
+        return model_type.length is not None and db_type.length >= model_type.length
+    if isinstance(db_type, sa.String) and isinstance(model_type, sa.String):
+        if db_type.length is None:
+            return True
+        return model_type.length is not None and db_type.length >= model_type.length
+    if isinstance(db_type, sa.Numeric) and isinstance(model_type, sa.Numeric):
+        if db_type.precision is None:
+            return True
+        if model_type.precision is None:
+            return False
+        exp_s = int(model_type.scale or 0)
+        act_s = int(db_type.scale or 0)
+        return act_s >= exp_s and (int(db_type.precision) - act_s) >= (
+            int(model_type.precision) - exp_s
+        )
+    for temporal_cls in (sa.DateTime, sa.Time):
+        if isinstance(db_type, temporal_cls) and isinstance(model_type, temporal_cls):
+            if bool(getattr(db_type, "timezone", False)) != bool(
+                getattr(model_type, "timezone", False)
+            ):
+                return False
+            act_p = getattr(db_type, "precision", None)
+            exp_p = getattr(model_type, "precision", None)
+            act_eff = 6 if act_p is None else int(act_p)
+            exp_eff = 6 if exp_p is None else int(exp_p)
+            return act_eff >= exp_eff
+    return False
+
+
+def _has_pg_serial_default(table: Any, col: Any) -> bool:
+    """Return True when SQLAlchemy compiles ``col`` to a PostgreSQL SERIAL/auto-increment column."""
+    try:
+        sa = importlib.import_module("sqlalchemy")
+    except ImportError:
+        return False
+    if not isinstance(getattr(col, "type", None), sa.Integer):
+        return False
+    if hasattr(table, "autoincrement_column"):
+        return getattr(table, "autoincrement_column", None) is col
+    if not getattr(col, "primary_key", False):
+        return False
+    if getattr(col, "autoincrement", "auto") in (False, "ignore_fk"):
+        return False
+    if getattr(col, "foreign_keys", ()):
+        return False
+    pk = getattr(table, "primary_key", None)
+    pk_cols = getattr(pk, "columns", ()) if pk is not None else ()
+    return len(pk_cols) <= 1
+
+
+def _where_clause_from_dialect_options(obj: Any) -> Any:
+    dialect_opts = getattr(obj, "dialect_options", {}) or {}
+    for dialect_name in ("postgresql", "sqlite"):
+        opts = dialect_opts.get(dialect_name)
+        if opts is not None and opts.get("where") is not None:
+            return opts.get("where")
+    return None
+
+
+def _unique_key_signature(
+    expressions: Sequence[Any],
+    *,
+    table_name: str,
+    table_col_ids: Collection[int] = (),
+    where_clause: Any = None,
+) -> tuple[frozenset[str], str]:
+    exprs: set[str] = set()
+    for expr in expressions:
+        if id(expr) in table_col_ids and getattr(expr, "name", None):
+            exprs.add(str(expr.name).lower())
+        else:
+            exprs.add(
+                _normalize_sql_expr(
+                    _compile_sa_expr(expr, literal_binds=True), table_name=table_name
+                )
+            )
+    pred = (
+        _normalize_sql_expr(
+            _compile_sa_expr(where_clause, literal_binds=True), table_name=table_name
+        )
+        if where_clause is not None
+        else ""
+    )
+    return frozenset(exprs), pred
+
+
+def _metadata_table_facts(
+    metadata: Any, *, default_schema: str
+) -> tuple[
+    dict[tuple[str, str], set[tuple[frozenset[str], str]]],
+    dict[tuple[str, str], set[tuple[frozenset[str], str]]],
+    dict[tuple[str, str], set[str]],
+    dict[tuple[str, str], tuple[set[str], list[str]]],
+    dict[tuple[str, str], set[str]],
+]:
+    """Collect metadata facts that Alembic compare_metadata does not cover directly:
+    unique keys (for name-independent matching), NULLS NOT DISTINCT unique keys,
+    nullable columns, CHECK constraints, and NOT NULL columns with server defaults/SERIAL.
+    """
+    unique_keys: dict[tuple[str, str], set[tuple[frozenset[str], str]]] = {}
+    nnd_unique_keys: dict[tuple[str, str], set[tuple[frozenset[str], str]]] = {}
+    nullable_cols: dict[tuple[str, str], set[str]] = {}
+    checks_by_table: dict[tuple[str, str], tuple[set[str], list[str]]] = {}
+    defaulted_cols: dict[tuple[str, str], set[str]] = {}
+
     for table_key, table in metadata.tables.items():
         schema_name = str(getattr(table, "schema", None) or default_schema)
         table_name = str(getattr(table, "name", None) or str(table_key).rsplit(".", 1)[-1])
-        column_types: dict[str, str] = {}
-        nullable_columns: set[str] = set()
-        columns_with_server_default: set[str] = set()
+        key = (schema_name, table_name)
+        n_cols: set[str] = set()
+        d_cols: set[str] = set()
         for col in table.columns:
             col_name = str(getattr(col, "name", None) or str(col))
-            col_type_raw = _compile_column_type(col.type, table_schema=schema_name)
-            column_types[col_name] = col_type_raw
-            # Only flag columns whose metadata explicitly declares nullable=True (avoids false
-            # positives on minimal test stubs that omit the attribute altogether).
             col_nullable = getattr(col, "nullable", None)
             if col_nullable is True:
-                nullable_columns.add(col_name)
+                n_cols.add(col_name)
             elif (
                 getattr(col, "server_default", None) is not None
                 or getattr(col, "identity", None) is not None
                 or getattr(col, "computed", None) is not None
-                or _has_pg_serial_default(table, col, col_type_raw)
+                or _has_pg_serial_default(table, col)
             ):
-                columns_with_server_default.add(col_name)
+                d_cols.add(col_name)
+        nullable_cols[key] = n_cols
+        defaulted_cols[key] = d_cols
 
-        unique_keys: set[tuple[frozenset[str], bool, str]] = set()
-        foreign_keys: set[tuple[tuple[str, ...], str, str, tuple[str, ...]]] = set()
-        checks: set[str] = set()
-        raw_checks: list[str] = []
+        u_keys: set[tuple[frozenset[str], str]] = set()
+        nnd_keys: set[tuple[frozenset[str], str]] = set()
+        ck_norms: set[str] = set()
+        ck_raws: list[str] = []
+        table_col_ids = {id(col) for col in table.columns}
         for constraint in getattr(table, "constraints", ()):
             cname = type(constraint).__name__
             if cname in {"UniqueConstraint", "PrimaryKeyConstraint"}:
-                cols = frozenset(
-                    str(getattr(c, "name", c)).lower() for c in getattr(constraint, "columns", ())
+                sig = _unique_key_signature(
+                    getattr(constraint, "columns", ()),
+                    table_name=table_name,
+                    table_col_ids=table_col_ids,
                 )
-                nnd = False
-                if cname == "UniqueConstraint":
-                    pg_opts = getattr(constraint, "dialect_options", {}).get("postgresql", {})
-                    nnd = bool(pg_opts.get("nulls_not_distinct"))
-                if cols:
-                    unique_keys.add((cols, nnd, ""))
-            elif cname == "ForeignKeyConstraint":
-                local_cols: list[str] = []
-                ref_cols: list[str] = []
-                ref_schemas: set[str] = set()
-                ref_tables: set[str] = set()
-                valid = True
-                for element in getattr(constraint, "elements", ()):
-                    parsed = _parse_fk_element(
-                        element,
-                        table_schema=schema_name,
-                        default_schema=default_schema,
-                        metadata=metadata,
-                    )
-                    if parsed is None:
-                        valid = False
-                        break
-                    local_col, ref_schema, ref_table, ref_col = parsed
-                    local_cols.append(local_col)
-                    ref_schemas.add(ref_schema)
-                    ref_tables.add(ref_table)
-                    ref_cols.append(ref_col)
-                if valid and local_cols and len(ref_schemas) == 1 and len(ref_tables) == 1:
-                    foreign_keys.add(
-                        (
-                            tuple(local_cols),
-                            next(iter(ref_schemas)),
-                            next(iter(ref_tables)),
-                            tuple(ref_cols),
-                        )
-                    )
+                if sig[0]:
+                    u_keys.add(sig)
+                    if cname == "UniqueConstraint":
+                        pg_opts = getattr(constraint, "dialect_options", {}).get("postgresql", {})
+                        if bool(pg_opts.get("nulls_not_distinct")):
+                            nnd_keys.add(sig)
             elif cname == "CheckConstraint":
                 sqltext = getattr(constraint, "sqltext", None)
                 if sqltext is not None:
                     raw_text = _compile_sa_expr(sqltext, literal_binds=True)
                     norm = _normalize_sql_expr(raw_text, table_name=table_name)
                     if norm:
-                        checks.add(norm)
-                        raw_checks.append(raw_text)
-
-        table_col_ids = {id(col) for col in table.columns}
+                        ck_norms.add(norm)
+                        ck_raws.append(raw_text)
         for index in getattr(table, "indexes", ()):
             if not getattr(index, "unique", False):
                 continue
-            exprs: set[str] = set()
-            for expr in getattr(index, "expressions", ()):
-                if id(expr) in table_col_ids and getattr(expr, "name", None):
-                    exprs.add(str(expr.name).lower())
-                else:
-                    exprs.add(
-                        _normalize_sql_expr(
-                            _compile_sa_expr(expr, literal_binds=True), table_name=table_name
-                        )
-                    )
-            pg_opts = getattr(index, "dialect_options", {}).get("postgresql", {})
-            nnd = bool(pg_opts.get("nulls_not_distinct"))
-            where_clause = pg_opts.get("where")
-            pred = (
-                _normalize_sql_expr(
-                    _compile_sa_expr(where_clause, literal_binds=True), table_name=table_name
-                )
-                if where_clause is not None
-                else ""
+            where_clause = _where_clause_from_dialect_options(index)
+            sig = _unique_key_signature(
+                getattr(index, "expressions", ()),
+                table_name=table_name,
+                table_col_ids=table_col_ids,
+                where_clause=where_clause,
             )
-            if exprs:
-                unique_keys.add((frozenset(exprs), nnd, pred))
+            if sig[0]:
+                u_keys.add(sig)
+                pg_opts = getattr(index, "dialect_options", {}).get("postgresql", {})
+                if bool(pg_opts.get("nulls_not_distinct")):
+                    nnd_keys.add(sig)
+        unique_keys[key] = u_keys
+        nnd_unique_keys[key] = nnd_keys
+        checks_by_table[key] = (ck_norms, ck_raws)
 
-        out[(schema_name, table_name)] = _TableCompatExpectation(
-            column_types=column_types,
-            nullable_columns=nullable_columns,
-            columns_with_server_default=frozenset(columns_with_server_default),
-            unique_keys=unique_keys,
-            foreign_keys=frozenset(foreign_keys),
-            checks=checks,
-            raw_checks=tuple(raw_checks),
-        )
-    return out
+    return unique_keys, nnd_unique_keys, nullable_cols, checks_by_table, defaulted_cols
 
 
-class CatalogColumn(ContractModel):
-    name: str
-    type: str
-    not_null: bool = False
-    # The default expression, or ``GENERATED AS IDENTITY``; empty for none.
-    default: str = ""
-
-
-class CatalogRelation(ContractModel):
-    schema_name: str
-    name: str
-    kind: Literal["table", "view", "matview"]
-    columns: tuple[CatalogColumn, ...] = ()
-
-
-class CatalogCheck(ContractModel):
-    schema_name: str
-    table_name: str
-    name: str
-    definition: str
-
-
-class CatalogGrant(ContractModel):
-    kind: Literal["schema", "table", "view", "matview"]
-    schema_name: str
-    # Empty for a schema.
-    object_name: str = ""
-    role: str
-    privilege: str
-
-
-class CatalogSnapshot(ContractModel):
-    """The catalog of a database at one point: tables, views, columns, CHECK constraints, grants.
-
-    ``check-schema --write-snapshot`` writes it and ``--against`` compares a database with it.
-    """
-
-    format: Literal[1]
-    relations: tuple[CatalogRelation, ...]
-    checks: tuple[CatalogCheck, ...]
-    grants: tuple[CatalogGrant, ...]
-
-
-def _read_catalog(cur: Any) -> CatalogSnapshot:
-    """Read the catalog snapshot with the cursor of a read-only connection."""
-    # `format_type` and `pg_get_expr` print a name without its schema when the search path shows
-    # it: with only pg_catalog on the path every user object is qualified, so a role or database
-    # `search_path` setting cannot change a type or a default between two snapshots.
-    cur.execute("SET search_path TO pg_catalog")
-    cur.execute(_CATALOG_RELATIONS_SQL)
-    relations: dict[tuple[str, str], tuple[str, list[CatalogColumn]]] = {}
-    for schema_name, rel_name, relkind, col_name, col_type, not_null, default in cur.fetchall():
-        key = (str(schema_name), str(rel_name))
-        columns = relations.setdefault(key, (_RELKIND_NAMES[str(relkind)], []))[1]
-        if col_name is not None:
-            columns.append(
-                CatalogColumn(
-                    name=str(col_name),
-                    type=str(col_type),
-                    not_null=bool(not_null),
-                    default=str(default or ""),
-                )
-            )
-    cur.execute(_CATALOG_CHECKS_SQL)
-    checks = tuple(
-        CatalogCheck(
-            schema_name=str(schema_name),
-            table_name=str(table_name),
-            name=str(name),
-            definition=str(definition),
-        )
-        for schema_name, table_name, name, definition in cur.fetchall()
-    )
-    cur.execute(_CATALOG_GRANTS_SQL)
-    grants = tuple(
-        CatalogGrant(
-            kind=kind,
-            schema_name=str(schema_name),
-            object_name=str(object_name),
-            role=str(role),
-            privilege=str(privilege),
-        )
-        for kind, schema_name, object_name, role, privilege in cur.fetchall()
-    )
-    return CatalogSnapshot(
-        format=1,
-        relations=tuple(
-            CatalogRelation(
-                schema_name=schema_name, name=rel_name, kind=kind, columns=tuple(columns)
-            )
-            for (schema_name, rel_name), (kind, columns) in relations.items()
-        ),
-        checks=checks,
-        grants=grants,
-    )
-
-
-def load_catalog_snapshot(path: str | Path) -> CatalogSnapshot:
-    """Read a snapshot file that ``write_catalog_snapshot`` wrote."""
-    try:
-        snapshot = CatalogSnapshot.model_validate_json(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise GateNotEvaluated(f"snapshot {path} cannot be read: {exc}") from None
-    if not snapshot.relations:
-        raise GateNotEvaluated(f"snapshot {path} holds no table or view: it compares nothing")
-    return snapshot
-
-
-def compare_catalogs(
-    older: CatalogSnapshot,
-    newer: CatalogSnapshot,
+def _diffs_from_compare_metadata(
+    diffs: Sequence[Any],
     *,
-    ignore_tables: Collection[tuple[str, str]] = (),
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Name what the release of ``older`` loses on the database of ``newer``.
+    default_schema: str,
+    declared_unique_keys: Mapping[tuple[str, str], Collection[tuple[frozenset[str], str]]],
+    needs_value: Collection[tuple[str, str, str]],
+) -> list[str]:
+    """Translate ``alembic.autogenerate.compare_metadata`` output into blocking drift messages."""
+    issues: list[str] = []
 
-    Returns ``(lost, review)``. ``lost`` blocks: a table, view or column of ``older`` that is
-    gone, a column whose type changed, a NOT NULL column without a default that an existing
-    table gained (the older release does not write it), and a schema grant that is gone.
-    ``review`` does not block: a CHECK constraint that is new or changed, a column that now
-    needs a value, and a table or view grant that is gone. An object that is gone is named once:
-    its columns, constraints and grants are not.
-    """
-    ignored = {(str(s), str(t)) for s, t in ignore_tables}
-
-    def relations(snapshot: CatalogSnapshot) -> dict[tuple[str, str], CatalogRelation]:
-        return {
-            (r.schema_name, r.name): r
-            for r in snapshot.relations
-            if (r.schema_name, r.name) not in ignored
-        }
-
-    before, after = relations(older), relations(newer)
-    lost: list[str] = []
-    review: list[str] = []
-    gone: set[tuple[str, str]] = set()
-    for key, old in sorted(before.items()):
-        new = after.get(key)
-        name = f"{key[0]}.{key[1]}"
-        if new is None or new.kind != old.kind:
-            gone.add(key)
-            lost.append(f"lost {_KIND_LABELS[old.kind]} {name}")
-            continue
-        new_columns = {c.name: c for c in new.columns}
-        for column in old.columns:
-            now = new_columns.get(column.name)
-            if now is None:
-                lost.append(f"lost column {name}.{column.name}")
-            elif now.type != column.type:
-                lost.append(f"type of {name}.{column.name}: {column.type} -> {now.type}")
-            elif now.not_null and not now.default and not (column.not_null and not column.default):
-                review.append(f"{name}.{column.name} now needs a value (NOT NULL, no default)")
-        if old.kind == "table":
-            old_columns = {c.name for c in old.columns}
-            lost.extend(
-                f"new NOT NULL column without default {name}.{c.name}"
-                for c in new.columns
-                if c.name not in old_columns and c.not_null and not c.default
+    def _handle_op(op: Any) -> None:
+        if isinstance(op, list):
+            for sub in op:
+                _handle_op(sub)
+            return
+        if not isinstance(op, tuple) or not op:
+            return
+        kind = op[0]
+        if kind == "modify_type":
+            _kind, schema, table_name, col_name, _meta, db_type, model_type = op
+            eff_schema = str(schema or default_schema)
+            if _same_enum_type(db_type, model_type, table_schema=eff_schema):
+                return
+            if _is_safe_type_widening(db_type, model_type):
+                return
+            issues.append(
+                f"column type {eff_schema}.{table_name}.{col_name}: {model_type} -> {db_type}"
             )
-    old_checks = {(c.schema_name, c.table_name, c.name): c.definition for c in older.checks}
-    for check in newer.checks:
-        key = (check.schema_name, check.table_name)
-        if key in ignored or key in gone:
-            continue
-        previous = old_checks.get((*key, check.name))
-        if previous != check.definition:
-            state = "is new" if previous is None else "changed"
-            review.append(f"CHECK {check.name} of {key[0]}.{key[1]} {state}")
-    still_granted = {
-        (g.kind, g.schema_name, g.object_name, g.role, g.privilege) for g in newer.grants
-    }
-    for grant in older.grants:
-        if (grant.schema_name, grant.object_name) in ignored | gone:
-            continue
-        if (grant.kind, grant.schema_name, grant.object_name, grant.role, grant.privilege) in (
-            still_granted
-        ):
-            continue
-        target = (
-            grant.schema_name
-            if grant.kind == "schema"
-            else f"{grant.schema_name}.{grant.object_name}"
-        )
-        # A schema revoke takes the whole schema from a role. A table revoke narrows one
-        # object, and a least-privilege change does that on purpose (truealpha effe4f80).
-        (lost if grant.kind == "schema" else review).append(
-            f"revoked {grant.privilege} on {_KIND_LABELS[grant.kind]} {target} from {grant.role}"
-        )
-    return tuple(lost), tuple(review)
+        elif kind == "modify_nullable":
+            _kind, schema, table_name, col_name, _meta, db_nullable, model_nullable = op
+            eff_schema = str(schema or default_schema)
+            if (
+                db_nullable is False
+                and model_nullable is True
+                and (eff_schema, str(table_name), str(col_name)) in needs_value
+            ):
+                issues.append(
+                    f"column {eff_schema}.{table_name}.{col_name} changed from nullable "
+                    "to NOT NULL without default"
+                )
+        elif kind == "remove_fk":
+            fk = op[1]
+            table = getattr(fk, "table", None)
+            eff_schema = str(getattr(table, "schema", None) or default_schema)
+            table_name = str(getattr(table, "name", "") or "")
+            local_cols = [str(c.name) for c in getattr(fk, "columns", ())]
+            ref_targets = [
+                str(getattr(e, "target_fullname", "")) for e in getattr(fk, "elements", ())
+            ]
+            ref_schema, ref_table = eff_schema, ""
+            ref_cols: list[str] = []
+            for target in ref_targets:
+                parts = target.split(".")
+                if len(parts) == 3:
+                    ref_schema, ref_table, ref_col = parts
+                elif len(parts) == 2:
+                    ref_table, ref_col = parts
+                else:
+                    ref_col = target
+                ref_cols.append(ref_col)
+            con_name = getattr(fk, "name", None) or "unnamed"
+            issues.append(
+                f"FOREIGN KEY constraint {con_name} on {eff_schema}.{table_name} "
+                f"({', '.join(local_cols)}) -> {ref_schema}.{ref_table} ({', '.join(ref_cols)})"
+            )
+        elif kind == "remove_constraint":
+            con = op[1]
+            if type(con).__name__ != "UniqueConstraint":
+                return
+            table = getattr(con, "table", None)
+            eff_schema = str(getattr(table, "schema", None) or default_schema)
+            table_name = str(getattr(table, "name", "") or "")
+            cols = [str(c.name) for c in getattr(con, "columns", ())]
+            sig = (frozenset(c.lower() for c in cols), "")
+            if sig not in declared_unique_keys.get((eff_schema, table_name), ()):
+                con_name = getattr(con, "name", None) or "unnamed"
+                issues.append(
+                    f"UNIQUE constraint {con_name} on {eff_schema}.{table_name} ({', '.join(cols)})"
+                )
+        elif kind == "remove_index":
+            idx = op[1]
+            if not getattr(idx, "unique", False):
+                return
+            table = getattr(idx, "table", None)
+            eff_schema = str(getattr(table, "schema", None) or default_schema)
+            table_name = str(getattr(table, "name", "") or "")
+            expressions = list(getattr(idx, "expressions", ()))
+            where_clause = _where_clause_from_dialect_options(idx)
+            sig = _unique_key_signature(
+                expressions, table_name=table_name, where_clause=where_clause
+            )
+            if sig not in declared_unique_keys.get((eff_schema, table_name), ()):
+                expr_labels = [
+                    str(e.name) if getattr(e, "name", None) else _compile_sa_expr(e)
+                    for e in expressions
+                ]
+                where_desc = f" WHERE {where_clause}" if where_clause is not None else ""
+                idx_name = getattr(idx, "name", None) or "unnamed"
+                issues.append(
+                    f"unique index {idx_name} on {eff_schema}.{table_name} "
+                    f"({', '.join(expr_labels)}){where_desc}"
+                )
+
+    for diff in diffs:
+        _handle_op(diff)
+    return issues
+
+
+def _run_compare_metadata(
+    database_url: str,
+    connect_timeout: float,
+    metadata: Any,
+    *,
+    default_schema: str,
+    declared_model_tables: set[tuple[str, str]],
+) -> list[Any]:
+    """Run ``alembic.autogenerate.compare_metadata`` over ``declared_model_tables`` read-only."""
+    try:
+        sa = importlib.import_module("sqlalchemy")
+        alembic_autogen = importlib.import_module("alembic.autogenerate")
+        alembic_mig = importlib.import_module("alembic.migration")
+    except ImportError as exc:
+        raise GateNotEvaluated(
+            f"alembic and sqlalchemy are required for compatibility checks: {exc}"
+        ) from None
+
+    psycopg = require_optional("psycopg", extra="postgres")
+    dsn = normalize_postgres_dsn(database_url)
+    timeout_arg = ceil_min_one(connect_timeout)
+    target_dsn, opts = merge_postgres_options(
+        dsn,
+        f"-c statement_timeout={timeout_arg * 1000}",
+        "-c default_transaction_read_only=on",
+    )
+
+    def _creator() -> Any:
+        return psycopg.connect(target_dsn, connect_timeout=timeout_arg, options=opts)
+
+    def _include_object(
+        obj: Any, name: str | None, type_: str, _reflected: bool, _compare_to: Any
+    ) -> bool:
+        if type_ == "table":
+            schema = str(getattr(obj, "schema", None) or default_schema)
+            return (schema, str(name or "")) in declared_model_tables
+        if type_ == "index":
+            return bool(getattr(obj, "unique", False))
+        return True
+
+    engine = sa.create_engine("postgresql+psycopg://", creator=_creator, poolclass=sa.pool.NullPool)
+    try:
+        with engine.connect() as conn:
+            ctx = alembic_mig.MigrationContext.configure(
+                conn,
+                opts={
+                    "include_schemas": True,
+                    "include_object": _include_object,
+                    "compare_type": True,
+                    "compare_server_default": False,
+                },
+            )
+            return list(alembic_autogen.compare_metadata(ctx, metadata))
+    except Exception as exc:  # noqa: BLE001
+        raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from None
+    finally:
+        engine.dispose()
 
 
 def _inspect_alembic_revisions(
@@ -1334,9 +1033,6 @@ class SchemaDiffReport(ContractModel):
     new_tables: tuple[tuple[str, str], ...] = ()
     dropped_tables: tuple[tuple[str, str], ...] = ()
     enum_discrepancies: tuple[EnumDiscrepancy, ...] = ()
-    # What the older release loses on the database (blocks), and what to review (does not).
-    catalog_changes: tuple[str, ...] = ()
-    catalog_review: tuple[str, ...] = ()
     migrations_pending: bool = False
     migrations_managed: bool = False
     rollback_class: Literal["A", "C"] = ROLLBACK_CLASS_A
@@ -1440,26 +1136,7 @@ def classify_rollback(
     migrations_managed: bool = False,
     target_supports_start_schema: bool = False,
 ) -> tuple[Literal["A", "C"], str]:
-    """Return the rollback class and the reason that blocks the deploy ("" for none).
-
-    ``extra`` names each table, column, enum type and enum label that the database has
-    and the code does not know. ``extra_breaks_code`` is the part of ``extra`` that fails
-    the code with no migration: a column that needs a value, an enum type, an enum label.
-    ``missing_tables``, ``missing_columns`` and ``missing_enums`` name what the code needs
-    and the database lacks. ``additive_breaks_rollback`` names new NOT NULL columns on
-    existing tables with no server_default or identity (N-1 code cannot insert).
-
-    - No Alembic configuration: the gate does not know if the release migrates.
-      ``extra`` blocks with class C. ``missing_enums`` blocks.
-    - A pending migration: ``extra`` and additive ``NOT NULL`` columns without
-      ``server_default`` block with class C; if ``target_supports_start_schema`` is false,
-      return class C with an empty ``blocking_reason`` (exit 0) so safe additive deploys
-      proceed while ``infra2`` refuses automatic rollback to an older release without
-      ``start-schema``. The migration adds the rest.
-    - No pending migration: nothing is removed, so a table or an optional column in
-      ``extra`` is a report only. ``extra_breaks_code``, ``missing_tables``,
-      ``missing_columns`` and ``missing_enums`` block.
-    """
+    """Return the rollback class and the reason that blocks the deploy ("" for none)."""
     if not migrations_managed:
         if extra:
             return ROLLBACK_CLASS_C, f"the release can remove {_name_list(extra)}"
@@ -1511,30 +1188,6 @@ def _read_database(database_url: str, connect_timeout: float, read: Callable[[An
         raise GateNotEvaluated(redact_value(exc, extra_secrets=(database_url, dsn))) from None
 
 
-def write_catalog_snapshot(
-    database_url: str,
-    path: str | Path,
-    *,
-    connect_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
-) -> CatalogSnapshot:
-    """Read the catalog of the database and write it to ``path`` as JSON."""
-    connect_timeout = validate_positive_float(connect_timeout, label="connect_timeout")
-    if not database_url.strip():
-        raise GateNotEvaluated("DATABASE_URL is required")
-    snapshot = _read_database(database_url, connect_timeout, _read_catalog)
-    if not snapshot.relations:
-        raise GateNotEvaluated(
-            "the database holds no user table or view: a snapshot of nothing compares nothing"
-        )
-    try:
-        Path(path).write_text(
-            json.dumps(snapshot.to_dict(), indent=1, sort_keys=True) + "\n", encoding="utf-8"
-        )
-    except OSError as exc:
-        raise GateNotEvaluated(f"snapshot {path} cannot be written: {exc}") from None
-    return snapshot
-
-
 def check_schema(
     database_url: str = "",
     *,
@@ -1542,34 +1195,20 @@ def check_schema(
     expected_tables: Mapping[tuple[str, str], Mapping[str, str]] | None = None,
     expected_enums: Sequence[EnumSchemaSpec] = (),
     alembic_config_path: str | None = None,
-    against: CatalogSnapshot | None = None,
     default_schema: str = "public",
     connect_timeout: float = _DEFAULT_TIMEOUT_SECONDS,
     ignore_tables: Collection[tuple[str, str]] = (),
     target_supports_start_schema: bool = False,
     assume_no_pending_migration: bool = False,
 ) -> SchemaDiffReport:
-    """Compare the code and the older release (``against``) with the database."""
+    """Compare the code (SQLAlchemy metadata and Alembic heads) with the database."""
     connect_timeout = validate_positive_float(connect_timeout, label="connect_timeout")
-    if (
-        metadata is None
-        and not expected_tables
-        and not expected_enums
-        and not alembic_config_path
-        and against is None
-    ):
-        raise GateNotEvaluated(
-            "nothing to compare: give --metadata, --alembic-config, or --against"
-        )
+    if metadata is None and not expected_tables and not expected_enums and not alembic_config_path:
+        raise GateNotEvaluated("nothing to compare: give --metadata or --alembic-config")
     if not database_url.strip():
         raise GateNotEvaluated("DATABASE_URL is required")
     target_tables = _normalize_expected_tables(
         expected_tables, metadata=metadata, default_schema=default_schema
-    )
-    compat_by_table = (
-        _extract_metadata_compat(metadata, default_schema=default_schema)
-        if assume_no_pending_migration
-        else {}
     )
     unsafe_additive = _unsafe_additive_columns(metadata, default_schema=default_schema)
     merged_enums = list(expected_enums)
@@ -1584,13 +1223,13 @@ def check_schema(
             cur.execute("SET search_path TO pg_catalog")
         live_enums, extension_enums = _fetch_db_enums(cur)
         live_tables, needs_value, extension_tables = _fetch_db_columns(cur)
-        unique_constraints: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str]]] = {}
-        unique_indexes: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str, str]]] = {}
         checks: dict[tuple[str, str], list[tuple[str, str]]] = {}
-        foreign_keys: list[_ForeignKeyRow] = []
+        nnd_unique: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str]]] = {}
+        blocking_fks: list[tuple[str, str, str, str, str]] = []
         if assume_no_pending_migration:
-            unique_constraints, unique_indexes, checks = _fetch_db_constraints(cur)
-            foreign_keys = _fetch_db_foreign_keys(cur)
+            checks = _fetch_db_checks(cur)
+            nnd_unique = _fetch_db_nnd_unique(cur)
+            blocking_fks = _fetch_db_blocking_fks(cur)
         pending = (
             False
             if assume_no_pending_migration
@@ -1600,19 +1239,16 @@ def check_schema(
                 default_schema=default_schema,
             )
         )
-        catalog = _read_catalog(cur) if against is not None else None
         return (
             live_enums,
             extension_enums,
             live_tables,
             needs_value,
             extension_tables,
-            unique_constraints,
-            unique_indexes,
             checks,
-            foreign_keys,
+            nnd_unique,
+            blocking_fks,
             pending,
-            catalog,
         )
 
     (
@@ -1621,12 +1257,10 @@ def check_schema(
         live_tables,
         needs_value,
         extension_tables,
-        live_unique_constraints,
-        live_unique_indexes,
         live_checks,
-        live_foreign_keys,
+        live_nnd_unique,
+        live_blocking_fks,
         pending,
-        catalog,
     ) = _read_database(database_url, connect_timeout, read)
 
     ignored = {(str(schema), str(table)) for schema, table in ignore_tables}
@@ -1653,11 +1287,8 @@ def check_schema(
     )
 
     if target_tables:
-        # `--ignore-table` removes one table from the two sides. The declared tables still
-        # set the scope: the schemas that the gate compares do not change.
         declared = {key: cols for key, cols in target_tables.items() if key not in ignored}
         new_tables = sorted(set(declared) - set(scoped_live_tables))
-        # A table that an extension owns is not a table that the release can remove.
         dropped_tables = sorted(set(scoped_live_tables) - set(declared) - extension_tables)
         for table_key in sorted(set(declared) & set(scoped_live_tables)):
             exp_cols = declared[table_key]
@@ -1700,93 +1331,85 @@ def check_schema(
         for col in dropped_cols
         if (col.schema_name, col.table_name, col.column_name) in needs_value
     ]
-    if assume_no_pending_migration and target_tables:
+
+    if assume_no_pending_migration and target_tables and _is_sqlalchemy_metadata(metadata):
         declared = {key: cols for key, cols in target_tables.items() if key not in ignored}
         declared_model_tables = set(declared) & set(scoped_live_tables)
         declared_model_lower = {(s.lower(), t.lower()) for s, t in declared_model_tables}
+        (
+            unique_keys,
+            nnd_unique_keys,
+            nullable_cols,
+            checks_by_table,
+            defaulted_cols,
+        ) = _metadata_table_facts(metadata, default_schema=default_schema)
+
+        if declared_model_tables:
+            sa_diffs = _run_compare_metadata(
+                database_url,
+                connect_timeout,
+                metadata,
+                default_schema=default_schema,
+                declared_model_tables=declared_model_tables,
+            )
+            extra_breaks_code.extend(
+                _diffs_from_compare_metadata(
+                    sa_diffs,
+                    default_schema=default_schema,
+                    declared_unique_keys=unique_keys,
+                    needs_value=needs_value,
+                )
+            )
+
         pending_checks_by_table: dict[tuple[str, str], tuple[str, ...]] = {}
         unmatched_checks_by_table: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
         for table_key in sorted(declared_model_tables):
-            compat = compat_by_table.get(table_key)
-            if compat is None:
-                continue
             schema_name, table_name = table_key
             act_cols = scoped_live_tables[table_key]
-            for cname in sorted(set(compat.column_types) & set(act_cols)):
-                mismatch = _column_type_mismatch(
-                    compat.column_types[cname], act_cols[cname], table_schema=schema_name
-                )
-                if mismatch:
-                    extra_breaks_code.append(
-                        f"column type {schema_name}.{table_name}.{cname}: {mismatch}"
-                    )
-                if cname in compat.nullable_columns and (schema_name, table_name, cname) in (
-                    needs_value
-                ):
-                    extra_breaks_code.append(
-                        f"column {schema_name}.{table_name}.{cname} changed from nullable "
-                        "to NOT NULL without default"
-                    )
-                if (
-                    cname in compat.columns_with_server_default
-                    and (
-                        schema_name,
-                        table_name,
-                        cname,
-                    )
-                    in needs_value
-                ):
+            for cname in sorted(defaulted_cols.get(table_key, ()) & set(act_cols)):
+                if (schema_name, table_name, cname) in needs_value:
                     extra_breaks_code.append(
                         f"dropped server default on NOT NULL column "
                         f"{schema_name}.{table_name}.{cname}"
                     )
-            for con_name, col_names, definition in live_unique_constraints.get(table_key, ()):
-                ukey = (
-                    frozenset(c.lower() for c in col_names),
-                    "nulls not distinct" in definition.lower(),
-                    "",
-                )
-                if ukey not in compat.unique_keys:
-                    extra_breaks_code.append(
-                        f"UNIQUE constraint {con_name} on {schema_name}.{table_name} "
-                        f"({', '.join(col_names)})"
-                    )
-            for idx_name, key_exprs, definition, predicate in live_unique_indexes.get(
-                table_key, ()
-            ):
-                ikey = (
+            for idx_name, key_exprs, predicate in live_nnd_unique.get(table_key, ()):
+                sig = (
                     frozenset(_normalize_sql_expr(e, table_name=table_name) for e in key_exprs),
-                    "nulls not distinct" in definition.lower(),
                     _normalize_sql_expr(predicate, table_name=table_name) if predicate else "",
                 )
-                if ikey not in compat.unique_keys:
+                if sig not in nnd_unique_keys.get(table_key, ()):
                     where_desc = f" WHERE {predicate}" if predicate else ""
                     extra_breaks_code.append(
-                        f"unique index {idx_name} on {schema_name}.{table_name} "
+                        f"UNIQUE NULLS NOT DISTINCT {idx_name} on {schema_name}.{table_name} "
                         f"({', '.join(key_exprs)}){where_desc}"
                     )
+            ck_norms, ck_raws = checks_by_table.get(table_key, (set(), []))
             unmatched_checks: list[tuple[str, str, str]] = []
             matched_norms: set[str] = set()
             for con_name, definition in live_checks.get(table_key, ()):
                 if _is_pg_auto_not_null_check(
-                    table_name, con_name, definition, nullable_columns=compat.nullable_columns
+                    table_name,
+                    con_name,
+                    definition,
+                    nullable_columns=nullable_cols.get(table_key, ()),
                 ):
                     continue
                 norm_def = _normalize_sql_expr(definition, table_name=table_name)
-                if norm_def in compat.checks:
+                if norm_def in ck_norms:
                     matched_norms.add(norm_def)
                 else:
                     unmatched_checks.append((con_name, definition, norm_def))
             if unmatched_checks:
                 unmatched_checks_by_table[table_key] = unmatched_checks
-                if compat.raw_checks:
+                if ck_raws:
                     pending_raw = tuple(
                         raw
-                        for raw in compat.raw_checks
+                        for raw in ck_raws
                         if _normalize_sql_expr(raw, table_name=table_name) not in matched_norms
                     )
                     if pending_raw:
                         pending_checks_by_table[table_key] = pending_raw
+
         deparsed_by_table = (
             _canonicalize_checks_with_pg(database_url, connect_timeout, pending_checks_by_table)
             if pending_checks_by_table
@@ -1800,41 +1423,18 @@ def check_schema(
                     extra_breaks_code.append(
                         f"CHECK constraint {con_name} on {schema_name}.{table_name} ({definition})"
                     )
-        for (
-            schema_name,
-            table_name,
-            con_name,
-            local_cols,
-            ref_schema,
-            ref_table,
-            ref_cols,
-            on_delete,
-        ) in live_foreign_keys:
+
+        for schema_name, table_name, con_name, ref_schema, ref_table in live_blocking_fks:
             if (schema_name, table_name) in ignored:
                 continue
             if (schema_name, table_name) in declared_model_tables:
-                compat = compat_by_table.get((schema_name, table_name))
-                if compat is None:
-                    continue
-                fkey = (
-                    tuple(c.lower() for c in local_cols),
-                    ref_schema.lower(),
-                    ref_table.lower(),
-                    tuple(c.lower() for c in ref_cols),
-                )
-                if fkey not in compat.foreign_keys:
-                    extra_breaks_code.append(
-                        f"FOREIGN KEY constraint {con_name} on {schema_name}.{table_name} "
-                        f"({', '.join(local_cols)}) -> {ref_schema}.{ref_table} "
-                        f"({', '.join(ref_cols)})"
-                    )
-            elif (ref_schema.lower(), ref_table.lower()) in declared_model_lower and (
-                on_delete in ("a", "r")
-            ):
+                continue
+            if (ref_schema.lower(), ref_table.lower()) in declared_model_lower:
                 extra_breaks_code.append(
                     f"FOREIGN KEY constraint {con_name} on {schema_name}.{table_name} "
                     f"referencing {ref_schema}.{ref_table} blocks deletes"
                 )
+
     missing_enums: list[str] = []
     for diff in enum_diffs:
         label = f"enum {diff.schema_name}.{diff.name}"
@@ -1871,29 +1471,14 @@ def check_schema(
             "foreign_keys",
             "server_defaults",
         )
-    catalog_lost: tuple[str, ...] = ()
-    catalog_review: tuple[str, ...] = ()
-    if against is not None and catalog is not None:
-        catalog_lost, catalog_review = compare_catalogs(against, catalog, ignore_tables=ignored)
-        checked = (*checked, "catalog_snapshot")
-        if catalog_lost:
-            catalog_reason = (
-                f"the database lost what the older release needs: {_name_list(catalog_lost)}"
-            )
-            rollback_class = ROLLBACK_CLASS_C
-            blocking_reason = (
-                f"{blocking_reason}; {catalog_reason}" if blocking_reason else catalog_reason
-            )
     return SchemaDiffReport(
         additive_columns=tuple(additive_cols),
         dropped_columns=tuple(dropped_cols),
         new_tables=tuple(new_tables),
         dropped_tables=tuple(dropped_tables),
         enum_discrepancies=enum_diffs,
-        catalog_changes=catalog_lost,
-        catalog_review=catalog_review,
         migrations_pending=pending,
-        migrations_managed=managed or against is not None,
+        migrations_managed=managed,
         rollback_class=rollback_class,
         blocking_reason=blocking_reason,
         checked=checked + (("alembic_heads",) if managed else ()),
@@ -1989,11 +1574,9 @@ def _resolve_schema_cli_inputs(
             and schema_spec is None
             and args.metadata is None
             and args.alembic_config is None
-            and getattr(args, "against", None) is None
         ):
             raise GateNotEvaluated(
-                f"{args.manifest} has no schema_check; "
-                "give --metadata, --alembic-config, or --against"
+                f"{args.manifest} has no schema_check; give --metadata or --alembic-config"
             )
     import_modules = list(args.import_modules)
     if not import_modules and schema_spec is not None:
@@ -2085,41 +1668,8 @@ def run_check_schema_cli(argv: Sequence[str] | None = None) -> int:
             "when a migration is pending."
         ),
     )
-    snapshot_mode = parser.add_mutually_exclusive_group()
-    snapshot_mode.add_argument(
-        "--write-snapshot",
-        type=Path,
-        default=None,
-        metavar="FILE",
-        help="Write the catalog of the database to FILE and exit; compare nothing",
-    )
-    snapshot_mode.add_argument(
-        "--against",
-        type=Path,
-        default=None,
-        metavar="FILE",
-        help="Snapshot of the older release: block when the database lost what it holds",
-    )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.write_snapshot is not None:
-        if args.metadata or args.alembic_config or args.manifest or args.import_modules:
-            parser.error(
-                "--write-snapshot compares nothing: do not give --metadata, "
-                "--alembic-config, --manifest or --import"
-            )
-        try:
-            snapshot = write_catalog_snapshot(
-                args.database_url, args.write_snapshot, connect_timeout=args.timeout
-            )
-        except (RuntimeError, ValueError) as exc:
-            print(redact_value(exc, extra_secrets=(args.database_url,)), file=sys.stderr)
-            return EXIT_NOT_EVALUATED
-        print(
-            f"SNAPSHOT: {args.write_snapshot} relations={len(snapshot.relations)} "
-            f"checks={len(snapshot.checks)} grants={len(snapshot.grants)}"
-        )
-        return EXIT_OK
     try:
         import_modules, metadata_spec, alembic_config, ignore_tables = _resolve_schema_cli_inputs(
             args
@@ -2127,13 +1677,11 @@ def run_check_schema_cli(argv: Sequence[str] | None = None) -> int:
         if not args.database_url:
             print("DATABASE_URL is required", file=sys.stderr)
             return EXIT_NOT_EVALUATED
-        older = load_catalog_snapshot(args.against) if args.against is not None else None
         metadata = _load_metadata_spec(import_modules, metadata_spec)
         report = check_schema(
             args.database_url,
             metadata=metadata,
             alembic_config_path=alembic_config,
-            against=older,
             connect_timeout=args.timeout,
             ignore_tables=[_qualified_table(name) for name in ignore_tables],
             target_supports_start_schema=args.target_supports_start_schema,
@@ -2158,8 +1706,6 @@ def run_check_schema_cli(argv: Sequence[str] | None = None) -> int:
         print(
             f"{prefix}ROLLBACK_CLASS: {report.rollback_class} pending={report.migrations_pending}"
         )
-        for item in report.catalog_review:
-            print(f"{prefix}REVIEW: {item}")
     if report.is_blocking:
         print(f"BLOCKED: {report.blocking_reason}", file=sys.stderr)
         return EXIT_BLOCKED
