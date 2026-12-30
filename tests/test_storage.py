@@ -1403,6 +1403,17 @@ def test_unavailable_store_classifies_real_outages_and_rejects_counterexamples()
     assert unavailable_store(s3_503) == "s3"
     assert unavailable_store(s3_no_status_503) == "s3"
 
+    non_s3_500 = botocore.exceptions.ClientError(
+        {"Error": {"Code": "InternalError"}, "ResponseMetadata": {"HTTPStatusCode": 500}},
+        "SendMessage",
+    )
+    assert unavailable_store(non_s3_500) is None
+    empty_op_500 = botocore.exceptions.ClientError(
+        {"Error": {"Code": "InternalError"}, "ResponseMetadata": {"HTTPStatusCode": 500}},
+        "",
+    )
+    assert unavailable_store(empty_op_500) is None
+
     # --- Counter-examples: must NOT be 503 ---
     assert unavailable_store(psycopg.errors.UndefinedColumn("no column")) is None
     assert unavailable_store(psycopg.errors.UndefinedTable("no table")) is None

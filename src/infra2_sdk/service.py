@@ -464,9 +464,20 @@ def _store_error_classes() -> tuple[type[BaseException], ...]:
 def _register_store_error_handlers(app: Any, json_response_cls: Any) -> None:
     """Map unreachable/timed-out storage errors to 503 with one redacted warning log."""
 
-    async def _handle_store_unavailable(_request: Any, exc: BaseException) -> Any:
+    async def _handle_store_unavailable(request: Any, exc: BaseException) -> Any:
         store = unavailable_store(exc)
         if store is None:
+            handlers = getattr(app, "exception_handlers", {})
+            for base in type(exc).__mro__[1:]:
+                if base is Exception:
+                    break
+                handler = handlers.get(base)
+                if handler is None or handler is _handle_store_unavailable:
+                    continue
+                if inspect.iscoroutinefunction(handler):
+                    return await handler(request, exc)
+                result = await asyncio.to_thread(handler, request, exc)
+                return await result if inspect.isawaitable(result) else result
             raise exc
         said = next(iter(str(exc).splitlines()), "")
         _LOGGER.warning("store unavailable (%s): %s", store, redact(said))

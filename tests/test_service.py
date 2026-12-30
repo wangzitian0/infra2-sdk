@@ -1189,3 +1189,57 @@ def test_init_service_store_error_handlers_can_be_disabled_and_respect_app_handl
         assert resp.status_code == 500
         assert resp.json() == {"detail": "app_500"}
         assert seen_500 == ["UndefinedColumn"]
+
+
+@pytest.mark.parametrize("register_after_init", [False, True])
+def test_init_service_delegates_non_outage_errors_to_app_parent_handler(
+    register_after_init: bool,
+) -> None:
+    import psycopg
+    import sqlalchemy.exc
+
+    app = FastAPI()
+
+    async def _sqlalchemy_handler(
+        _request: Request, exc: sqlalchemy.exc.SQLAlchemyError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": f"sa:{type(exc).__name__}"})
+
+    if not register_after_init:
+        app.add_exception_handler(sqlalchemy.exc.SQLAlchemyError, _sqlalchemy_handler)
+
+    init_service(app, "parent-handler-api", log_level=None)
+
+    if register_after_init:
+        app.add_exception_handler(sqlalchemy.exc.SQLAlchemyError, _sqlalchemy_handler)
+
+    @app.get("/pg-programming")
+    def pg_programming() -> None:
+        raise sqlalchemy.exc.ProgrammingError(
+            "SELECT missing FROM users", {}, psycopg.errors.UndefinedColumn("missing")
+        )
+
+    @app.get("/pg-stmt-timeout")
+    def pg_stmt_timeout() -> None:
+        raise sqlalchemy.exc.OperationalError(
+            "SELECT pg_sleep(99)", {}, psycopg.errors.QueryCanceled("statement timeout")
+        )
+
+    @app.get("/pg-conn-down")
+    def pg_conn_down() -> None:
+        raise sqlalchemy.exc.OperationalError(
+            "SELECT 1", {}, psycopg.OperationalError("connection refused")
+        )
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        r_prog = client.get("/pg-programming")
+        assert r_prog.status_code == 409
+        assert r_prog.json() == {"detail": "sa:ProgrammingError"}
+
+        r_timeout = client.get("/pg-stmt-timeout")
+        assert r_timeout.status_code == 409
+        assert r_timeout.json() == {"detail": "sa:OperationalError"}
+
+        r_down = client.get("/pg-conn-down")
+        assert r_down.status_code == 503
+        assert r_down.json() == {"detail": "postgres_unavailable"}
