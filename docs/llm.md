@@ -12,7 +12,7 @@ retries, and provider errors without provider text. Install the `llm` extra.
 | `LlmSettings` | `provider`, `api_key`, `base_url`, `large_model`, `small_model`, `multimodal_model`; `from_env()` reads `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_LARGE_MODEL`, `LLM_SMALL_MODEL`, `LLM_MULTIMODAL_MODEL` |
 | `DecodingSpec` | `decoding_version`, `thinking`, `temperature`, `top_p`, `seed`, `max_tokens`, `timeout` |
 | `create_llm_agent(call_site, *, role="small", settings=None, model=None, decoding=None, max_attempts=3, model_settings=None, capabilities=(), **agent_kwargs)` | A `pydantic_ai.Agent` |
-| `LlmReplayServer(recordings=None, *, upstream_url=None, upstream_api_key=None, rewrite=False, ignore_fields=(), ignore_patterns=(), answer=None, api_key=None, host="127.0.0.1", port=0, environ=None)` | One local OpenAI-compatible stand-in with three modes (fixed answer, recordings, scripted replies): `base_url`, `port`, `served`, `recorded`, `missed`, `held`, `received`, `requests`, `checks`, `unused()`, `says(...)`, `hold(count=1)`, `release()`, `reset()`, `start()`, `serve_forever()`, `close()` |
+| `LlmReplayServer(recordings=None, *, upstream_url=None, upstream_api_key=None, rewrite=False, ignore_fields=(), ignore_patterns=(), answer=None, api_key=None, host="127.0.0.1", port=0, environ=None)` | One local OpenAI-compatible stand-in with three modes (fixed answer, recordings, scripted replies): `base_url`, `port`, `served`, `recorded`, `missed`, `held`, `received`, `requests`, `checks`, `unused()`, `says(...)`, `on_request(...)`, `clear_replies()`, `StreamBreak`, `Reply`, `hold(count=1)`, `release()`, `reset()`, `start()`, `serve_forever()`, `close()` |
 | `stream_text(agent, prompt, *, usage_limits=None, usage_out=None, part_separator="", **run_kwargs)` | An async iterator of each text delta when it arrives, across tool calls |
 
 ## Settings
@@ -101,10 +101,21 @@ shaping and response parsing. It supports three modes:
    answers (and records missing ones when `upstream_url` is given). A request with no matching
    recording answers HTTP 400 (`replay_miss`), never a made-up answer.
 3. **Scripted replies** (Python methods and HTTP `/control/*` endpoints): tests register
-   substring rules with `says(text_in_the_prompt, reply, tool_calls=...)`, hold/release
-   in-flight requests with `hold(count=1)` / `release()`, inspect received requests (including
-   extracted `prompt` and `pictures` from `image_url` content parts) via `received` /
-   `requests`, and clear scripted state with `reset()`.
+   substring rules with `says(text_in_the_prompt, reply, tool_calls=..., once=False)` (text and
+   JSON replies always stay assistant text content even when the request offers `tools`, unlike
+   fixed `answer=`; pass `once=True` to consume a rule on its first match; pass
+   `LlmReplayServer.StreamBreak(text="", error="...")` as `reply` to emit a partial SSE delta
+   and an error event without `[DONE]`). For dynamic routing, register
+   `on_request(handler)` receiving `(prompt, pictures, body)` where `pictures` holds decoded
+   `bytes` from `image_url` data URLs and `body` is a deep copy; return `None` to fall through
+   to `says()` rules, recordings, or `answer=`, a string/JSON value for text,
+   `LlmReplayServer.Reply(text=..., tool_calls=..., status=..., error=...)` for tool calls or
+   non-2xx HTTP errors, or `LlmReplayServer.StreamBreak(...)` for a mid-stream SSE error.
+   Handler exceptions or invalid returns answer HTTP 500 (`replay_handler_error`) and increment
+   `missed`. Use `clear_replies()` to clear `says()` rules and the `on_request` handler without
+   wiping request logs, `hold(count=1)` / `release()` for in-flight holds, `received` /
+   `requests` to inspect requests (including extracted `prompt` and `pictures`), and `reset()`
+   to clear everything.
 
 Requests matching `model == "testkit-check"` bypass holds and are isolated under `GET /checks`
 so template health checks never pollute test assertions. When `api_key=...` is set (as in
@@ -120,7 +131,8 @@ are logged under `received["refused"]`.
 | `GET /received` | `{"accepted": [{"path", "body", "prompt", "pictures"}], "refused": [{"path", "why"}]}` |
 | `GET /requests` | `{"requests": [...], "held": <int>, "hold_remaining": <int>}` |
 | `GET /checks` | Isolated `testkit-check` requests |
-| `POST /control/says` | Body: `{"match": "<substring>", "reply": <str\|obj\|list>}` or `{"match": "...", "tool_calls": [{"name": "...", "arguments": ...}]}` |
+| `POST /control/says` | Body: `{"match": "<substring>", "reply": <str\|obj\|list>, "once": false}` or `{"match": "...", "tool_calls": [{"name": "...", "arguments": ...}], "once": false}` |
+| `POST /control/clear_replies` | Clears scripted rules and the `on_request` handler while keeping request logs |
 | `POST /control/hold` | Body: `{"count": 1}` — holds the next `count` non-check requests until release |
 | `POST /control/release` | Releases all held requests and clears remaining hold count |
 | `POST /control/reset` | Clears scripted rules, request logs, checks, holds, and counters |
