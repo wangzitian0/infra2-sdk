@@ -30,7 +30,6 @@ def _runner_env() -> dict[str, str]:
     "command",
     [
         ("infra2_sdk.config", "check", "settings:Settings", "--json", "env.manifest.json"),
-        ("infra2_sdk.delivery", "check-tasks", "tasks.manifest.json"),
         ("pytest", "tests", "-q", "-p", "no:cacheprovider"),
     ],
 )
@@ -86,7 +85,6 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
     runs = {str(step.get("run", "")): step for step in checks["steps"]}
     for wanted in (
         "infra2_sdk.config check settings:Settings --json env.manifest.json",
-        "infra2_sdk.delivery check-tasks tasks.manifest.json",
         "pytest tests",
     ):
         assert any(wanted in run for run in runs), wanted

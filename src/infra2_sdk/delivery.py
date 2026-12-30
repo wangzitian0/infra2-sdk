@@ -1,5 +1,5 @@
-"""Command line of the checks around a deploy: health and surface probing, the PostgreSQL
-schema gate, and the check of the tasks that an App declares."""
+"""Command line of the checks around a deploy: health and surface probing, and the PostgreSQL
+schema gate."""
 
 from __future__ import annotations
 
@@ -12,10 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
-from typing import Annotated, Any, Literal
-
-from pydantic import Field, StrictBool, field_validator, model_validator
+from typing import Any
 
 from infra2_sdk import _schema_gate
 from infra2_sdk._core import (
@@ -37,46 +34,6 @@ _UNHEALTHY_STATUSES = frozenset(
     {"unhealthy", "degraded", "not_ready", "fail", "failed", "error", "down"}
 )
 _HEALTHY_STATUSES = frozenset({"healthy", "ready", "alive", "ok", "pass"})
-
-# The tasks that only read: a declaration that lets one of them write is wrong.
-_READ_ONLY_TASKS = frozenset({"health_probe", "schema_check", "readonly_smoke"})
-
-
-class _Task(ContractModel):
-    """One task that an App declares. Each key is required, so nothing is assumed."""
-
-    name: Literal["health_probe", "schema_check", "app_verify", "app_benchmark", "readonly_smoke"]
-    command: tuple[Annotated[str, Field(pattern=r"\S")], ...] = Field(min_length=1)
-    writes: StrictBool
-    needs: tuple[
-        Literal["database", "running_service", "dataset", "real_llm", "real_provider"], ...
-    ]
-    timeout_seconds: int = Field(gt=0, strict=True)
-
-    @model_validator(mode="after")
-    def _reads_only(self) -> _Task:
-        if self.writes and self.name in _READ_ONLY_TASKS:
-            raise ValueError(f"task {self.name!r} only reads: writes must be false")
-        return self
-
-
-class _TaskDeclaration(ContractModel):
-    """The ``tasks.manifest.json`` of an App."""
-
-    tasks: tuple[_Task, ...] = Field(min_length=1)
-
-    @field_validator("tasks")
-    @classmethod
-    def _unique_names(cls, value: tuple[_Task, ...]) -> tuple[_Task, ...]:
-        if len({task.name for task in value}) != len(value):
-            raise ValueError("a task name is declared twice")
-        return value
-
-
-# `runpy` can run this module outside `sys.modules`: give pydantic the names of the annotations.
-for _model in (_Task, _TaskDeclaration):
-    _model.model_rebuild(_types_namespace=dict(globals()))
-
 
 _HttpGetResult = tuple[int, bytes] | tuple[int, bytes, Mapping[str, str]]
 _HttpGet = Callable[[str, float], _HttpGetResult]
@@ -629,11 +586,6 @@ def _main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m infra2_sdk.delivery")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    tasks_p = sub.add_parser(
-        "check-tasks", help="Validate the tasks that an App declares; no network."
-    )
-    tasks_p.add_argument("manifest", type=Path, help="Path to tasks.manifest.json")
-
     poll_p = sub.add_parser("poll", help="Poll a live HTTP health endpoint until convergence.")
     poll_p.add_argument("--url", required=True)
     _add_identity_probe_args(poll_p, timeout_default=60.0, interval_default=2.0)
@@ -674,10 +626,6 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(arg_list)
     try:
-        if args.command == "check-tasks":
-            declared = _TaskDeclaration.model_validate_json(args.manifest.read_bytes())
-            print(f"tasks ok: {', '.join(task.name for task in declared.tasks)}")
-            return 0
         if args.command == "surface":
             url_from_env = args.url is None
             url = (

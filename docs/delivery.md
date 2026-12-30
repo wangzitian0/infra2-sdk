@@ -1,50 +1,16 @@
 # `infra2_sdk.delivery`
 
-The command line of the checks around a deploy: wait for health, probe the deployed surface, check
-the database schema before the new image serves, and check the tasks that an App declares. It has
-no public Python name. No extra is needed; `check-schema` needs the `postgres` extra when
-connecting to a live database.
+The command line of the checks around a deploy: wait for health, probe the deployed surface, and
+check the database schema before the new image serves. It has no public Python name. No extra is
+needed; `check-schema` needs the `postgres` extra when connecting to a live database.
 
 **Not here:** the pipeline and its stages (a CI workflow of the App, and infra2), the health route
 that `poll` calls (`service`), the configuration check at start (`config`).
-
-## Tasks of an App
-
-`tasks.manifest.json` declares the tasks that a pipeline may run, each with its command from the
-directory of the file. The SDK runs none of them: a CI workflow runs its own steps.
-
-```json
-{
-  "tasks": [
-    {
-      "name": "schema_check",
-      "command": ["python3", "-m", "infra2_sdk.delivery", "check-schema", "--metadata", "schema:METADATA"],
-      "writes": false,
-      "needs": ["database"],
-      "timeout_seconds": 120
-    }
-  ]
-}
-```
-
-Each key is required, and another key is an error.
-
-| Key | Value |
-|---|---|
-| `name` | `health_probe`, `schema_check`, `app_verify`, `app_benchmark` or `readonly_smoke`, each at most once |
-| `command` | the argv of the task |
-| `writes` | whether it changes data; `false` for `health_probe`, `schema_check` and `readonly_smoke` |
-| `needs` | a list of what must be there: `database`, `running_service`, `dataset`, `real_llm`, `real_provider` |
-| `timeout_seconds` | its time limit, a positive whole number |
-
-See [starter/tasks.manifest.json](../starter/tasks.manifest.json) and
-[canary/todo/tasks.manifest.json](../canary/todo/tasks.manifest.json).
 
 ## Commands
 
 | Command | Exit |
 |---|---|
-| `python -m infra2_sdk.delivery check-tasks <tasks.manifest.json>` | 0 the declaration is valid; 1 it is not, or the file cannot be read. It runs no task and uses no network |
 | `python -m infra2_sdk.delivery poll --url <url> [--expected-version <v>] [--expected-sha <hex>] [--expected-digest <digest>] [--timeout-seconds 60] [--interval-seconds 2]` | 0 when HTTP 200 with a healthy body (`status: degraded` does not pass) and all requested identity fields match (exact `==` version, hex-only SHA, digest); 1 at timeout |
 | `python -m infra2_sdk.delivery surface [--url <url>] [--component name=url] [--expected-sha <hex>] [--expected-version <v>] [--expected-digest <digest>] [--expect-status METHOD:/path=CODE[,CODE2]] [--timeout-seconds 80] [--interval-seconds 5] [--json]` | 0 when all health targets, orthogonal 3-axis identity checks, and `--expect-status` assertions pass (`--url` defaults from `$APP_URL`; when `--url` is omitted, `--expected-version` defaults from `$APP_VERSION_REF` if non-empty and not `"local"` and `--expected-sha` defaults from `$APP_COMMIT_SHA`); 1 otherwise |
 | `python -m infra2_sdk.delivery check-schema [--database-url <dsn>] [--manifest <path>] [--metadata <module:ATTR>] [--import <module>] [--alembic-config <ini>] [--against <snapshot.json>] [--ignore-table <schema.table>] [--label <name>] [--timeout 15.0] [--target-supports-start-schema \| --no-target-supports-start-schema] [--json]` | 0 ok; 1 blocked; 3 not evaluated |

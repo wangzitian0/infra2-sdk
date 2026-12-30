@@ -281,33 +281,3 @@ def test_a_gate_row_checks_the_service_key_of_the_hook() -> None:
     assert "infra_service_id is 'todo_v4_16/app', not 'todo_v4_15/app'" in other.stderr, (
         other.stderr
     )
-
-
-@pytest.mark.parametrize("name", ["health_probe", "readonly_smoke"])
-def test_a_declared_read_task_judges_the_slot(name: str) -> None:
-    """The tasks of `tasks.manifest.json` that only read, run as declared from the App root."""
-    declared = json.loads((REPO / "canary/todo/tasks.manifest.json").read_text(encoding="utf-8"))
-    task = {t["name"]: t for t in declared["tasks"]}[name]
-
-    def run(url: str) -> subprocess.CompletedProcess[str]:
-        command = [
-            part.replace("--timeout-seconds 50", "--timeout-seconds 1") for part in task["command"]
-        ]
-        return subprocess.run(
-            command,
-            cwd=REPO / "canary/todo",
-            env={
-                "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
-                "APP_URL": url,
-                "INFRA_SERVICE_ID": KEY,
-            },
-            capture_output=True,
-            text=True,
-            timeout=task["timeout_seconds"],
-        )
-
-    with _slot() as url:
-        passed = run(url)
-    assert passed.returncode == 0, (passed.stdout, passed.stderr)
-    with _slot({"status": "unhealthy"}, health_status=503) as url:
-        assert run(url).returncode == 1

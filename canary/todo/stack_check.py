@@ -15,8 +15,8 @@ CI runs it, from the repository root: `python3 canary/todo/stack_check.py`.
    the LLM summary and its SSE stream, `journey.py --read-only` in the image, the worker,
    `alembic check`, `delivery check-schema`, and what the stand-ins received: OTLP signals by
    service name, OpenPanel events, model calls.
-3. Check it as after a deploy: poll its health route for the release of the stack, then run each
-   task of `tasks.manifest.json` that needs a running service, as declared.
+3. Check it as after a deploy: poll its health route for the release of the stack, then run the
+   row `preview_gate` of the hooks manifest.
 The stack is removed at the end, also after a failure.
 """
 
@@ -54,7 +54,6 @@ MAIL = "http://127.0.0.1:28025"
 # The App and the SDK image of the template.
 IMAGES = ("infra2-canary-todo:local", "infra2-testkit:local")
 MANIFEST = "canary/todo/runtime-hooks.manifest.json"
-TASKS = "canary/todo/tasks.manifest.json"
 # The release that the stack serves: `SERVICE_VERSION` of the App in `compose.yaml`.
 STACK_RELEASE = "local-standalone"
 DB_URL = "postgresql://testkit:testkit-postgres@postgres:5432/testkit"
@@ -610,26 +609,19 @@ def check_smoke() -> None:
     print(f"stack: smoke ok ({STACK_RELEASE})")
 
 
-def check_tasks() -> None:
-    """Each declared task that needs a running service: its command from the App root, within its
-    time limit. `check_app` runs the schema check, inside the network of the database."""
-    path = os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"]))
-    for task in json.loads(Path(TASKS).read_text(encoding="utf-8"))["tasks"]:
-        if "running_service" not in task["needs"]:
-            continue
-        subprocess.run(
-            task["command"],
-            cwd=Path(TASKS).parent,
-            env=os.environ | {"APP_URL": APP, "PATH": path},
-            check=True,
-            timeout=task["timeout_seconds"],
-        )
-        print(f"stack: task {task['name']} ok")
+def check_gate() -> None:
+    """The row `preview_gate` of the hooks manifest against the stack: its command line from the
+    repository root, with `APP_URL`, as infra2 runs it for a preview."""
+    rows = json.loads(Path(MANIFEST).read_text("utf-8"))["checks"]
+    gate = next(row for row in rows if row["id"] == "preview_gate")
+    env = os.environ | {"APP_URL": APP}
+    subprocess.run(gate["argv"], env=env, check=True, timeout=gate["timeout_seconds"])
+    print("stack: preview_gate ok")
 
 
 def main() -> int:
-    # The stack plays the platform: compose gives the key to the App container, and `check_tasks`
-    # gives it to the tasks.
+    # The stack plays the platform: compose gives the key to the App container, and `check_gate`
+    # gives it to the gate.
     os.environ["INFRA_SERVICE_ID"] = json.loads(Path(MANIFEST).read_text("utf-8"))["service"]
     runtime, compose = _runtime()
     # A run that the pipeline killed at its timeout (SIGKILL) left its stack: remove it first,
@@ -653,7 +645,7 @@ def main() -> int:
         check_journey(compose)
         check_llm_replay()
         check_smoke()
-        check_tasks()
+        check_gate()
         check_model_calls()
     finally:
         subprocess.run(

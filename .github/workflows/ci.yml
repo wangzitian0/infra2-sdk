@@ -196,12 +196,9 @@ jobs:
           DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit uv run --no-sync pytest tests/test_testkit_fixtures.py -x
           uv run --no-sync pytest tests/test_jobs.py -q
           docker compose -f canary/todo/compose.yaml --profile prefect down --volumes
-      - name: The environment manifest and the declared tasks of the Canary
-        run: |
-          set -euo pipefail
-          uv run --no-sync python -m infra2_sdk.delivery check-tasks canary/todo/tasks.manifest.json
-          cd canary/todo
-          uv run --no-sync python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo
+      - name: The environment manifest of the Canary
+        working-directory: canary/todo
+        run: uv run --no-sync python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo
       - name: The unit tests of the Canary
         timeout-minutes: 3
         run: uv run --no-sync pytest canary/todo/tests -q -p no:cacheprovider -n 4

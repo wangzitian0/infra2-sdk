@@ -7,7 +7,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -97,14 +96,8 @@ def _check_core() -> None:
 
     assert "wheel-secret-1" not in redact("leaked: wheel-secret-1")
     # The command line of `delivery` runs with the core dependencies only.
-    with tempfile.TemporaryDirectory() as work:
-        declared = Path(work) / "tasks.manifest.json"
-        task = {"name": "health_probe", "command": ["true"], "writes": False, "needs": []}
-        declared.write_text(
-            json.dumps({"tasks": [task | {"timeout_seconds": 1}]}), encoding="utf-8"
-        )
-        check = [sys.executable, "-m", "infra2_sdk.delivery", "check-tasks", str(declared)]
-        subprocess.run(check, check=True)
+    usage = [sys.executable, "-m", "infra2_sdk.delivery", "--help"]
+    subprocess.check_output(usage)
     # The wheel ships the testkit: its compose files and the receivers.
     command = [sys.executable, "-m", "infra2_sdk.testkit", "compose-file"]
     compose = Path(subprocess.check_output(command, text=True).strip())

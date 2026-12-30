@@ -18,9 +18,8 @@ Staging, with a real LLM call, before an App moves to the release.
 | `canary_settings.py` | `CanarySettings`: each variable that the Canary code reads, with the shared names from `RuntimeEnvKey`; the manifest comes from it at start |
 | `env.manifest.json` | The environment manifest of `CanarySettings`, from `python -m infra2_sdk.config export canary_settings:CanarySettings --json env.manifest.json --source canary/todo` in `canary/todo`; a CI step keeps it current, and infra2 syncs and validates it for each Canary App |
 | `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
-| `tasks.manifest.json` | The tasks that the Canary declares, each with its command from this directory: `health_probe`, `schema_check`, `app_verify` (`journey.py`) and `readonly_smoke` (`gate.py`). `python -m infra2_sdk.delivery check-tasks` checks it |
 | `runtime-hooks.manifest.json` | What infra2 reads: `schema_check` names the schema for `delivery check-schema` and for the infra2 schema gate before a deploy; its rows are the three gates, `scheduled_audit` and `sso`, and `"inherit": "sdk"` adds the default checks of the SDK release that infra2 pins |
-| `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The health probe (`delivery poll`), which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
+| `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The default check `health` of infra2 (`delivery poll`), which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
 | `journey.py` | One user journey against a running slot, under one trace id (below); it is in the image |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check of CI |
 | `compose.yaml`, `testkit.override.yaml`, `testkit.env` | The App template of [the testkit](../../docs/testkit.md) from the files of this tree, with the settings of the Canary (the override) and `s3-init`, `worker` and `reminders` on top; the client id, key and model answer that the Canary asks of the stand-ins |
@@ -157,7 +156,6 @@ CI runs plain steps (`.github/workflows/ci.yml`); each runs the same from a chec
 | What | Command, from the repository root |
 |---|---|
 | The environment manifest | `cd canary/todo && python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo` |
-| The declared tasks | `python -m infra2_sdk.delivery check-tasks canary/todo/tasks.manifest.json` |
 | The unit tests | `pytest canary/todo/tests -n 4` |
 | The whole App on its stack | `python3 canary/todo/stack_check.py` |
 | The images of a release (jobs `app-images`, `app-images-publish`) | the reusable workflows of [docs/app-images.md](../../docs/app-images.md), with `compose.images.yaml`: `journey.py` against the image built in the job; only a manual run publishes it |
@@ -178,9 +176,9 @@ Run them with `uv run` (or an active virtual environment), so `python3` is the o
   migrations (`alembic check`), `delivery check-schema --manifest` (class A, no pending migration), the
   health routes, Todo CRUD, the LLM summary and its SSE stream, the worker, and what the
   stand-ins received: OTLP signals by service name, OpenPanel events and model calls.
-  Then it polls the health route for the release of the stack and runs the declared tasks that
-  need a running service. It needs a container runtime and about 70 s with the image built (more
-  with the build).
+  Then it polls the health route for the release of the stack and runs the row `preview_gate` of
+  the hooks manifest. It needs a container runtime and about 70 s with the image built (more with
+  the build).
 - Image: `Dockerfile` installs the built wheel from `dist/` (`uv build --wheel`), as an App
   installs the SDK, and the `canary` group from `uv.lock`. `.dockerignore` keeps `src/` out of
   the build context. `scripts/check_canary_image_sdk.sh` fails when the image runs another SDK

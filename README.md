@@ -122,7 +122,7 @@ Each module has one document: its public names, how it behaves, and its commands
 | LLM calls | `llm` | call an LLM through `pydantic_ai`, with safe errors and retries | `llm` | [docs/llm.md](docs/llm.md) |
 | Background and scheduled jobs | `jobs` | queue background jobs, schedule cron jobs, and run a worker on Prefect | `jobs` | [docs/jobs.md](docs/jobs.md) |
 | Notifications | `notify` | send email, Feishu, Discord, and JSON webhook messages through Apprise | `notify` | [docs/notify.md](docs/notify.md) |
-| Checks before and after a deploy | `delivery` | wait for health, probe a deployed surface, check its database schema before a deploy, and check its declared tasks | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
+| Checks before and after a deploy | `delivery` | wait for health, probe a deployed surface, and check its database schema before a deploy | none; `postgres` for `check-schema` | [docs/delivery.md](docs/delivery.md) |
 | Stand-ins for tests | `testkit` | start PostgreSQL, Redis, S3, OTLP, OpenPanel, model and Prefect stand-ins for its tests | none, and Docker | [docs/testkit.md](docs/testkit.md) |
 
 ## More

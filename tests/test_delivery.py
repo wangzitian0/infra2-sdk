@@ -1,11 +1,10 @@
-"""Black-box tests for the `infra2_sdk.delivery` command line: polling, surface probes, the schema
-gate and the declared tasks."""
+"""Black-box tests for the `infra2_sdk.delivery` command line: polling, surface probes and the
+schema gate."""
 
 from __future__ import annotations
 
 import json
 import runpy
-import socket
 import sys
 import threading
 import time
@@ -54,89 +53,6 @@ def test_check_schema_reads_the_schema_check_of_its_manifest_strictly(
     )
     assert rc == 3
     assert message in capsys.readouterr().err
-
-
-def _task(name: str, **changes: object) -> dict[str, object]:
-    """A declared task; a change whose value is ``None`` removes the key."""
-    task: dict[str, object] = {
-        "name": name,
-        "command": ["true"],
-        "writes": False,
-        "needs": ["running_service"],
-        "timeout_seconds": 60,
-        **changes,
-    }
-    return {key: value for key, value in task.items() if value is not None}
-
-
-def _check_tasks(document: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> int:
-    path = tmp_path / "tasks.manifest.json"
-    text = document if isinstance(document, str) else json.dumps(document)
-    path.write_text(text, encoding="utf-8")
-
-    def _no_network(*_a: object, **_k: object) -> None:
-        raise AssertionError("check-tasks opened a socket")
-
-    monkeypatch.setattr(socket, "socket", _no_network)
-    return _run_delivery_cli(monkeypatch, ["check-tasks", str(path)])
-
-
-def test_check_tasks_accepts_the_five_tasks_with_no_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    tasks = [
-        _task("health_probe"),
-        _task("schema_check", needs=["database"]),
-        _task("app_verify", writes=True, needs=["running_service", "real_llm"]),
-        _task("app_benchmark", writes=True, needs=["dataset", "real_provider"]),
-        _task("readonly_smoke", needs=[]),
-    ]
-    assert _check_tasks({"tasks": tasks}, tmp_path, monkeypatch) == 0
-    assert capsys.readouterr().out.strip() == (
-        "tasks ok: health_probe, schema_check, app_verify, app_benchmark, readonly_smoke"
-    )
-
-
-@pytest.mark.parametrize(
-    ("document", "message"),
-    [
-        ({"tasks": [_task("deploy")]}, "tasks.0.name"),
-        ({"tasks": [_task("health_probe", writes=True)]}, "writes must be false"),
-        ({"tasks": [_task("schema_check", writes=True)]}, "writes must be false"),
-        ({"tasks": [_task("readonly_smoke", writes=True)]}, "writes must be false"),
-        ({"tasks": [_task("app_verify", timeout_seconds=None)]}, "tasks.0.timeout_seconds"),
-        ({"tasks": [_task("app_verify", timeout_seconds=0)]}, "tasks.0.timeout_seconds"),
-        ({"tasks": [_task("app_verify", timeout_seconds=True)]}, "tasks.0.timeout_seconds"),
-        ({"tasks": [_task("app_verify", timeout_seconds="60")]}, "tasks.0.timeout_seconds"),
-        ({"tasks": [_task("app_verify", writes=None)]}, "tasks.0.writes"),
-        ({"tasks": [_task("app_verify", writes="false")]}, "tasks.0.writes"),
-        ({"tasks": [_task("app_verify", needs=None)]}, "tasks.0.needs"),
-        ({"tasks": [_task("app_verify", needs=["a_database"])]}, "tasks.0.needs.0"),
-        ({"tasks": [_task("app_verify", command=[])]}, "tasks.0.command"),
-        ({"tasks": [_task("app_verify", command=["sh", " "])]}, "tasks.0.command.1"),
-        ({"tasks": [_task("app_verify", write=True)]}, "tasks.0.write"),
-        ({"tasks": [_task("health_probe"), _task("health_probe")]}, "declared twice"),
-        ({"tasks": []}, "at least 1 item"),
-        ({"task": [_task("health_probe")]}, "Field required"),
-        ("{", "Invalid JSON"),
-    ],
-)
-def test_check_tasks_refuses_a_wrong_declaration(
-    document: object,
-    message: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    assert _check_tasks(document, tmp_path, monkeypatch) == 1
-    assert message in capsys.readouterr().err
-
-
-def test_check_tasks_refuses_a_file_that_is_not_there(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    assert _run_delivery_cli(monkeypatch, ["check-tasks", str(tmp_path / "absent.json")]) == 1
-    assert "absent.json" in capsys.readouterr().err
 
 
 def test_poll_cli_rejects_html_empty_unhealthy_and_scrubs_secrets(

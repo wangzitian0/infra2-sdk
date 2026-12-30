@@ -7,13 +7,11 @@ replace the three placeholder names of step 2.
 
 1. Copy all files from `starter/` to the repository root and move `ci.yml` to `.github/workflows/ci.yml`.
 2. Replace `starter-app` and `ghcr.io/OWNER/starter-app` in `app.py` and `.github/workflows/ci.yml`.
-3. Update `settings.py`, `schema.py` and `tasks.manifest.json` (the tasks of the App, see
-   [docs/delivery.md](../docs/delivery.md)), then generate the lockfile and manifest:
+3. Update `settings.py` and `schema.py`, then generate the lockfile and manifest:
 
    ```bash
    uv lock
    uv run python -m infra2_sdk.config export settings:Settings --json env.manifest.json
-   uv run python -m infra2_sdk.delivery check-tasks tasks.manifest.json
    uv run pytest tests
    ```
 

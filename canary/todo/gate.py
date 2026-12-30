@@ -1,12 +1,13 @@
 """The gate of the Canary Todo against a running slot: the checks that the App owns (#324).
 
 infra2 runs this script for each runtime hook after a deploy (`preview_gate`, `staging_gate`,
-`prod_gate`, `scheduled_audit`), and it is the task `readonly_smoke` of `tasks.manifest.json`:
+`prod_gate`, `scheduled_audit`):
 
     python3 gate.py <base_url> --service <key> [--expected-version vX.Y.Z]
 
-The gate reads the slot once. It does not wait: the health probe (`delivery poll`) runs first and
-waits until the slot answers 200 with a healthy body.
+The gate reads the slot once. It does not wait: in each of these cells infra2 first runs its
+default check `health` (`delivery poll`), which waits until the slot answers 200 with a healthy
+body.
 
 - `GET /api/health` answers 200 with `status: healthy`. A failed check of a dependency gives
   `status: degraded`; the message names it from `reasons`.
