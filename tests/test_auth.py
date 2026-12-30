@@ -1539,3 +1539,89 @@ def test_single_noisy_ip_cannot_exhaust_account_login_limit(stores: Stores) -> N
             ).status_code
             == 429
         )
+def test_200_signed_in_requests_without_testclient_context_dispose_every_loop_engine(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#578: TestClient without `with` creates/closes a loop per request; none leaks engines."""
+    import sqlalchemy.pool
+
+    from infra2_sdk.storage import Postgres
+
+    app = _app(stores)
+    client = TestClient(app, base_url="https://testserver")
+    assert _register(client).status_code == 201
+    assert _login(client).status_code == 204
+
+    live_engines: list[Any] = []
+    disposed_count = 0
+    created_count = 0
+    real_create = sqlalchemy.ext.asyncio.create_async_engine
+    real_dispose = sqlalchemy.ext.asyncio.AsyncEngine.dispose
+
+    def _tracking_create(url: Any, **options: Any) -> Any:
+        nonlocal created_count
+        eng = real_create(url, **options)
+        if options.get("poolclass") is not sqlalchemy.pool.NullPool:
+            created_count += 1
+            live_engines.append(eng)
+        return eng
+
+    async def _tracked_dispose(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal disposed_count
+        if self in live_engines:
+            live_engines.remove(self)
+            disposed_count += 1
+        return await real_dispose(self, *args, **kwargs)
+
+    Postgres.close_pools()
+    monkeypatch.setattr(sqlalchemy.ext.asyncio, "create_async_engine", _tracking_create)
+    monkeypatch.setattr(sqlalchemy.ext.asyncio.AsyncEngine, "dispose", _tracked_dispose)
+    try:
+        for _ in range(200):
+            resp = client.get("/api/private")
+            assert resp.status_code == 200
+        assert created_count == 200
+        assert disposed_count == 200
+        assert live_engines == []
+    finally:
+        Postgres.close_pools()
+
+
+def test_auth_respects_timeout_options_in_database_url(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#579: Auth(database_url=...) preserves timeout options set in DATABASE_URL."""
+    from infra2_sdk.storage import Postgres
+
+    seen_options: list[str] = []
+    real_create = sqlalchemy.ext.asyncio.create_async_engine
+
+    def _capture_create(url: Any, **options: Any) -> Any:
+        connect_args = options.get("connect_args") or {}
+        if "options" in connect_args:
+            seen_options.append(connect_args["options"])
+        return real_create(url, **options)
+
+    stores.database_url = (
+        "postgresql://app:secret@db:5432/app"
+        "?options=-c%20statement_timeout%3D120000%20-c%20lock_timeout%3D5000"
+        "%20-c%20idle_in_transaction_session_timeout%3D9000"
+    )
+    Postgres.close_pools()
+    monkeypatch.setattr(sqlalchemy.ext.asyncio, "create_async_engine", _capture_create)
+    try:
+        with _browser(_app(stores)) as client:
+            assert _register(client).status_code == 201
+            assert _login(client).status_code == 204
+            assert client.get("/api/private").status_code == 200
+    finally:
+        Postgres.close_pools()
+
+    assert seen_options
+    for opts in seen_options:
+        assert "-c statement_timeout=120000" in opts
+        assert "-c statement_timeout=30000" not in opts
+        assert "-c lock_timeout=5000" in opts
+        assert "-c lock_timeout=15000" not in opts
+        assert "-c idle_in_transaction_session_timeout=9000" in opts
+        assert "-c idle_in_transaction_session_timeout=60000" not in opts
