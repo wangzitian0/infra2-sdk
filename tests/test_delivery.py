@@ -2730,6 +2730,7 @@ def test_schema_gate_pr5_unit_fixes(
                 self._is_sp = is_sp
                 self._rows: list[tuple[Any, ...]] = []
                 self._last_check_raw = ""
+                self._last_idx_ddl = ""
 
             def __exit__(self, *args: object) -> bool:
                 return False
@@ -2741,9 +2742,19 @@ def test_schema_gate_pr5_unit_fixes(
                         raise psycopg.errors.CheckViolation("new row violates check")
                     if sql.startswith("ALTER TABLE") and "CHECK (" in sql:
                         self._last_check_raw = sql.split("CHECK (", 1)[1].rsplit(")", 1)[0]
+                    elif sql.startswith("CREATE UNIQUE INDEX"):
+                        self._last_idx_ddl = sql
                     elif "pg_get_constraintdef" in sql:
                         if self._last_check_raw == "mail LIKE '%@%'":
                             self._rows = [("CHECK ((mail ~~ '%@%'::text))",)]
+                        else:
+                            self._rows = []
+                        return
+                    elif "pg_index" in sql:
+                        if "lower(trim(b))" in self._last_idx_ddl:
+                            self._rows = [(["lower(btrim((b)::text))"], "", False)]
+                        elif "a IS NOT NULL" in self._last_idx_ddl:
+                            self._rows = [(["a"], "(a IS NOT NULL)", False)]
                         else:
                             self._rows = []
                         return
@@ -3203,6 +3214,263 @@ def test_schema_gate_live_postgres_16(
         assert rc == 1 and "fk_ext_p0_item" in out
         _exec([f'DROP TABLE "{schema}"."ext_p"'])
     finally:
+        cleanup = [f'DROP SCHEMA IF EXISTS "{schema}" CASCADE']
+        if saved_revs is None:
+            cleanup.append("DROP TABLE IF EXISTS public.alembic_version")
+        else:
+            cleanup.append("DELETE FROM public.alembic_version")
+            for rev in saved_revs:
+                cleanup.append(f"INSERT INTO public.alembic_version (version_num) VALUES ('{rev}')")
+        _exec(cleanup)
+
+
+def test_schema_gate_live_postgres_16_unique_index_shapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#641: 30+ unique index shapes built from their own model pass start-schema on PG 16,
+    while changed WHERE / expression / added unique indexes still block.
+    """
+    import os
+    import uuid
+
+    import sqlalchemy as sa
+
+    dsn = os.environ.get("SCHEMA_GATE_TEST_DATABASE_URL") or os.environ.get("DATABASE_URL") or ""
+    if not dsn:
+        pytest.skip("SCHEMA_GATE_TEST_DATABASE_URL / DATABASE_URL not set")
+
+    schema = f"sdk_641_{uuid.uuid4().hex[:12]}"
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
+    sa_url = dsn.replace("postgresql://", "postgresql+psycopg://", 1)
+    engine = sa.create_engine(sa_url)
+    mod_file = tmp_path / "live_641_meta.py"
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    ignore_args: list[str] = []
+    saved_revs: list[str] | None = None
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+            "AND tablename <> 'alembic_version'"
+        )
+        for (tbl_name,) in cur.fetchall():
+            ignore_args.extend(["--ignore-table", f"public.{tbl_name}"])
+        cur.execute("SELECT to_regclass('public.alembic_version')")
+        if cur.fetchone()[0] is not None:
+            cur.execute("SELECT version_num FROM public.alembic_version")
+            saved_revs = [str(r[0]) for r in cur.fetchall()]
+
+    shapes: list[tuple[str, str]] = [
+        ("desc", "sa.Index('ux_t', t.c.email.desc(), unique=True)"),
+        ("asc", "sa.Index('ux_t', t.c.email.asc(), unique=True)"),
+        ("desc_nulls_last", "sa.Index('ux_t', t.c.deleted_at.desc().nulls_last(), unique=True)"),
+        ("asc_nulls_first", "sa.Index('ux_t', t.c.deleted_at.asc().nulls_first(), unique=True)"),
+        ("cast_date", "sa.Index('ux_t', sa.cast(t.c.deleted_at, sa.Date), unique=True)"),
+        ("cast_text", "sa.Index('ux_t', sa.cast(t.c.amount, sa.Text), unique=True)"),
+        (
+            "where_ne",
+            "sa.Index('ux_t', t.c.email, unique=True, postgresql_where=(t.c.status != 'gone'))",
+        ),
+        (
+            "where_in_text",
+            "sa.Index('ux_t', t.c.email, unique=True, "
+            "postgresql_where=t.c.status.in_(['active', 'pending']))",
+        ),
+        (
+            "where_not_in_text",
+            "sa.Index('ux_t', t.c.email, unique=True, "
+            "postgresql_where=t.c.status.not_in(['deleted', 'banned']))",
+        ),
+        (
+            "where_in_int",
+            "sa.Index('ux_t', t.c.email, unique=True, postgresql_where=t.c.amount.in_([1, 2, 3]))",
+        ),
+        (
+            "where_and",
+            "sa.Index('ux_t', t.c.email, unique=True, "
+            "postgresql_where=sa.and_(t.c.deleted_at.is_(None), t.c.status == 'active'))",
+        ),
+        (
+            "where_or",
+            "sa.Index('ux_t', t.c.email, unique=True, "
+            "postgresql_where=sa.or_(t.c.status == 'active', t.c.amount > 10))",
+        ),
+        (
+            "where_between",
+            "sa.Index('ux_t', t.c.email, unique=True, postgresql_where=t.c.amount.between(1, 5))",
+        ),
+        (
+            "where_like",
+            "sa.Index('ux_t', t.c.email, unique=True, postgresql_where=t.c.status.like('a%'))",
+        ),
+        (
+            "where_ilike",
+            "sa.Index('ux_t', t.c.email, unique=True, "
+            "postgresql_where=t.c.email.ilike('%@example.com'))",
+        ),
+        (
+            "where_is_null",
+            "sa.Index('ux_t', t.c.email, unique=True, postgresql_where=t.c.deleted_at.is_(None))",
+        ),
+        (
+            "where_is_not_null",
+            "sa.Index('ux_t', t.c.email, unique=True, "
+            "postgresql_where=t.c.deleted_at.is_not(None))",
+        ),
+        (
+            "where_bool_true",
+            "sa.Index('ux_t', t.c.email, unique=True, postgresql_where=t.c.active.is_(True))",
+        ),
+        (
+            "where_gt",
+            "sa.Index('ux_t', t.c.email, unique=True, postgresql_where=(t.c.amount > 0))",
+        ),
+        (
+            "concat_op",
+            "sa.Index('ux_t', t.c.email + ':' + t.c.status, unique=True)",
+        ),
+        ("lower_trim", "sa.Index('ux_t', sa.func.lower(sa.func.trim(t.c.email)), unique=True)"),
+        ("lower_col", "sa.Index('ux_t', sa.func.lower(t.c.email), unique=True)"),
+        ("upper_col", "sa.Index('ux_t', sa.func.upper(t.c.status), unique=True)"),
+        ("coalesce", "sa.Index('ux_t', sa.func.coalesce(t.c.note, ''), unique=True)"),
+        ("arith_expr", "sa.Index('ux_t', (t.c.amount + 1), unique=True)"),
+        (
+            "composite_col_expr",
+            "sa.Index('ux_t', t.c.status, sa.func.lower(t.c.email), unique=True)",
+        ),
+        ("single_uq_constraint", "sa.UniqueConstraint('email', name='uq_t_email')"),
+        ("composite_uq_constraint", "sa.UniqueConstraint('email', 'status', name='uq_t_pair')"),
+        ("single_idx", "sa.Index('ux_t', t.c.email, unique=True)"),
+        ("composite_idx", "sa.Index('ux_t', t.c.email, t.c.status, unique=True)"),
+        (
+            "nnd_idx",
+            "sa.Index('ux_t', t.c.email, unique=True, postgresql_nulls_not_distinct=True)",
+        ),
+        (
+            "ops_pattern",
+            "sa.Index('ux_t', t.c.email, unique=True, "
+            "postgresql_ops={'email': 'varchar_pattern_ops'})",
+        ),
+        (
+            "include_col",
+            "sa.Index('ux_t', t.c.email, unique=True, postgresql_include=['status'])",
+        ),
+        (
+            "text_expr_where",
+            "sa.Index('ux_t', sa.text('(email || status)'), unique=True, "
+            "postgresql_where=sa.text(\"status <> 'x'\"))",
+        ),
+    ]
+
+    def _exec(stmts: Sequence[str]) -> None:
+        with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+            for stmt in stmts:
+                cur.execute(stmt)
+
+    def _load_model(index_stmt: str) -> Any:
+        import importlib
+
+        mod_file.write_text(
+            "\n".join(
+                [
+                    "import sqlalchemy as sa",
+                    f"SCHEMA = {schema!r}",
+                    "METADATA = sa.MetaData()",
+                    "t = sa.Table(",
+                    "    'users', METADATA,",
+                    "    sa.Column('id', sa.Integer, primary_key=True),",
+                    "    sa.Column('email', sa.String(200), nullable=False),",
+                    "    sa.Column('status', sa.String(20), nullable=False),",
+                    "    sa.Column('note', sa.Text, nullable=True),",
+                    "    sa.Column('amount', sa.Integer, nullable=True),",
+                    "    sa.Column('active', sa.Boolean, nullable=False),",
+                    "    sa.Column('deleted_at', sa.DateTime, nullable=True),",
+                    "    schema=SCHEMA,",
+                    ")",
+                    f"_item = {index_stmt}",
+                    "if isinstance(_item, sa.Constraint): t.append_constraint(_item)",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        importlib.invalidate_caches()
+        if "live_641_meta" in sys.modules:
+            return importlib.reload(sys.modules["live_641_meta"])
+        return importlib.import_module("live_641_meta")
+
+    def _run_cli() -> tuple[int, str]:
+        capsys.readouterr()
+        rc = _run_delivery_cli(
+            monkeypatch,
+            [
+                "start-schema",
+                "--database-url",
+                dsn,
+                "--alembic-config",
+                alembic_ini,
+                "--metadata",
+                "live_641_meta:METADATA",
+                "--json",
+                *ignore_args,
+            ],
+        )
+        cap = capsys.readouterr()
+        return rc, cap.err + cap.out
+
+    try:
+        _exec(
+            [
+                "CREATE TABLE IF NOT EXISTS public.alembic_version "
+                "(version_num varchar(32) NOT NULL PRIMARY KEY)",
+                "DELETE FROM public.alembic_version",
+                "INSERT INTO public.alembic_version (version_num) VALUES ('0002_future')",
+            ]
+        )
+        for name, stmt in shapes:
+            _exec([f'DROP SCHEMA IF EXISTS "{schema}" CASCADE', f'CREATE SCHEMA "{schema}"'])
+            mod = _load_model(stmt)
+            mod.METADATA.create_all(engine)
+            rc, out = _run_cli()
+            assert rc == 0, f"shape {name} failed: {out}"
+
+        # Counter-examples: changed WHERE predicate must still block.
+        _exec([f'DROP SCHEMA IF EXISTS "{schema}" CASCADE', f'CREATE SCHEMA "{schema}"'])
+        mod = _load_model(
+            "sa.Index('ux_t', t.c.email, unique=True, "
+            "postgresql_where=sa.and_(t.c.deleted_at.is_(None), t.c.status == 'active'))"
+        )
+        mod.METADATA.create_all(engine)
+        for alt_ddl in (
+            f'CREATE UNIQUE INDEX ux_t ON "{schema}"."users" (email) WHERE deleted_at IS NULL',
+            f'CREATE UNIQUE INDEX ux_t ON "{schema}"."users" (email) '
+            "WHERE deleted_at IS NULL AND status = 'other'",
+        ):
+            _exec([f'DROP INDEX "{schema}"."ux_t"', alt_ddl])
+            rc, out = _run_cli()
+            assert rc == 1 and "ux_t" in out, f"expected block for {alt_ddl}: {out}"
+
+        # Counter-example: changed expression on same-name index must still block.
+        _exec([f'DROP SCHEMA IF EXISTS "{schema}" CASCADE', f'CREATE SCHEMA "{schema}"'])
+        mod = _load_model("sa.Index('ux_t', t.c.email + ':' + t.c.status, unique=True)")
+        mod.METADATA.create_all(engine)
+        _exec(
+            [
+                f'DROP INDEX "{schema}"."ux_t"',
+                f'''CREATE UNIQUE INDEX ux_t ON "{schema}"."users" ((email || '/' || status))''',
+            ]
+        )
+        rc, out = _run_cli()
+        assert rc == 1 and "ux_t" in out, f"expected block for changed expr: {out}"
+
+        # Counter-example: newly added unique index on existing column must still block.
+        _exec([f'DROP SCHEMA IF EXISTS "{schema}" CASCADE', f'CREATE SCHEMA "{schema}"'])
+        mod = _load_model("sa.Index('ux_t', t.c.email, unique=True)")
+        mod.METADATA.create_all(engine)
+        _exec([f'CREATE UNIQUE INDEX ux_added ON "{schema}"."users" (status)'])
+        rc, out = _run_cli()
+        assert rc == 1 and "ux_added" in out, f"expected block for added unique index: {out}"
+    finally:
+        engine.dispose()
         cleanup = [f'DROP SCHEMA IF EXISTS "{schema}" CASCADE']
         if saved_revs is None:
             cleanup.append("DROP TABLE IF EXISTS public.alembic_version")
