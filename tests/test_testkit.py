@@ -773,3 +773,68 @@ def test_mail_standin_receives_json_and_smtp_and_isolates_checks() -> None:
             assert [c["body"]["title"] for c in get(f"{url}/checks")] == ["testkit-check"]
         finally:
             process.kill()
+
+
+def test_devenv_env_defaults_match_testkit_app_and_devcontainers_avoid_copies() -> None:
+    """`devenv.Dockerfile` owns the stand-in defaults; devcontainers only list overrides (#497)."""
+    import shlex
+
+    root = Path(__file__).resolve().parents[1]
+    dockerfile_lines = (root / "devenv.Dockerfile").read_text(encoding="utf-8").splitlines()
+    logical_lines: list[str] = []
+    current = ""
+    for line in dockerfile_lines:
+        stripped = line.strip()
+        if not current and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            current += stripped[:-1] + " "
+        else:
+            logical_lines.append(current + stripped)
+            current = ""
+    assert not current, "unterminated line continuation in devenv.Dockerfile"
+
+    devenv_env: dict[str, str] = {}
+    for line in logical_lines:
+        if line.startswith("ENV "):
+            for token in shlex.split(line[4:]):
+                key, sep, value = token.partition("=")
+                assert sep == "=", f"expected KEY=VALUE in ENV token: {token!r}"
+                devenv_env[key] = value
+
+    template = yaml.safe_load(
+        (root / "src/infra2_sdk/data/testkit_app.yaml").read_text(encoding="utf-8")
+    )
+    x_settings: dict[str, str] = template["x-settings"]
+    # NOTIFY_URLS is multi-line and cannot be represented in Dockerfile ENV without breaking
+    # infra2_sdk.notify line splitting.
+    assert set(devenv_env) == (set(x_settings) - {"NOTIFY_URLS"}) | {"NO_PROXY"}
+    overrides = {
+        "S3_PUBLIC_ENDPOINT": "http://s3:9000",
+        "OPENPANEL_CLIENT_ID": "testkit-client",
+        "LLM_API_KEY": "testkit-llm-key",
+        "NO_PROXY": "*",
+    }
+    for key, value in devenv_env.items():
+        expected = overrides.get(key, x_settings.get(key))
+        assert value == expected, f"devenv.Dockerfile ENV {key}={value!r} != {expected!r}"
+
+    starter_compose = yaml.safe_load(
+        (root / "starter/.devcontainer/compose.yaml").read_text(encoding="utf-8")
+    )
+    assert not (starter_compose["services"]["dev"].get("environment") or {})
+
+    canary_compose = yaml.safe_load(
+        (root / "canary/todo/.devcontainer/compose.yaml").read_text(encoding="utf-8")
+    )
+    canary_dev_env: dict[str, str] = canary_compose["services"]["dev"].get("environment") or {}
+    duplicated = {k: v for k, v in canary_dev_env.items() if devenv_env.get(k) == v}
+    assert not duplicated, f"canary/todo/.devcontainer/compose.yaml duplicates ENV: {duplicated}"
+    assert canary_compose["services"]["app"]["environment"]["S3_PUBLIC_ENDPOINT"] == (
+        "http://s3:9000"
+    )
+
+    starter_dc = json.loads(
+        (root / "starter/.devcontainer/devcontainer.json").read_text(encoding="utf-8")
+    )
+    assert starter_dc["postCreateCommand"] == "uv sync && uv run alembic upgrade head"
