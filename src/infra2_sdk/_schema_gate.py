@@ -620,10 +620,11 @@ def _is_safe_type_widening(db_type: Any, model_type: Any) -> bool:
         return act_s >= exp_s and (int(db_type.precision) - act_s) >= (
             int(model_type.precision) - exp_s
         )
-    if isinstance(db_type, (sa.DateTime, sa.Time)) and type(db_type) is type(model_type):
-        return bool(getattr(db_type, "timezone", False)) == bool(
-            getattr(model_type, "timezone", False)
-        ) and _temporal_precision(db_type) >= _temporal_precision(model_type)
+    for temporal_cls in (sa.DateTime, sa.Time):
+        if isinstance(db_type, temporal_cls) and isinstance(model_type, temporal_cls):
+            return bool(getattr(db_type, "timezone", False)) == bool(
+                getattr(model_type, "timezone", False)
+            ) and _temporal_precision(db_type) >= _temporal_precision(model_type)
     return False
 
 
