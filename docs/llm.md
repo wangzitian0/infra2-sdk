@@ -57,8 +57,12 @@ retries, and provider errors without provider text. Install the `llm` extra.
 ## Streams
 
 `stream_text()` streams each text delta through `agent.run_stream_events()` when it arrives,
-including text emitted before and after multi-turn tool calls. Pass `part_separator` (default
-`""`) to insert a separator before the first non-empty text of each subsequent text part (for
+including text emitted before and after multi-turn tool calls. Structured `output_type` values
+(non-text output schemas) raise `UserError` instead of yielding an empty reply. If an output
+validator or `TextOutput` processor rejects streamed text (`ModelRetry`, `ToolRetryError`, or
+`ValidationError`), `stream_text()` raises `UnexpectedModelBehavior` rather than retrying and
+appending the replacement text onto the rejected deltas. Pass `part_separator` (default `""`)
+to insert a separator before the first non-empty text of each subsequent text part (for
 example `"\n\n"`). One task owns the run, so another task can read or close the iterator. Pass
 it to `service.sse_response()`: a failure before the first delta is an HTTP 503 answer with no
 stream.

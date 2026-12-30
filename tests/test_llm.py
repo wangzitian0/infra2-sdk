@@ -535,6 +535,124 @@ async def test_stream_text_continues_across_tool_calls() -> None:
     assert [delta async for delta in stream_text(plain, "hi")] == ["Hello", ", ", "world", "!"]
 
 
+async def test_stream_text_rejects_structured_output_type() -> None:
+    from pydantic import BaseModel
+    from pydantic_ai import NativeOutput, PromptedOutput, ToolOutput
+    from pydantic_ai.exceptions import UserError
+
+    class Summary(BaseModel):
+        headline: str
+
+    for output_type in (
+        Summary,
+        list[str],
+        str | Summary,
+        NativeOutput(Summary),
+        ToolOutput(Summary),
+        PromptedOutput(Summary),
+    ):
+        agent = create_llm_agent(
+            "unit.stream_struct",
+            model=TestModel(custom_output_args={"headline": "ok"}),
+            output_type=output_type,
+        )
+        with pytest.raises(UserError, match="text responses"):
+            _ = [delta async for delta in stream_text(agent, "summarize")]
+
+    # Per-run output_type override must also be refused.
+    plain = create_llm_agent("unit.stream_struct_run", model=TestModel())
+    with pytest.raises(UserError, match="text responses"):
+        _ = [delta async for delta in stream_text(plain, "summarize", output_type=Summary)]
+
+
+async def test_stream_text_raises_when_output_validator_rejects_text() -> None:
+    from pydantic_ai import ModelRetry, TextOutput
+    from pydantic_ai.exceptions import UnexpectedModelBehavior
+
+    calls = 0
+
+    async def _bad_then_good(_msgs: list[ModelMessage], _info: AgentInfo) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield "bad "
+            yield "draft"
+        else:
+            yield "good "
+            yield "final"
+
+    agent = create_llm_agent(
+        "unit.stream_validator_reject", model=FunctionModel(stream_function=_bad_then_good)
+    )
+
+    @agent.output_validator
+    def _reject_bad(output: str) -> str:
+        if "bad" in output:
+            raise ModelRetry("try again")
+        return output
+
+    seen: list[str] = []
+    with pytest.raises(UnexpectedModelBehavior, match="retries are not supported"):
+        async for delta in stream_text(agent, "write"):
+            seen.append(delta)
+    assert seen == ["bad ", "draft"]
+    assert calls == 1
+
+    # TextOutput processor raising ModelRetry behaves the same way.
+    calls = 0
+
+    def _reject_proc(output: str) -> str:
+        if "bad" in output:
+            raise ModelRetry("try again")
+        return output
+
+    proc_agent = create_llm_agent(
+        "unit.stream_text_output_reject",
+        model=FunctionModel(stream_function=_bad_then_good),
+        output_type=TextOutput(_reject_proc),
+    )
+    seen = []
+    with pytest.raises(UnexpectedModelBehavior, match="retries are not supported"):
+        async for delta in stream_text(proc_agent, "write"):
+            seen.append(delta)
+    assert seen == ["bad ", "draft"]
+    assert calls == 1
+
+    # Accepting validator and normal tool retry still stream normally.
+    tool_calls = 0
+    model_calls = 0
+
+    async def _tool_retry_then_answer(_msgs: list[ModelMessage], _info: AgentInfo) -> Any:
+        nonlocal model_calls
+        model_calls += 1
+        if model_calls == 1:
+            yield "Checking. "
+            yield {0: DeltaToolCall(name="flaky", json_args="{}", tool_call_id="c1")}
+        elif model_calls == 2:
+            yield {0: DeltaToolCall(name="flaky", json_args="{}", tool_call_id="c2")}
+        else:
+            yield "Done."
+
+    ok_agent = create_llm_agent(
+        "unit.stream_validator_ok", model=FunctionModel(stream_function=_tool_retry_then_answer)
+    )
+
+    @ok_agent.tool_plain
+    def flaky() -> str:
+        nonlocal tool_calls
+        tool_calls += 1
+        if tool_calls == 1:
+            raise ModelRetry("retry tool")
+        return "ok"
+
+    @ok_agent.output_validator
+    def _accept_all(output: str) -> str:
+        return output.strip()
+
+    assert "".join([delta async for delta in stream_text(ok_agent, "go")]) == "Checking. Done."
+    assert tool_calls == 2 and model_calls == 3
+
+
 @pytest.mark.parametrize("bad", ["\u201ckey\u201d", "\ufeffkey", "key\n", "two words", "k\u00e9y"])
 def test_an_api_key_that_no_header_can_hold_is_refused_without_its_text(bad: str) -> None:
     with pytest.raises(ValueError, match="printable ASCII") as refused:
