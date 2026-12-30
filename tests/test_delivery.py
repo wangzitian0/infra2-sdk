@@ -3695,3 +3695,223 @@ def test_schema_gate_live_postgres_16_enum_default_schema(
             for rev in saved_revs:
                 cleanup.append(f"INSERT INTO public.alembic_version (version_num) VALUES ('{rev}')")
         _exec(cleanup)
+
+
+def test_schema_gate_live_postgres_16_jsonb_and_unrenderable_predicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#646: JSONB/ARRAY unique index predicates compile via psycopg; unadaptable custom types
+    never raise CompileError and fail closed as 'predicate not compared' (exit 1).
+    """
+    import importlib
+    import os
+    import uuid
+
+    dsn = os.environ.get("SCHEMA_GATE_TEST_DATABASE_URL") or os.environ.get("DATABASE_URL") or ""
+    if not dsn:
+        pytest.skip("SCHEMA_GATE_TEST_DATABASE_URL / DATABASE_URL not set")
+
+    tag = uuid.uuid4().hex[:10]
+    app_schema = f"idx_{tag}"
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
+    mod_file = tmp_path / "live_646_meta.py"
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    ignore_args: list[str] = []
+    saved_revs: list[str] | None = None
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+            "AND tablename <> 'alembic_version'"
+        )
+        for (tbl_name,) in cur.fetchall():
+            ignore_args.extend(["--ignore-table", f"public.{tbl_name}"])
+        cur.execute("SELECT to_regclass('public.alembic_version')")
+        if cur.fetchone()[0] is not None:
+            cur.execute("SELECT version_num FROM public.alembic_version")
+            saved_revs = [str(r[0]) for r in cur.fetchall()]
+
+    def _exec(stmts: Sequence[str]) -> None:
+        with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+            for stmt in stmts:
+                cur.execute(stmt)
+
+    def _write_model(source: str) -> None:
+        mod_file.write_text(source, encoding="utf-8")
+        importlib.invalidate_caches()
+        if "live_646_meta" in sys.modules:
+            importlib.reload(sys.modules["live_646_meta"])
+
+    def _run(cmd: str) -> tuple[int, str]:
+        capsys.readouterr()
+        rc = _run_delivery_cli(
+            monkeypatch,
+            [
+                cmd,
+                "--database-url",
+                dsn,
+                "--alembic-config",
+                alembic_ini,
+                "--metadata",
+                "live_646_meta:METADATA",
+                "--json",
+                *ignore_args,
+            ],
+        )
+        cap = capsys.readouterr()
+        return rc, cap.err + cap.out
+
+    def _set_rev(rev: str) -> None:
+        _exec(
+            [
+                "DELETE FROM public.alembic_version",
+                f"INSERT INTO public.alembic_version (version_num) VALUES ('{rev}')",
+            ]
+        )
+
+    def _reset_schema(stmts: Sequence[str]) -> None:
+        _exec(
+            [
+                f'DROP SCHEMA IF EXISTS "{app_schema}" CASCADE',
+                f'CREATE SCHEMA "{app_schema}"',
+                *stmts,
+            ]
+        )
+
+    try:
+        _exec(
+            [
+                "CREATE TABLE IF NOT EXISTS public.alembic_version "
+                "(version_num varchar(32) NOT NULL PRIMARY KEY)"
+            ]
+        )
+
+        # 1. Exact #646 repro: JSONB contains predicate matches and detects drift.
+        _write_model(
+            "\n".join(
+                [
+                    "import sqlalchemy as sa",
+                    "from sqlalchemy.dialects import postgresql as pg",
+                    "METADATA = sa.MetaData()",
+                    "t = sa.Table(",
+                    "    't', METADATA, sa.Column('email', sa.Text),",
+                    f"    sa.Column('data', pg.JSONB), schema={app_schema!r},",
+                    ")",
+                    "sa.Index('ux_t', t.c.email, unique=True, "
+                    "postgresql_where=t.c.data.contains({'a': 1}))",
+                ]
+            )
+        )
+        _reset_schema(
+            [
+                f'CREATE TABLE "{app_schema}"."t" (email text, data jsonb)',
+                f'CREATE UNIQUE INDEX ux_t ON "{app_schema}"."t" (email) '
+                """WHERE data @> '{"a": 1}'""",
+            ]
+        )
+        _set_rev("0001_init")
+        rc, out = _run("check-schema")
+        assert rc == 0, f"check-schema JSONB match failed: rc={rc} out={out}"
+        _set_rev("0002_future")
+        rc, out = _run("start-schema")
+        assert rc == 0, f"start-schema JSONB match failed: rc={rc} out={out}"
+
+        _exec(
+            [
+                f'DROP INDEX "{app_schema}"."ux_t"',
+                f'CREATE UNIQUE INDEX ux_t ON "{app_schema}"."t" (email) '
+                """WHERE data @> '{"a": 2}'""",
+            ]
+        )
+        _set_rev("0002_future")
+        rc, out = _run("start-schema")
+        assert rc == 1 and "ux_t" in out, f"start-schema JSONB drift failed: rc={rc} out={out}"
+
+        # 2. ARRAY contains predicate with embedded single quote matches and detects drift.
+        _write_model(
+            "\n".join(
+                [
+                    "import sqlalchemy as sa",
+                    "from sqlalchemy.dialects import postgresql as pg",
+                    "METADATA = sa.MetaData()",
+                    "t = sa.Table(",
+                    "    't', METADATA, sa.Column('email', sa.Text),",
+                    f"    sa.Column('tags', pg.ARRAY(sa.Text)), schema={app_schema!r},",
+                    ")",
+                    "sa.Index('ux_tags', t.c.email, unique=True, "
+                    "postgresql_where=t.c.tags.contains(['x', \"y'z\"]))",
+                ]
+            )
+        )
+        _reset_schema(
+            [
+                f'CREATE TABLE "{app_schema}"."t" (email text, tags text[])',
+                f'CREATE UNIQUE INDEX ux_tags ON "{app_schema}"."t" (email) '
+                """WHERE tags @> ARRAY['x', 'y''z']""",
+            ]
+        )
+        _set_rev("0001_init")
+        rc, out = _run("check-schema")
+        assert rc == 0, f"check-schema ARRAY match failed: rc={rc} out={out}"
+        _set_rev("0002_future")
+        rc, out = _run("start-schema")
+        assert rc == 0, f"start-schema ARRAY match failed: rc={rc} out={out}"
+
+        _exec(
+            [
+                f'DROP INDEX "{app_schema}"."ux_tags"',
+                f'CREATE UNIQUE INDEX ux_tags ON "{app_schema}"."t" (email) '
+                """WHERE tags @> ARRAY['x', 'other']""",
+            ]
+        )
+        _set_rev("0002_future")
+        rc, out = _run("start-schema")
+        assert rc == 1 and "ux_tags" in out, f"start-schema ARRAY drift failed: rc={rc} out={out}"
+
+        # 3. Unadaptable custom TypeDecorator never raises CompileError and fails closed (exit 1).
+        _write_model(
+            "\n".join(
+                [
+                    "import sqlalchemy as sa",
+                    "from sqlalchemy.dialects import postgresql as pg",
+                    "class UnadaptableJsonb(sa.TypeDecorator):",
+                    "    impl = pg.JSONB",
+                    "    cache_ok = True",
+                    "    def process_bind_param(self, value, dialect):",
+                    "        return object()",
+                    "METADATA = sa.MetaData()",
+                    "t = sa.Table(",
+                    "    't', METADATA, sa.Column('email', sa.Text),",
+                    f"    sa.Column('data', UnadaptableJsonb), schema={app_schema!r},",
+                    ")",
+                    "sa.Index('ux_custom', t.c.email, unique=True, "
+                    "postgresql_where=t.c.data == {'a': 1})",
+                ]
+            )
+        )
+        _reset_schema(
+            [
+                f'CREATE TABLE "{app_schema}"."t" (email text, data jsonb)',
+                f'CREATE UNIQUE INDEX ux_custom ON "{app_schema}"."t" (email) '
+                """WHERE data = '{"a": 1}'::jsonb""",
+            ]
+        )
+        _set_rev("0001_init")
+        rc, out = _run("check-schema")
+        assert rc == 1 and "ux_custom" in out and "predicate not compared" in out, (
+            f"check-schema unrenderable failed: rc={rc} out={out}"
+        )
+        _set_rev("0002_future")
+        rc, out = _run("start-schema")
+        assert rc == 1 and "ux_custom" in out and "predicate not compared" in out, (
+            f"start-schema unrenderable failed: rc={rc} out={out}"
+        )
+    finally:
+        cleanup = [f'DROP SCHEMA IF EXISTS "{app_schema}" CASCADE']
+        if saved_revs is None:
+            cleanup.append("DROP TABLE IF EXISTS public.alembic_version")
+        else:
+            cleanup.append("DELETE FROM public.alembic_version")
+            for rev in saved_revs:
+                cleanup.append(f"INSERT INTO public.alembic_version (version_num) VALUES ('{rev}')")
+        _exec(cleanup)

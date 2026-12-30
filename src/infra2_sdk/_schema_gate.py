@@ -233,17 +233,47 @@ def _fetch_db_blocking_fks(cur: Any) -> list[tuple[str, str, str, str, str]]:
 
 _SQL_STRING_LIT_RE = re.compile(r"('(?:''|[^'])*')")
 _LIT_TOKEN_RE = re.compile(r"\x00lit(\d+)\x00")
+_UNRENDERABLE_SQL = "\x00unrenderable\x00"
 
 _PG_DIALECT_CACHE: list[Any] = []
 
 
 def _pg_dialect() -> Any | None:
-    if not _PG_DIALECT_CACHE:
-        try:
-            pg_mod = importlib.import_module("sqlalchemy.dialects.postgresql")
-            _PG_DIALECT_CACHE.append(pg_mod.dialect(paramstyle="named"))
-        except ImportError:
-            _PG_DIALECT_CACHE.append(None)
+    if _PG_DIALECT_CACHE:
+        return _PG_DIALECT_CACHE[0]
+    try:
+        pg_mod = importlib.import_module("sqlalchemy.dialects.postgresql")
+    except ImportError:
+        _PG_DIALECT_CACHE.append(None)
+        return None
+    try:
+        import sqlalchemy as sa
+        from psycopg import ProgrammingError
+        from psycopg.adapt import Transformer
+        from psycopg.types.json import Json, Jsonb
+        from sqlalchemy.dialects.postgresql.base import PGCompiler
+        from sqlalchemy.dialects.postgresql.psycopg import PGDialect_psycopg
+    except ImportError:
+        _PG_DIALECT_CACHE.append(pg_mod.dialect(paramstyle="named"))
+        return _PG_DIALECT_CACHE[0]
+
+    class _LitCompiler(PGCompiler):
+        def render_literal_value(self, value: Any, type_: Any) -> str:
+            try:
+                return str(super().render_literal_value(value, type_))
+            except sa.exc.CompileError as orig:
+                is_jb, is_j = isinstance(type_, pg_mod.JSONB), isinstance(type_, sa.JSON)
+                val: Any = Jsonb(value) if is_jb else (Json(value) if is_j else value)
+                try:
+                    raw = Transformer().as_literal(val)
+                except (ProgrammingError, TypeError):
+                    raise orig from None
+                if raw is None:
+                    raise orig
+                return str(raw.decode("utf-8"))
+
+    d_cls = type("_LitPGDialect", (PGDialect_psycopg,), {"statement_compiler": _LitCompiler})
+    _PG_DIALECT_CACHE.append(d_cls(paramstyle="named"))
     return _PG_DIALECT_CACHE[0]
 
 
@@ -287,6 +317,15 @@ def _is_pg_auto_not_null_check(
     )
 
 
+def _compile_errors() -> tuple[type[BaseException], ...]:
+    ce = getattr(getattr(_import_sa(), "exc", None), "CompileError", None)
+    return (AttributeError, NotImplementedError, TypeError, *((ce,) if ce is not None else ()))
+
+
+def _is_unrenderable_sig(expr_sig: frozenset[str], pred_sig: str) -> bool:
+    return _UNRENDERABLE_SQL in pred_sig or any(_UNRENDERABLE_SQL in e for e in expr_sig)
+
+
 def _compile_sa_expr(expr: Any, *, literal_binds: bool = False) -> str:
     if hasattr(expr, "compile"):
         dialect = _pg_dialect()
@@ -297,8 +336,9 @@ def _compile_sa_expr(expr: Any, *, literal_binds: bool = False) -> str:
             kwargs["compile_kwargs"] = {"literal_binds": True, "include_table": False}
         try:
             return str(expr.compile(**kwargs))
-        except (AttributeError, NotImplementedError, TypeError):
-            pass
+        except _compile_errors():
+            if literal_binds:
+                return _UNRENDERABLE_SQL
     return str(expr)
 
 
@@ -350,7 +390,7 @@ def _compile_pg_temp_unique_indexes(orig_table: Any, indices: Sequence[Any]) -> 
                     dialect=dialect, compile_kwargs={"literal_binds": True}
                 )
             )
-        except (AttributeError, NotImplementedError, TypeError):
+        except _compile_errors():
             continue
         ddls.append(ddl)
     return ddls
@@ -721,20 +761,10 @@ def _unique_key_signature(
     return frozenset(exprs), pred
 
 
-def _metadata_table_facts(
-    metadata: Any, *, default_schema: str
-) -> tuple[
-    dict[_TableKey, set[_KeySig]],
-    dict[_TableKey, set[_KeySig]],
-    dict[_TableKey, set[str]],
-    dict[_TableKey, tuple[set[str], list[str]]],
-    dict[_TableKey, set[str]],
-    dict[_TableKey, tuple[Any, tuple[Any, ...]]],
-]:
-    """Collect metadata facts that Alembic compare_metadata does not cover directly:
-    unique keys (for name-independent matching), NULLS NOT DISTINCT unique keys,
-    nullable columns, CHECK constraints, NOT NULL columns with server defaults/SERIAL,
-    and expression/partial unique indexes requiring PostgreSQL deparsing.
+def _metadata_table_facts(metadata: Any, *, default_schema: str) -> tuple[Any, ...]:
+    """Collect metadata facts not covered by Alembic compare_metadata: unique keys,
+    NULLS NOT DISTINCT keys, nullable cols, CHECKs, defaulted cols, expression/partial
+    unique indexes, and unrenderable unique indexes that fail closed as not compared.
     """
     unique_keys: dict[_TableKey, set[_KeySig]] = {}
     nnd_unique_keys: dict[_TableKey, set[_KeySig]] = {}
@@ -742,6 +772,7 @@ def _metadata_table_facts(
     checks_by_table: dict[_TableKey, tuple[set[str], list[str]]] = {}
     defaulted_cols: dict[_TableKey, set[str]] = {}
     expr_indexes_by_table: dict[_TableKey, tuple[Any, tuple[Any, ...]]] = {}
+    unrenderable_idxs: dict[_TableKey, list[str]] = {}
 
     for table_key, table in metadata.tables.items():
         key = _table_key(table_key, table, default_schema)
@@ -802,7 +833,12 @@ def _metadata_table_facts(
                 table_col_ids=table_col_ids,
                 where_clause=where_clause,
             )
-            if sig[0]:
+            if _is_unrenderable_sig(*sig):
+                idx_name = getattr(index, "name", None) or "unnamed"
+                unrenderable_idxs.setdefault(key, []).append(
+                    f"unique index {idx_name} on {key[0]}.{key[1]}: predicate not compared"
+                )
+            elif sig[0]:
                 u_keys.add(sig)
                 pg_opts = getattr(index, "dialect_options", {}).get("postgresql", {})
                 if bool(pg_opts.get("nulls_not_distinct")):
@@ -822,6 +858,7 @@ def _metadata_table_facts(
         checks_by_table,
         defaulted_cols,
         expr_indexes_by_table,
+        unrenderable_idxs,
     )
 
 
@@ -834,7 +871,9 @@ def _is_nnd_opt(obj: Any) -> bool:
 
 
 def _sig_matches(expr_sig: frozenset[str], pred_sig: str, allowed: Collection[_KeySig]) -> bool:
-    return (expr_sig, pred_sig) in allowed or bool(pred_sig and (expr_sig, "") in allowed)
+    return not _is_unrenderable_sig(expr_sig, pred_sig) and (
+        (expr_sig, pred_sig) in allowed or bool(pred_sig and (expr_sig, "") in allowed)
+    )
 
 
 def _all_unknown_null_on_omit(
@@ -1442,23 +1481,24 @@ def check_schema(
         if (c.schema_name, c.table_name, c.column_name) in needs_value
     ]
 
+    declared: dict[_TableKey, dict[str, str]] = {}
+    declared_model_tables: set[_TableKey] = set()
     if (
-        assume_no_pending_migration
+        not pending
         and target_tables
         and (sa := _import_sa()) is not None
         and isinstance(metadata, sa.MetaData)
     ):
         declared = {key: cols for key, cols in target_tables.items() if key not in ignored}
         declared_model_tables = set(declared) & set(scoped_live_tables)
+        u_keys, nnd_keys, nullable_cols, checks_by_table, defaulted_cols, expr_idxs, bad_idxs = (
+            _metadata_table_facts(metadata, default_schema=default_schema)
+        )
+        for tk in sorted(declared_model_tables):
+            extra_breaks_code.extend(bad_idxs.get(tk, ()))
+
+    if assume_no_pending_migration and declared:
         declared_model_lower = {(s.lower(), t.lower()) for s, t in declared_model_tables}
-        (
-            unique_keys,
-            nnd_unique_keys,
-            nullable_cols,
-            checks_by_table,
-            defaulted_cols,
-            expr_indexes_by_table,
-        ) = _metadata_table_facts(metadata, default_schema=default_schema)
 
         live_unique_names = {tk: {e[0] for e in es} for tk, es in live_nnd_unique.items()}
         cmp_issues: list[str] = []
@@ -1473,7 +1513,7 @@ def check_schema(
             cmp_issues = _diffs_from_compare_metadata(
                 sa_diffs,
                 default_schema=default_schema,
-                declared_unique_keys=unique_keys,
+                declared_unique_keys=u_keys,
                 needs_value=needs_value,
                 declared_cols_by_table=declared,
                 null_on_omit=null_on_omit,
@@ -1504,7 +1544,7 @@ def check_schema(
                 pred_sig = (
                     _normalize_sql_expr(predicate, table_name=table_name) if predicate else ""
                 )
-                allowed = nnd_unique_keys if is_nnd else unique_keys
+                allowed = nnd_keys if is_nnd else u_keys
                 if _sig_matches(expr_sig, pred_sig, allowed.get(table_key, ())):
                     continue
                 if not is_nnd and _all_unknown_null_on_omit(
@@ -1516,8 +1556,8 @@ def check_schema(
                 )
             if unmatched_uniques:
                 unmatched_unique_by_table[table_key] = unmatched_uniques
-                if table_key in expr_indexes_by_table:
-                    pending_indexes_by_table[table_key] = expr_indexes_by_table[table_key]
+                if table_key in expr_idxs:
+                    pending_indexes_by_table[table_key] = expr_idxs[table_key]
             ck_norms, ck_raws = checks_by_table.get(table_key, (set(), []))
             unmatched_checks: list[tuple[str, str, str, tuple[str, ...]]] = []
             matched_norms: set[str] = set()
