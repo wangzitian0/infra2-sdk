@@ -289,7 +289,7 @@ def test_schema_gate_cli_scoping_alembic_and_redaction(
                 raw_expr = sql.split("CHECK (", 1)[1].rsplit(")", 1)[0]
                 self._last_check_raw = raw_expr
                 self._rows = []
-            elif pg_deparsed and "pg_get_constraintdef" in sql:
+            elif pg_deparsed and "pg_temp" in sql and "pg_get_constraintdef" in sql:
                 val = pg_deparsed.get(getattr(self, "_last_check_raw", ""))
                 self._rows = [(val,)] if val else []
             elif "pg_enum" in sql:
@@ -500,7 +500,7 @@ def _install_gate_fakes(
                 raw_expr = sql.split("CHECK (", 1)[1].rsplit(")", 1)[0]
                 self._last_check_raw = raw_expr
                 self._rows = []
-            elif pg_deparsed and "pg_get_constraintdef" in sql:
+            elif pg_deparsed and "pg_temp" in sql and "pg_get_constraintdef" in sql:
                 val = pg_deparsed.get(getattr(self, "_last_check_raw", ""))
                 self._rows = [(val,)] if val else []
             elif "pg_enum" in sql:
@@ -1438,83 +1438,6 @@ def test_surface_cli_treats_the_unknown_sentinel_as_missing_and_has_no_sha_field
         srv.server_close()
 
 
-class _CatalogDb:
-    """A fake database that answers the catalog queries of `check-schema --write-snapshot`."""
-
-    def __init__(self) -> None:
-        #: (schema, name) -> (relkind, [(column, type, not null, default)])
-        self.relations: dict[tuple[str, str], tuple[str, list[tuple[str, str, bool, str]]]] = {
-            ("public", "orders"): (
-                "r",
-                [
-                    ("id", "bigint", True, "nextval('orders_id_seq'::regclass)"),
-                    ("note", "text", False, ""),
-                ],
-            ),
-            ("public", "order_notes"): ("v", [("note", "text", False, "")]),
-            ("staging", "raw_orders"): ("r", [("id", "bigint", True, "")]),
-        }
-        #: (schema, table, constraint) -> definition
-        self.checks: dict[tuple[str, str, str], str] = {
-            ("public", "orders", "orders_note_check"): "CHECK ((length(note) < 100))"
-        }
-        #: the `options` of each connection that the command opened
-        self.connect_options: list[str] = []
-        #: (kind, schema, object, role, privilege)
-        self.grants: set[tuple[str, str, str, str, str]] = {
-            ("schema", "staging", "", "app_runtime", "USAGE"),
-            ("table", "public", "orders", "app_runtime", "SELECT"),
-            ("view", "public", "order_notes", "app_runtime", "SELECT"),
-        }
-
-    def rows(self, sql: str) -> list[tuple[Any, ...]]:
-        if "pg_attrdef" in sql:
-            return [
-                (schema, name, kind, *(column if column else (None,) * 4))
-                for (schema, name), (kind, columns) in self.relations.items()
-                for column in (columns or [None])
-            ]
-        if "pg_constraint" in sql:
-            return [(*key, definition) for key, definition in self.checks.items()]
-        if "aclexplode" in sql:
-            return sorted(self.grants)
-        return []  # enums, columns that need a value: nothing to compare here
-
-
-def _install_catalog_db(monkeypatch: pytest.MonkeyPatch, db: _CatalogDb) -> None:
-    class _Cur(AbstractContextManager["_Cur"]):
-        def __init__(self) -> None:
-            self._rows: list[tuple[Any, ...]] = []
-
-        def __exit__(self, *args: object) -> bool:
-            return False
-
-        def execute(self, sql: str, *_a: Any) -> None:
-            self._rows = db.rows(sql)
-
-        def fetchall(self) -> list[tuple[Any, ...]]:
-            return self._rows
-
-    class _Conn(AbstractContextManager["_Conn"]):
-        def __exit__(self, *args: object) -> bool:
-            return False
-
-        def cursor(self) -> _Cur:
-            return _Cur()
-
-        def rollback(self) -> None:
-            return None
-
-        def close(self) -> None:
-            return None
-
-    def _connect(*_a: Any, **kwargs: Any) -> _Conn:
-        db.connect_options.append(str(kwargs.get("options", "")))
-        return _Conn()
-
-    monkeypatch.setattr(psycopg, "connect", _connect)
-
-
 def test_the_schema_gate_rounds_its_connect_timeout_up_to_a_whole_second(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1525,159 +1448,18 @@ def test_the_schema_gate_rounds_its_connect_timeout_up_to_a_whole_second(
         seen.append(kwargs)
         raise RuntimeError("database is down")
 
+    (tmp_path / "gate_meta.py").write_text(_GATE_META_MODULE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(psycopg, "connect", _connect)
-    argv = ["check-schema", "--write-snapshot", str(tmp_path / "base.json"), "--timeout", "2.1"]
+    argv = ["check-schema", *_GATE_META, "--timeout", "2.1"]
     assert _run_delivery_cli(monkeypatch, argv) != 0
     assert seen[0]["connect_timeout"] == 3
     assert "-c statement_timeout=3000" in seen[0]["options"]
 
 
-def test_schema_gate_snapshot_names_what_the_older_release_loses(
+def test_schema_gate_refuses_removed_snapshot_and_sql_dir_flags_and_missing_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """`check-schema --write-snapshot` and `--against` judge a migration by the catalog."""
-    db = _CatalogDb()
-    _install_catalog_db(monkeypatch, db)
-    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db:5432/appdb")
-    snapshot_path = tmp_path / "base.json"
-
-    assert (
-        _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(snapshot_path)])
-        == 0
-    )
-    assert (
-        capsys.readouterr().out.strip()
-        == f"SNAPSHOT: {snapshot_path} relations=3 checks=1 grants=3"
-    )
-    # The snapshot reads through a read-only connection: no command can change the database.
-    assert "default_transaction_read_only=on" in db.connect_options[-1]
-    written = json.loads(snapshot_path.read_text(encoding="utf-8"))
-    assert written["format"] == 1
-    assert [r["name"] for r in written["relations"]] == ["orders", "order_notes", "raw_orders"]
-    assert written["relations"][0]["columns"][0] == {
-        "name": "id",
-        "type": "bigint",
-        "not_null": True,
-        "default": "nextval('orders_id_seq'::regclass)",
-    }
-
-    # The database that the snapshot came from, and one that only gained things: class A.
-    against = ["check-schema", "--against", str(snapshot_path), "--json"]
-    assert _run_delivery_cli(monkeypatch, against) == 0
-    assert "default_transaction_read_only=on" in db.connect_options[-1]
-    same = json.loads(capsys.readouterr().out)
-    assert same["rollback_class"] == "A" and same["checked"] == ["catalog_snapshot"]
-    assert same["catalog_changes"] == [] and same["catalog_review"] == []
-    db.relations[("public", "audits")] = ("r", [("id", "bigint", True, "")])
-    db.relations[("public", "orders")][1].append(("status", "text", True, "'open'::text"))
-    db.relations[("public", "orders")][1].append(("tag", "text", False, ""))
-    assert _run_delivery_cli(monkeypatch, against) == 0
-    assert json.loads(capsys.readouterr().out)["catalog_changes"] == []
-
-    # What the older release loses: each one names its object, and a lost object is named once.
-    db.relations[("public", "orders")][1].remove(("note", "text", False, ""))
-    db.relations[("public", "orders")][1][0] = ("id", "uuid", True, "gen_random_uuid()")
-    db.relations[("public", "orders")][1].append(("owner_id", "bigint", True, ""))
-    del db.relations[("public", "order_notes")]
-    del db.relations[("staging", "raw_orders")]
-    db.grants -= {
-        ("schema", "staging", "", "app_runtime", "USAGE"),
-        ("table", "public", "orders", "app_runtime", "SELECT"),
-        ("view", "public", "order_notes", "app_runtime", "SELECT"),
-    }
-    db.checks[("public", "orders", "orders_note_check")] = "CHECK ((length(note) < 10))"
-    db.checks[("public", "audits", "audits_id_check")] = "CHECK ((id > 0))"
-    assert _run_delivery_cli(monkeypatch, against) == 1
-    captured = capsys.readouterr()
-    report = json.loads(captured.out)
-    assert report["rollback_class"] == "C"
-    assert report["catalog_changes"] == [
-        "lost view public.order_notes",
-        "type of public.orders.id: bigint -> uuid",
-        "lost column public.orders.note",
-        "new NOT NULL column without default public.orders.owner_id",
-        "lost table staging.raw_orders",
-        "revoked USAGE on schema staging from app_runtime",
-    ]
-    assert report["catalog_review"] == [
-        "CHECK orders_note_check of public.orders changed",
-        "CHECK audits_id_check of public.audits is new",
-        "revoked SELECT on table public.orders from app_runtime",
-    ]
-    assert "the database lost what the older release needs" in report["blocking_reason"]
-    assert "BLOCKED:" in captured.err
-
-    # The text output lists the lines for review too, not only `--json`.
-    assert _run_delivery_cli(monkeypatch, against[:-1]) == 1
-    text = capsys.readouterr().out
-    assert "ROLLBACK_CLASS: C" in text
-    assert "REVIEW: CHECK orders_note_check of public.orders changed" in text
-
-    # `--ignore-table` leaves a table out of both sides.
-    ignored = [*against, "--ignore-table", "public.orders", "--ignore-table", "staging.raw_orders"]
-    assert _run_delivery_cli(monkeypatch, ignored) == 1
-    assert json.loads(capsys.readouterr().out)["catalog_changes"] == [
-        "lost view public.order_notes",
-        "revoked USAGE on schema staging from app_runtime",
-    ]
-
-
-def test_schema_gate_snapshot_refuses_what_it_cannot_judge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    db = _CatalogDb()
-    _install_catalog_db(monkeypatch, db)
-    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db:5432/appdb")
-    snapshot = tmp_path / "base.json"
-    assert _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(snapshot)]) == 0
-    capsys.readouterr()
-
-    # No snapshot file, a file that is no snapshot, a snapshot of another format, or one that lacks
-    # a key (it would load as an empty catalog and pass every comparison): exit 3.
-    bad_files = (
-        None,
-        "not json",
-        '{"format": 2}',
-        '{"relations": [{"name": "x"}]}',
-        "{}",
-        '{"format": 1}',
-        '{"format": 1, "relations": [], "checks": []}',
-    )
-    for content in bad_files:
-        target = tmp_path / "other.json"
-        target.unlink(missing_ok=True)
-        if content is not None:
-            target.write_text(content, encoding="utf-8")
-        assert _run_delivery_cli(monkeypatch, ["check-schema", "--against", str(target)]) == 3
-        assert f"snapshot {target} cannot be read" in capsys.readouterr().err
-
-    # A snapshot of no table or view compares nothing, so it is refused when it is read ...
-    empty = tmp_path / "empty.json"
-    empty.write_text('{"format": 1, "relations": [], "checks": [], "grants": []}', encoding="utf-8")
-    assert _run_delivery_cli(monkeypatch, ["check-schema", "--against", str(empty)]) == 3
-    assert f"snapshot {empty} holds no table or view" in capsys.readouterr().err
-    # ... and when it would be written, for a database that holds none (wrong database).
-    saved = dict(db.relations)
-    db.relations.clear()
-    target = tmp_path / "wrong.json"
-    assert _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(target)]) == 3
-    assert "holds no user table or view" in capsys.readouterr().err
-    assert not target.exists()
-    db.relations.update(saved)
-
-    # A writer takes no metadata, Alembic config, manifest or import: it compares nothing.
-    for extra in (["--metadata", "m:M"], ["--alembic-config", "a.ini"], ["--manifest", "m.json"]):
-        write = ["check-schema", "--write-snapshot", str(target), *extra]
-        assert _run_delivery_cli(monkeypatch, write) == 2
-        assert "--write-snapshot compares nothing" in capsys.readouterr().err
-
-    # Without psycopg the writer says "not evaluated" (3), not "blocked" (1) after a traceback.
-    with monkeypatch.context() as no_psycopg:
-        no_psycopg.setitem(sys.modules, "psycopg", None)
-        write = ["check-schema", "--write-snapshot", str(target)]
-        assert _run_delivery_cli(no_psycopg, write) == 3
-        assert "infra2-sdk[postgres]" in capsys.readouterr().err
-
     # A manifest whose schema_check names only `sql_migrations_dir` (still a valid field) has
     # nothing to compare: exit 3, and the field is not read by the gate.
     sql_only = tmp_path / "sql-only.json"
@@ -1695,35 +1477,28 @@ def test_schema_gate_snapshot_refuses_what_it_cannot_judge(
         ),
         encoding="utf-8",
     )
-    assert _run_delivery_cli(monkeypatch, ["check-schema", "--manifest", str(sql_only)]) == 3
-    assert "give --metadata, --alembic-config, or --against" in capsys.readouterr().err
-
-    # No database, no comparison.
-    monkeypatch.delenv("DATABASE_URL")
-    assert _run_delivery_cli(monkeypatch, ["check-schema", "--against", str(snapshot)]) == 3
-    assert "DATABASE_URL is required" in capsys.readouterr().err
-    assert _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(snapshot)]) == 3
-    assert "DATABASE_URL is required" in capsys.readouterr().err
-
-    # A snapshot cannot be written where no file can be.
-    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db:5432/appdb")
-    missing_dir = tmp_path / "missing" / "base.json"
     assert (
-        _run_delivery_cli(monkeypatch, ["check-schema", "--write-snapshot", str(missing_dir)]) == 3
+        _run_delivery_cli(
+            monkeypatch,
+            ["check-schema", "--database-url", _GATE_URL, "--manifest", str(sql_only)],
+        )
+        == 3
     )
-    assert f"snapshot {missing_dir} cannot be written" in capsys.readouterr().err
+    assert "give --metadata or --alembic-config" in capsys.readouterr().err
 
     # Nothing to compare: the gate says so and does not pass.
-    assert _run_delivery_cli(monkeypatch, ["check-schema"]) == 3
-    assert "give --metadata, --alembic-config, or --against" in capsys.readouterr().err
+    assert _run_delivery_cli(monkeypatch, ["check-schema", "--database-url", _GATE_URL]) == 3
+    assert "give --metadata or --alembic-config" in capsys.readouterr().err
 
-    # The two snapshot options exclude each other, and the text scan of 4.17 is gone (exit 2).
-    both = ["--write-snapshot", str(snapshot), "--against", str(snapshot)]
-    assert _run_delivery_cli(monkeypatch, ["check-schema", *both]) == 2
-    assert "not allowed with argument" in capsys.readouterr().err
-    removed = "--sql-" + "migrations-dir"
-    assert _run_delivery_cli(monkeypatch, ["check-schema", removed, str(tmp_path)]) == 2
-    assert f"unrecognized arguments: {removed}" in capsys.readouterr().err
+    # Removed options are refused by argparse (exit 2).
+    snapshot = tmp_path / "base.json"
+    for removed, value in (
+        ("--write-" + "snapshot", str(snapshot)),
+        ("--" + "against", str(snapshot)),
+        ("--sql-" + "migrations-dir", str(tmp_path)),
+    ):
+        assert _run_delivery_cli(monkeypatch, ["check-schema", removed, value]) == 2
+        assert f"unrecognized arguments: {removed}" in capsys.readouterr().err
 
 
 def test_surface_cli_env_defaults_override_and_fail_closed(
@@ -1896,7 +1671,7 @@ def _install_start_schema_db(
                 raw_expr = sql.split("CHECK (", 1)[1].rsplit(")", 1)[0]
                 self._last_check_raw = raw_expr
                 self._rows = []
-            elif pg_deparsed and "pg_get_constraintdef" in sql:
+            elif pg_deparsed and "pg_temp" in sql and "pg_get_constraintdef" in sql:
                 val = pg_deparsed.get(getattr(self, "_last_check_raw", ""))
                 self._rows = [(val,)] if val else []
             elif "pg_enum" in sql:
@@ -1905,12 +1680,10 @@ def _install_start_schema_db(
                     for (schema, name), labels in state["enums"].items()
                     for label in labels
                 ]
-            elif "contype = 'u'" in sql:
-                self._rows = list(state.get("unique_constraints", []))
             elif "contype = 'f'" in sql:
-                self._rows = list(state.get("foreign_keys", []))
-            elif "pg_index" in sql:
-                self._rows = list(state.get("unique_indexes", []))
+                self._rows = list(state.get("blocking_fks", []))
+            elif "nulls not distinct" in sql.lower():
+                self._rows = list(state.get("nnd_unique", []))
             elif "contype = 'c'" in sql:
                 self._rows = list(state.get("checks", []))
             elif "format_type" in sql:
@@ -2240,18 +2013,43 @@ def test_start_schema_edge_cases_empty_metadata_signal_and_blocked_reason(
     assert "no migration is pending" not in blk_out["blocking_reason"]
 
 
-def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
+def _stub_compare_metadata_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub SQLAlchemy engine creation and Alembic compare_metadata for fake-cursor tests."""
+    import alembic.autogenerate
+    import alembic.migration
+    import sqlalchemy
+
+    class _DummyConn(AbstractContextManager["_DummyConn"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+    class _DummyEngine:
+        def connect(self) -> _DummyConn:
+            return _DummyConn()
+
+        def dispose(self) -> None:
+            return None
+
+    monkeypatch.setattr(sqlalchemy, "create_engine", lambda *_a, **_k: _DummyEngine())
+    monkeypatch.setattr(
+        alembic.migration.MigrationContext, "configure", staticmethod(lambda *_a, **_k: object())
+    )
+    monkeypatch.setattr(alembic.autogenerate, "compare_metadata", lambda *_a, **_k: [])
+
+
+def test_compare_metadata_translation_blocks_drift_and_allows_widening(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """#489 / #587: all 6 write-refusing drift cases exit 1; 4 counter-examples exit 0."""
+    """#489 / #587: run real ``alembic.autogenerate.compare_metadata`` through start-schema CLI."""
+    import sqlalchemy
+
     alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
-    (tmp_path / "drift_meta.py").write_text(
+    (tmp_path / "cmp_meta.py").write_text(
         "\n".join(
             [
                 "from sqlalchemy import (",
-                "    BigInteger, Boolean, CheckConstraint, Column, DateTime,",
-                "    Enum, Index, Integer, MetaData, Numeric, String, Table, Text,",
-                "    UniqueConstraint, func,",
+                "    CHAR, Column, DateTime, ForeignKey, Integer, MetaData,",
+                "    Numeric, String, Table, Text, UniqueConstraint,",
                 ")",
                 "METADATA = MetaData()",
                 "ITEMS = Table(",
@@ -2261,25 +2059,21 @@ def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
                 "    Column('title', Text, nullable=False),",
                 "    Column('code', String(20), nullable=False),",
                 "    Column('short_code', String(3), nullable=False),",
+                "    Column('fixed', CHAR(4), nullable=False),",
                 "    Column('note', Text, nullable=True),",
-                "    Column('count', BigInteger, nullable=False),",
-                "    Column('active', Boolean, nullable=False),",
                 "    Column('amount', Numeric(10, 2), nullable=False),",
-                "    Column('created_at', DateTime(timezone=True), nullable=False),",
+                "    Column('created_at', DateTime(timezone=False), nullable=False),",
                 "    Column('slug', String(32), unique=True, nullable=False),",
-                "    Column('email', String(255), unique=True, index=True, nullable=True),",
-                "    Column('status', Enum('Open', 'Closed', name='item_status'), nullable=False),",
-                "    Column('role_tag', String(32), nullable=True),",
-                "    Column('price', Integer, nullable=False),",
                 "    UniqueConstraint('code', 'short_code', name='uq_items_codes'),",
-                "    CheckConstraint('price >= 0', name='ck_items_price'),",
-                "    CheckConstraint(\"status IN ('Open', 'Closed')\", name='ck_items_status'),",
-                "    CheckConstraint(",
-                "        \"role_tag IN ('a  b', '(admin)')\", name='ck_items_role_tag'",
-                "    ),",
-                "    Index('ix_items_active_price', 'price'),",
                 ")",
-                "Index('ix_items_lower_title', func.lower(ITEMS.c.title), unique=True)",
+                "USERS = Table('users', METADATA, Column('id', Integer, primary_key=True))",
+                "POSTS = Table(",
+                "    'posts',",
+                "    METADATA,",
+                "    Column('id', Integer, primary_key=True),",
+                "    Column('user_id', Integer, ForeignKey('users.id'), nullable=False),",
+                "    Column('reviewer_id', Integer, nullable=True),",
+                ")",
             ]
         ),
         encoding="utf-8",
@@ -2291,265 +2085,143 @@ def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
         ("public", "items", "title", "text", True, False),
         ("public", "items", "code", "character varying(20)", True, False),
         ("public", "items", "short_code", "character varying(3)", True, False),
+        ("public", "items", "fixed", "character(4)", True, False),
         ("public", "items", "note", "text", False, False),
-        ("public", "items", "count", "int8", True, False),
-        ("public", "items", "active", "bool", True, False),
         ("public", "items", "amount", "numeric(10, 2)", True, False),
-        ("public", "items", "created_at", "timestamptz", True, False),
+        ("public", "items", "created_at", "timestamp", True, False),
         ("public", "items", "slug", "character varying(32)", True, False),
-        ("public", "items", "email", "character varying(255)", False, False),
-        ("public", "items", "status", "public.item_status", True, False),
-        ("public", "items", "role_tag", "character varying(32)", False, False),
-        ("public", "items", "price", "int4", True, False),
+        ("public", "users", "id", "integer", False, False),
+        ("public", "posts", "id", "integer", False, False),
+        ("public", "posts", "user_id", "integer", True, False),
+        ("public", "posts", "reviewer_id", "integer", False, False),
     ]
-    # Constraints declared by the older metadata itself (with auto-generated PG names).
-    base_unique_constraints = [
-        ("public", "items", "items_slug_key", ("slug",), "UNIQUE (slug)"),
-        (
-            "public",
-            "items",
-            "items_short_code_code_key",
-            ("short_code", "code"),
-            "UNIQUE (short_code, code)",
-        ),
-    ]
-    base_unique_indexes = [
-        (
-            "public",
-            "items",
-            "auto_ix_email_uniq",
-            ("email",),
-            "CREATE UNIQUE INDEX auto_ix_email_uniq ON public.items USING btree (email)",
-            "",
-        ),
-        (
-            "public",
-            "items",
-            "auto_ix_lower_title",
-            ("lower((title)::text)",),
-            "CREATE UNIQUE INDEX auto_ix_lower_title ON public.items (lower((title)::text))",
-            "",
-        ),
-    ]
-    base_checks = [
-        ("public", "items", "items_price_ck", "CHECK ((price >= (0)::numeric(10, 2)))"),
-        (
-            "public",
-            "items",
-            "items_status_ck",
-            "CHECK (((status)::text = ANY "
-            "(ARRAY[('Open'::character varying)::text, ('Closed'::character varying)::text])))",
-        ),
-        (
-            "public",
-            "items",
-            "items_role_tag_ck",
-            "CHECK (((role_tag)::text = ANY (ARRAY['a  b'::text, '(admin)'::text])))",
-        ),
-        # PG auto-generated NOT NULL check constraint on non-nullable column must be ignored.
-        ("public", "items", "items_title_not_null", "CHECK ((title IS NOT NULL))"),
+    base_ddl = [
+        """CREATE TABLE items (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            code VARCHAR(20) NOT NULL,
+            short_code VARCHAR(3) NOT NULL,
+            fixed CHAR(4) NOT NULL,
+            note TEXT,
+            amount NUMERIC(10, 2) NOT NULL,
+            created_at DATETIME NOT NULL,
+            slug VARCHAR(32) NOT NULL UNIQUE,
+            UNIQUE (code, short_code)
+        )""",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE posts ("
+        "id INTEGER PRIMARY KEY, "
+        "user_id INTEGER NOT NULL REFERENCES users(id), "
+        "reviewer_id INTEGER)",
+        # Extra table & non-unique index must be ignored.
+        "CREATE TABLE extra_tbl (id INTEGER PRIMARY KEY, item_id INTEGER REFERENCES items(id))",
+        "CREATE INDEX ix_non_unique_note ON items (note)",
     ]
 
-    def run_case(
+    orig_create_engine = sqlalchemy.create_engine
+
+    def run_sqlite_case(
+        ddl: Sequence[str],
         *,
         columns: list[tuple[Any, ...]] | None = None,
-        unique_constraints: list[tuple[Any, ...]] | None = None,
-        unique_indexes: list[tuple[Any, ...]] | None = None,
-        checks: list[tuple[Any, ...]] | None = None,
     ) -> tuple[int, dict[str, Any], str]:
-        state: dict[str, Any] = {
-            "has_ver_table": True,
-            "revs": ["r2newer"],
-            "columns": list(base_cols if columns is None else columns),
-            "enums": {("public", "item_status"): ["Open", "Closed"]},
-            "unique_constraints": list(
-                base_unique_constraints if unique_constraints is None else unique_constraints
-            ),
-            "unique_indexes": list(
-                base_unique_indexes if unique_indexes is None else unique_indexes
-            ),
-            "checks": list(base_checks if checks is None else checks),
-        }
-        calls = _install_start_schema_db(monkeypatch, state)
-        capsys.readouterr()
-        rc = _run_delivery_cli(
-            monkeypatch,
-            [
-                "start-schema",
-                "--database-url",
-                _GATE_URL,
-                "--alembic-config",
-                alembic_ini,
-                "--metadata",
-                "drift_meta:METADATA",
-                "--json",
-            ],
-        )
-        captured = capsys.readouterr()
-        assert calls == []
-        payload = json.loads(captured.out.strip().splitlines()[-1])
-        return rc, payload, captured.err
+        engine = orig_create_engine("sqlite://")
+        try:
+            with engine.begin() as conn:
+                for stmt in ddl:
+                    conn.execute(sqlalchemy.text(stmt))
+            state: dict[str, Any] = {
+                "has_ver_table": True,
+                "revs": ["0002_future"],
+                "columns": list(base_cols if columns is None else columns),
+                "enums": {},
+                "nnd_unique": [],
+                "checks": [],
+                "blocking_fks": [],
+            }
+            _install_start_schema_db(monkeypatch, state)
+            with monkeypatch.context() as mp:
+                mp.setattr(sqlalchemy, "create_engine", lambda *_a, **_k: engine)
+                capsys.readouterr()
+                rc = _run_delivery_cli(
+                    mp,
+                    [
+                        "start-schema",
+                        "--database-url",
+                        _GATE_URL,
+                        "--alembic-config",
+                        alembic_ini,
+                        "--metadata",
+                        "cmp_meta:METADATA",
+                        "--json",
+                    ],
+                )
+            captured = capsys.readouterr()
+            return rc, json.loads(captured.out.strip().splitlines()[-1]), captured.err
+        finally:
+            engine.dispose()
 
-    def replace_col(col_name: str, new_type: str, needs_val: bool) -> list[tuple[Any, ...]]:
-        return [
-            ("public", "items", col_name, new_type, needs_val, False) if r[2] == col_name else r
-            for r in base_cols
-        ]
-
-    # Baseline with Postgres/SQLite alias normalization + own declared constraints exits 0.
-    rc, payload, _ = run_case()
+    # Equal baseline (despite extra table and non-unique index) exits 0.
+    rc, payload, _ = run_sqlite_case(base_ddl)
     assert rc == 0 and payload["action"] == "skipped_compatible"
 
-    # --- 6 BLOCKED WRITE-REFUSING DRIFT CASES ---
+    # Widened varchar(3)->varchar(20), varchar(20)->text, numeric(10,2)->numeric(12,4) allowed.
+    widened_ddl = [
+        base_ddl[0]
+        .replace("short_code VARCHAR(3)", "short_code VARCHAR(20)")
+        .replace("code VARCHAR(20)", "code TEXT")
+        .replace("amount NUMERIC(10, 2)", "amount NUMERIC(12, 4)"),
+        *base_ddl[1:],
+    ]
+    assert run_sqlite_case(widened_ddl)[0] == 0
 
-    # 1a. Column type changed: text -> integer.
-    rc, payload, err = run_case(columns=replace_col("title", "integer", True))
-    assert rc == 1 and "public.items.title" in err and "integer" in err
+    # Extra nullable column allowed.
+    assert (
+        run_sqlite_case(
+            [*base_ddl, "ALTER TABLE items ADD COLUMN extra_opt TEXT"],
+            columns=[*base_cols, ("public", "items", "extra_opt", "text", False, False)],
+        )[0]
+        == 0
+    )
 
-    # 1b. Incompatible timestamp / numeric precision narrowing.
-    rc, _, err = run_case(columns=replace_col("created_at", "timestamp without time zone", True))
-    assert rc == 1 and "public.items.created_at" in err
-    rc, _, err = run_case(columns=replace_col("amount", "numeric(10, 4)", True))
-    assert rc == 1 and "public.items.amount" in err
+    # 1. Type change, length narrowing, numeric precision narrowing, CHAR narrowing.
+    rc, _, err = run_sqlite_case(
+        [
+            base_ddl[0]
+            .replace("title TEXT", "title INTEGER")
+            .replace("code VARCHAR(20)", "code VARCHAR(3)")
+            .replace("amount NUMERIC(10, 2)", "amount NUMERIC(10, 4)")
+            .replace("fixed CHAR(4)", "fixed CHAR(2)"),
+            *base_ddl[1:],
+        ]
+    )
+    assert rc == 1
+    for col in ("title", "code", "amount", "fixed"):
+        assert f"public.items.{col}" in err
 
-    # 2. Column string length narrowed: text -> varchar(3) and varchar(20) -> varchar(3).
-    rc, _, err = run_case(columns=replace_col("title", "character varying(3)", True))
-    assert rc == 1 and "public.items.title" in err and "narrowed" in err
-    rc, _, err = run_case(columns=replace_col("code", "character varying(3)", True))
-    assert rc == 1 and "public.items.code" in err and "narrowed" in err
-
-    # 3. Nullable column changed to NOT NULL without a server_default.
-    rc, _, err = run_case(columns=replace_col("note", "text", True))
+    # 2. Nullable -> NOT NULL without default (only blocked when DB marks needs_value).
+    nn_ddl = [base_ddl[0].replace("note TEXT,", "note TEXT NOT NULL,"), *base_ddl[1:]]
+    assert run_sqlite_case(nn_ddl)[0] == 0
+    nn_cols = [
+        (s, t, c, typ, True, ext) if c == "note" else (s, t, c, typ, n, ext)
+        for s, t, c, typ, n, ext in base_cols
+    ]
+    rc, _, err = run_sqlite_case(nn_ddl, columns=nn_cols)
     assert rc == 1 and "public.items.note" in err and "NOT NULL" in err
 
-    # 4. New UNIQUE constraint added on an older table (and NULLS NOT DISTINCT upgrade).
-    rc, _, err = run_case(
-        unique_constraints=[
-            *base_unique_constraints,
-            ("public", "items", "uq_items_title_new", ("title",), "UNIQUE (title)"),
-        ]
-    )
-    assert rc == 1 and "uq_items_title_new" in err and "public.items" in err
-    rc, _, err = run_case(
-        unique_constraints=[
-            ("public", "items", "items_slug_nnd", ("slug",), "UNIQUE NULLS NOT DISTINCT (slug)"),
-            base_unique_constraints[1],
-        ]
-    )
-    assert rc == 1 and "items_slug_nnd" in err
+    # 3. Extra unique index via real SQLite compare_metadata.
+    rc, _, err = run_sqlite_case([*base_ddl, "CREATE UNIQUE INDEX ix_note_uniq ON items (note)"])
+    assert rc == 1 and "ix_note_uniq" in err
 
-    # 5. New unique index added on an older table (plain + partial + expression).
-    for idx_row in (
-        (
-            "public",
-            "items",
-            "ix_items_note_uniq",
-            ("note",),
-            "CREATE UNIQUE INDEX ix_items_note_uniq ON public.items USING btree (note)",
-            "",
-        ),
-        (
-            "public",
-            "items",
-            "ix_items_title_partial",
-            ("title",),
-            "CREATE UNIQUE INDEX ix_items_title_partial ON public.items (title) WHERE active",
-            "active",
-        ),
-        (
-            "public",
-            "items",
-            "ix_items_code_lower",
-            ("lower((code)::text)",),
-            "CREATE UNIQUE INDEX ix_items_code_lower ON public.items (lower((code)::text))",
-            "",
-        ),
-    ):
-        rc, _, err = run_case(unique_indexes=[*base_unique_indexes, idx_row])
-        assert rc == 1 and idx_row[2] in err and "public.items" in err
-
-    # 6. New CHECK constraint added on an older table (including custom *_not_null,
-    # PG-named <table>_<col>_not_null on a NULLABLE column, and altered literal whitespace/parens).
-    for chk_row in (
-        ("public", "items", "ck_items_title_len", "CHECK ((char_length(title) >= 5))"),
-        ("public", "items", "ck_items_note_not_null", "CHECK ((note IS NOT NULL))"),
-        ("public", "items", "items_note_not_null", "CHECK ((note IS NOT NULL))"),
-        (
-            "public",
-            "items",
-            "items_role_tag_ws_ck",
-            "CHECK (((role_tag)::text = ANY (ARRAY['a b'::text, 'admin'::text])))",
-        ),
-    ):
-        rc, _, err = run_case(checks=[*base_checks, chk_row])
-        assert rc == 1 and chk_row[2] in err and "public.items" in err
-
-    # ReDoS regression: unclosed ARRAY[...] literal must fail fast (< 50 ms).
-    redos_expr = "x = any(array[" + "'a'" * 30
-    started = time.perf_counter()
-    rc, _, err = run_case(checks=[*base_checks, ("public", "items", "ck_redos", redos_expr)])
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert rc == 1 and "ck_redos" in err and elapsed_ms < 50.0, f"elapsed={elapsed_ms:.1f}ms"
-
-    # --- 4 ALLOWED COUNTER-EXAMPLES ---
-
-    # Counter-example 1: Added nullable column and NOT NULL column WITH server_default.
-    rc, payload, _ = run_case(
-        columns=[
-            *base_cols,
-            ("public", "items", "extra_nullable", "text", False, False),
-            ("public", "items", "extra_defaulted", "text", False, False),
-        ]
-    )
-    assert rc == 0 and payload["action"] == "skipped_compatible"
-
-    # Counter-example 2: Added new table (even with its own UNIQUE, unique index, CHECK).
-    rc, payload, _ = run_case(
-        columns=[
-            *base_cols,
-            ("public", "new_table", "id", "integer", True, False),
-            ("public", "new_table", "code", "text", True, False),
-        ],
-        unique_constraints=[
-            *base_unique_constraints,
-            ("public", "new_table", "uq_new_code", ("code",), "UNIQUE (code)"),
-        ],
-        unique_indexes=[
-            *base_unique_indexes,
-            (
-                "public",
-                "new_table",
-                "ix_new_code",
-                ("code",),
-                "CREATE UNIQUE INDEX ix_new_code ON public.new_table (code)",
-                "",
-            ),
-        ],
-        checks=[
-            *base_checks,
-            ("public", "new_table", "ck_new_id", "CHECK ((id > 0))"),
-        ],
-    )
-    assert rc == 0 and payload["action"] == "skipped_compatible"
-
-    # Counter-example 3: Added non-unique index (excluded by pg_index indisunique query).
-    rc, payload, _ = run_case(unique_indexes=base_unique_indexes)
-    assert rc == 0 and payload["action"] == "skipped_compatible"
-
-    # Counter-example 4: Widened column string length (varchar(3)->varchar(20), varchar(20)->text)
-    # and widened numeric(10,2)->numeric(12,4).
-    widened_cols = [
-        ("public", "items", "short_code", "character varying(20)", True, False)
-        if r[2] == "short_code"
-        else ("public", "items", "code", "text", True, False)
-        if r[2] == "code"
-        else ("public", "items", "amount", "numeric(12, 4)", True, False)
-        if r[2] == "amount"
-        else r
-        for r in base_cols
+    # 4. Undeclared FOREIGN KEY on a model table.
+    fk_ddl = [
+        base_ddl[0],
+        base_ddl[1],
+        base_ddl[2].replace("reviewer_id INTEGER)", "reviewer_id INTEGER REFERENCES users(id))"),
+        *base_ddl[3:],
     ]
-    rc, payload, _ = run_case(columns=widened_cols)
-    assert rc == 0 and payload["action"] == "skipped_compatible"
+    rc, _, err = run_sqlite_case(fk_ddl)
+    assert rc == 1 and "FOREIGN KEY" in err and "reviewer_id" in err
 
 
 def test_start_schema_canonicalizes_unmatched_checks_via_pg_savepoint(
@@ -2558,6 +2230,7 @@ def test_start_schema_canonicalizes_unmatched_checks_via_pg_savepoint(
     """PRRT_kwDOTY84x87KRTyd: unmatched declared CHECKs are deparsed by PG in rolled-back
     pg_temp savepoints; read-only/privilege errors fall back cleanly without exit 3.
     """
+    _stub_compare_metadata_empty(monkeypatch)
     alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
     (tmp_path / "pg_chk_meta.py").write_text(
         "\n".join(
@@ -2637,7 +2310,7 @@ def test_start_schema_canonicalizes_unmatched_checks_via_pg_savepoint(
                         ("public", "order_kind", "stock", False),
                         ("public", "order_kind", "limit", False),
                     ]
-                elif "contype = 'u'" in sql or "contype = 'f'" in sql or "pg_index" in sql:
+                elif "contype = 'f'" in sql or "nulls not distinct" in sql.lower():
                     self._rows = []
                 elif "contype = 'c'" in sql:
                     self._rows = list(live_checks)
@@ -2743,6 +2416,15 @@ def test_start_schema_canonicalizes_unmatched_checks_via_pg_savepoint(
     for matched in ("note_values", "stock_amount", "title_len"):
         assert matched not in err
 
+    # ReDoS regression: unclosed ARRAY[...] literal must fail fast (< 50 ms).
+    redos_expr = "x = any(array[" + "'a'" * 30
+    started = time.perf_counter()
+    rc, _payload, err, _trace = run_pg_case(
+        [*base_live_checks, ("public", "orders", "ck_redos", redos_expr)]
+    )
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    assert rc == 1 and "ck_redos" in err and elapsed_ms < 50.0, f"elapsed={elapsed_ms:.1f}ms"
+
     # ReadOnlySqlTransaction / InsufficientPrivilege fall back gracefully (exit 1, not exit 3).
     for exc in (
         psycopg.errors.ReadOnlySqlTransaction("read-only transaction"),
@@ -2753,19 +2435,20 @@ def test_start_schema_canonicalizes_unmatched_checks_via_pg_savepoint(
         assert trace["commits"] == 0 and trace["rollbacks"] == 1 and trace["closes"] == 1
 
 
-def test_start_schema_blocks_new_foreign_keys_and_dropped_server_defaults(
+def test_start_schema_supplementary_checks_nnd_blocking_fks_checks_and_defaults(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """#489: block new FKs on model tables, NO ACTION/RESTRICT FKs from extra tables,
-    and dropped server defaults (including serial PK defaults) on NOT NULL columns.
+    """#489: supplementary checks complement compare_metadata for NULLS NOT DISTINCT,
+    CHECK constraints, NO ACTION/RESTRICT extra-table FKs, and dropped server defaults.
     """
+    _stub_compare_metadata_empty(monkeypatch)
     alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
     (tmp_path / "fk_def_meta.py").write_text(
         "\n".join(
             [
                 "from sqlalchemy import (",
                 "    BigInteger, CheckConstraint, Column, Computed, ForeignKey,",
-                "    ForeignKeyConstraint, Identity, Integer, MetaData, String, Table, Text, text,",
+                "    Identity, Integer, MetaData, String, Table, Text, UniqueConstraint, text,",
                 ")",
                 "METADATA = MetaData()",
                 "USERS = Table(",
@@ -2774,13 +2457,11 @@ def test_start_schema_blocks_new_foreign_keys_and_dropped_server_defaults(
                 "    Column('id', Integer, primary_key=True),",
                 "    Column('email', String(80), nullable=False),",
                 "    Column('role', String(20), nullable=False, server_default=text(\"'user'\")),",
-                "    Column('score', Integer, nullable=False),",
                 "    Column('note', Text, nullable=True),",
+                "    UniqueConstraint('email', name='uq_users_email'),",
                 "    CheckConstraint(",
                 "        \"note IS NULL OR note IN ('a', 'b')\", name='ck_users_note'",
                 "    ),",
-                "    CheckConstraint('score BETWEEN 0 AND 100', name='ck_users_score'),",
-                "    CheckConstraint('length(email) <= 80', name='ck_users_email_len'),",
                 ")",
                 "POSTS = Table(",
                 "    'posts',",
@@ -2794,34 +2475,6 @@ def test_start_schema_blocks_new_foreign_keys_and_dropped_server_defaults(
                 "    'tags',",
                 "    METADATA,",
                 "    Column('id', Integer, primary_key=True, autoincrement=False),",
-                "    Column('a', Integer, nullable=False),",
-                "    Column('b', Integer, nullable=False),",
-                "    ForeignKeyConstraint(['a', 'b'], ['users.id', 'users.score']),",
-                ")",
-                "USER_ROLES = Table(",
-                "    'user_roles',",
-                "    METADATA,",
-                "    Column('user_id', Integer, ForeignKey('users.id'), primary_key=True),",
-                "    Column('role_id', Integer, primary_key=True),",
-                ")",
-                "USER_PROFILES = Table(",
-                "    'user_profiles',",
-                "    METADATA,",
-                "    Column('user_id', Integer, ForeignKey('users.id'), primary_key=True),",
-                ")",
-                "AUTH_USERS = Table(",
-                "    'auth_users',",
-                "    METADATA,",
-                "    Column('id', Integer, primary_key=True),",
-                "    schema='auth',",
-                ")",
-                "AUTH_TOKENS = Table(",
-                "    'auth_tokens',",
-                "    METADATA,",
-                "    Column('id', Integer, primary_key=True),",
-                "    Column('auth_user_id', Integer, ForeignKey('auth_users.id'), nullable=False),",
-                "    Column('owner_id', Integer, ForeignKey(USERS.c.id), nullable=False),",
-                "    schema='auth',",
                 ")",
             ]
         ),
@@ -2833,76 +2486,13 @@ def test_start_schema_blocks_new_foreign_keys_and_dropped_server_defaults(
         ("public", "users", "id", "integer", False, False),
         ("public", "users", "email", "character varying(80)", True, False),
         ("public", "users", "role", "character varying(20)", False, False),
-        ("public", "users", "score", "integer", True, False),
         ("public", "users", "note", "text", False, False),
         ("public", "posts", "id", "bigint", False, False),
         ("public", "posts", "user_id", "integer", True, False),
         ("public", "posts", "title", "text", True, False),
         ("public", "posts", "title_len", "integer", False, False),
-        # No false positive for autoincrement=False, composite PK, or FK PK with needs_value=True.
+        # No false positive for autoincrement=False PK with needs_value=True.
         ("public", "tags", "id", "integer", True, False),
-        ("public", "tags", "a", "integer", True, False),
-        ("public", "tags", "b", "integer", True, False),
-        ("public", "user_roles", "user_id", "integer", True, False),
-        ("public", "user_roles", "role_id", "integer", True, False),
-        ("public", "user_profiles", "user_id", "integer", True, False),
-        ("auth", "auth_users", "id", "integer", False, False),
-        ("auth", "auth_tokens", "id", "integer", False, False),
-        ("auth", "auth_tokens", "auth_user_id", "integer", True, False),
-        ("auth", "auth_tokens", "owner_id", "integer", True, False),
-    ]
-    base_fks: list[tuple[Any, ...]] = [
-        ("public", "posts", "posts_user_id_fkey", ("user_id",), "public", "users", ("id",), "a"),
-        (
-            "public",
-            "tags",
-            "tags_a_b_fkey",
-            ("a", "b"),
-            "public",
-            "users",
-            ("id", "score"),
-            "a",
-        ),
-        (
-            "public",
-            "user_roles",
-            "user_roles_user_id_fkey",
-            ("user_id",),
-            "public",
-            "users",
-            ("id",),
-            "a",
-        ),
-        (
-            "public",
-            "user_profiles",
-            "user_profiles_user_id_fkey",
-            ("user_id",),
-            "public",
-            "users",
-            ("id",),
-            "a",
-        ),
-        (
-            "auth",
-            "auth_tokens",
-            "auth_tokens_auth_user_id_fkey",
-            ("auth_user_id",),
-            "auth",
-            "auth_users",
-            ("id",),
-            "a",
-        ),
-        (
-            "auth",
-            "auth_tokens",
-            "auth_tokens_owner_id_fkey",
-            ("owner_id",),
-            "public",
-            "users",
-            ("id",),
-            "a",
-        ),
     ]
     base_checks: list[tuple[Any, ...]] = [
         (
@@ -2911,21 +2501,20 @@ def test_start_schema_blocks_new_foreign_keys_and_dropped_server_defaults(
             "ck_users_note",
             "CHECK (((note IS NULL) OR (note = ANY (ARRAY['a'::text, 'b'::text]))))",
         ),
-        ("public", "users", "ck_users_score", "CHECK (((score >= 0) AND (score <= 100)))"),
-        ("public", "users", "ck_users_email_len", "CHECK ((length((email)::text) <= 80))"),
+        # PG auto-generated NOT NULL check on non-nullable column is ignored.
+        ("public", "users", "users_email_not_null", "CHECK ((email IS NOT NULL))"),
     ]
     pg_deparsed = {
         "note IS NULL OR note IN ('a', 'b')": (
             "CHECK (((note IS NULL) OR (note = ANY (ARRAY['a'::text, 'b'::text]))))"
         ),
-        "score BETWEEN 0 AND 100": "CHECK (((score >= 0) AND (score <= 100)))",
-        "length(email) <= 80": "CHECK ((length((email)::text) <= 80))",
     }
 
     def run_case(
         *,
         columns: list[tuple[Any, ...]] | None = None,
-        foreign_keys: list[tuple[Any, ...]] | None = None,
+        blocking_fks: list[tuple[Any, ...]] = (),  # type: ignore[assignment]
+        nnd_unique: list[tuple[Any, ...]] = (),  # type: ignore[assignment]
         checks: list[tuple[Any, ...]] | None = None,
         extra_args: Sequence[str] = (),
     ) -> tuple[int, dict[str, Any], str]:
@@ -2934,10 +2523,9 @@ def test_start_schema_blocks_new_foreign_keys_and_dropped_server_defaults(
             "revs": ["0005_api_keys"],
             "columns": list(base_cols if columns is None else columns),
             "enums": {},
-            "unique_constraints": [],
-            "unique_indexes": [],
+            "nnd_unique": list(nnd_unique),
             "checks": list(base_checks if checks is None else checks),
-            "foreign_keys": list(base_fks if foreign_keys is None else foreign_keys),
+            "blocking_fks": list(blocking_fks),
             "pg_deparsed": pg_deparsed,
         }
         calls = _install_start_schema_db(monkeypatch, state)
@@ -2960,117 +2548,39 @@ def test_start_schema_blocks_new_foreign_keys_and_dropped_server_defaults(
         assert calls == []
         return rc, json.loads(captured.out.strip().splitlines()[-1]), captured.err
 
-    # Models + nullable column + ON DELETE CASCADE api_keys child table + IN/BETWEEN/length CHECKs.
+    # Baseline with nullable extra column passes.
     rc, payload, _ = run_case(
-        columns=[
-            *base_cols,
-            ("public", "users", "bio", "text", False, False),
-            ("public", "api_keys", "id", "integer", False, False),
-            ("public", "api_keys", "user_id", "integer", True, False),
-            ("public", "api_key_logs", "id", "integer", False, False),
-            ("public", "api_key_logs", "api_key_id", "integer", True, False),
-        ],
-        foreign_keys=[
-            *base_fks,
-            (
-                "public",
-                "api_keys",
-                "api_keys_user_id_fkey",
-                ("user_id",),
-                "public",
-                "users",
-                ("id",),
-                "c",
-            ),
-            # SET NULL from extra child table is also allowed.
-            (
-                "public",
-                "api_keys",
-                "api_keys_post_id_fkey",
-                ("post_id",),
-                "public",
-                "posts",
-                ("id",),
-                "n",
-            ),
-            # NO ACTION FK between two extra tables does not block deletes on model tables.
-            (
-                "public",
-                "api_key_logs",
-                "api_key_logs_api_key_id_fkey",
-                ("api_key_id",),
-                "public",
-                "api_keys",
-                ("id",),
-                "a",
-            ),
-        ],
+        columns=[*base_cols, ("public", "users", "bio", "text", False, False)]
     )
     assert rc == 0 and payload["action"] == "skipped_compatible"
     assert "foreign_keys" in payload["report"]["checked"]
     assert "server_defaults" in payload["report"]["checked"]
 
-    # (a) New FK on a model table (single, composite, self-ref, wrong column order) -> blocked.
-    for new_fk, expected_fragment in (
-        (
-            (
-                "public",
-                "posts",
-                "fk_posts_reviewer",
-                ("reviewer_id",),
-                "public",
-                "users",
-                ("id",),
-                "c",
-            ),
-            "fk_posts_reviewer on public.posts (reviewer_id) -> public.users (id)",
-        ),
-        (
-            (
-                "public",
-                "users",
-                "fk_users_parent",
-                ("parent_id",),
-                "public",
-                "users",
-                ("id",),
-                "a",
-            ),
-            "fk_users_parent on public.users (parent_id) -> public.users (id)",
-        ),
-        (
-            (
-                "public",
-                "tags",
-                "fk_tags_swapped",
-                ("a", "b"),
-                "public",
-                "users",
-                ("score", "id"),
-                "a",
-            ),
-            "fk_tags_swapped on public.tags (a, b) -> public.users (score, id)",
-        ),
-    ):
-        rc, _, err = run_case(foreign_keys=[*base_fks, new_fk])
-        assert rc == 1 and expected_fragment in err
+    # NULLS NOT DISTINCT upgrade on existing UNIQUE constraint is blocked.
+    rc, _, err = run_case(nnd_unique=[("public", "users", "users_email_nnd", ("email",), "")])
+    assert rc == 1 and "users_email_nnd" in err
 
-    # (b) NO ACTION ('a') or RESTRICT ('r') FK from an extra table (same/other schema) -> blocked.
+    # Extra CHECK constraint (including PG-named *_not_null on nullable column) is blocked.
+    for chk_row in (
+        ("public", "users", "ck_users_email_len", "CHECK ((char_length(email) >= 5))"),
+        ("public", "users", "users_note_not_null", "CHECK ((note IS NOT NULL))"),
+    ):
+        rc, _, err = run_case(checks=[*base_checks, chk_row])
+        assert rc == 1 and chk_row[2] in err
+
+    # NO ACTION / RESTRICT FK from an extra table (same or cross-schema) is blocked.
     for action in ("a", "r"):
         rc, _, err = run_case(
             columns=[*base_cols, ("audit", "events", "user_id", "integer", True, False)],
-            foreign_keys=[
-                *base_fks,
+            blocking_fks=[
                 (
                     "audit",
                     "events",
                     f"fk_events_user_{action}",
-                    ("user_id",),
                     "public",
                     "users",
-                    ("id",),
                     action,
-                ),
+                )
             ],
         )
         assert rc == 1
@@ -3082,15 +2592,12 @@ def test_start_schema_blocks_new_foreign_keys_and_dropped_server_defaults(
     # --ignore-table skips FKs originating from the ignored extra table.
     rc, payload, _ = run_case(
         columns=[*base_cols, ("audit", "events", "user_id", "integer", True, False)],
-        foreign_keys=[
-            *base_fks,
-            ("audit", "events", "fk_events_user_a", ("user_id",), "public", "users", ("id",), "a"),
-        ],
+        blocking_fks=[("audit", "events", "fk_events_user_a", "public", "users", "a")],
         extra_args=("--ignore-table", "audit.events"),
     )
     assert rc == 0 and payload["action"] == "skipped_compatible"
 
-    # (c) Dropped server default on NOT NULL column: server_default, serial PK, Identity, Computed.
+    # Dropped server default on NOT NULL column: server_default, serial PK, Identity, Computed.
     for schema, table, col in (
         ("public", "users", "role"),
         ("public", "users", "id"),
