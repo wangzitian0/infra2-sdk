@@ -24,8 +24,17 @@ Install the extra of each store: `postgres`, `redis`, `s3`.
   resolves to `None` so `boto3` uses the standard AWS S3 endpoint), while `S3.from_env()` still
   requires `S3_ENDPOINT`.
 - The default connect timeout is 5 s; `S3` reads for 10 s at most. `Postgres` accepts
-  `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `pool_min_size` (0),
+  `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `tcp_user_timeout`,
+  `keepalives`, `keepalives_idle`, `keepalives_interval`, `keepalives_count`, `pool_min_size` (0),
   `pool_max_size` (8), `pool_size`, and `pool_timeout`.
+- To bound established connections when a peer drops packets silently (no FIN/RST), `Postgres`
+  populates native `libpq` client-side defaults across `connect()`, `pool()`, `async_engine()`,
+  `thread_async_engine()`, and `probe()`: `tcp_user_timeout=10000` ms (`10.0` s), `keepalives=1`,
+  `keepalives_idle=5` s, `keepalives_interval=2` s, and `keepalives_count=3`. Explicit
+  `Postgres(...)` / `Postgres.from_env(...)` arguments always override (`tcp_user_timeout=0`
+  disables `tcp_user_timeout`; `keepalives=False` sends `keepalives=0` and suppresses default
+  keepalive tuning). When an argument is `None`, matching query parameters already present in
+  `DATABASE_URL` (for example `?tcp_user_timeout=4000&keepalives=0`) are preserved.
 - `Postgres.async_engine()` returns a loop-scoped pooled SQLAlchemy `AsyncEngine` using driver
   `postgresql+psycopg://` (plain `postgresql://`, `postgres://`, and `postgresql+<driver>://`
   URLs all work). When not explicitly overridden, the async engines default to

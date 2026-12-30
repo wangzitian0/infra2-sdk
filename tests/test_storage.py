@@ -1817,3 +1817,515 @@ def test_live_s3_standin_bytes_round_trip() -> None:
                     client.delete_object(Bucket=bucket, Key=key)
             with contextlib.suppress(Exception):
                 client.delete_bucket(Bucket=bucket)
+
+
+def test_postgres_client_network_defaults_overrides_dsn_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#648: native libpq dead-peer timeout defaults, overrides, DSN precedence, and cache keys."""
+    import asyncio
+    import math
+
+    import psycopg_pool
+    import sqlalchemy.ext.asyncio
+
+    # --- Validation ---
+    for bad_tcp_timeout in (True, False, -0.1, math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="tcp_user_timeout"):
+            Postgres(url="postgresql://u:p@db:5432/app", tcp_user_timeout=bad_tcp_timeout)  # type: ignore[arg-type]
+
+    for bad_keepalives in (0, 1, 2, "true", "false", "1"):
+        with pytest.raises(ValueError, match="keepalives"):
+            Postgres(url="postgresql://u:p@db:5432/app", keepalives=bad_keepalives)  # type: ignore[arg-type]
+
+    for field in ("keepalives_idle", "keepalives_interval", "keepalives_count"):
+        for bad_int in (True, False, 1.5, 0, -1, "5"):
+            with pytest.raises(ValueError, match=field):
+                Postgres(url="postgresql://u:p@db:5432/app", **{field: bad_int})  # type: ignore[arg-type]
+
+    expected_defaults = {
+        "tcp_user_timeout": 10000,
+        "keepalives": 1,
+        "keepalives_idle": 5,
+        "keepalives_interval": 2,
+        "keepalives_count": 3,
+    }
+
+    connect_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeCursor(AbstractContextManager["_FakeCursor"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execute(self, _sql: str) -> None:
+            pass
+
+        def fetchone(self) -> tuple[int]:
+            return (1,)
+
+    class _FakeConn(AbstractContextManager["_FakeConn"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+    monkeypatch.setattr(
+        psycopg,
+        "connect",
+        lambda dsn, **kw: (connect_calls.append((dsn, kw)), _FakeConn())[1],
+    )
+
+    pools: list[dict[str, Any]] = []
+
+    class _FakePool:
+        def __init__(self, dsn: str, **kw: Any) -> None:
+            del dsn
+            pools.append(kw)
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(psycopg_pool, "ConnectionPool", _FakePool)
+
+    async_calls: list[tuple[Any, dict[str, Any]]] = []
+
+    class _FakeAsyncEngine:
+        sync_engine = None
+
+        async def dispose(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        sqlalchemy.ext.asyncio,
+        "create_async_engine",
+        lambda url, **kw: (async_calls.append((url, kw)), _FakeAsyncEngine())[1],
+    )
+
+    def _net_subset(mapping: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: mapping[k]
+            for k in (
+                "tcp_user_timeout",
+                "keepalives",
+                "keepalives_idle",
+                "keepalives_interval",
+                "keepalives_count",
+            )
+            if k in mapping
+        }
+
+    Postgres.close_pools()
+    try:
+        url = "postgresql://u:p@db.internal:5432/appdb"
+        pg_default = Postgres(url=url)
+        with pg_default.connect():
+            pass
+        assert _net_subset(connect_calls[-1][1]) == expected_defaults
+
+        # Caller kwargs override defaults on connect().
+        with pg_default.connect(tcp_user_timeout=321, keepalives=0):
+            pass
+        assert connect_calls[-1][1]["tcp_user_timeout"] == 321
+        assert connect_calls[-1][1]["keepalives"] == 0
+
+        # Non-pooled probe() passes defaults.
+        assert pg_default.probe(pooled=False).ok is True
+        assert _net_subset(connect_calls[-1][1]) == expected_defaults
+
+        # Explicit Postgres.from_env() forwarding and rounding (0 disables; 0.0004 -> 1 ms).
+        pg_env = Postgres.from_env(
+            {"DATABASE_URL": url},
+            tcp_user_timeout=0.0004,
+            keepalives=True,
+            keepalives_idle=7,
+            keepalives_interval=3,
+            keepalives_count=4,
+        )
+        with pg_env.connect():
+            pass
+        assert _net_subset(connect_calls[-1][1]) == {
+            "tcp_user_timeout": 1,
+            "keepalives": 1,
+            "keepalives_idle": 7,
+            "keepalives_interval": 3,
+            "keepalives_count": 4,
+        }
+
+        pg_disabled = Postgres(url=url, tcp_user_timeout=0, keepalives=False)
+        with pg_disabled.connect():
+            pass
+        assert _net_subset(connect_calls[-1][1]) == {"tcp_user_timeout": 0, "keepalives": 0}
+
+        pg_disabled_with_idle = Postgres(url=url, keepalives=False, keepalives_idle=9)
+        with pg_disabled_with_idle.connect():
+            pass
+        assert _net_subset(connect_calls[-1][1]) == {
+            "tcp_user_timeout": 10000,
+            "keepalives": 0,
+            "keepalives_idle": 9,
+        }
+
+        # DATABASE_URL query params are preserved when Postgres fields are None.
+        pg_dsn_off = Postgres(url=f"{url}?tcp_user_timeout=4000&keepalives=0")
+        with pg_dsn_off.connect():
+            pass
+        assert _net_subset(connect_calls[-1][1]) == {}
+
+        pg_dsn_partial = Postgres(url=f"{url}?keepalives_idle=12")
+        with pg_dsn_partial.connect():
+            pass
+        assert _net_subset(connect_calls[-1][1]) == {
+            "tcp_user_timeout": 10000,
+            "keepalives": 1,
+            "keepalives_interval": 2,
+            "keepalives_count": 3,
+        }
+
+        # Explicit Postgres field overrides win over DATABASE_URL query params.
+        pg_dsn_override = Postgres(
+            url=f"{url}?tcp_user_timeout=4000&keepalives=0",
+            tcp_user_timeout=0.5,
+            keepalives=True,
+        )
+        with pg_dsn_override.connect():
+            pass
+        assert _net_subset(connect_calls[-1][1]) == {
+            "tcp_user_timeout": 500,
+            "keepalives": 1,
+            "keepalives_idle": 5,
+            "keepalives_interval": 2,
+            "keepalives_count": 3,
+        }
+
+        # Cache keys separate different network configs; equivalent effective default shares pool.
+        pg_explicit_default = Postgres(url=url, tcp_user_timeout=10.0)
+        assert pg_default.pool() is pg_explicit_default.pool()
+        assert pg_default.pool() is not pg_disabled.pool()
+        assert pg_default.pool() is not pg_env.pool()
+        assert _net_subset(pools[0]["kwargs"]) == expected_defaults
+        assert _net_subset(pools[1]["kwargs"]) == {"tcp_user_timeout": 0, "keepalives": 0}
+
+        async def _check_async_keys() -> None:
+            e_def = pg_default.async_engine()
+            e_eq = pg_explicit_default.async_engine()
+            e_dis = pg_disabled.async_engine()
+            e_dsn = pg_dsn_off.async_engine()
+            assert e_def is e_eq
+            assert e_def is not e_dis
+            assert e_def is not e_dsn
+            assert _net_subset(async_calls[0][1]["connect_args"]) == expected_defaults
+            assert _net_subset(async_calls[1][1]["connect_args"]) == {
+                "tcp_user_timeout": 0,
+                "keepalives": 0,
+            }
+            assert _net_subset(async_calls[2][1]["connect_args"]) == {}
+            assert async_calls[2][0].query["tcp_user_timeout"] == "4000"
+            assert async_calls[2][0].query["keepalives"] == "0"
+
+        asyncio.run(_check_async_keys())
+
+        t_def = pg_default.thread_async_engine()
+        t_eq = pg_explicit_default.thread_async_engine()
+        t_dis = pg_disabled.thread_async_engine()
+        assert t_def is t_eq
+        assert t_def is not t_dis
+    finally:
+        Postgres.close_pools()
+
+
+def test_postgres_dropped_packets_abort_within_client_bound() -> None:
+    """#648: live kernel veth drop aborts established sync and async connections within bound."""
+    import os
+    import pathlib
+    import subprocess
+    import sys
+
+    try:
+        probe = subprocess.run(
+            ["unshare", "-Urn", "ip", "link", "show"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        pytest.skip(f"unshare -Urn unavailable: {exc}")
+    if probe.returncode != 0:
+        pytest.skip(f"unshare -Urn unavailable: {probe.stderr.strip() or probe.returncode}")
+
+    child_script = r"""
+import asyncio, json, socket, struct, subprocess, sys, threading, time
+from sqlalchemy import text
+from infra2_sdk.storage import Postgres, unavailable_store
+
+srv_code = r'''
+import socket, struct, subprocess, threading, time
+
+def recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def msg(tag, payload):
+    return tag + struct.pack("!I", len(payload) + 4) + payload
+
+def row_desc(cols):
+    body = struct.pack("!H", len(cols))
+    for name, oid, size in cols:
+        body += name.encode() + b"\x00" + struct.pack("!Ihihih", 0, 0, oid, size, -1, 0)
+    return msg(b"T", body)
+
+def data_row(vals):
+    body = struct.pack("!H", len(vals))
+    for v in vals:
+        vb = v.encode()
+        body += struct.pack("!I", len(vb)) + vb
+    return msg(b"D", body)
+
+def handle(conn):
+    try:
+        while True:
+            hdr = recv_exact(conn, 8)
+            if not hdr:
+                return
+            length, code = struct.unpack("!II", hdr)
+            if length > 8:
+                recv_exact(conn, length - 8)
+            if code == 80877103:
+                conn.sendall(b"N")
+                continue
+            break
+        conn.sendall(b"R\x00\x00\x00\x08\x00\x00\x00\x00")
+        conn.sendall(msg(b"S", b"server_version\x0016.0\x00"))
+        conn.sendall(msg(b"S", b"client_encoding\x00UTF8\x00"))
+        conn.sendall(msg(b"S", b"standard_conforming_strings\x00on\x00"))
+        conn.sendall(b"Z\x00\x00\x00\x05I")
+        tx = b"I"
+        last_p = ""
+        while True:
+            tag = recv_exact(conn, 1)
+            if not tag:
+                return
+            len_b = recv_exact(conn, 4)
+            if not len_b:
+                return
+            mlen = struct.unpack("!I", len_b)[0]
+            payload = recv_exact(conn, mlen - 4) if mlen > 4 else b""
+            if tag == b"Q":
+                q = payload.rstrip(b"\x00").decode(errors="replace").strip().upper()
+                if q == "":
+                    conn.sendall(msg(b"I", b"") + b"Z\x00\x00\x00\x05" + tx)
+                elif q.startswith("BEGIN"):
+                    tx = b"T"
+                    conn.sendall(msg(b"C", b"BEGIN\x00") + b"Z\x00\x00\x00\x05" + tx)
+                elif q.startswith("COMMIT"):
+                    tx = b"I"
+                    conn.sendall(msg(b"C", b"COMMIT\x00") + b"Z\x00\x00\x00\x05" + tx)
+                elif q.startswith("ROLLBACK TO"):
+                    conn.sendall(msg(b"C", b"ROLLBACK\x00") + b"Z\x00\x00\x00\x05" + tx)
+                elif q.startswith("ROLLBACK"):
+                    tx = b"I"
+                    conn.sendall(msg(b"C", b"ROLLBACK\x00") + b"Z\x00\x00\x00\x05" + tx)
+                elif q.startswith("SAVEPOINT"):
+                    conn.sendall(msg(b"C", b"SAVEPOINT\x00") + b"Z\x00\x00\x00\x05" + tx)
+                elif q.startswith("RELEASE"):
+                    conn.sendall(msg(b"C", b"RELEASE\x00") + b"Z\x00\x00\x00\x05" + tx)
+                elif "PG_CATALOG.VERSION" in q:
+                    conn.sendall(
+                        row_desc([("version", 25, -1)])
+                        + data_row(["PostgreSQL 16.0"])
+                        + msg(b"C", b"SELECT 1\x00")
+                        + b"Z\x00\x00\x00\x05"
+                        + tx
+                    )
+                elif "CURRENT_SCHEMA" in q:
+                    conn.sendall(
+                        row_desc([("current_schema", 25, -1)])
+                        + data_row(["public"])
+                        + msg(b"C", b"SELECT 1\x00")
+                        + b"Z\x00\x00\x00\x05"
+                        + tx
+                    )
+                elif "ISOLATION LEVEL" in q:
+                    conn.sendall(
+                        row_desc([("transaction_isolation", 25, -1)])
+                        + data_row(["read committed"])
+                        + msg(b"C", b"SHOW\x00")
+                        + b"Z\x00\x00\x00\x05"
+                        + tx
+                    )
+                elif "SHOW " in q:
+                    conn.sendall(
+                        row_desc([("val", 25, -1)])
+                        + data_row(["on"])
+                        + msg(b"C", b"SHOW\x00")
+                        + b"Z\x00\x00\x00\x05"
+                        + tx
+                    )
+                else:
+                    conn.sendall(
+                        row_desc([("?column?", 23, 4)])
+                        + data_row(["1"])
+                        + msg(b"C", b"SELECT 1\x00")
+                        + b"Z\x00\x00\x00\x05"
+                        + tx
+                    )
+            elif tag == b"P":
+                parts = payload.split(b"\x00", 2)
+                last_p = (parts[1] if len(parts) > 1 else b"").decode(errors="replace").upper()
+                conn.sendall(msg(b"1", b""))
+            elif tag == b"B":
+                conn.sendall(msg(b"2", b""))
+            elif tag == b"D":
+                if payload[:1] == b"S":
+                    conn.sendall(msg(b"t", struct.pack("!H", 0)))
+                elif "PG_TYPE" in last_p:
+                    conn.sendall(
+                        row_desc(
+                            [
+                                ("name", 25, -1),
+                                ("oid", 23, 4),
+                                ("array_oid", 23, 4),
+                                ("regtype", 25, -1),
+                                ("delimiter", 25, -1),
+                            ]
+                        )
+                    )
+                else:
+                    conn.sendall(row_desc([("?column?", 23, 4)]))
+            elif tag == b"E":
+                if "PG_TYPE" in last_p:
+                    conn.sendall(msg(b"C", b"SELECT 0\x00"))
+                else:
+                    conn.sendall(data_row(["1"]) + msg(b"C", b"SELECT 1\x00"))
+            elif tag == b"S":
+                conn.sendall(b"Z\x00\x00\x00\x05" + tx)
+            elif tag == b"X":
+                return
+    except Exception:
+        return
+
+while True:
+    out = subprocess.run(
+        ["ip", "-o", "addr", "show", "dev", "veth1"],
+        capture_output=True,
+        text=True,
+    )
+    if "10.200.0.2" in out.stdout:
+        break
+    time.sleep(0.02)
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("10.200.0.2", 0))
+port = srv.getsockname()[1]
+srv.listen(16)
+print(f"READY {port}", flush=True)
+conns = []
+while True:
+    c, _ = srv.accept()
+    conns.append(c)
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+'''
+
+srv_proc = subprocess.Popen(
+    ["unshare", "-n", sys.executable, "-c", srv_code],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+def _ns_ip(*args):
+    subprocess.run(["nsenter", "-t", str(srv_proc.pid), "-n", "ip", *args], check=True)
+try:
+    subprocess.run(
+        ["ip", "link", "add", "veth0", "type", "veth", "peer", "name", "veth1"],
+        check=True,
+    )
+    subprocess.run(["ip", "link", "set", "veth1", "netns", str(srv_proc.pid)], check=True)
+    subprocess.run(["ip", "addr", "add", "10.200.0.1/30", "dev", "veth0"], check=True)
+    subprocess.run(["ip", "link", "set", "veth0", "up"], check=True)
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    _ns_ip("addr", "add", "10.200.0.2/30", "dev", "veth1")
+    _ns_ip("link", "set", "veth1", "up")
+    _ns_ip("link", "set", "lo", "up")
+    ready = srv_proc.stdout.readline().strip()
+    assert ready.startswith("READY "), f"server failed: {ready!r} err={srv_proc.stderr.read()}"
+    port = int(ready.split()[1])
+
+    results = {}
+    pg = Postgres(
+        url=f"postgresql://u:p@10.200.0.2:{port}/db?sslmode=disable",
+        tcp_user_timeout=0.8,
+        keepalives_idle=1,
+        keepalives_interval=1,
+        keepalives_count=1,
+    )
+    try:
+        with pg.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                assert cur.fetchone() == (1,)
+            _ns_ip("link", "set", "veth1", "down")
+            t0 = time.monotonic()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                raise AssertionError("sync SELECT 1 unexpectedly succeeded after veth1 down")
+            except Exception as exc:
+                results["sync"] = {
+                    "elapsed": time.monotonic() - t0,
+                    "store": unavailable_store(exc),
+                    "type": type(exc).__name__,
+                }
+    finally:
+        pg.close()
+
+    async def _run_async():
+        _ns_ip("link", "set", "veth1", "up")
+        try:
+            async with pg.async_session() as session:
+                res = await session.execute(text("SELECT 1"))
+                assert res.scalar() == 1
+                _ns_ip("link", "set", "veth1", "down")
+                t0 = time.monotonic()
+                try:
+                    await session.execute(text("SELECT 1"))
+                    raise AssertionError("async SELECT 1 unexpectedly succeeded after veth1 down")
+                except Exception as exc:
+                    results["async"] = {
+                        "elapsed": time.monotonic() - t0,
+                        "store": unavailable_store(exc),
+                        "type": type(exc).__name__,
+                    }
+        finally:
+            await Postgres.aclose_engines()
+
+    asyncio.run(_run_async())
+    print(json.dumps(results), flush=True)
+finally:
+    srv_proc.terminate()
+    srv_proc.wait(timeout=3)
+"""
+    import json
+
+    src_dir = str(pathlib.Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{src_dir}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
+    run = subprocess.run(
+        ["unshare", "-Urn", sys.executable, "-c", child_script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert run.returncode == 0, f"stdout={run.stdout}\nstderr={run.stderr}"
+    payload = json.loads(run.stdout.strip().splitlines()[-1])
+    for mode in ("sync", "async"):
+        assert payload[mode]["store"] == "postgres", payload
+        assert payload[mode]["elapsed"] < 3.5, payload
+
