@@ -57,7 +57,7 @@ esac
 fail() {
   echo "::error::$1"
   if [ -f "$work/template.yaml" ] && [ -d "$app" ]; then
-    compose logs --tail 50 check app web || true
+    compose logs --tail 50 check app web otlp otlp-signals openpanel || true
   fi
   exit 1
 }

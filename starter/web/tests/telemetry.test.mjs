@@ -10,12 +10,22 @@ import {
 test("normalizeHttpUrl accepts clean http/https URLs and rejects invalid ones", () => {
   assert.equal(normalizeHttpUrl("https://otel.example.test///"), "https://otel.example.test");
   assert.equal(normalizeHttpUrl("http://127.0.0.1:24318/"), "http://127.0.0.1:24318");
+  assert.equal(normalizeHttpUrl("http://localhost:4318"), "http://localhost:4318");
+  assert.equal(normalizeHttpUrl("http://[::1]:4318"), "http://[::1]:4318");
   assert.equal(normalizeHttpUrl(""), null);
   assert.equal(normalizeHttpUrl(undefined), null);
   assert.equal(normalizeHttpUrl("ftp://otel.example.test"), null);
   assert.equal(normalizeHttpUrl("https://user:pass@otel.example.test"), null);
   assert.equal(normalizeHttpUrl("https://otel.example.test?a=1"), null);
+  assert.equal(normalizeHttpUrl("http://127.0.0.1:4318/v1/traces?"), null);
   assert.equal(normalizeHttpUrl("https://otel.example.test#frag"), null);
+  assert.equal(normalizeHttpUrl("https://otel.example.test#"), null);
+  assert.equal(normalizeHttpUrl("http://*"), null);
+  assert.equal(normalizeHttpUrl("http://*.example.com"), null);
+  assert.equal(normalizeHttpUrl("http://example.com%3B"), null);
+  assert.equal(normalizeHttpUrl("http://example.com,http://evil.com"), null);
+  assert.equal(normalizeHttpUrl("http://a'b"), null);
+  assert.equal(normalizeHttpUrl("http://example..com"), null);
 });
 
 test("resolveOtlpTracesUrl appends /v1/traces once", () => {
