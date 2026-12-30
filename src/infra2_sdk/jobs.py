@@ -260,8 +260,6 @@ async def _invoke_handler(
     if handler is None:
         LOGGER.error("unknown job kind: %s", kind)
         raise ValueError(f"unknown job kind: {kind!r}")
-    if not inspect.iscoroutinefunction(handler):
-        raise TypeError(f"job handler for kind {kind!r} must be async def")
     timeout = timeouts.get(kind)
     sanitized: Exception | None = None
     if timeout is not None:
@@ -617,15 +615,6 @@ class Jobs(ContractModel):
         instance._in_process_timeouts = validated_timeouts
         return instance
 
-    @property
-    def queue_deployment_name(self) -> str:
-        """Deployment name for ad-hoc queued jobs (``<queue>-job``)."""
-        return _queue_deployment_name(self.queue)
-
-    def schedule_deployment_name(self, kind: str) -> str:
-        """Deployment name for one scheduled kind (``<queue>-sched-<kind>``)."""
-        return _schedule_deployment_name(self.queue, _validate_name(kind, "schedule kind"))
-
     def probe(self, *, timeout: float = _DEFAULT_PROBE_TIMEOUT) -> ProbeResult:
         """Check Prefect ``/api/health`` without raising. Error details are redacted."""
         started = time.monotonic()
@@ -662,7 +651,7 @@ class Jobs(ContractModel):
             return True
         try:
             pf = _import_prefect()
-            full_name = f"{_QUEUE_FLOW}/{self.queue_deployment_name}"
+            full_name = f"{_QUEUE_FLOW}/{_queue_deployment_name(self.queue)}"
             with pf["SyncPrefectClient"](api=self.api_url) as client:
                 client.read_deployment_by_name(full_name)
             return True
@@ -758,7 +747,7 @@ class Jobs(ContractModel):
         """Run the worker for ``<queue>-job`` and any registered ``schedules``.
 
         Starts telemetry, binds ``kind`` and ``run_id`` into log context, enforces per-kind
-        ``timeouts`` (failing the run and freeing its slot), fails unknown kinds without
+        ``timeouts`` (cancelling the handler at its ``await``), fails unknown kinds without
         retrying, removes stale ``<queue>-sched-*`` deployments, and cancels running jobs
         concurrently on ``SIGTERM``.
         """
@@ -817,7 +806,7 @@ class Jobs(ContractModel):
                 async def _queue_flow(kind: str, payload: dict[str, str] | None = None) -> None:
                     await _run_job_body(kind, payload)
 
-                await runner.aadd_flow(_queue_flow, name=self.queue_deployment_name)
+                await runner.aadd_flow(_queue_flow, name=_queue_deployment_name(self.queue))
 
                 for sched in schedules:
 
@@ -860,7 +849,7 @@ class Jobs(ContractModel):
                     cron_schedule = pf["Cron"](sched.cron, timezone=sched.timezone)
                     dep_id = await runner.aadd_flow(
                         _make_scheduled_flow(sched),
-                        name=self.schedule_deployment_name(sched.kind),
+                        name=_schedule_deployment_name(self.queue, sched.kind),
                         schedule=cron_schedule,
                         concurrency_limit=conc,
                         parameters={"kind": sched.kind, "payload": dict(sched.payload)},
