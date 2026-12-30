@@ -842,6 +842,88 @@ def test_the_limit_of_the_application_holds_for_a_mounted_app_and_a_plain_route(
             assert client.post(path, content=b"x" * (4 * 1024 * 1024)).status_code == 413, path
 
 
+def test_oversize_request_exports_no_error_record_while_real_crash_exports_error() -> None:
+    """FastAPI's native AppBodyLimitMiddleware keeps 413 control-flow inside
+    ExceptionTelemetryMiddleware, so oversize requests export no ERROR record while real
+    unhandled exceptions still do."""
+    from opentelemetry import _logs
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import StatusCode
+
+    log_exporter = InMemoryLogRecordExporter()
+    logger_provider = LoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    _logs.set_logger_provider(logger_provider)
+
+    span_exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    trace.set_tracer_provider(tracer_provider)
+
+    app = FastAPI()
+
+    @app.post("/upload")
+    def upload(body: dict[str, str]) -> dict[str, int]:
+        return {"size": len(body["data"])}
+
+    @app.get("/boom")
+    def boom() -> None:
+        raise RuntimeError("boom")
+
+    init_service(app, "bounded-telemetry-api", log_level=None)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        r_content_length = client.post(
+            "/upload",
+            content=b'{"data": "' + b"x" * (2 * 1024 * 1024) + b'"}',
+            headers={"content-type": "application/json"},
+        )
+        r_chunked = client.post(
+            "/upload",
+            content=iter([b'{"data": "', b"x" * (2 * 1024 * 1024), b'"}']),
+            headers={"content-type": "application/json"},
+        )
+        assert r_content_length.status_code == 413
+        assert r_chunked.status_code == 413
+
+        logs_after_413 = list(log_exporter.get_finished_logs())
+        spans_after_413 = list(span_exporter.get_finished_spans())
+        error_logs_413 = [rec for rec in logs_after_413 if rec.log_record.severity_text == "ERROR"]
+        assert error_logs_413 == []
+        assert not any(
+            "_RequestBodyLimitResponseSent" in repr(rec.log_record.attributes or {})
+            for rec in logs_after_413
+        )
+        assert not any(span.status.status_code is StatusCode.ERROR for span in spans_after_413)
+        assert not any(
+            "_RequestBodyLimitResponseSent" in event.name
+            or "_RequestBodyLimitResponseSent" in repr(event.attributes or {})
+            for span in spans_after_413
+            for event in (span.events or ())
+        )
+
+        r_boom = client.get("/boom")
+        assert r_boom.status_code == 500
+
+    all_logs = list(log_exporter.get_finished_logs())
+    crash_logs = [
+        rec
+        for rec in all_logs
+        if rec.log_record.severity_text == "ERROR"
+        and (rec.log_record.attributes or {}).get("exception.type") == "RuntimeError"
+    ]
+    assert len(crash_logs) == 1
+    assert any(
+        span.name == "GET /boom"
+        and span.status.status_code is StatusCode.ERROR
+        and (span.attributes or {}).get("error.type") == "RuntimeError"
+        for span in span_exporter.get_finished_spans()
+    )
+
+
 def test_critical_health_verdicts_and_backward_compatible_parsing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

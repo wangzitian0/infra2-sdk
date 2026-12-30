@@ -24,10 +24,11 @@ text as SSE. Install the `fastapi` extra.
   variable, not its value).
 - It adds a middleware: a safe incoming `X-Request-ID` stays, else a new one is made; the answer
   carries it, and the logs and the request span name it.
-- It bounds each request body to 1 MiB (413 above it), with the middleware of Starlette, outside
-  every middleware of the App. `FastAPI(max_body_size=...)` or `max_body_size` on a route sets
-  another limit. A middleware that reads a body runs before the route is known, so it has the
-  limit of the application: an App with such a middleware and larger uploads sets it there.
+- It defaults FastAPI's built-in `max_body_size` to 1 MiB (413 above it) when the App has not set
+  one. `FastAPI(max_body_size=...)` or `max_body_size` on a route sets another limit. Because
+  FastAPI enforces this inside `ExceptionTelemetryMiddleware` and outside every user middleware,
+  refused 413 responses do not emit `ERROR` exception telemetry, while middleware that reads a
+  body before routing still uses the application limit.
 - FastAPI makes the request spans and metrics; requests to `/health` and `/api/health` make none
   and write no access log.
 - It also mounts `GET /api/health` (hidden from OpenAPI via `include_in_schema=False`) with the same

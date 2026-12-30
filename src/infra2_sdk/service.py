@@ -543,7 +543,6 @@ def init_service(
     """
     JSONResponse = require_optional("fastapi.responses", extra="fastapi").JSONResponse
     http_exception_cls = require_optional("fastapi", extra="fastapi").HTTPException
-    limits = require_optional("starlette.middleware.body_limit", extra="fastapi")
     jsonable_encoder = require_optional("fastapi.encoders", extra="fastapi").jsonable_encoder
     if hasattr(app.state, _INITIALIZED_ATTR):
         raise RuntimeError("init_service was already called for this app")
@@ -600,12 +599,11 @@ def init_service(
         _register_store_error_handlers(app, JSONResponse, http_exception_cls)
 
     orig_stack = app.build_middleware_stack
-    # The default bound is outside every middleware of the App, so one that reads a body is bounded
-    # too. The App's own ``max_body_size`` is inside and wins.
-    app.build_middleware_stack = lambda: partial(
-        _rid_middleware,
-        limits.RequestBodyLimitMiddleware(orig_stack(), max_body_size=_MAX_BODY_BYTES),
-    )
+    # Use FastAPI's built-in AppBodyLimitMiddleware (inside ExceptionTelemetryMiddleware and
+    # outside every user middleware) so refused 413 responses do not export ERROR telemetry.
+    if getattr(app, "max_body_size", None) is None:
+        app.max_body_size = _MAX_BODY_BYTES
+    app.build_middleware_stack = lambda: partial(_rid_middleware, orig_stack())
     app.middleware_stack = None
 
     running, extra_running = _RunningProbes(), _RunningProbes()
