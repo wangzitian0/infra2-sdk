@@ -138,6 +138,58 @@ WHERE c.relkind IN ('r', 'p', 'v', 'm')
 ORDER BY 1, 2, 3, 4, 5;
 """
 
+_DB_UNIQUE_CONSTRAINTS_SQL = f"""
+SELECT n.nspname,
+       c.relname,
+       k.conname,
+       ARRAY(
+           SELECT a.attname
+           FROM unnest(k.conkey) WITH ORDINALITY AS u(attnum, ord)
+           JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = u.attnum
+           ORDER BY u.ord
+       ) AS column_names,
+       pg_get_constraintdef(k.oid) AS definition
+FROM pg_constraint k
+JOIN pg_class c ON c.oid = k.conrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE k.contype = 'u'
+  AND c.relkind IN ('r', 'p')
+  AND {_USER_SCHEMA_SQL}
+  AND c.relname <> 'alembic_version'
+  AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
+ORDER BY n.nspname, c.relname, k.conname;
+"""
+
+_DB_UNIQUE_INDEXES_SQL = f"""
+SELECT n.nspname,
+       t.relname,
+       ic.relname,
+       ARRAY(
+           SELECT COALESCE(a.attname, pg_get_indexdef(i.indexrelid, u.ord::int, false))
+           FROM unnest(i.indkey::smallint[]) WITH ORDINALITY AS u(attnum, ord)
+           LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.attnum
+           WHERE u.ord <= i.indnkeyatts
+           ORDER BY u.ord
+       ) AS key_exprs,
+       pg_get_indexdef(i.indexrelid) AS definition,
+       COALESCE(pg_get_expr(i.indpred, i.indrelid), '') AS predicate
+FROM pg_index i
+JOIN pg_class t ON t.oid = i.indrelid
+JOIN pg_class ic ON ic.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE i.indisunique
+  AND NOT i.indisprimary
+  AND t.relkind IN ('r', 'p')
+  AND {_USER_SCHEMA_SQL}
+  AND t.relname <> 'alembic_version'
+  AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="t.oid")}
+  AND NOT EXISTS (
+      SELECT 1 FROM pg_constraint k
+      WHERE k.conindid = i.indexrelid AND k.contype IN ('p', 'u', 'x')
+  )
+ORDER BY n.nspname, t.relname, ic.relname;
+"""
+
 _RELKIND_NAMES = {"r": "table", "p": "table", "v": "view", "m": "matview"}
 _KIND_LABELS = {
     "table": "table",
@@ -190,6 +242,418 @@ def _fetch_db_columns(
         if by_extension:
             owned.add(key)
     return tables, frozenset(needs_value), frozenset(owned)
+
+
+def _fetch_db_constraints(
+    cur: Any,
+) -> tuple[
+    dict[tuple[str, str], list[tuple[str, tuple[str, ...], str]]],
+    dict[tuple[str, str], list[tuple[str, tuple[str, ...], str, str]]],
+    dict[tuple[str, str], list[tuple[str, str]]],
+]:
+    """Read UNIQUE constraints, standalone unique indexes, and CHECK constraints per table."""
+    cur.execute(_DB_UNIQUE_CONSTRAINTS_SQL)
+    unique_constraints: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str]]] = {}
+    for schema_name, table_name, con_name, col_names, definition in cur.fetchall():
+        key = (str(schema_name), str(table_name))
+        cols = tuple(str(c) for c in (col_names or ()))
+        unique_constraints.setdefault(key, []).append((str(con_name), cols, str(definition or "")))
+
+    cur.execute(_DB_UNIQUE_INDEXES_SQL)
+    unique_indexes: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str, str]]] = {}
+    for schema_name, table_name, idx_name, key_exprs, definition, predicate in cur.fetchall():
+        key = (str(schema_name), str(table_name))
+        exprs = tuple(str(e) for e in (key_exprs or ()))
+        unique_indexes.setdefault(key, []).append(
+            (str(idx_name), exprs, str(definition or ""), str(predicate or ""))
+        )
+
+    cur.execute(_CATALOG_CHECKS_SQL)
+    checks: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for schema_name, table_name, con_name, definition in cur.fetchall():
+        key = (str(schema_name), str(table_name))
+        checks.setdefault(key, []).append((str(con_name), str(definition or "")))
+
+    return unique_constraints, unique_indexes, checks
+
+
+_TYPE_ALIASES: dict[str, str] = {
+    "int": "integer",
+    "int4": "integer",
+    "integer": "integer",
+    "serial": "integer",
+    "serial4": "integer",
+    "int2": "smallint",
+    "smallint": "smallint",
+    "smallserial": "smallint",
+    "serial2": "smallint",
+    "int8": "bigint",
+    "bigint": "bigint",
+    "bigserial": "bigint",
+    "serial8": "bigint",
+    "bool": "boolean",
+    "boolean": "boolean",
+    "varchar": "varchar",
+    "character varying": "varchar",
+    "nvarchar": "varchar",
+    "string": "varchar",
+    "text": "text",
+    "unicodetext": "text",
+    "char": "char",
+    "character": "char",
+    "bpchar": "char",
+    "float": "double precision",
+    "float8": "double precision",
+    "double precision": "double precision",
+    "double": "double precision",
+    "float4": "real",
+    "real": "real",
+    "numeric": "numeric",
+    "decimal": "numeric",
+    "timestamp": "timestamp without time zone",
+    "timestamp without time zone": "timestamp without time zone",
+    "datetime": "timestamp without time zone",
+    "timestamptz": "timestamp with time zone",
+    "timestamp with time zone": "timestamp with time zone",
+    "time": "time without time zone",
+    "time without time zone": "time without time zone",
+    "timetz": "time with time zone",
+    "time with time zone": "time with time zone",
+    "bytea": "bytea",
+    "blob": "bytea",
+    "largebinary": "bytea",
+}
+
+_TYPE_ARGS_RE = re.compile(r"\A(.+?)\s*\(\s*([^)]+)\s*\)(?:\s+(with(?:out)?\s+time\s+zone))?\Z")
+_SQL_STRING_LIT_RE = re.compile(r"('(?:''|[^'])*')")
+_PG_CAST_RE = re.compile(
+    r"::\s*(?:"
+    r"character\s+varying|double\s+precision|"
+    r"timestamp\s+with(?:out)?\s+time\s+zone|time\s+with(?:out)?\s+time\s+zone|"
+    r"[a-z_][a-z0-9_.]*(?:\s*\[\s*\])*"
+    r")"
+)
+_ANY_ARRAY_RE = re.compile(
+    r"([a-z_][a-z0-9_.]*)\s*=\s*any\s*\(\s*"
+    r"(?:\(\s*array\s*\[((?:'(?:''|[^'])*'|[^\]])+)\]\s*\)"
+    r"|array\s*\[((?:'(?:''|[^'])*'|[^\]])+)\])"
+    r"\s*\)"
+)
+_WRAPPED_ATOM_RE = re.compile(
+    r"(?<![a-z0-9_])\(\s*(-?\d+(?:\.\d+)?|'(?:''|[^'])*'|[a-z_][a-z0-9_.]*)\s*\)"
+)
+_WRAPPED_CMP_RE = re.compile(
+    r"(?<![a-z0-9_])\(\s*"
+    r"([a-z_][a-z0-9_.]*\s*(?:>=|<=|<>|!=|=|>|<)\s*(?:'(?:''|[^'])*'|-?\d+(?:\.\d+)?|true|false|null))"
+    r"\s*\)"
+)
+
+_PG_DIALECT_CACHE: list[Any] = []
+
+
+def _pg_dialect() -> Any | None:
+    if not _PG_DIALECT_CACHE:
+        try:
+            pg_mod = importlib.import_module("sqlalchemy.dialects.postgresql")
+            _PG_DIALECT_CACHE.append(pg_mod.dialect())
+        except ImportError:
+            _PG_DIALECT_CACHE.append(None)
+    return _PG_DIALECT_CACHE[0]
+
+
+def _compile_column_type(col_type: Any, *, table_schema: str = "public") -> str:
+    """Compile a SQLAlchemy column type (or stub) to a PostgreSQL-comparable type string."""
+    enum_type = _unwrap_native_enum(col_type)
+    if enum_type is not None and getattr(col_type, "item_type", None) is None:
+        enum_schema = str(getattr(enum_type, "schema", None) or table_schema)
+        return f"{enum_schema}.{enum_type.name}"
+    if hasattr(col_type, "compile"):
+        dialect = _pg_dialect()
+        try:
+            return str(col_type.compile(dialect=dialect) if dialect is not None else col_type)
+        except (AttributeError, NotImplementedError, TypeError):
+            pass
+    return str(getattr(col_type, "name", None) or type(col_type).__name__)
+
+
+def _parse_column_type(raw: str) -> tuple[str, tuple[int | str, ...], int]:
+    """Parse a SQL type string into ``(canonical_base, args, array_dims)``."""
+    text = " ".join(raw.strip().lower().split())
+    array_dims = 0
+    while text.endswith("[]"):
+        array_dims += 1
+        text = text[:-2].strip()
+    args: tuple[int | str, ...] = ()
+    match = _TYPE_ARGS_RE.fullmatch(text)
+    if match:
+        base_head, raw_args, tz_suffix = match.groups()
+        base = f"{base_head.strip()} {' '.join(tz_suffix.split())}" if tz_suffix else base_head
+        parsed_args: list[int | str] = []
+        for part in raw_args.split(","):
+            token = part.strip()
+            parsed_args.append(int(token) if token.isdigit() else token)
+        args = tuple(parsed_args)
+    else:
+        base = text
+    base = re.sub(r'"([a-z_][a-z0-9_]*)"', r"\1", base.strip())
+    if base == "float" and len(args) == 1 and isinstance(args[0], int):
+        return ("real" if args[0] <= 24 else "double precision"), (), array_dims
+    canonical = _TYPE_ALIASES.get(base, base)
+    return canonical, args, array_dims
+
+
+def _column_type_mismatch(
+    expected_raw: str, actual_raw: str, *, table_schema: str = "public"
+) -> str | None:
+    """Return a mismatch description if ``actual_raw`` is incompatible with ``expected_raw``."""
+    exp_base, exp_args, exp_dims = _parse_column_type(expected_raw)
+    act_base, act_args, act_dims = _parse_column_type(actual_raw)
+    if exp_dims != act_dims:
+        return f"{expected_raw} -> {actual_raw}"
+    # Unqualified enum name on the table's own schema matches the qualified form.
+    prefix = f"{table_schema.lower()}."
+    if exp_base.startswith(prefix) and "." not in act_base and exp_base == f"{prefix}{act_base}":
+        act_base = exp_base
+    elif act_base.startswith(prefix) and "." not in exp_base and act_base == f"{prefix}{exp_base}":
+        exp_base = act_base
+
+    string_family = {"varchar", "text"}
+    if exp_base in string_family and act_base in string_family:
+        exp_len = exp_args[0] if (exp_base == "varchar" and len(exp_args) == 1) else None
+        act_len = act_args[0] if (act_base == "varchar" and len(act_args) == 1) else None
+        if act_len is None:
+            return None
+        if exp_len is None:
+            return f"{expected_raw} -> {actual_raw} (string length narrowed)"
+        if isinstance(exp_len, int) and isinstance(act_len, int):
+            if act_len >= exp_len:
+                return None
+            return f"{expected_raw} -> {actual_raw} (string length narrowed)"
+        return None if exp_len == act_len else f"{expected_raw} -> {actual_raw}"
+
+    if exp_base != act_base:
+        return f"{expected_raw} -> {actual_raw}"
+
+    if exp_base == "char":
+        if not act_args:
+            return None
+        if not exp_args:
+            return f"{expected_raw} -> {actual_raw} (string length narrowed)"
+        if isinstance(exp_args[0], int) and isinstance(act_args[0], int):
+            return (
+                None
+                if act_args[0] >= exp_args[0]
+                else f"{expected_raw} -> {actual_raw} (string length narrowed)"
+            )
+    if exp_base == "numeric":
+        if not act_args:
+            return None
+        if not exp_args:
+            return f"{expected_raw} -> {actual_raw} (numeric precision narrowed)"
+        if all(isinstance(v, int) for v in (*exp_args, *act_args)):
+            exp_p = int(exp_args[0])
+            exp_s = int(exp_args[1]) if len(exp_args) > 1 else 0
+            act_p = int(act_args[0])
+            act_s = int(act_args[1]) if len(act_args) > 1 else 0
+            if act_s >= exp_s and (act_p - act_s) >= (exp_p - exp_s):
+                return None
+            return f"{expected_raw} -> {actual_raw} (numeric precision narrowed)"
+    if exp_base in {
+        "timestamp without time zone",
+        "timestamp with time zone",
+        "time without time zone",
+        "time with time zone",
+    }:
+        if (
+            exp_args
+            and act_args
+            and isinstance(exp_args[0], int)
+            and isinstance(act_args[0], int)
+            and act_args[0] < exp_args[0]
+        ):
+            return f"{expected_raw} -> {actual_raw} (precision narrowed)"
+        return None
+    if exp_args == act_args:
+        return None
+    return f"{expected_raw} -> {actual_raw}"
+
+
+def _strip_outer_parens(expr: str) -> str:
+    text = expr.strip()
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        in_quote = False
+        matches_end = False
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if ch == "'":
+                if in_quote and i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = not in_quote
+            elif not in_quote:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        matches_end = i == len(text) - 1
+                        break
+            i += 1
+        if matches_end:
+            text = text[1:-1].strip()
+        else:
+            break
+    return text
+
+
+def _normalize_sql_expr(raw: str, *, table_name: str = "") -> str:
+    """Normalize a CHECK or index expression while preserving single-quoted string literals."""
+    table_prefix_re = re.compile(rf"\b{re.escape(table_name.lower())}\.") if table_name else None
+    parts = _SQL_STRING_LIT_RE.split(raw.strip())
+    for idx in range(0, len(parts), 2):
+        chunk = parts[idx].lower()
+        chunk = re.sub(r'"([a-z_][a-z0-9_]*)"', r"\1", chunk)
+        chunk = _PG_CAST_RE.sub("", chunk)
+        if table_prefix_re is not None:
+            chunk = table_prefix_re.sub("", chunk)
+        parts[idx] = chunk
+    text = " ".join("".join(parts).split())
+    text = re.sub(r"\Acheck\s+", "", text)
+    for _ in range(4):
+        prev = text
+        text = _strip_outer_parens(text)
+        text = _WRAPPED_ATOM_RE.sub(r"\1", text)
+        text = _WRAPPED_CMP_RE.sub(r"\1", text)
+        text = _ANY_ARRAY_RE.sub(
+            lambda m: f"{m.group(1)} in ({(m.group(2) or m.group(3)).strip()})", text
+        )
+        if text == prev:
+            break
+    return " ".join(text.split())
+
+
+def _is_pg_auto_not_null_check(table_name: str, con_name: str, definition: str) -> bool:
+    """Return True for a PostgreSQL auto-generated ``<table>_<col>_not_null`` CHECK."""
+    prefix = f"{table_name}_"
+    suffix = "_not_null"
+    if not (con_name.startswith(prefix) and con_name.endswith(suffix)):
+        return False
+    col_name = con_name[len(prefix) : -len(suffix)]
+    if not col_name:
+        return False
+    return (
+        _normalize_sql_expr(definition, table_name=table_name) == f"{col_name.lower()} is not null"
+    )
+
+
+def _compile_sa_expr(expr: Any, *, literal_binds: bool = False) -> str:
+    if hasattr(expr, "compile"):
+        dialect = _pg_dialect()
+        kwargs: dict[str, Any] = {}
+        if dialect is not None:
+            kwargs["dialect"] = dialect
+        if literal_binds:
+            kwargs["compile_kwargs"] = {"literal_binds": True}
+        try:
+            return str(expr.compile(**kwargs))
+        except (AttributeError, NotImplementedError, TypeError):
+            pass
+    return str(expr)
+
+
+class _TableCompatExpectation:
+    __slots__ = ("column_types", "nullable_columns", "unique_keys", "checks")
+
+    def __init__(
+        self,
+        column_types: dict[str, str],
+        nullable_columns: set[str],
+        unique_keys: set[tuple[frozenset[str], bool, str]],
+        checks: set[str],
+    ) -> None:
+        self.column_types = column_types
+        self.nullable_columns = nullable_columns
+        self.unique_keys = unique_keys
+        self.checks = checks
+
+
+def _extract_metadata_compat(
+    metadata: Any, *, default_schema: str = "public"
+) -> dict[tuple[str, str], _TableCompatExpectation]:
+    """Extract column types, nullability, unique keys, and CHECK expressions from metadata."""
+    out: dict[tuple[str, str], _TableCompatExpectation] = {}
+    if metadata is None or not hasattr(metadata, "tables"):
+        return out
+    for table_key, table in metadata.tables.items():
+        schema_name = str(getattr(table, "schema", None) or default_schema)
+        table_name = str(getattr(table, "name", None) or str(table_key).rsplit(".", 1)[-1])
+        column_types: dict[str, str] = {}
+        nullable_columns: set[str] = set()
+        for col in table.columns:
+            col_name = str(getattr(col, "name", None) or str(col))
+            column_types[col_name] = _compile_column_type(col.type, table_schema=schema_name)
+            # Only flag columns whose metadata explicitly declares nullable=True (avoids false
+            # positives on minimal test stubs that omit the attribute altogether).
+            if getattr(col, "nullable", None) is True:
+                nullable_columns.add(col_name)
+
+        unique_keys: set[tuple[frozenset[str], bool, str]] = set()
+        checks: set[str] = set()
+        for constraint in getattr(table, "constraints", ()):
+            cname = type(constraint).__name__
+            if cname in {"UniqueConstraint", "PrimaryKeyConstraint"}:
+                cols = frozenset(
+                    str(getattr(c, "name", c)).lower() for c in getattr(constraint, "columns", ())
+                )
+                nnd = False
+                if cname == "UniqueConstraint":
+                    pg_opts = getattr(constraint, "dialect_options", {}).get("postgresql", {})
+                    nnd = bool(pg_opts.get("nulls_not_distinct"))
+                if cols:
+                    unique_keys.add((cols, nnd, ""))
+            elif cname == "CheckConstraint":
+                sqltext = getattr(constraint, "sqltext", None)
+                if sqltext is not None:
+                    raw_text = _compile_sa_expr(sqltext, literal_binds=True)
+                    norm = _normalize_sql_expr(raw_text, table_name=table_name)
+                    if norm:
+                        checks.add(norm)
+
+        for index in getattr(table, "indexes", ()):
+            if not getattr(index, "unique", False):
+                continue
+            exprs: set[str] = set()
+            for expr in getattr(index, "expressions", ()):
+                if hasattr(expr, "name") and expr.name:
+                    exprs.add(str(expr.name).lower())
+                else:
+                    exprs.add(
+                        _normalize_sql_expr(
+                            _compile_sa_expr(expr, literal_binds=True), table_name=table_name
+                        )
+                    )
+            pg_opts = getattr(index, "dialect_options", {}).get("postgresql", {})
+            nnd = bool(pg_opts.get("nulls_not_distinct"))
+            where_clause = pg_opts.get("where")
+            pred = (
+                _normalize_sql_expr(
+                    _compile_sa_expr(where_clause, literal_binds=True), table_name=table_name
+                )
+                if where_clause is not None
+                else ""
+            )
+            if exprs:
+                unique_keys.add((frozenset(exprs), nnd, pred))
+
+        out[(schema_name, table_name)] = _TableCompatExpectation(
+            column_types=column_types,
+            nullable_columns=nullable_columns,
+            unique_keys=unique_keys,
+            checks=checks,
+        )
+    return out
 
 
 class CatalogColumn(ContractModel):
@@ -822,6 +1286,11 @@ def check_schema(
     target_tables = _normalize_expected_tables(
         expected_tables, metadata=metadata, default_schema=default_schema
     )
+    compat_by_table = (
+        _extract_metadata_compat(metadata, default_schema=default_schema)
+        if assume_no_pending_migration
+        else {}
+    )
     unsafe_additive = _unsafe_additive_columns(metadata, default_schema=default_schema)
     merged_enums = list(expected_enums)
     if metadata is not None:
@@ -831,8 +1300,15 @@ def check_schema(
         merged_enums = list(by_key.values())
 
     def read(cur: Any) -> tuple[Any, ...]:
+        if assume_no_pending_migration:
+            cur.execute("SET search_path TO pg_catalog")
         live_enums, extension_enums = _fetch_db_enums(cur)
         live_tables, needs_value, extension_tables = _fetch_db_columns(cur)
+        unique_constraints: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str]]] = {}
+        unique_indexes: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str, str]]] = {}
+        checks: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        if assume_no_pending_migration:
+            unique_constraints, unique_indexes, checks = _fetch_db_constraints(cur)
         pending = (
             False
             if assume_no_pending_migration
@@ -849,6 +1325,9 @@ def check_schema(
             live_tables,
             needs_value,
             extension_tables,
+            unique_constraints,
+            unique_indexes,
+            checks,
             pending,
             catalog,
         )
@@ -859,6 +1338,9 @@ def check_schema(
         live_tables,
         needs_value,
         extension_tables,
+        live_unique_constraints,
+        live_unique_indexes,
+        live_checks,
         pending,
         catalog,
     ) = _read_database(database_url, connect_timeout, read)
@@ -934,6 +1416,61 @@ def check_schema(
         for col in dropped_cols
         if (col.schema_name, col.table_name, col.column_name) in needs_value
     ]
+    if assume_no_pending_migration and target_tables:
+        declared = {key: cols for key, cols in target_tables.items() if key not in ignored}
+        for table_key in sorted(set(declared) & set(scoped_live_tables)):
+            compat = compat_by_table.get(table_key)
+            if compat is None:
+                continue
+            schema_name, table_name = table_key
+            act_cols = scoped_live_tables[table_key]
+            for cname in sorted(set(compat.column_types) & set(act_cols)):
+                mismatch = _column_type_mismatch(
+                    compat.column_types[cname], act_cols[cname], table_schema=schema_name
+                )
+                if mismatch:
+                    extra_breaks_code.append(
+                        f"column type {schema_name}.{table_name}.{cname}: {mismatch}"
+                    )
+                if cname in compat.nullable_columns and (schema_name, table_name, cname) in (
+                    needs_value
+                ):
+                    extra_breaks_code.append(
+                        f"column {schema_name}.{table_name}.{cname} changed from nullable "
+                        "to NOT NULL without default"
+                    )
+            for con_name, col_names, definition in live_unique_constraints.get(table_key, ()):
+                ukey = (
+                    frozenset(c.lower() for c in col_names),
+                    "nulls not distinct" in definition.lower(),
+                    "",
+                )
+                if ukey not in compat.unique_keys:
+                    extra_breaks_code.append(
+                        f"UNIQUE constraint {con_name} on {schema_name}.{table_name} "
+                        f"({', '.join(col_names)})"
+                    )
+            for idx_name, key_exprs, definition, predicate in live_unique_indexes.get(
+                table_key, ()
+            ):
+                ikey = (
+                    frozenset(_normalize_sql_expr(e, table_name=table_name) for e in key_exprs),
+                    "nulls not distinct" in definition.lower(),
+                    _normalize_sql_expr(predicate, table_name=table_name) if predicate else "",
+                )
+                if ikey not in compat.unique_keys:
+                    where_desc = f" WHERE {predicate}" if predicate else ""
+                    extra_breaks_code.append(
+                        f"unique index {idx_name} on {schema_name}.{table_name} "
+                        f"({', '.join(key_exprs)}){where_desc}"
+                    )
+            for con_name, definition in live_checks.get(table_key, ()):
+                if _is_pg_auto_not_null_check(table_name, con_name, definition):
+                    continue
+                if _normalize_sql_expr(definition, table_name=table_name) not in compat.checks:
+                    extra_breaks_code.append(
+                        f"CHECK constraint {con_name} on {schema_name}.{table_name} ({definition})"
+                    )
     missing_enums: list[str] = []
     for diff in enum_diffs:
         label = f"enum {diff.schema_name}.{diff.name}"
@@ -961,6 +1498,8 @@ def check_schema(
         target_supports_start_schema=target_supports_start_schema,
     )
     checked = ("tables", "columns", "enum_labels") if compares_schema else ()
+    if assume_no_pending_migration and compares_schema:
+        checked = (*checked, "column_types", "nullability", "constraints")
     catalog_lost: tuple[str, ...] = ()
     catalog_review: tuple[str, ...] = ()
     if against is not None and catalog is not None:

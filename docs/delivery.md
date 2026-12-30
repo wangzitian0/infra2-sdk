@@ -105,13 +105,28 @@ survive rollback or manual pinning against a database that already ran a newer a
 - If `alembic_version` does not exist, is empty, or holds only revisions present in the image's
   Alembic script directory, it runs `python -m alembic -c <ini> upgrade head` with `DATABASE_URL`.
 - If `alembic_version` holds any revision unknown to the image, it does not blindly skip: it runs
-  the compatibility checks of `check-schema` as if no migration were pending against `--metadata`
-  (missing tables, missing columns, missing enum types/labels, extra enum types/labels, and extra
-  `NOT NULL` columns without default/identity/generated on tables the image uses).
+  the compatibility checks of `check-schema` as if no migration were pending against `--metadata`.
+  On tables owned by the image's metadata, it verifies:
+  - missing tables, missing columns, missing enum types/labels, and extra enum types/labels;
+  - extra `NOT NULL` columns without default/identity/generated;
+  - incompatible column type changes (with PostgreSQL/SQLite alias normalization such as
+    `varchar` / `character varying`, `int` / `int4` / `integer`, `bigint` / `int8`,
+    `bool` / `boolean`, `timestamptz` / `timestamp with time zone`, `numeric(p,s)`) and narrowed
+    string or numeric lengths (widened `varchar(N)` -> `varchar(M)` / `text` is allowed);
+  - nullable columns changed to `NOT NULL` without a default, identity, or generated expression;
+  - extra `UNIQUE` constraints, standalone unique indexes (including partial/expression unique
+    indexes; non-unique indexes and primary keys are ignored), and `CHECK` constraints
+    (PostgreSQL auto-generated `<table>_<col>_not_null` checks are ignored; matching uses columns
+    and normalized expressions rather than auto-generated names).
   - All checks pass: logs the unknown compatible revision(s), skips the upgrade, and exits `0`.
-  - Any check fails: exits `1` without upgrading and names the offending table, column, or enum.
+  - Any check fails: exits `1` without upgrading and names the offending table, column,
+    constraint, index, or enum.
   - Missing `--metadata`, missing `--alembic-config`, missing `DATABASE_URL`, or connection/import
     errors fail closed with exit `3`.
+- Not seen by `start-schema`: triggers, row-level security policies, function/procedure bodies,
+  cross-table invariants (including foreign keys and exclusion constraints), semantic drift in
+  complex expression or partial index predicates that differ syntactically from SQLAlchemy
+  metadata, and runtime behavior on existing rows.
 
 - Component targets (`--component name=https://.../version.json`) ending in `.json` are probed directly
   and accept pure version manifests containing expected identity fields (`version`, `git_sha`, `image_digest`)
