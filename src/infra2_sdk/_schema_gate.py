@@ -64,29 +64,22 @@ ORDER BY n.nspname, t.typname, e.enumsortorder;
 """
 
 _DB_TABLES_SQL = f"""
-SELECT n.nspname AS table_schema,
-       c.relname AS table_name,
-       a.attname AS column_name,
-       format_type(a.atttypid, a.atttypmod) AS udt_name,
-       (a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = '')
-           AS needs_value,
-       {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")} AS owned_by_extension,
-       (NOT a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = '')
-           AS null_on_omit
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
+SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod),
+       (a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = ''),
+       {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")},
+       (NOT a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = ''
+        AND NOT EXISTS (SELECT 1 FROM pg_type t WHERE t.oid = a.atttypid AND t.typtype = 'd'))
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_attribute a ON a.attrelid = c.oid
-WHERE c.relkind IN ('r', 'p')
-  AND NOT c.relispartition
-  AND {_USER_SCHEMA_SQL}
-  AND c.relname <> 'alembic_version'
-  AND a.attnum > 0
-  AND NOT a.attisdropped
+WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND {_USER_SCHEMA_SQL}
+  AND c.relname <> 'alembic_version' AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY n.nspname, c.relname, a.attnum;
 """
 
 _DB_CHECKS_SQL = f"""
-SELECT n.nspname, c.relname, k.conname, pg_get_constraintdef(k.oid)
+SELECT n.nspname, c.relname, k.conname, pg_get_constraintdef(k.oid),
+       ARRAY(SELECT a.attname FROM unnest(k.conkey) AS u(num)
+             JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.num ORDER BY u.num)
 FROM pg_constraint k
 JOIN pg_class c ON c.oid = k.conrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -145,8 +138,7 @@ JOIN pg_namespace rn ON rn.oid = rc.relnamespace
 WHERE k.contype = 'f'
   AND k.confdeltype IN ('a', 'r')
   AND c.relkind IN ('r', 'p')
-  AND NOT c.relispartition
-  AND NOT rc.relispartition
+  AND k.conparentid = 0
   AND {_USER_SCHEMA_SQL}
   AND c.relname <> 'alembic_version'
   AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
@@ -198,7 +190,7 @@ def _fetch_db_columns(
         tables.setdefault(key, {})[col_name] = str(udt_name)
         if required:
             needs_value.add((*key, col_name))
-        omit_is_null = bool(extra[0]) if extra else (not required)
+        omit_is_null = bool(extra[0]) if extra else False
         if omit_is_null:
             null_on_omit.add((*key, col_name))
         if by_extension:
@@ -206,13 +198,15 @@ def _fetch_db_columns(
     return tables, frozenset(needs_value), frozenset(null_on_omit), frozenset(owned)
 
 
-def _fetch_db_checks(cur: Any) -> dict[tuple[str, str], list[tuple[str, str]]]:
-    """Read live CHECK constraints per table."""
+def _fetch_db_checks(cur: Any) -> dict[tuple[str, str], list[tuple[str, str, tuple[str, ...]]]]:
+    """Read live CHECK constraints per table with referenced column names."""
     cur.execute(_DB_CHECKS_SQL)
-    checks: dict[tuple[str, str], list[tuple[str, str]]] = {}
-    for schema_name, table_name, con_name, definition in cur.fetchall():
-        key = (str(schema_name), str(table_name))
-        checks.setdefault(key, []).append((str(con_name), str(definition or "")))
+    checks: dict[tuple[str, str], list[tuple[str, str, tuple[str, ...]]]] = {}
+    for schema_name, table_name, con_name, definition, *extra in cur.fetchall():
+        cols = tuple(str(c) for c in (extra[0] or ())) if extra else ()
+        checks.setdefault((str(schema_name), str(table_name)), []).append(
+            (str(con_name), str(definition or ""), cols)
+        )
     return checks
 
 
@@ -472,6 +466,7 @@ def _canonicalize_checks_with_pg(
                     and _in_sp(
                         cur,
                         (
+                            "SET LOCAL search_path TO pg_catalog",
                             f'CREATE TEMP TABLE pg_temp."_sdk_check_cmp" ({ddl}) ON COMMIT DROP',
                             'ALTER TABLE pg_temp."_sdk_check_cmp" ADD CONSTRAINT "_sdk_c" '
                             + (
@@ -1519,7 +1514,9 @@ def check_schema(
         additive_checks_by_table: dict[
             tuple[str, str], tuple[dict[str, str], list[tuple[str, str]]]
         ] = {}
-        unmatched_checks_by_table: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+        unmatched_checks_by_table: dict[
+            tuple[str, str], list[tuple[str, str, str, tuple[str, ...]]]
+        ] = {}
         for table_key in sorted(declared_model_tables):
             schema_name, table_name = table_key
             act_cols = scoped_live_tables[table_key]
@@ -1556,9 +1553,9 @@ def check_schema(
                         f"({', '.join(key_exprs)}){where_desc}"
                     )
             ck_norms, ck_raws = checks_by_table.get(table_key, (set(), []))
-            unmatched_checks: list[tuple[str, str, str]] = []
+            unmatched_checks: list[tuple[str, str, str, tuple[str, ...]]] = []
             matched_norms: set[str] = set()
-            for con_name, definition in live_checks.get(table_key, ()):
+            for con_name, definition, con_cols in live_checks.get(table_key, ()):
                 if _is_pg_auto_not_null_check(
                     table_name,
                     con_name,
@@ -1570,7 +1567,7 @@ def check_schema(
                 if norm_def in ck_norms:
                     matched_norms.add(norm_def)
                 else:
-                    unmatched_checks.append((con_name, definition, norm_def))
+                    unmatched_checks.append((con_name, definition, norm_def, con_cols))
             if unmatched_checks:
                 unmatched_checks_by_table[table_key] = unmatched_checks
                 pending_raw = tuple(
@@ -1585,11 +1582,13 @@ def check_schema(
                     for c, t in act_cols.items()
                     if c not in declared_cols and (*table_key, c) in null_on_omit
                 }
-                if extra_null_types:
-                    additive_checks_by_table[table_key] = (
-                        extra_null_types,
-                        [(cn, df) for cn, df, _nd in unmatched_checks],
-                    )
+                scoped = [
+                    (cn, df)
+                    for cn, df, _nd, cc in unmatched_checks
+                    if cc and set(cc) <= set(extra_null_types)
+                ]
+                if extra_null_types and scoped:
+                    additive_checks_by_table[table_key] = (extra_null_types, scoped)
 
         deparsed_by_table, compat_by_table = _canonicalize_checks_with_pg(
             database_url, connect_timeout, pending_checks_by_table, additive_checks_by_table
@@ -1597,7 +1596,7 @@ def check_schema(
         for table_key, unmatched_checks in sorted(unmatched_checks_by_table.items()):
             deparsed = deparsed_by_table.get(table_key, set())
             compat = compat_by_table.get(table_key, set())
-            for con_name, definition, norm_def in unmatched_checks:
+            for con_name, definition, norm_def, _cc in unmatched_checks:
                 if norm_def not in deparsed and con_name not in compat:
                     extra_breaks_code.append(
                         f"CHECK constraint {con_name} on {table_key[0]}.{table_key[1]} "

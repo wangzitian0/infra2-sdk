@@ -2821,9 +2821,9 @@ def test_schema_gate_pr5_unit_fixes(
     checks_sql = next(s for s in seen["sql"] if "contype = 'c'" in s)
     fks_sql = next(s for s in seen["sql"] if "contype = 'f'" in s)
     idx_sql = next(s for s in seen["sql"] if "nulls not distinct" in s.lower())
-    assert "NOT c.relispartition" in tables_sql and "AS null_on_omit" in tables_sql
-    assert "NOT c.relispartition" in checks_sql
-    assert "NOT c.relispartition" in fks_sql and "NOT rc.relispartition" in fks_sql
+    assert "NOT c.relispartition" in tables_sql and "typtype = 'd'" in tables_sql
+    assert "NOT c.relispartition" in checks_sql and "k.conkey" in checks_sql
+    assert "k.conparentid = 0" in fks_sql
     assert "NOT t.relispartition" in idx_sql and "AS is_nnd" in idx_sql
 
     # Verify compare_type hook semantics captured from the real CLI call.
@@ -2888,7 +2888,7 @@ def test_schema_gate_pr5_unit_fixes(
     )
     assert rc == 1 and "public.items.fv" in out
 
-    # 3. Additive nullable-without-default column + UNIQUE + compatible CHECK passes.
+    # 3. Additive nullable-without-default column + UNIQUE + compatible scoped CHECK passes.
     extra_null_col = [*base_cols, ("public", "items", "c", "text", False, False, True)]
     assert (
         run_pr5(
@@ -2896,15 +2896,20 @@ def test_schema_gate_pr5_unit_fixes(
             indexes=[*base_idx, ("public", "items", "uq_c", ("c",), "", False)],
             checks=[
                 *base_checks,
-                ("public", "items", "ck_c_len", "CHECK ((c IS NULL OR length(c) > 0))"),
+                ("public", "items", "ck_c_len", "CHECK ((c IS NULL OR length(c) > 0))", ("c",)),
             ],
         )[0]
         == 0
     )
-    # Counter-examples:
+    # Counter-examples: column-less CHECK is NOT skipped by additive probe.
     rc, err, _ = run_pr5(
         columns=extra_null_col,
-        checks=[*base_checks, ("public", "items", "ck_c_nn", "CHECK ((c IS NOT NULL))")],
+        checks=[*base_checks, ("public", "items", "ck_colless", "CHECK ((1 = 1))", ())],
+    )
+    assert rc == 1 and "ck_colless" in err
+    rc, err, _ = run_pr5(
+        columns=extra_null_col,
+        checks=[*base_checks, ("public", "items", "ck_c_nn", "CHECK ((c IS NOT NULL))", ("c",))],
         fail_insert=True,
     )
     assert rc == 1 and "ck_c_nn" in err
@@ -3145,6 +3150,58 @@ def test_schema_gate_live_postgres_16(
         )
         rc, out = _run_cli()
         assert rc == 1 and "ix_plain_p" in out
+        _exec(
+            [
+                f'DROP INDEX "{schema}"."ix_plain_p"',
+                f'CREATE INDEX ix_plain_p ON "{schema}"."items" (p)',
+            ]
+        )
+
+        # Counter-example: domain with DEFAULT 'x' + UNIQUE blocks (hidden from pg_attribute).
+        _exec(
+            [
+                f'''CREATE DOMAIN "{schema}"."tag_t" AS text DEFAULT 'x' ''',
+                f'ALTER TABLE "{schema}"."items" ADD COLUMN extra_dom "{schema}"."tag_t"',
+                f'CREATE UNIQUE INDEX uq_extra_dom ON "{schema}"."items" (extra_dom)',
+            ]
+        )
+        rc, out = _run_cli()
+        assert rc == 1 and "uq_extra_dom" in out
+        _exec(
+            [
+                f'ALTER TABLE "{schema}"."items" DROP COLUMN extra_dom',
+                f'DROP DOMAIN "{schema}"."tag_t"',
+            ]
+        )
+
+        # Counter-example: column-less CHECK is NOT probed/skipped by additive CHECK probe.
+        _exec(
+            [
+                f'ALTER TABLE "{schema}"."items" ADD CONSTRAINT ck_colless '
+                "CHECK (now() > '2000-01-01'::timestamptz)"
+            ]
+        )
+        rc, out = _run_cli()
+        assert rc == 1 and "ck_colless" in out
+        _exec([f'ALTER TABLE "{schema}"."items" DROP CONSTRAINT ck_colless'])
+
+        # Counter-example: standalone partition-local FK (conparentid = 0) blocks parent deletes.
+        _exec(
+            [
+                f'''CREATE TABLE "{schema}"."ext_p" (
+                    id integer NOT NULL,
+                    item_id integer,
+                    PRIMARY KEY (id)
+                ) PARTITION BY RANGE (id)''',
+                f'''CREATE TABLE "{schema}"."ext_p_0" PARTITION OF "{schema}"."ext_p"
+                    FOR VALUES FROM (0) TO (100)''',
+                f'ALTER TABLE "{schema}"."ext_p_0" ADD CONSTRAINT fk_ext_p0_item '
+                f'FOREIGN KEY (item_id) REFERENCES "{schema}"."items"(id)',
+            ]
+        )
+        rc, out = _run_cli()
+        assert rc == 1 and "fk_ext_p0_item" in out
+        _exec([f'DROP TABLE "{schema}"."ext_p"'])
     finally:
         cleanup = [f'DROP SCHEMA IF EXISTS "{schema}" CASCADE']
         if saved_revs is None:
