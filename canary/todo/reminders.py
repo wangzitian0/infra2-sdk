@@ -11,6 +11,7 @@ the page shows the message. The job continues the trace of the request that aske
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import os
 import sys
@@ -121,17 +122,17 @@ def deliver(todo_id: int, remind_at: datetime, traceparent: str = "") -> bool:
     return delivered
 
 
-def handle_reminder(payload: dict[str, str]) -> bool:
+async def handle_reminder(payload: dict[str, str]) -> bool:
     """Job handler for queued reminder deliveries."""
-    return deliver(
+    return await asyncio.to_thread(
+        deliver,
         int(payload["todo_id"]),
         datetime.fromisoformat(payload["remind_at"]),
         payload.get("traceparent", ""),
     )
 
 
-def handle_reminder_sweep(_payload: dict[str, str]) -> int:
-    """Scheduled sweep that logs the count of overdue undelivered reminders."""
+def _count_overdue_reminders() -> int:
     cfg = CanarySettings.from_environ(os.environ)
     postgres = Postgres(url=cfg.database_url, connect_timeout=5.0, statement_timeout=5.0)
     with postgres.connection() as conn:
@@ -141,6 +142,11 @@ def handle_reminder_sweep(_payload: dict[str, str]) -> int:
     overdue = int(row[0]) if row else 0
     LOGGER.info("reminder sweep overdue=%d", overdue)
     return overdue
+
+
+async def handle_reminder_sweep(_payload: dict[str, str]) -> int:
+    """Scheduled sweep that logs the count of overdue undelivered reminders."""
+    return await asyncio.to_thread(_count_overdue_reminders)
 
 
 def registered(service: str) -> bool:

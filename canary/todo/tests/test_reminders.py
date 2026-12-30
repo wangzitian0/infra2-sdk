@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -133,6 +134,8 @@ def test_reminders_and_app_do_not_import_prefect_and_run_in_process(app, monkeyp
         reminders.REMINDER_FLOW,
         {"todo_id": str(todo_id), "remind_at": asked[0].isoformat(), "traceparent": ""},
     )
+    assert inspect.iscoroutinefunction(reminders.handle_reminder)
+    assert inspect.iscoroutinefunction(reminders.handle_reminder_sweep)
     jobs.run({reminders.REMINDER_FLOW: reminders.handle_reminder})
     assert store.rows[0]["reminded_at"] is not None
 

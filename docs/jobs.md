@@ -70,22 +70,14 @@ or two environments sharing a Prefect server never consume each other's jobs.
 
 ## Concurrency and timeouts
 
+- Every job handler must be an `async def` coroutine function. Passing a plain (non-`async`)
+  function to `Jobs.run()` or `Jobs.in_process(..., handlers=...)` raises `TypeError` at start,
+  naming the kind. Put blocking work inside `await asyncio.to_thread(...)` so the event loop stays
+  responsive and timeouts cancel cleanly.
 - Set `PREFECT_RUNNER_PROCESS_LIMIT` (Prefect default: `5`) or pass `limit=` to `Jobs.run()` to
   control how many jobs execute simultaneously.
 - Pass `timeouts={"<kind>": <seconds>}` to `Jobs.run()` (or `Jobs.in_process()`). A run that
   exceeds its limit fails (`TimeoutError`, `retries=0`) and immediately frees its runner slot.
-  Plain (non-`async`) sync handlers execute on a dedicated daemon thread so blocking calls cannot
-  stall the event loop or interpreter exit; after a timeout, the late return value or exception is
-  discarded while the daemon thread still continues under these OS/Python limits:
-  - Python cannot forcibly kill a running OS thread; when a plain handler exceeds `timeouts[kind]`,
-    the flow run ends `FAILED` and the daemon thread continues running in the flow subprocess until
-    that subprocess exits (or until its blocking call returns in `Jobs.in_process()`).
-  - If the handler spawned non-daemon threads (for example an unclosed `ThreadPoolExecutor`),
-    Python waits for them at subprocess exit, so the Runner slot stays occupied until they finish
-    or the worker stops.
-  - Late writes from a timed-out plain thread still execute unless bounded by store timeouts (for
-    example PostgreSQL `statement_timeout`).
-  - `SIGTERM` stops the subprocess without unwinding a blocked plain thread's `finally` block.
   Without a timeout, a stuck job holds one of the 5 slots until the worker stops.
 
 ## Telemetry and privacy
