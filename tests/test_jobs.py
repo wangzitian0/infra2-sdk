@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import uuid
@@ -22,7 +23,9 @@ import prefect.runtime.flow_run as pf_runtime_fr
 import pytest
 from prefect.exceptions import ObjectNotFound
 
-from infra2_sdk.jobs import Jobs, JobSchedule
+from infra2_sdk._core import LOG_CONTEXT_VAR
+from infra2_sdk.jobs import Jobs, JobSchedule, _invoke_handler
+from infra2_sdk.telemetry import bind_log_context
 
 
 def test_from_env_requires_api_url_and_queue_and_never_falls_back(monkeypatch) -> None:
@@ -106,6 +109,132 @@ def test_in_process_queue_and_run_with_at_start_and_no_server() -> None:
     )
     # at_start runs first; unknown and timed-out runs fail without blocking subsequent jobs.
     assert events == ["start", "work:1", "work:4"]
+
+
+def test_sync_handler_timeout_fails_promptly_and_frees_slot() -> None:
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    observed: dict[str, Any] = {}
+    events: list[str] = []
+
+    def handle_blocking(payload: dict[str, str]) -> None:
+        observed["thread_is_main"] = threading.current_thread() is threading.main_thread()
+        observed["thread_daemon"] = threading.current_thread().daemon
+        observed["log_ctx"] = dict(LOG_CONTEXT_VAR.get() or {})
+        observed["payload"] = payload
+        started.set()
+        release.wait(timeout=5.0)
+        finished.set()
+
+    def handle_fast(payload: dict[str, str]) -> None:
+        events.append(f"fast:{payload['id']}:blocked={not finished.is_set()}")
+
+    jobs = Jobs.in_process("sync-timeout")
+    slow_id = jobs.enqueue_sync("blocking", {"job": "slow"})
+    fast_id = jobs.enqueue_sync("fast", {"id": "next"})
+
+    t0 = time.monotonic()
+    try:
+        jobs.run(
+            {"blocking": handle_blocking, "fast": handle_fast},
+            timeouts={"blocking": 0.1, "fast": 2.0},
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        release.set()
+
+    assert started.is_set()
+    assert elapsed < 1.5, f"sync timeout blocked event loop: {elapsed:.2f}s"
+    assert observed["thread_is_main"] is False
+    assert observed["thread_daemon"] is True
+    assert observed["payload"] == {"job": "slow"}
+    assert observed["log_ctx"]["kind"] == "blocking"
+    assert observed["log_ctx"]["run_id"] == slow_id
+    # Next job ran immediately while the timed-out sync thread was still blocked.
+    assert events == ["fast:next:blocked=True"]
+    results = {r["run_id"]: r for r in jobs._in_process_results}
+    assert results[slow_id]["status"] == "failed"
+    assert "timed out" in results[slow_id]["error"]
+    assert results[fast_id]["status"] == "completed"
+
+
+def test_sync_handler_within_timeout_completes_and_propagates_errors() -> None:
+    seen: list[dict[str, str]] = []
+
+    def handle_ok(payload: dict[str, str]) -> str:
+        seen.append(payload)
+        return f"done:{payload['item']}"
+
+    def handle_boom(_payload: dict[str, str]) -> None:
+        raise RuntimeError("sync boom")
+
+    def handle_returns_coro(payload: dict[str, str]) -> Any:
+        async def _inner() -> str:
+            await asyncio.sleep(0.5)
+            return f"coro:{payload['item']}"
+
+        return _inner()
+
+    async def _run_direct() -> None:
+        with bind_log_context(kind="ok", run_id="direct-1"):
+            out = await _invoke_handler(
+                "ok",
+                {"item": "7"},
+                {"ok": handle_ok},
+                {"ok": 2.0},
+            )
+            assert out == "done:7"
+
+        with pytest.raises(RuntimeError, match="sync boom"):
+            await _invoke_handler(
+                "boom",
+                {},
+                {"boom": handle_boom},
+                {"boom": 2.0},
+            )
+
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="timed out"):
+            await _invoke_handler(
+                "coro",
+                {"item": "x"},
+                {"coro": handle_returns_coro},
+                {"coro": 0.05},
+            )
+        assert time.monotonic() - t0 < 0.5
+
+    asyncio.run(_run_direct())
+    assert seen == [{"item": "7"}]
+
+    jobs = Jobs.in_process("sync-ok")
+    ok_id = jobs.enqueue_sync("ok", {"item": "8"})
+    jobs.run({"ok": handle_ok}, timeouts={"ok": 2.0})
+    assert seen == [{"item": "7"}, {"item": "8"}]
+    assert jobs._in_process_results == [{"run_id": ok_id, "kind": "ok", "status": "completed"}]
+
+
+def test_async_handler_timeout_and_success_unchanged() -> None:
+    seen: list[str] = []
+
+    async def handle_fast(payload: dict[str, str]) -> str:
+        await asyncio.sleep(0.01)
+        seen.append(payload["id"])
+        return "async-ok"
+
+    async def handle_slow(_payload: dict[str, str]) -> None:
+        await asyncio.sleep(2.0)
+
+    async def _run() -> None:
+        res = await _invoke_handler("fast", {"id": "a1"}, {"fast": handle_fast}, {"fast": 1.0})
+        assert res == "async-ok"
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="timed out"):
+            await _invoke_handler("slow", {}, {"slow": handle_slow}, {"slow": 0.05})
+        assert time.monotonic() - t0 < 0.5
+
+    asyncio.run(_run())
+    assert seen == ["a1"]
 
 
 def test_schedule_validation_and_duplicate_or_missing_handler_rejected() -> None:
@@ -521,7 +650,9 @@ def test_live_prefect_concurrent_enqueue_keeps_schedule(tmp_path: Path) -> None:
         _LIVE_PREFECT_URL,
         queue,
         """
-from infra2_sdk.jobs import Jobs, JobSchedule
+from infra2_sdk._core import LOG_CONTEXT_VAR
+from infra2_sdk.jobs import Jobs, JobSchedule, _invoke_handler
+from infra2_sdk.telemetry import bind_log_context
 
 async def handle_noop(payload: dict[str, str]) -> None:
     return None

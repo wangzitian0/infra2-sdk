@@ -16,6 +16,7 @@ Two deployments keep ad-hoc jobs and cron schedules isolated:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import logging
 import os
@@ -27,7 +28,7 @@ import urllib.request
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any, Literal, Self
 from zoneinfo import ZoneInfo
@@ -211,6 +212,46 @@ async def _ensure_queue_deployment(
         return deployment_id
 
 
+async def _run_sync_in_daemon_thread(
+    handler: Callable[[dict[str, str]], Any],
+    payload: dict[str, str],
+    *,
+    kind: str,
+) -> Any:
+    """Run a plain sync handler on a daemon thread wired back to an ``asyncio.Future``."""
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Any] = loop.create_future()
+    ctx = contextvars.copy_context()
+
+    def _set_result(value: Any) -> None:
+        if not future.done():
+            future.set_result(value)
+
+    def _set_exception(exc: BaseException) -> None:
+        if not future.done():
+            future.set_exception(exc)
+
+    def _target() -> None:
+        try:
+            result = ctx.run(handler, payload)
+        except BaseException as exc:
+            if not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_exception, exc)
+        else:
+            if not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_result, result)
+
+    thread = threading.Thread(
+        target=_target,
+        name=f"infra2-sdk-job-{kind}",
+        daemon=True,
+    )
+    thread.start()
+    return await future
+
+
 async def _invoke_handler(
     kind: str,
     payload: dict[str, str],
@@ -225,7 +266,9 @@ async def _invoke_handler(
     timeout = timeouts.get(kind)
 
     async def _call() -> Any:
-        result = handler(payload)
+        if inspect.iscoroutinefunction(handler):
+            return await handler(payload)
+        result = await _run_sync_in_daemon_thread(handler, payload, kind=kind)
         if inspect.isawaitable(result):
             return await result
         return result
