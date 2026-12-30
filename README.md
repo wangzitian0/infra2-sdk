@@ -1,10 +1,12 @@
 # infra2-sdk
 
-The runtime library that each App of the infra2 platform uses. Python 3.11 or later.
+The runtime library shared by Applications. Python 3.11 or later.
 Releases: [latest](https://github.com/wangzitian0/infra2-sdk/releases/latest). History: [CHANGELOG.md](CHANGELOG.md).
 
-The SDK has no deploy logic: Vault, Traefik, deploy Compose files and the release train are in
-infra2. The only Compose files here are those of the test stand-ins ([docs/testkit.md](docs/testkit.md)).
+The SDK has no deploy logic: secret stores, reverse proxies, deploy Compose files, and release
+trains live in the deployment platform. The platform contract is in
+[docs/contract.md](docs/contract.md). The only Compose files here are those of the test stand-ins
+([docs/testkit.md](docs/testkit.md)).
 
 ## Rules
 
@@ -132,6 +134,7 @@ Each module has one document: its public names, how it behaves, and its commands
 | What does a clean new App look like? | [starter/README.md](starter/README.md) |
 | What does a complete platform Canary App look like? | [canary/todo/README.md](canary/todo/README.md) |
 | How does a Next.js / TypeScript frontend connect? | [docs/frontend.md](docs/frontend.md) |
+| What does a deployment platform give an App and read from it? | [docs/contract.md](docs/contract.md) |
 | How does an App cut its release tag from green CI? | [docs/app-release-tag.md](docs/app-release-tag.md) |
 | How does an App publish only the images that passed its journeys? | [docs/app-images.md](docs/app-images.md) |
 | What changed in a release? | [CHANGELOG.md](CHANGELOG.md) |

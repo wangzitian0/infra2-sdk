@@ -37,6 +37,7 @@ groups:
       sensitive: false
     - name: OTEL_METRIC_EXPORT_INTERVAL
       sensitive: false
+  browser_telemetry:
     - name: NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT
       sensitive: false
     - name: NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT

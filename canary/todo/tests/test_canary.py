@@ -752,6 +752,21 @@ def test_a_gating_dependency_that_does_not_pass_turns_its_probe_red(
         }
         parsed = HealthResponse.model_validate(body)
         assert parsed.critical_failures() == (("postgres",) if dep == "postgres" else ())
+        assert any(v.name == "todo_store_contract" and v.critical and v.ok for v in parsed.verdicts)
+        failing_verdict = HealthResponse.model_validate(
+            {
+                **body,
+                "verdicts": [{"name": "todo_store_contract", "ok": False, "critical": True}],
+            }
+        )
+        assert "todo_store_contract" in failing_verdict.critical_failures()
+        unknown_verdict = HealthResponse.model_validate(
+            {
+                **body,
+                "verdicts": [{"name": "todo_store_contract", "ok": None, "critical": True}],
+            }
+        )
+        assert "todo_store_contract" in unknown_verdict.critical_failures()
         assert body["reasons"] == [f"{dep}: failed"]
     status = client.get("/api/canary/status")
     assert status.status_code == 503
