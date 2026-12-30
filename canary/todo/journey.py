@@ -65,7 +65,7 @@ COMPONENT_STEPS = {
         "delete_todo",
         "todo_gone",
     ),
-    "redis": ("login", "session_start", "session_view", "session_end", "logout"),
+    "redis": ("login", "session_start", "session_view", "session_end", "bearer_auth", "logout"),
     "s3": ("avatar_upload", "avatar_download", "avatar_link", "avatar_delete", "avatar_gone"),
     "llm": ("summary",),
     "prefect": ("remind", "reminder"),
@@ -502,6 +502,42 @@ def run(
             _check(got == 400, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
         raise _Failed("30 wrong passwords in a row were all read")
 
+    def bearer_auth() -> str:
+        need("user")
+        secret = password_of.get(email, password)
+        form = urllib.parse.urlencode({"username": email, "password": secret}).encode()
+        other_origin = {"Origin": "https://other.example"}
+        got, body = send(
+            "POST",
+            f"{base}/api/users/bearer/login",
+            data=form,
+            content_type="application/x-www-form-urlencoded",
+            extra=other_origin,
+            opener=stranger,
+        )
+        _check(got == 200, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
+        payload = json.loads(body)
+        token = payload.get("access_token", "")
+        _check(bool(token) and payload.get("token_type") == "bearer", "no bearer token")
+        bearer = {"Authorization": f"Bearer {token}", **other_origin}
+        got, body = send("GET", f"{base}/api/users/me", extra=bearer, opener=stranger)
+        _check(got == 200, f"HTTP {got}: bearer /me failed")
+        _check(json.loads(body)["id"] == made["user"], "bearer token signed in another user")
+        got, _ = send(
+            "PATCH",
+            f"{base}/api/users/me",
+            data=json.dumps({"display_name": name}).encode(),
+            content_type="application/json",
+            extra=bearer,
+            opener=stranger,
+        )
+        _check(got == 200, f"HTTP {got}: bearer cross-origin PATCH /me failed")
+        got, _ = send("POST", f"{base}/api/users/bearer/logout", extra=bearer, opener=stranger)
+        _check(got == 204, f"HTTP {got}: bearer logout failed")
+        got, _ = send("GET", f"{base}/api/users/me", extra=bearer, opener=stranger)
+        _check(got == 401, f"HTTP {got}: revoked bearer token still works")
+        return "signed in, cross-origin write allowed, revoked"
+
     def logout() -> str:
         token = session_token(app_opener)
         call("POST", "/api/users/logout", status=204)
@@ -581,6 +617,7 @@ def run(
         step("change_password", change_password)
         step("sign_out_everywhere", sign_out_everywhere)
         step("sign_in_limit", sign_in_limit)
+        step("bearer_auth", bearer_auth)
         step("logout", logout)
         step("account_delete", account_delete)
 
