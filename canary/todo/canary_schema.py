@@ -39,41 +39,21 @@ def _build() -> dict[str, Any]:
         text,
     )
 
+    from infra2_sdk.auth import Auth
+
     metadata = MetaData()
     capability = Enum(
         *CANARY_CAPABILITY_LABELS, name=CANARY_CAPABILITY_ENUM_NAME, metadata=metadata
     )
-    # The accounts (`infra2_sdk.auth`, docs/auth.md) and the avatar that this App adds.
-    users = Table(
-        "users",
-        metadata,
-        Column("id", Uuid, primary_key=True),
-        Column("email", Text, nullable=False),
-        Column("hashed_password", Text, nullable=False),
-        Column("is_active", Boolean, nullable=False, server_default=text("true")),
-        Column("is_superuser", Boolean, nullable=False, server_default=text("false")),
-        Column("is_verified", Boolean, nullable=False, server_default=text("false")),
-        Column("display_name", Text, nullable=False),
-        Column("avatar_key", Text, nullable=True),
-        Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    # Borrow the SDK's own `users` and `api_keys` definitions so Canary Todo declares neither
+    # table by hand (#501); add only the App's own `avatar_key` and `created_at` columns.
+    auth_metadata = Auth.metadata
+    users = auth_metadata.tables["users"].to_metadata(metadata)
+    users.append_column(Column("avatar_key", Text, nullable=True))
+    users.append_column(
+        Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now())
     )
-    Index("ix_users_email_lower", func.lower(users.c.email), unique=True)
-    # Personal API keys (`infra2_sdk.auth`, docs/auth.md, #502).
-    api_keys = Table(
-        "api_keys",
-        metadata,
-        Column("id", Uuid, primary_key=True),
-        Column("user_id", Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
-        Column("name", Text, nullable=False),
-        Column("prefix", Text, nullable=False),
-        Column("key_hash", Text, nullable=False),
-        Column("scope", Text, nullable=True),
-        Column("expires_at", DateTime(timezone=True), nullable=True),
-        Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
-        Column("revoked_at", DateTime(timezone=True), nullable=True),
-    )
-    Index("ix_api_keys_user_id", api_keys.c.user_id)
-    Index("ix_api_keys_key_hash", api_keys.c.key_hash, unique=True)
+    auth_metadata.tables["api_keys"].to_metadata(metadata)
     todos = Table(
         "todos",
         metadata,

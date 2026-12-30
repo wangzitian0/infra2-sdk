@@ -88,6 +88,32 @@ def test_storage_doc_example_compiles(tmp_path: Path) -> None:
     assert _result(done) == "ok"
 
 
+def test_auth_doc_examples_run_and_declare_metadata(tmp_path: Path) -> None:
+    """`docs/auth.md` examples compile and expose `Auth.metadata` (`users`, `api_keys`) (#501)."""
+    text = (ROOT / "docs/auth.md").read_text(encoding="utf-8")
+    assert "CREATE TABLE" not in text
+    assert "api_keys=" not in text
+    blocks = re.findall(r"```python\n(.*?)```", text, flags=re.S)
+    assert len(blocks) >= 3, "expected public, metadata, and api_key examples in docs/auth.md"
+    metadata_block = next(b for b in blocks if "Auth.metadata" in b)
+    driver = (
+        "import example\n"
+        "tables = list(example.metadata.tables)\n"
+        "assert tables == ['users', 'api_keys'], tables\n"
+        "assert 'avatar_key' in example.metadata.tables['users'].columns\n"
+        "print('RESULT', ','.join(tables))\n"
+    )
+    done = _run(
+        metadata_block,
+        driver,
+        tmp_path,
+        DATABASE_URL="postgresql://u:p@127.0.0.1:1/db",
+        REDIS_URL="redis://:p@127.0.0.1:1/0",
+    )
+    assert done.returncode == 0, done.stderr[-500:]
+    assert _result(done) == "users,api_keys"
+
+
 def test_the_worker_reads_its_url_and_finishes(tmp_path: Path) -> None:
     class _Prices(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802

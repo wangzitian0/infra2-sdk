@@ -1085,6 +1085,24 @@ def test_storage_singletons_reuse_pooled_adapters_and_close_on_lifespan_shutdown
         def connection(self, **_kwargs: object) -> _FakeConn:
             return _FakeConn()
 
+        def async_session_factory(self, **_kwargs: object) -> Any:
+            class _FakeSession:
+                async def __aenter__(self) -> Any:
+                    return self
+
+                async def __aexit__(self, *_exc: object) -> bool:
+                    return False
+
+                def get_bind(self) -> Any:
+                    return type(
+                        "_Bind", (), {"dialect": type("_Dialect", (), {"name": "postgresql"})()}
+                    )()
+
+                async def scalar(self, _stmt: Any, params: dict[str, Any]) -> str:
+                    return str(params["name"])
+
+            return lambda: _FakeSession()
+
         def close(self) -> None:
             pg_closed.append(self)
 
