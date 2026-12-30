@@ -1539,6 +1539,8 @@ def test_single_noisy_ip_cannot_exhaust_account_login_limit(stores: Stores) -> N
             ).status_code
             == 429
         )
+
+
 def test_200_signed_in_requests_without_testclient_context_dispose_every_loop_engine(
     stores: Stores, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1602,9 +1604,10 @@ def test_auth_respects_timeout_options_in_database_url(
             seen_options.append(connect_args["options"])
         return real_create(url, **options)
 
+    sep = "&" if "?" in stores.database_url else "?"
     stores.database_url = (
-        "postgresql://app:secret@db:5432/app"
-        "?options=-c%20statement_timeout%3D120000%20-c%20lock_timeout%3D5000"
+        f"{stores.database_url}{sep}"
+        "options=-c%20statement_timeout%3D120000%20-c%20lock_timeout%3D5000"
         "%20-c%20idle_in_transaction_session_timeout%3D9000"
     )
     Postgres.close_pools()
