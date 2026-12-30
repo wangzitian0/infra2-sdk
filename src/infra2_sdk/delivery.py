@@ -243,18 +243,6 @@ class _OverrideReason(ContractModel):
         return self.expires_at > current
 
 
-_RETIRED_CELLS: frozenset[str] = frozenset(
-    {
-        "local.operation",
-        "local.post",
-        "ci.operation",
-        "ci.post",
-        "preview.pre",
-        "preview.operation",
-    }
-)
-
-
 class _CellOverrides(ContractModel):
     """Explicit cell additions and removals for one CheckRow."""
 
@@ -552,71 +540,21 @@ class RuntimeHooksManifest(ContractModel):
         return self
 
     @classmethod
-    def _strip_unknown_override(cls, raw: Any) -> Any:
-        if not isinstance(raw, Mapping):
-            return raw
-        allowed = set(_OverrideReason.model_fields)
-        return {k: v for k, v in raw.items() if k in allowed}
-
-    @classmethod
-    def _strip_unknown_fields(cls, raw: Mapping[str, Any]) -> dict[str, Any]:
-        top = {k: v for k, v in raw.items() if k in cls.model_fields}
-        if isinstance(sc := top.get("schema_check"), Mapping):
-            sc_allowed = set(_SchemaCheckSpec.model_fields)
-            top["schema_check"] = {k: v for k, v in sc.items() if k in sc_allowed}
-        if isinstance(checks := top.get("checks"), Sequence) and not isinstance(
-            checks, str | bytes
-        ):
-            row_allowed = set(CheckRow.model_fields)
-            ov_allowed = set(_CellOverrides.model_fields)
-            cleaned_checks: list[Any] = []
-            for item in checks:
-                if not isinstance(item, Mapping):
-                    cleaned_checks.append(item)
-                    continue
-                row = {k: v for k, v in item.items() if k in row_allowed}
-                for key in ("off", "report_only"):
-                    if key in row:
-                        row[key] = cls._strip_unknown_override(row[key])
-                if isinstance(cells := row.get("cells"), Mapping):
-                    cleaned_cells = {k: v for k, v in cells.items() if k in ov_allowed}
-                    for bucket in ("add", "remove"):
-                        if isinstance(bmap := cleaned_cells.get(bucket), Mapping):
-                            cleaned_cells[bucket] = {
-                                ck: cls._strip_unknown_override(cv)
-                                for ck, cv in bmap.items()
-                                if ck not in _RETIRED_CELLS
-                            }
-                    row["cells"] = cleaned_cells
-                elif isinstance(cells, Sequence) and not isinstance(cells, str | bytes):
-                    kept = [
-                        c for c in cells if not (isinstance(c, str) and c.strip() in _RETIRED_CELLS)
-                    ]
-                    if cells and not kept and row.get("off") is None:
-                        row["off"] = {"reason": "retired delivery cell"}
-                    row["cells"] = kept
-                cleaned_checks.append(row)
-            top["checks"] = cleaned_checks
-        return top
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = True) -> RuntimeHooksManifest:
+    def from_dict(cls, raw: Mapping[str, Any]) -> RuntimeHooksManifest:
         """Validate a runtime hooks manifest mapping.
 
-        An unknown key or a retired cell is an error, so a misspelled key (``write`` for
-        ``writes``) fails where it is read. ``strict=False`` strips them: use it only to read a
-        manifest that another repository wrote with another SDK version.
+        An unknown key or cell is an error, so a misspelled key (``write`` for ``writes``) fails
+        where it is read.
         """
         if not isinstance(raw, Mapping):
             raise ValueError(f"{cls.__name__} requires a mapping")
-        data = raw if strict else cls._strip_unknown_fields(raw)
-        return cls.model_validate(data)
+        return cls.model_validate(raw)
 
     @classmethod
-    def from_file(cls, path: str | Path, *, strict: bool = True) -> RuntimeHooksManifest:
+    def from_file(cls, path: str | Path) -> RuntimeHooksManifest:
         """Load and validate a runtime-hooks.manifest.json file (see ``from_dict``)."""
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls.from_dict(raw, strict=strict)
+        return cls.from_dict(raw)
 
 
 _DELIVERY_NS = dict(globals())

@@ -4,7 +4,7 @@ on:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
-    branches: [main, "release/**"]
+    branches: [main]
 
 concurrency:
   group: auto-release-${{ github.repository }}
@@ -157,16 +157,12 @@ jobs:
             echo "testkit_complete=${testkit_complete}"
             echo "exists=${exists}"
           } >> "$GITHUB_OUTPUT"
-      - name: Verify commit branch and minor bump rule
-        id: branch
+      - name: Verify tagged commit is on main
         if: steps.meta.outputs.exists == 'false'
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          branch="$(scripts/check_release_branch.sh "$TAG" "$TARGET_SHA")"
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
-          uv run --no-project --with pyyaml python scripts/check_minor_bump.py --head "$TARGET_SHA"
+          git fetch --unshallow origin main || git fetch origin main
+          git merge-base --is-ancestor "$TARGET_SHA" origin/main
       - name: Download verified CI package artifacts
         if: steps.meta.outputs.exists == 'false'
         env:
@@ -223,7 +219,6 @@ jobs:
           TAG_EXISTS: ${{ steps.meta.outputs.tag_exists }}
           RELEASE_EXISTS: ${{ steps.meta.outputs.release_exists }}
           ASSETS_COMPLETE: ${{ steps.meta.outputs.assets_complete }}
-          LATEST: ${{ steps.branch.outputs.branch == 'main' }}
         run: |
           set -euo pipefail
           if [ "$TAG_EXISTS" != "true" ]; then
@@ -274,7 +269,7 @@ jobs:
             fi
           fi
           if [ "$RELEASE_EXISTS" != "true" ]; then
-            gh release create "$TAG" dist/* --generate-notes --verify-tag "--latest=${LATEST}"
+            gh release create "$TAG" dist/* --generate-notes --verify-tag --latest
           elif [ "$ASSETS_COMPLETE" != "true" ]; then
             present="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
             for asset in "infra2_sdk-${VERSION}-py3-none-any.whl" "infra2_sdk-${VERSION}.tar.gz"; do
@@ -306,7 +301,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-      # A patch of an older line has no testkit image, so its release has no template.
       - name: Promote the testkit image and publish the App template
         if: hashFiles('testkit.Dockerfile') != ''
         env:

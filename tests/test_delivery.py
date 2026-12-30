@@ -2097,13 +2097,13 @@ def test_doctor_cli(
         "hooks_scripts",
     }
 
-    # Missing smoke id, retired env var, budget overflow, and missing script are all caught.
+    # Missing smoke id, invalid env var, budget overflow, and missing script are all caught.
     (tmp_path / "env.manifest.json").write_text(
         json.dumps(
             {
                 "contract_version": 3,
                 "source": "demo/app",
-                "fields": [{"field": "app_env", "env": "APP_ENV", "required": False}],
+                "fields": [{"field": "bad_env", "env": "bad-env", "required": False}],
             }
         ),
         encoding="utf-8",
@@ -2130,7 +2130,7 @@ def test_doctor_cli(
     assert bad["passed"] is False
     by_id = {c["id"]: c for c in bad["checks"]}
     assert not by_id["env_manifest"]["ok"]
-    assert "retired" in by_id["env_manifest"]["detail"]
+    assert "uppercase POSIX identifier" in by_id["env_manifest"]["detail"]
     assert not by_id["hooks_train_slots"]["ok"]
     assert "id='smoke'" in by_id["hooks_train_slots"]["detail"]
     assert not by_id["hooks_budgets"]["ok"]
@@ -2262,8 +2262,8 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
         with pytest.raises(ValueError):
             CheckRow(id="bad", argv=("true",), **bad_kwargs)  # type: ignore[arg-type]
 
-    # Legacy manifest/rollback tolerant mode strips retired list-form cells cleanly.
-    retired_list_manifest = {
+    # Unknown cells in list or dict form are always rejected.
+    unknown_list_manifest = {
         "schema_version": 3,
         "service": "demo/app",
         "checks": [
@@ -2281,15 +2281,10 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
             },
         ],
     }
-    stripped_manifest = RuntimeHooksManifest.from_dict(retired_list_manifest, strict=False)
-    assert stripped_manifest.checks[0].resolve_cells() == ("staging.operation",)
-    assert stripped_manifest.checks[1].off is not None
-    assert stripped_manifest.checks[1].resolve_cells() == ()
-    with pytest.raises(ValueError):
-        RuntimeHooksManifest.from_dict(retired_list_manifest)
+    with pytest.raises(ValueError, match="unknown cells"):
+        RuntimeHooksManifest.from_dict(unknown_list_manifest)
 
-    # strict=False strips retired cells in dict & list forms; the default rejects both.
-    retired_dict_manifest = {
+    unknown_dict_manifest = {
         "schema_version": 3,
         "service": "demo/app",
         "checks": [
@@ -2298,16 +2293,14 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
                 "argv": ["true"],
                 "needs": ["code"],
                 "cells": {
-                    "add": {"local.post": {"reason": "legacy"}},
-                    "remove": {"ci.post": {"reason": "legacy"}},
+                    "add": {"local.post": {"reason": "unknown"}},
+                    "remove": {"ci.post": {"reason": "unknown"}},
                 },
             }
         ],
     }
-    stripped_dict = RuntimeHooksManifest.from_dict(retired_dict_manifest, strict=False)
-    assert stripped_dict.checks[0].resolve_cells() == ("local.pre", "ci.pre")
     with pytest.raises(ValueError, match="unknown cells"):
-        RuntimeHooksManifest.from_dict(retired_dict_manifest)
+        RuntimeHooksManifest.from_dict(unknown_dict_manifest)
     with pytest.raises(ValueError, match="unknown cells"):
         CheckRow(
             id="unit",
@@ -2315,8 +2308,7 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
             cells={"remove": {"nowhere.cell": {"reason": "bad"}}},
         )
 
-    # Invariant 1: a read is strict by default; `strict=False` is the read of a manifest that
-    # another repository wrote with another SDK version.
+    # Every read (`from_dict`, `from_file`) rejects unknown keys.
     valid_manifest = RuntimeHooksManifest(
         service="demo/app",
         schema_check={"metadata": "app.db:METADATA"},
@@ -2332,8 +2324,6 @@ def test_explicit_cells_retired_override_stripping_tolerant_read_and_aggregate_b
         RuntimeHooksManifest.from_dict(future_payload)
     with pytest.raises(ValueError, match="Extra inputs"):
         RuntimeHooksManifest.from_file(future_file)
-    assert RuntimeHooksManifest.from_dict(future_payload, strict=False) == valid_manifest
-    assert RuntimeHooksManifest.from_file(future_file, strict=False) == valid_manifest
 
     # Every CLI (`check-hooks`, `doctor`, `run`) rejects unknown fields.
     assert _run_delivery_cli(monkeypatch, ["check-hooks", str(future_file)]) == 1

@@ -141,24 +141,14 @@ Each module has one document: its public names, how it behaves, and its commands
 
 ## Versions
 
-- A release tag `vX.Y.Z` equals `version` in `pyproject.toml`, and points to a commit with a
-  green CI push run. A tag of the line of `main` (or of a newer line) points to a commit on
-  `main`. A tag of an older line `X.Y` points to a commit on its maintenance branch
-  `release/X.Y`. The release workflow refuses another tag. Only a tag on `main` becomes the
-  latest GitHub release.
-- An older line gets security fixes from its branch `release/X.Y`: the steps are in
-  [CONTRIBUTING.md](CONTRIBUTING.md#maintenance-lines).
-- A minor line `X.Y` is what an App pins and what infra2 runs one Canary for. A change that
-  removes, renames or narrows a public name, a parameter, a CLI option or a manifest key, or that
-  rejects an input the line accepted, starts the next minor line `X.Y+1.0`.
-- A patch release `X.Y.Z+1` removes, renames and narrows no public name, parameter, option or
-  manifest key, and rejects no input the line accepted; it may add a name that an App can ignore.
-  It holds bug, security and compatible changes on the line of `main`, or on `release/X.Y` for an
-  older line. Each change goes into the CHANGELOG.
-- A minor line is not started without such an incompatible change: `scripts/check_minor_bump.py`
-  refuses it in CI and in the release workflow, and names the patch version to use. A change
-  that the check cannot see is declared in the CHANGELOG (`- **Incompatible**:`). A patch that
-  breaks is reported, not refused.
+- The SDK moves forward only on `main`; there are no maintenance branches and no tolerant
+  manifest readers.
+- A release tag `vX.Y.Z` equals `version` in `pyproject.toml`, points to an ancestor of
+  `origin/main` with a green CI push run, and becomes the latest GitHub release. The release
+  workflows refuse any tag whose commit is not on `main`.
+- Bump `version` with `scripts/bump_version.sh patch|minor|major`. Each release replaces the
+  previous one; consumers adapt in the pull request that moves their pin. Record each change in
+  [CHANGELOG.md](CHANGELOG.md).
 - A pushed tag is never moved or reused. A bad release is replaced by the next patch, and its
   CHANGELOG section says not to adopt it (`4.17.0`).
 - A serialized contract carries an integer version (`EnvironmentManifest.contract_version` and

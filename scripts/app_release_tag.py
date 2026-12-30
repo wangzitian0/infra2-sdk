@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
-"""Cut the release tag of an App from green post-merge CI runs (or legacy infra2 ledger).
+"""Cut the release tag of an App from green post-merge CI runs.
 
 Run by the reusable workflow `.github/workflows/app-release-tag.yml` in the checkout of an
 App. It picks the newest commit of `main` that is newer than the newest release tag, has no
-tag, and passes either:
-
-- `--evidence ci` (default): post-merge `push` GitHub Actions runs on `main` for that commit
-  completed successfully (excluding the release-tag workflow itself); or
-- `--evidence ledger` (legacy): a passing `preview.runtime` `post` record in the
-  `delivery-ledger` branch of `wangzitian0/infra2`.
+tag, and whose post-merge `push` GitHub Actions runs on `main` completed successfully
+(excluding the release-tag workflow itself).
 
 Then, in this order:
 
@@ -31,11 +27,6 @@ differ from `origin/<branch>` fails the run with exit code 1. If no eligible com
 tagged, the run exits 0 with no action. A tag pushed with the `GITHUB_TOKEN` of a workflow
 starts no workflow that runs on a tag push, so the rename of the images cannot be left to one.
 
-The verdict is read from the fields `schema`, `env`, `phase`, `verdict`, `subject`, `units` and
-`finished_at` of a stage record and from the `head_branch` and `records` of its run; infra2
-owns the record (`common/deploy/stage_record.py`). An unreadable ledger, an unknown `schema`,
-or a record that misses a field is an error, never "no verdict".
-
 Exit codes: 0 tagged, dry run, or nothing to tag; 1 a step failed; 2 a wrong argument;
 3 the evidence could not be read.
 """
@@ -52,36 +43,26 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-LEDGER_URL = "https://github.com/wangzitian0/infra2.git"
-LEDGER_BRANCH = "delivery-ledger"
-LEDGER_DIR = "runs/deploy"
-# The `schema` of a ledger entry and of a stage record that this script reads.
-KNOWN_SCHEMA = 1
-PREVIEW_ENV = "preview.runtime"
-PREVIEW_PHASE = "post"
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 IMAGE_RE = re.compile(r"^ghcr\.io/[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)+$")
 EXIT_STEP, EXIT_EVIDENCE = 1, 3
 BUMPS = ("patch", "minor", "major")
-EVIDENCE_MODES = ("ci", "ledger")
 _RELEASE_TAG_WORKFLOW_SUFFIXES = ("/release-tag.yml", "/app-release-tag.yml")
 
 DigestOf = Callable[[str, str], str]
 Retag = Callable[[str, str, str], None]
 CreateTag = Callable[[str, str], None]
 RefExists = Callable[[str], bool]
-ReadLedger = Callable[[Sequence[str]], list[Mapping[str, Any]]]
 ReadVerdicts = Callable[[Sequence[str]], dict[str, tuple[str, str]]]
 
 
 class EvidenceError(Exception):
-    """The ledger cannot be read as evidence: the run is red, never "no verdict"."""
+    """The CI evidence cannot be read: the run is red, never "no verdict"."""
 
 
 class StepError(Exception):
@@ -111,54 +92,6 @@ def bump_version(tag: str, bump: str) -> str:
     if bump == "minor":
         return f"v{major}.{minor + 1}.0"
     return f"v{major}.{minor}.{patch + 1}"
-
-
-def _field(mapping: Mapping[str, Any], name: str, kind: type, where: str) -> Any:
-    value = mapping.get(name)
-    if not isinstance(value, kind):
-        raise EvidenceError(f"{where}: field {name!r} is missing or not a {kind.__name__}")
-    return value
-
-
-def verdicts(entries: Iterable[Mapping[str, Any]], app: str) -> dict[str, tuple[str, str]]:
-    """The newest Preview verdict of each commit of `app`: sha -> (finished_at, verdict).
-
-    Only a run of `main` counts, as in infra2: a run of another branch never does.
-    """
-    found: dict[str, tuple[str, str]] = {}
-    for entry in entries:
-        where = f"entry of run {entry.get('run_id', '?')}"
-        if entry.get("schema") != KNOWN_SCHEMA:
-            raise EvidenceError(f"{where}: unknown schema {entry.get('schema')!r}")
-        # The API gives a run no branch now and then: infra2 writes null, and null is not main.
-        if "head_branch" not in entry or not isinstance(entry["head_branch"], str | None):
-            raise EvidenceError(f"{where}: field 'head_branch' is not a string or null")
-        head_branch = entry["head_branch"]
-        records = _field(entry, "records", list, where)
-        if head_branch != "main":
-            continue
-        for item in records:
-            if not isinstance(item, Mapping) or not isinstance(item.get("record"), Mapping):
-                raise EvidenceError(f"{where}: a record row has no `record` object")
-            record = item["record"]
-            if record.get("env") != PREVIEW_ENV or record.get("phase") != PREVIEW_PHASE:
-                continue
-            if record.get("schema") != KNOWN_SCHEMA:
-                raise EvidenceError(f"{where}: unknown record schema {record.get('schema')!r}")
-            subject = _field(record, "subject", str, where)
-            units = _field(record, "units", list, where)
-            verdict = _field(record, "verdict", str, where)
-            finished = _field(record, "finished_at", str, where)
-            sha = subject.removeprefix("sha:")
-            if not subject.startswith("sha:") or not SHA_RE.match(sha):
-                raise EvidenceError(f"{where}: subject {subject!r} is not sha:<40 hex>")
-            if verdict not in ("pass", "fail"):
-                raise EvidenceError(f"{where}: verdict {verdict!r} is not pass or fail")
-            if f"app:{app}@{sha}" not in units:
-                continue
-            if sha not in found or finished >= found[sha][0]:
-                found[sha] = (finished, verdict)
-    return found
 
 
 def eligible(
@@ -351,15 +284,11 @@ def run(
     *,
     checkout: Path,
     branch: str,
-    app: str = "",
     images: Sequence[str],
     source_prefix: str,
     bump: str,
     dry_run: bool,
-    now: datetime,
-    read_ledger: ReadLedger | None = None,
-    read_verdicts: ReadVerdicts | None = None,
-    evidence: str = "ledger",
+    read_verdicts: ReadVerdicts,
     digest_of: DigestOf,
     retag: Retag,
     create_tag: CreateTag,
@@ -383,39 +312,19 @@ def run(
     candidates = commits_after(checkout, branch, base_commit)
     tagged = tagged_commits(checkout)
     untagged = [sha for sha in candidates if sha not in tagged]
-    months = _months(now)
-    if read_verdicts is not None:
-        verdict_of = read_verdicts(untagged)
-        effective_evidence = "ci" if evidence == "ci" else evidence
-    else:
-        if read_ledger is None:
-            raise EvidenceError("no verdict reader configured")
-        verdict_of = verdicts(read_ledger(months), app)
-        effective_evidence = "ledger"
+    verdict_of = read_verdicts(untagged)
     waiting = eligible(candidates, tagged, verdict_of)
     if not waiting:
-        if effective_evidence == "ci":
-            result: dict[str, Any] = {
-                "action": "none",
-                "base": base_tag,
-                "reason": f"no untagged commit after {base_tag} has passing push CI runs",
-            }
-            if untagged and not verdict_of:
-                result["warning"] = (
-                    f"no completed push CI runs found on {branch} for untagged commit(s) "
-                    f"after {base_tag}"
-                )
-        else:
-            result = {
-                "action": "none",
-                "base": base_tag,
-                "reason": f"no untagged commit after {base_tag} has a passing Preview record",
-            }
-            if not verdict_of:
-                result["warning"] = (
-                    f"the ledger holds no Preview record of app {app!r} for {', '.join(months)}; "
-                    "check the name of the app"
-                )
+        result: dict[str, Any] = {
+            "action": "none",
+            "base": base_tag,
+            "reason": f"no untagged commit after {base_tag} has passing push CI runs",
+        }
+        if untagged and not verdict_of:
+            result["warning"] = (
+                f"no completed push CI runs found on {branch} for untagged commit(s) "
+                f"after {base_tag}"
+            )
         return result
     if dry_run:
         return {
@@ -478,62 +387,6 @@ def run(
         ),
         "skipped": skipped,
     }
-
-
-def _months(now: datetime) -> list[str]:
-    """The ledger folders `YYYY/MM` of this month and the month before it."""
-    year, month = now.year, now.month
-    before = (year - 1, 12) if month == 1 else (year, month - 1)
-    return [f"{year:04d}/{month:02d}", f"{before[0]:04d}/{before[1]:02d}"]
-
-
-def read_ledger_from_git(url: str, months: Sequence[str]) -> list[Mapping[str, Any]]:
-    """Clone the ledger branch (depth 1, no blobs, only the folders of `months`) and read it."""
-    with tempfile.TemporaryDirectory(prefix="ledger-") as tmp:
-        dest = Path(tmp) / "ledger"
-        try:
-            clone = subprocess.run(
-                [
-                    "git",
-                    "clone",
-                    "--quiet",
-                    "--depth",
-                    "1",
-                    "--filter=blob:none",
-                    "--sparse",
-                    "--branch",
-                    LEDGER_BRANCH,
-                    url,
-                    str(dest),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise EvidenceError(f"cloning {LEDGER_BRANCH} of {url}: timed out") from exc
-        if clone.returncode != 0:
-            raise EvidenceError(
-                f"cannot clone {LEDGER_BRANCH} of {url}: {clone.stderr.strip()[:300]}"
-            )
-        folders = [f"{LEDGER_DIR}/{month}" for month in months]
-        try:
-            _git(dest, "sparse-checkout", "set", "--cone", *folders)
-        except StepError as exc:
-            raise EvidenceError(str(exc)) from exc
-        entries: list[Mapping[str, Any]] = []
-        for path in sorted((dest / LEDGER_DIR).glob("*/*/*.json")):
-            try:
-                entry = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise EvidenceError(f"cannot read {path.relative_to(dest)}: {exc}") from exc
-            if not isinstance(entry, Mapping):
-                raise EvidenceError(f"{path.relative_to(dest)} is not a JSON object")
-            entries.append(entry)
-        if not entries:
-            raise EvidenceError(f"no entry under {LEDGER_DIR} for {', '.join(months)}")
-        return entries
 
 
 def _registry_digest(script: Path) -> DigestOf:
@@ -644,7 +497,7 @@ def read_ci_verdicts_from_api(
     if not commits:
         return {}
     if not repo:
-        raise EvidenceError("GITHUB_REPOSITORY is required for --evidence=ci")
+        raise EvidenceError("GITHUB_REPOSITORY is required")
     wanted = set(commits)
     base_url = f"https://api.github.com/repos/{repo}/actions/runs"
     branch_q = urllib.parse.quote(branch, safe="")
@@ -806,9 +659,6 @@ def _format_summary(result: Mapping[str, Any]) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument(
-        "--app", default="", help="unit name in the Preview record (required for --evidence=ledger)"
-    )
-    parser.add_argument(
         "--image", action="append", required=True, type=image_arg, help="lowercase GHCR repository"
     )
     parser.add_argument(
@@ -817,17 +667,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bump", choices=BUMPS, default="patch")
     parser.add_argument("--branch", default="main")
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
-    parser.add_argument("--evidence", choices=EVIDENCE_MODES, default="ci")
     parser.add_argument(
         "--ci-workflow",
         default="",
-        help="optional CI workflow file or name required on push to branch (--evidence=ci)",
+        help="optional CI workflow file or name required on push to branch",
     )
-    parser.add_argument("--ledger-url", default=LEDGER_URL)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
-    if args.evidence == "ledger" and not args.app:
-        parser.error("--app is required when --evidence=ledger")
     repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", "")
     if not args.dry_run and not (repo and token):
         print("app_release_tag: GITHUB_REPOSITORY and GITHUB_TOKEN are required", file=sys.stderr)
@@ -836,47 +682,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         "GITHUB_WORKFLOW", ""
     )
     try:
-        if args.evidence == "ci":
-            result = run(
-                checkout=args.checkout,
-                branch=args.branch,
-                app=args.app,
-                images=args.image,
-                source_prefix=args.source_prefix,
-                bump=args.bump,
-                dry_run=args.dry_run,
-                now=datetime.now(UTC),
-                evidence="ci",
-                read_verdicts=lambda commits: read_ci_verdicts_from_api(
-                    repo,
-                    args.branch,
-                    token,
-                    commits,
-                    ci_workflow=args.ci_workflow,
-                    self_workflow=self_wf,
-                ),
-                digest_of=_registry_digest(Path(__file__).with_name("registry_tag_digest.sh")),
-                retag=_registry_retag,
-                create_tag=_api_create_tag(repo, token),
-                tag_exists_remote=_api_tag_exists(repo, token),
-            )
-        else:
-            result = run(
-                checkout=args.checkout,
-                branch=args.branch,
-                app=args.app,
-                images=args.image,
-                source_prefix=args.source_prefix,
-                bump=args.bump,
-                dry_run=args.dry_run,
-                now=datetime.now(UTC),
-                evidence="ledger",
-                read_ledger=lambda months: read_ledger_from_git(args.ledger_url, months),
-                digest_of=_registry_digest(Path(__file__).with_name("registry_tag_digest.sh")),
-                retag=_registry_retag,
-                create_tag=_api_create_tag(repo, token),
-                tag_exists_remote=_api_tag_exists(repo, token),
-            )
+        result = run(
+            checkout=args.checkout,
+            branch=args.branch,
+            images=args.image,
+            source_prefix=args.source_prefix,
+            bump=args.bump,
+            dry_run=args.dry_run,
+            read_verdicts=lambda commits: read_ci_verdicts_from_api(
+                repo,
+                args.branch,
+                token,
+                commits,
+                ci_workflow=args.ci_workflow,
+                self_workflow=self_wf,
+            ),
+            digest_of=_registry_digest(Path(__file__).with_name("registry_tag_digest.sh")),
+            retag=_registry_retag,
+            create_tag=_api_create_tag(repo, token),
+            tag_exists_remote=_api_tag_exists(repo, token),
+        )
     except EvidenceError as exc:
         print(f"::error::app_release_tag: the evidence cannot be read: {exc}", file=sys.stderr)
         return EXIT_EVIDENCE

@@ -4,10 +4,7 @@ on:
   pull_request:
   workflow_dispatch:
   push:
-    # release/X.Y: maintenance branch of an older minor line (#350). The release
-    # workflow needs a green push run on the tagged commit. The release pull request
-    # branches release/vX.Y.Z do not match.
-    branches: [main, "release/[0-9]+.[0-9]+"]
+    branches: [main]
 
 # A push run has a group of its own commit, so a newer push never cancels it: the
 # release of that commit needs its green push run. A pull request run is cancelled by
@@ -87,9 +84,6 @@ jobs:
         with:
           python-version: "3.11"
           enable-cache: true
-      # A new minor line needs an incompatible change of the public API (README Versions).
-      - name: A new minor line has an incompatible change
-        run: uv run --no-project --with pyyaml python scripts/check_minor_bump.py --head HEAD
       - run: uv build
       - uses: actions/upload-artifact@v4
         with:
@@ -207,14 +201,14 @@ jobs:
           SKIP_COMPOSE_BUILD: "1"
         run: uv run --no-sync python -m infra2_sdk.delivery run ci.pre --manifest canary/todo/runtime-hooks.manifest.json --json ci-pre.json
       - name: Log in to GHCR
-        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push short SHA Canary Todo image
-        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/infra2-canary-todo
           REGISTRY_USER: ${{ github.actor }}
@@ -402,14 +396,14 @@ jobs:
           test "$app_health" = unhealthy
           COMPOSE_PROFILES=openpanel,llm,prefect,mail docker compose down --volumes
       - name: Log in to GHCR
-        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push short SHA testkit image
-        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/infra2-testkit
           REGISTRY_USER: ${{ github.actor }}
@@ -657,14 +651,14 @@ jobs:
             docker rm -f $ids >/dev/null 2>&1 || true
           fi
       - name: Log in to GHCR
-        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push short SHA devenv image
-        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/infra2-devenv
           REGISTRY_USER: ${{ github.actor }}

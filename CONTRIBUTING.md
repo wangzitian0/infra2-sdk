@@ -36,7 +36,7 @@
 ## Public names
 
 - A name in the `__all__` of a public module is public; prefix each other name with `_`.
-  `tests/contract_freeze_baseline.json` lists the public names of the newest release.
+  `EXPECTED_EXPORTS` in `tests/test_architecture_guards.py` checks the public names.
 - A new public name needs a real caller. A removed one needs its callers changed in the same
   change, or a release note that names the replacement.
 - Each public name is in the document of its module (`docs/<module>.md`); the guard test checks
@@ -79,63 +79,22 @@ trains.
 2. **Changes** — the section in `CHANGELOG.md` names each incompatible change
    and what replaces it. For each removed name or parameter, a search of infra2
    and truealpha. *Manual*.
-3. **Compatibility** — the rule of README "Versions": a line that an App pins changes
-   incompatibly only on a new minor line, and a new minor line needs an incompatible change.
-   *Auto*: `scripts/check_minor_bump.py` (the `package` job, `auto-release.yml` and `release.yml`) compares the
-   public API with the newest older release tag and refuses a new minor or major line when
-   nothing was removed, renamed or narrowed; its message names the patch version to use. It
-   reads `__all__` of the public modules (parameters, fields, `Literal` members, methods, enum
-   members), the command-line options and sub-commands, the cells and capabilities of
-   `stages.yaml`, and the inputs, outputs and secrets of each reusable workflow. It cannot see
-   a stricter validator or a narrower type: declare such a change in the `## [X.Y.0]` section
-   of the CHANGELOG as a line `- **Incompatible**: <what an App changes>`. Run it on the committed
-   version bump (before that commit it reports no bump):
-   `uv run --no-project --with pyyaml python scripts/check_minor_bump.py`.
-   *Manual*: the rest.
-4. **Merged changes** — each pull request of the release passed CI and, for a change of
+3. **Merged changes** — each pull request of the release passed CI and, for a change of
    behavior, an independent review with no open high or middle finding. *Manual*.
-5. **Documents** — README and `docs/<module>.md` state only what the code does.
+4. **Documents** — README and `docs/<module>.md` state only what the code does.
    *Auto*: the public names and the links (guard test), the README examples
    (`tests/test_readme_examples.py`). *Manual*: each other sentence.
-6. **Tag** — merging the release pull request releases it: when `ci.yml` passes on the merge
+5. **Tag** — merging the release pull request releases it: when `ci.yml` passes on the merge
    commit, `auto-release.yml` tags it `vX.Y.Z` and publishes. Push the tag by hand only when no
    tag appears, or that job asks for it because GitHub refused its tag (#445); `release.yml` then
-   publishes. *Auto*: both refuse a commit that is not on the branch of its line
-   (`scripts/check_release_branch.sh`: `main`, or `release/X.Y` for an older line), and publish
-   the wheel, the Canary image, the testkit image and the App template. `release.yml` also
-   refuses a tag that is not `version`, or a commit without a green CI. CI checks that the Canary
-   image runs that SDK version, and the release tags that image. A second run keeps the release
-   and the image that exist: `scripts/registry_tag_digest.sh` reads the registry first, and the
-   job fails when the registry gives no clear answer.
-7. **Staging** — infra2 opens the pull request that pins its Canary slot to the release. The
-   same pull request moves the SDK lock of infra2 to the release (`from_dict(..., strict=False)`
-   strips legacy unknown/retired keys during rollback while `strict=True` / `delivery doctor`
-   validates authored manifests strictly). Merge it through the infra2 merge gate; after the Staging train,
-   `python -m tools.canary_verify --env staging --require-llm` must pass. infra2 holds the App
-   pins until then. A failure is fixed in a new patch release.
-
-## Maintenance lines
-
-An older minor line `X.Y` gets a patch release from its branch `release/X.Y` (#350), and only
-from it. The branch takes security fixes and the files that the Canary App of the line needs,
-nothing more. The ruleset `release lines` protects each `release/X.Y`: a pull request and the
-checks `test`, `extras-smoke` and `canary-todo` are required, and no force push or deletion is
-permitted. A line cut
-from v4.18.7 or older has no `scripts/bump_version.sh`: follow the checklist of its own branch.
-
-1. **Fix on `main` first** — merge the fix to `main` through a pull request, as for each change.
-2. **Branch** — when `release/X.Y` does not exist, make it from the newest tag `vX.Y.Z` of
-   the line. GitHub reads the workflows of the pushed commit, and a tag made before #350 has
-   the old ones. So the first pull request to the branch adds the release tooling of #350
-   and of #324 Slice 11: copy `scripts/check_release_branch.sh`,
-   `scripts/registry_tag_digest.sh` and `tests/test_release_workflow.py` from `main`
-   (`git checkout main -- <file>`), and apply only the workflow change of each of the two
-   commits (`git show <commit> -- .github/workflows | git apply -3`). Do not copy the
-   workflows whole: the CI jobs of `main` test extras that an older line does not have.
-3. **Cherry-pick** — open a pull request to `release/X.Y` with `git cherry-pick -x <sha>` of the
-   fix, and the patch increment of the release checklist (version, CHANGELOG section). CI runs
-   on the pull request and on the push to `release/X.Y`.
-4. **Tag** — steps 1 to 6 of the release checklist apply: `auto-release.yml` also tags the merge
-   commit on `release/X.Y` as `vX.Y.Z+1` after its green CI. For step 7, the Canary of line `X.Y` in infra2 deploys the patch, not the
-   Canary of the newest line ([infra2#2239](https://github.com/wangzitian0/infra2/issues/2239)). The release is not the latest GitHub release.
+   publishes. *Auto*: both refuse a commit that is not an ancestor of `origin/main`, and publish
+   the wheel, the Canary image, the testkit image and the App template as the latest GitHub
+   release. `release.yml` also refuses a tag that is not `version`, or a commit without a green
+   CI. CI checks that the Canary image runs that SDK version, and the release tags that image. A
+   second run keeps the release and the image that exist: `scripts/registry_tag_digest.sh` reads
+   the registry first, and the job fails when the registry gives no clear answer.
+6. **Staging** — infra2 opens the pull request that pins its Canary slot to the release and
+   moves the SDK lock of infra2 to the release. Merge it through the infra2 merge gate; after the
+   Staging train, `python -m tools.canary_verify --env staging --require-llm` must pass. infra2
+   holds the App pins until then. A failure is fixed in a new patch release.
 

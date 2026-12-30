@@ -10,7 +10,7 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra wh
 
 | Name | What it gives |
 |---|---|
-| `RuntimeHooksManifest` | The `runtime-hooks.manifest.json` of an App: `schema_version` (3), `service`, `artifacts_dir`, `required_env`, `optional_env`, `inherit`, `schema_check`, `checks`; `from_dict` / `from_file` reject a retired cell or an unknown key (`write` for `writes`) and name it; `strict=False` strips them, only to read a manifest that another repository wrote with another SDK version |
+| `RuntimeHooksManifest` | The `runtime-hooks.manifest.json` of an App: `schema_version` (3), `service`, `artifacts_dir`, `required_env`, `optional_env`, `inherit`, `schema_check`, `checks`; `from_dict` / `from_file` reject unknown keys (`write` for `writes`) and unknown cells and name them |
 | `CheckRow` | One check: `id`, `argv`, `needs`, `writes`, `report_only`, `accepts_scale`, `timeout_seconds`, `bootstrap`, `required_env`, `optional_env`, `checkout_lineage`, `cells` (explicit list or `{add, remove}`), `off`; `resolve_cells()` gives the cells where it runs |
 | `CELL_POLICIES` | The 10 active cells of `stages.yaml`, read only: `local.pre`, `ci.pre`, `preview.post`, `staging.{pre,operation,post}`, `prod.{pre,operation,post}`, and `scheduled_audit` |
 | `CellPolicy` | One cell: `stage`, `phase`, `stage_id`, `owner`, `check_list`, `trigger`, `budget_seconds`, `scale`, `enforcement`, `stop_on_fail`, `capabilities` |
@@ -22,11 +22,9 @@ after a deploy. No extra is needed; `check-schema` needs the `postgres` extra wh
 | `run_hook_process` | Executes one hook command in its own session (`start_new_session=True`), enforcing timeout/stall bounds and killing the process group on exit; returns `(exit_code, stdout, stderr, timeout_kind)`. An App does not import it. |
 
 Checks can declare an explicit `cells: [...]` list (which validates ownership, `writes` in `prod`,
-and cell capabilities directly) or `{add, remove}` overrides. Retired cell names
-(`local.operation`, `local.post`, `ci.operation`, `ci.post`, `preview.pre`, `preview.operation`)
-are rejected by every read (`delivery run`, `delivery doctor`, `check-hooks`, `check-schema
---manifest`, direct `CheckRow(...)`) and stripped only by an explicit `strict=False`, for a manifest
-that another repository wrote with another SDK version.
+and cell capabilities directly) or `{add, remove}` overrides. Unknown cell names are rejected by
+every read (`delivery run`, `delivery doctor`, `check-hooks`, `check-schema --manifest`, and direct
+`CheckRow(...)`).
 
 ## Report-only checks
 

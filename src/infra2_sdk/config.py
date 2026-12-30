@@ -32,7 +32,6 @@ from infra2_sdk._core import (
 )
 
 _MANIFEST_CONTRACT_VERSION: Final[int] = 3
-_RETIRED_ENV_NAMES: Final[frozenset[str]] = frozenset({"app_env", "image_tag", "service_name"})
 
 
 def _check_shared_env(manifest: EnvironmentManifest) -> list[str]:
@@ -44,8 +43,6 @@ def _check_shared_env(manifest: EnvironmentManifest) -> list[str]:
 
     issues: list[str] = []
     for fld in manifest.fields:
-        if fld.env.lower() in _RETIRED_ENV_NAMES:
-            issues.append(f"{fld.env}: retired environment variable name")
         if not ENV_NAME_RE.fullmatch(fld.env):
             issues.append(f"{fld.env}: must be uppercase POSIX identifier")
         matched = canonical_by_lower.get(fld.env.lower())
@@ -153,37 +150,20 @@ class EnvironmentManifest(ContractModel):
         return canonical_sha256(lines)
 
     @classmethod
-    def _strip_unknown_fields(cls, raw: Mapping[str, Any]) -> dict[str, Any]:
-        top = {k: v for k, v in raw.items() if k in cls.model_fields}
-        raw_fields = top.get("fields")
-        if isinstance(raw_fields, Sequence) and not isinstance(raw_fields, str | bytes):
-            allowed = set(_EnvironmentField.model_fields)
-            top["fields"] = [
-                {fk: fv for fk, fv in item.items() if fk in allowed}
-                if isinstance(item, Mapping)
-                else item
-                for item in raw_fields
-            ]
-        return top
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, Any], *, strict: bool = True) -> EnvironmentManifest:
+    def from_dict(cls, raw: Mapping[str, Any]) -> EnvironmentManifest:
         """Validate an environment manifest mapping.
 
-        An unknown key is an error, so a misspelled key fails where it is read. ``strict=False``
-        strips unknown keys: use it only to read a manifest that another repository wrote with
-        another SDK version.
+        An unknown key is an error, so a misspelled key fails where it is read.
         """
         if not isinstance(raw, Mapping):
             raise ValueError(f"{cls.__name__} requires a mapping")
-        data = raw if strict else cls._strip_unknown_fields(raw)
-        return cls.model_validate(data)
+        return cls.model_validate(raw)
 
     @classmethod
-    def from_file(cls, path: str | Path, *, strict: bool = True) -> EnvironmentManifest:
+    def from_file(cls, path: str | Path) -> EnvironmentManifest:
         """Load and validate an environment manifest file (see ``from_dict``)."""
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls.from_dict(raw, strict=strict)
+        return cls.from_dict(raw)
 
     @classmethod
     def from_model(
