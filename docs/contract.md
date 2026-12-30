@@ -43,7 +43,7 @@ The SDK reads these `runtime_identity` variables (defined in
 | `RELEASE_ID` | `false` | Unique identifier of the deployed release. |
 | `INFRA_SERVICE_ID` | `false` | Stable identifier of the running service instance. |
 | `GITHUB_ACTIONS` | `false` | Set to `true` inside GitHub Actions runs to map `ci`/`test` to `github_ci`. |
-| `FORWARDED_ALLOW_IPS` | `false` | Comma-separated proxy IPs, CIDRs, hostnames, or `*` trusted to supply `X-Forwarded-For` (default empty: trust no proxy). |
+| `FORWARDED_ALLOW_IPS` | `false` | Comma-separated proxy IPs, CIDRs, hostnames, or `*` trusted to supply `X-Forwarded-For` and `X-Forwarded-Proto` (default `127.0.0.1,::1` when unset; `""` trusts no proxy). |
 
 Canonical `ENVIRONMENT` values accepted by `resolve_tier`:
 
