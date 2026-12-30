@@ -2,6 +2,27 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Removed
+
+- **Incompatible**: there is one release line, `main`, and no compatibility promise (README
+  "Versions"). The `release/X.Y` maintenance lines and the rule that a removal starts a new minor
+  line are gone: an App takes a fix by moving its pin to a new release, and reads the
+  `**Incompatible**` lines between its pin and that release (#510).
+- **Incompatible**: `EnvironmentManifest.from_dict` / `from_file` take no `strict` argument. An
+  App passes none; a manifest with an unknown key is refused.
+- **Incompatible**: `RuntimeHooksManifest.from_dict` / `from_file` take no `strict` argument. An
+  App passes none; a manifest with an unknown key or cell is refused, and nothing is stripped.
+- **Incompatible**: `app-release-tag.yml` has no input `evidence` (`--evidence` and
+  `--ledger-url` of `scripts/app_release_tag.py`): the `delivery-ledger` Preview verdict of
+  infra2 is not read. An App deletes the input; its tag is cut on green push CI runs of `main`,
+  and its job grants `actions: read`.
+- **Incompatible**: `app-release-tag.yml` has no input `app` (`--app` of
+  `scripts/app_release_tag.py`). An App deletes the input.
+- `validate_offline()` and `assert_env` no longer refuse the variable names `APP_ENV`,
+  `IMAGE_TAG` and `SERVICE_NAME`. An App changes nothing.
+
 ## [4.19.3] - 2026-12-30
 
 ### Added

@@ -20,7 +20,7 @@ The `infra2-sdk` repository owns the public code contract between `infra2` and d
 2. **One source per fact and Manifest v3 supply chain (P2):** `EnvironmentManifest` (`contract_version == 3`) holds the application variable schema with platform supply metadata kept in `infra2`. Cross-repository generic libraries across 10 modules (`config`, `telemetry`, `analytics`, `http`, `service`, `storage`, `auth`, `llm`, `delivery`, `testkit`) live here so applications do not duplicate infrastructure logic. `LlmSettings.from_env()` reads `LLM_*_MODEL` roles directly from `shared_env.yaml` with no hardcoded model defaults.
 3. **Public surface with a caller (P3):** Each public name that a module defines is in `__all__`, and each name in `__all__` is imported by a module of `canary/todo`. A name that only `infra2` uses is in the exception table of `tests/test_architecture_guards.py`, with its reason. Prefix internal helpers with `_`.
 4. **Locked environment reads and bidirectional guards (P4):** `tests/test_config.py` and `tests/test_architecture_guards.py` guard `RuntimeEnvKey` 1:1 parity with `shared_env.yaml` (including `PORT`), package exports, lazy imports, black-box public-surface-only tests, and the documents: each public name is in `docs/<module>.md`, and the README links match the code. Keep `README.md` and `docs/<module>.md` accurate.
-5. **Pragmatic compatibility and release hygiene (P5):** Runtime and schema contracts subclass `ContractModel` (`_core.py`); keep additive config/field changes backwards-compatible where consumers depend on them. Do not add compatibility shims for unused symbols. A change under `src/infra2_sdk/` does not need a release. A release PR is what `scripts/bump_version.sh` writes, checked by the release checklist of `CONTRIBUTING.md`.
+5. **No compatibility promise, and release hygiene (P5):** Runtime and schema contracts subclass `ContractModel` (`_core.py`). A removal waits for no consumer: each App is pinned and adapts in the pull request that moves its pin. Delete the predecessor in full, with no shim, alias or tolerant read, and name it in `CHANGELOG.md` as `- **Incompatible**:`. A change under `src/infra2_sdk/` does not need a release. A release PR is what `scripts/bump_version.sh` writes, checked by the release checklist of `CONTRIBUTING.md`.
 
 ## Reference Apps
 
@@ -41,7 +41,7 @@ New code and review follow these four rules (`infra2-sdk#413`):
 
 - Unresolved review findings weighted by literal `severity: <level>` tags (`>= 1.0` blocks merge; `cornerstone` `prr` skill).
 - Required CI jobs in `.github/workflows/ci.yml` (`test` across Python 3.11–3.13, `package`, `extras-smoke` across `core`, `telemetry`, `http`, `fastapi`, `postgres`, `redis`, `s3`, `auth`, `llm`, `all`, `canary-todo`, and `starter-copy`) must pass on the current `head SHA`. The `testkit` job also runs, and the `main` ruleset does not require it.
-- Merging to `main` is Stage 1 (Code Landed). The agent merges a release pull request when a consumer needs the change. After the green CI of the merge commit, `.github/workflows/auto-release.yml` tags it `vX.Y.Z` and publishes the release with no approval (`CONTRIBUTING.md`, release checklist step 6).
+- Merging to `main` is Stage 1 (Code Landed). The agent merges a release pull request when a consumer needs the change. After the green CI of the merge commit, `.github/workflows/auto-release.yml` tags it `vX.Y.Z` and publishes the release with no approval (`CONTRIBUTING.md`, release checklist step 5).
 
 ## Load on demand
 

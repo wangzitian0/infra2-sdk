@@ -1150,6 +1150,13 @@ def test_ci_evidence_picks_newest_green_commit_and_ignores_self_workflow(app, mo
     assert (result["action"], result["tag"], result["commit"]) == ("tagged", "v0.3.2", app["c2"])
 
 
+def test_ci_evidence_ignores_a_run_of_another_branch(app, monkeypatch) -> None:
+    _mock_runs_api(
+        monkeypatch, {app["c2"]: {"workflow_runs": [_ci_run(app["c2"], branch="feat/x")]}}
+    )
+    assert art.read_ci_verdicts_from_api("o/app", "main", "tok", [app["c2"]]) == {}
+
+
 def test_ci_evidence_fails_closed_on_http_or_malformed_payload(monkeypatch) -> None:
     def http_500(request, timeout=30):
         raise _http_error(500)

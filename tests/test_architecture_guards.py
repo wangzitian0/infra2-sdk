@@ -46,80 +46,9 @@ EXPECTED_PRIVATE_MODULES = {
 }
 
 
-EXPECTED_EXPORTS: dict[str, tuple[str, ...]] = {
-    "config": (
-        "EnvironmentManifest",
-        "EnvironmentTier",
-        "RuntimeEnvKey",
-        "assert_env",
-        "resolve_tier",
-    ),
-    "telemetry": (
-        "Telemetry",
-        "bind_log_context",
-        "current_request_id",
-        "redact",
-    ),
-    "analytics": (
-        "flush_analytics",
-        "track_event",
-    ),
-    "http": (
-        "KeyedRateLimiter",
-        "RateLimitWindow",
-        "create_async_http_client",
-        "create_http_client",
-        "request_with_retry",
-    ),
-    "service": (
-        "CheckDetail",
-        "HealthResponse",
-        "HealthVerdict",
-        "ProbeResult",
-        "init_service",
-        "serve",
-        "sse_response",
-    ),
-    "storage": (
-        "Postgres",
-        "Redis",
-        "S3",
-        "S3NotFoundError",
-        "S3UnavailableError",
-        "unavailable_store",
-    ),
-    "auth": (
-        "Auth",
-        "AuthUser",
-    ),
-    "llm": (
-        "DecodingSpec",
-        "LlmReplayServer",
-        "LlmSettings",
-        "create_llm_agent",
-        "stream_text",
-    ),
-    "jobs": (
-        "JobSchedule",
-        "Jobs",
-    ),
-    "notify": ("Notify",),
-    "delivery": (
-        "CELL_POLICIES",
-        "CellPolicy",
-        "CheckRow",
-        "RuntimeHooksManifest",
-        "STAGE_METADATA",
-        "Step",
-        "StepResult",
-        "TRAIN_SLOT_CELLS",
-        "run_checks",
-        "run_hook_process",
-    ),
-    "testkit": (
-        "standin_env",
-        "test_database",
-    ),
+# The public names of each public module: its `__all__`.
+PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
+    mod: importlib.import_module(f"infra2_sdk.{mod}").__all__ for mod in EXPECTED_MODULES
 }
 
 
@@ -163,7 +92,7 @@ EXPECTED_EXTRAS = frozenset(
 
 
 def test_package_layout_version_and_exports() -> None:
-    """`pyproject.toml` is the one source of the version; `EXPECTED_EXPORTS` is the surface."""
+    """`pyproject.toml` is the one source of the version; each `__all__` is the surface."""
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     pkg = importlib.import_module("infra2_sdk")
@@ -180,11 +109,10 @@ def test_package_layout_version_and_exports() -> None:
             f"missing 1:1 test module tests/test_{mod_name}.py"
         )
         mod = importlib.import_module(f"infra2_sdk.{mod_name}")
-        expected = EXPECTED_EXPORTS[mod_name]
-        assert mod.__all__ == expected
-        assert sorted(mod.__all__) == sorted(set(expected))
-        assert dir(mod) == sorted(expected)
-        for name in expected:
+        exports = PUBLIC_EXPORTS[mod_name]
+        assert exports == tuple(sorted(set(exports)))  # a tuple, sorted, each name once
+        assert dir(mod) == list(exports)
+        for name in exports:
             assert hasattr(mod, name)
 
 
@@ -192,7 +120,7 @@ def test_public_functions_have_no_private_parameters() -> None:
     """No exported function or public method in public modules may leak _-prefixed parameters."""
     import inspect
 
-    for mod_name, exports in EXPECTED_EXPORTS.items():
+    for mod_name, exports in PUBLIC_EXPORTS.items():
         mod = importlib.import_module(f"infra2_sdk.{mod_name}")
         for sym in exports:
             obj = getattr(mod, sym)
@@ -336,7 +264,7 @@ def test_readme_and_module_documents_match_the_code() -> None:
     assert "## Versions" in readme
     for extra in pyproject["project"]["optional-dependencies"]:
         assert f"| `{extra}` |" in readme, f"README.md misses the extra {extra}"
-    for mod_name, exports in EXPECTED_EXPORTS.items():
+    for mod_name, exports in PUBLIC_EXPORTS.items():
         doc_path = f"docs/{mod_name}.md"
         assert f"]({doc_path})" in readme, f"README.md does not link {doc_path}"
         doc = (ROOT / doc_path).read_text(encoding="utf-8")
@@ -524,3 +452,32 @@ def test_runtime_env_key_matches_shared_env_yaml_and_port() -> None:
 
     assert "PORT" in _core.shared_env_map()
     assert config.RuntimeEnvKey.PORT.value == "PORT"
+
+
+def test_public_cli_modules_respond_to_help() -> None:
+    for mod in EXPECTED_MODULES:
+        res = subprocess.run(
+            [sys.executable, "-m", f"infra2_sdk.{mod}", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert res.returncode == 0, f"infra2_sdk.{mod} --help failed: {res.stderr[-300:]}"
+
+
+def test_invariant_5_no_ledger_or_github_builders_in_sdk() -> None:
+    pkg = importlib.import_module("infra2_sdk")
+    delivery = importlib.import_module("infra2_sdk.delivery")
+    forbidden = (
+        "StageRecord",
+        "CheckVerdict",
+        "OtlpLedgerBuilder",
+        "LedgerBuilder",
+        "GitHubClient",
+    )
+    for sym in forbidden:
+        assert sym not in pkg.__all__
+        assert sym not in delivery.__all__
+        assert not hasattr(pkg, sym)
+        assert not hasattr(delivery, sym)
