@@ -708,6 +708,9 @@ def _build(
         token = extract_bearer(request)
         return token is not None and token.startswith(_API_KEY_PREFIX)
 
+    def request_session_token(request: Request) -> str | None:
+        return extract_bearer(request) if has_bearer(request) else request.cookies.get(cookie_name)
+
     class Moved(HTTPException):
         """The password changed since it was read: what was read is not the password now."""
 
@@ -1152,8 +1155,12 @@ def _build(
             await super().on_after_login(user, request, response)
 
         async def on_after_reset_password(self, user: Any, request: Any = None) -> None:
+            # Revoke before (so Redis outages cannot leave pre-existing keys live or wipe
+            # sessions on PG commit failure), end sessions with no DB lock held, then revoke
+            # again to sweep any key created before end_all finished.
             await revoke_all_api_keys(user.id)
-            await (await sessions()).end_all(user.id)  # whoever was signed in is not now
+            await (await sessions()).end_all(user.id)
+            await revoke_all_api_keys(user.id)
             _event("password_reset", user.id)
             await super().on_after_reset_password(user, request)
 
@@ -1325,6 +1332,21 @@ def _build(
                 client, lifetime_seconds=session_seconds, key_prefix=f"{prefix}session:"
             )
             self.listed = f"{prefix}sessions:"
+
+        async def is_active_token(self, token: str | None, user: Any) -> bool:
+            if not token or token.startswith(_API_KEY_PREFIX):
+                return False
+            try:
+                held = await self.redis.get(f"{self.key_prefix}{token}")
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
+                raise unavailable(exc) from None
+            if held is None:
+                return False
+            value = held.decode() if isinstance(held, bytes) else held
+            user_id, _, mark = value.partition(" ")
+            return user_id == str(user.id) and mark == _mark(user)
 
         async def read_token(self, token: str | None, user_manager: Any) -> Any:
             # Personal API keys must never be accepted or looked up as sessions.
@@ -2081,9 +2103,12 @@ def _build(
 
     @dual_router.post("/logout-all", status_code=204, response_model=None)
     async def sign_out_everywhere(request: Request, user: Signed, stored: Stored) -> Any:
-        # Revoke API keys in Postgres before Redis so a Redis failure cannot leave keys active.
+        # Commit key revocations before Redis (so Redis failure cannot leave keys active and PG
+        # failure cannot wipe sessions), end sessions with no DB lock held, then revoke once more
+        # so any key committed before end_all finished is revoked before 204 returns.
         await revoke_all_api_keys(user.id)
         await stored.end_all(user.id)
+        await revoke_all_api_keys(user.id)
         _event("signed_out_everywhere", user.id)
         if has_bearer(request):
             return fastapi.Response(status_code=204)
@@ -2138,8 +2163,9 @@ def _build(
 
     @api_key_router.post("/api-keys", status_code=201, response_model=ApiKeyCreated)
     async def create_api_key(
-        payload: ApiKeyCreate, request: Request, user: Signed
+        payload: ApiKeyCreate, request: Request, user: Signed, stored: Stored
     ) -> ApiKeyCreated:
+        caller_token = request_session_token(request)
         known = await confirmed(request, user, payload.password)
         now = datetime.now(UTC)
         expires = (
@@ -2164,7 +2190,7 @@ def _build(
         try:
             async with database()() as session:
                 # Lock the account row and re-check state to close the TOCTOU window
-                # against concurrent password change, disable, or delete.
+                # against concurrent password change, disable, delete, or logout-all.
                 held = (
                     await session.execute(
                         sql.select(Account).where(Account.id == user.id).with_for_update()
@@ -2175,6 +2201,8 @@ def _build(
                     or not held.is_active
                     or held.hashed_password != known.hashed_password
                 ):
+                    raise HTTPException(401, detail="Unauthorized")
+                if not await stored.is_active_token(caller_token, held):
                     raise HTTPException(401, detail="Unauthorized")
                 session.add(key_row)
                 await session.commit()
