@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 from infra2_sdk._core import ContractModel, redact_value, require_optional
 from infra2_sdk.http import KeyedRateLimiter
@@ -46,6 +46,8 @@ _API_KEY_PREFIX = "i2k_"
 _API_KEY_DISPLAY_CHARS = 8
 _API_KEY_NAME_MAX = 80
 _API_KEY_SCOPE_MAX = 256
+_UTC_MIN = datetime(1970, 1, 1, tzinfo=UTC)
+_UTC_MAX = datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
 # A password hash is slow on purpose and takes 64 MiB: this many run at once.
 _HASH_THREADS = 2
 _REGISTRATION = ("open", "first", "closed")
@@ -100,10 +102,11 @@ class Auth:
     ``registration`` is who may sign up: anyone (``open``), only while there is no account
     (``first``), or nobody (``closed``). ``login_limit`` counts attempts for one email from one
     client address, ``account_login_limit`` counts attempts for one email across all client
-    addresses, ``register_limit`` for one client address, in the notation of the ``limits``
-    package. ``client_address`` names the caller; the default is the peer of the connection, which
-    behind a proxy is the proxy unless uvicorn is told to trust it. ``hooks`` is a class with
-    methods of the library's ``UserManager``, such as ``on_before_delete``.
+    addresses (or ``None`` to turn it off), ``register_limit`` for one client address, in the
+    notation of the ``limits`` package. ``client_address`` names the caller; the default is the
+    peer of the connection, which behind a proxy is the proxy unless uvicorn is told to trust it.
+    ``hooks`` is a class with methods of the library's ``UserManager``, such as
+    ``on_before_delete``.
     """
 
     def __init__(
@@ -117,7 +120,7 @@ class Auth:
         cookie_name: str = "session",
         registration: str = "open",
         login_limit: str = "10/5minutes",
-        account_login_limit: str = "30/5minutes",
+        account_login_limit: str | None = "30/5minutes",
         register_limit: str = "20/hour",
         client_address: Callable[[Any], str] | None = None,
         hooks: type | None = None,
@@ -203,6 +206,15 @@ def _is_text(value: str) -> bool:
     return not any("\ud800" <= char <= "\udfff" for char in value)
 
 
+def _is_missing_api_keys_table(exc: BaseException) -> bool:
+    """True when a database error reports that the ``api_keys`` table does not exist yet."""
+    orig = getattr(exc, "orig", None)
+    orig_text = str(orig).lower() if orig is not None else str(exc).lower()
+    if getattr(orig, "sqlstate", None) == "42P01" and "api_keys" in orig_text:
+        return True
+    return "no such table: api_keys" in orig_text
+
+
 def _mark(user: Any) -> str:
     """Changes with the password. A session holds it, so a change ends every earlier session."""
     return hashlib.sha256(user.hashed_password.encode()).hexdigest()[:32]
@@ -281,7 +293,7 @@ def _build(
     cookie_name: str,
     registration: str,
     login_limit: str,
-    account_login_limit: str,
+    account_login_limit: str | None,
     register_limit: str,
     client_address: Callable[[Any], str],
     hooks: type | None,
@@ -304,7 +316,8 @@ def _build(
     Depends, HTTPException, Request = fastapi.Depends, fastapi.HTTPException, fastapi.Request
     Account, ApiKey = _tables()
     _rate(login_limit)
-    _rate(account_login_limit)
+    if account_login_limit:
+        _rate(account_login_limit)
     _rate(register_limit)
 
     def extract_bearer(request: Any) -> str | None:
@@ -464,6 +477,15 @@ def _build(
                     .values(revoked_at=now)
                 )
                 await session.commit()
+        except (sql_errors.OperationalError, sql_errors.ProgrammingError) as exc:
+            if _is_missing_api_keys_table(exc):
+                _LOGGER.warning(
+                    "api_keys table missing; skipped API key revocation for user=%s", user_id
+                )
+                return
+            if not _is_unavailable(exc):
+                raise
+            raise unavailable(exc, resolve_db_url()) from None
         except Exception as exc:
             if not _is_unavailable(exc):
                 raise
@@ -513,26 +535,39 @@ def _build(
         async def update(self, user: Any, update_dict: dict[str, Any]) -> Any:
             changing_password = "hashed_password" in update_dict
             disabling = update_dict.get("is_active") is False
-            if changing_password:  # a change, a reset or a newer hash
+            if changing_password or disabling:
                 read = user.hashed_password
-                # The row is locked until the write is committed. FOR NO KEY UPDATE: a row of the
-                # App that names the account can still be added meanwhile.
+                # The row is locked until the write is committed. FOR NO KEY UPDATE serializes
+                # against concurrent FOR UPDATE (e.g. create_api_key) and other updates while
+                # letting the App insert rows that reference this account.
                 lock = self.session.get(
                     Account, user.id, with_for_update={"key_share": True}, populate_existing=True
                 )
                 held = await self._guard(lock)
-                if held is None or held.hashed_password != read:
-                    raise Moved()
+                if changing_password:
+                    if held is None or held.hashed_password != read:
+                        raise Moved()
+                elif held is None:
+                    raise users.exceptions.UserNotExists()
                 user = held
             try:
                 if api_keys and (disabling or (changing_password and not self.upgrading_hash)):
-                    await self._guard(
-                        self.session.execute(
-                            sql.update(ApiKey)
-                            .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
-                            .values(revoked_at=datetime.now(UTC))
+                    try:
+                        async with self.session.begin_nested():
+                            await self._guard(
+                                self.session.execute(
+                                    sql.update(ApiKey)
+                                    .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
+                                    .values(revoked_at=datetime.now(UTC))
+                                )
+                            )
+                    except (sql_errors.OperationalError, sql_errors.ProgrammingError) as exc:
+                        if not _is_missing_api_keys_table(exc):
+                            raise
+                        _LOGGER.warning(
+                            "api_keys table missing; skipped API key revocation for user=%s",
+                            user.id,
                         )
-                    )
                 return await self._guard(super().update(user, update_dict))
             except sql_errors.IntegrityError as exc:
                 raise refused_by_table(exc) from None
@@ -662,7 +697,8 @@ def _build(
                 else:  # on a hashing thread, so that few connections are open for this at once
                     email = await off_loop(lambda on_thread: on_thread.user_db.folded(email))
                 attempt = await spend(login_limit, "login", email, client_address(self.request))
-                account_attempt = await spend(account_login_limit, "login_account", email)
+                if account_login_limit:
+                    account_attempt = await spend(account_login_limit, "login_account", email)
             user = await off_loop(lambda on_thread: on_thread.authenticate(credentials))
             if user is None or not user.is_active:  # a disabled account keeps the count
                 _event("sign_in_failed", None if user is None else user.id)
@@ -670,7 +706,7 @@ def _build(
             if attempt is not None:  # the right password: earlier mistakes count no more
                 try:
                     await limiter("login", login_limit).async_clear(f"login/{attempt}")
-                    if account_attempt is not None:
+                    if account_attempt is not None and account_login_limit:
                         await limiter("login_account", account_login_limit).async_clear(
                             f"login_account/{account_attempt}"
                         )
@@ -959,10 +995,12 @@ def _build(
     )
     router.include_router(cookie_router)
 
-    # Bearer endpoints never accept ambient cookies, so cross-origin clients may call them directly.
+    # Refuse cross-site browser requests (no Bearer header) before authenticate() counts them;
+    # non-browser clients (no Sec-Fetch-Site/Origin) and Bearer calls still pass.
     router.include_router(
         auth_router.get_auth_router(bearer_backend, manager, bearer_authenticator),
         prefix="/bearer",
+        dependencies=[Depends(same_origin_or_bearer)],
     )
 
     dual_router = fastapi.APIRouter(dependencies=[Depends(same_origin_or_bearer)])
@@ -976,19 +1014,32 @@ def _build(
     Managed = Annotated[Any, Depends(manager)]
     Stored = Annotated[Any, Depends(sessions)]
 
-    async def confirmed(accounts: Any, user: Any, password: str) -> Any:
+    async def confirmed(request: Request, user: Any, password: str) -> Any:
         """The account, if ``password`` is its password: a session alone does not do what cannot
-        be undone. Counted like a sign-in."""
-        form = forms.OAuth2PasswordRequestForm(username=user.email, password=password)
-        if (found := await accounts.authenticate(form)) is None:
+        be undone. Counted in its own signed-in bucket so outsider sign-in failures cannot lock
+        out an active session."""
+        confirm_attempt = await spend(login_limit, "confirm", str(user.id), client_address(request))
+        if not (_is_text(user.email) and _is_text(password)):
+            _event("confirm_failed", user.id)
             raise HTTPException(400, detail="Wrong password")
+        form = forms.OAuth2PasswordRequestForm(username=user.email, password=password)
+        found = await off_loop(lambda on_thread: on_thread.authenticate(form))
+        if found is None or not found.is_active:
+            _event("confirm_failed", user.id)
+            raise HTTPException(400, detail="Wrong password")
+        try:
+            await limiter("confirm", login_limit).async_clear(f"confirm/{confirm_attempt}")
+        except Exception as exc:
+            if not _is_unavailable(exc):
+                raise
+            raise unavailable(exc) from None
         return found
 
     @dual_router.post("/me/password", status_code=204, response_model=None)
     async def change_password(
         change: NewPassword, request: Request, user: Signed, accounts: Managed, stored: Stored
     ) -> Any:
-        known = await confirmed(accounts, user, change.old_password)
+        known = await confirmed(request, user, change.old_password)
         try:
             await accounts.validate_password(change.new_password, user)
         except users.InvalidPasswordException as exc:
@@ -1022,7 +1073,7 @@ def _build(
     async def delete_me(
         proof: Password, request: Request, user: Signed, accounts: Managed, stored: Stored
     ) -> Any:
-        await confirmed(accounts, user, proof.password)
+        await confirmed(request, user, proof.password)
         await accounts.delete(user, request)  # the library: on_before_delete, on_after_delete
         await stored.end_all(user.id)
         if has_bearer(request):
@@ -1038,6 +1089,21 @@ def _build(
             scope: _ApiKeyScope = None
             expires_at: datetime | None = None
             password: str = Field(repr=False)
+
+            @field_validator("expires_at")
+            @classmethod
+            def _validate_expires_at(cls, value: datetime | None) -> datetime | None:
+                if value is None:
+                    return None
+                try:
+                    utc_val = (
+                        value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+                    )
+                except (OverflowError, ValueError, OSError) as exc:
+                    raise ValueError("expires_at is out of range") from exc
+                if not (_UTC_MIN <= utc_val <= _UTC_MAX):
+                    raise ValueError("expires_at is out of range")
+                return utc_val
 
         class ApiKeyRead(ContractModel):
             id: uuid.UUID
@@ -1069,13 +1135,13 @@ def _build(
 
         @api_key_router.post("/api-keys", status_code=201, response_model=ApiKeyCreated)
         async def create_api_key(
-            payload: ApiKeyCreate, user: Signed, accounts: Managed
+            payload: ApiKeyCreate, request: Request, user: Signed
         ) -> ApiKeyCreated:
             expires = _as_utc(payload.expires_at)
             now = datetime.now(UTC)
             if expires is not None and expires <= now:
                 raise HTTPException(400, detail="expires_at must be in the future")
-            known = await confirmed(accounts, user, payload.password)
+            known = await confirmed(request, user, payload.password)
             raw_key = f"{_API_KEY_PREFIX}{secrets.token_urlsafe(32)}"
             prefix = raw_key[: len(_API_KEY_PREFIX) + _API_KEY_DISPLAY_CHARS]
             key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
