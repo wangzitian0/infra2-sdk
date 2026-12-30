@@ -22,7 +22,9 @@ from pydantic import Field, field_validator, model_validator
 from infra2_sdk._core import (
     ContractModel,
     merged_log_context,
+    missing_shared_env_requirements,
     require_optional,
+    required_shared_env_group_base,
     sanitize_headers,
     shared_env_contract,
     validate_http_url,
@@ -93,23 +95,23 @@ class LlmSettings(ContractModel):
     def from_env(cls, environ: Mapping[str, str] | None = None, **overrides: Any) -> LlmSettings:
         """Build ``LlmSettings`` strictly from canonical ``shared_env.yaml`` LLM variables."""
         env = os.environ if environ is None else environ
-        llm_keys = {str(e["name"]) for e in shared_env_contract()["groups"]["llm"]}
+        llm_keys = tuple(str(e["name"]) for e in shared_env_contract()["groups"]["llm"])
         attr_to_key = {k.removeprefix("LLM_").lower(): k for k in llm_keys}
-        if "provider" in attr_to_key and not (
-            overrides.get("provider") or (env.get(attr_to_key["provider"]) or "").strip()
-        ):
-            raise ValueError(f"{attr_to_key['provider']} is required")
-        if "api_key" in attr_to_key and not (
-            overrides.get("api_key") or (env.get(attr_to_key["api_key"]) or "").strip()
-        ):
-            raise ValueError(f"{attr_to_key['api_key']} is required")
-        values: dict[str, Any] = {}
+        eff_env: dict[str, str] = {}
         for attr, key in attr_to_key.items():
             if attr in overrides and overrides[attr] is not None:
-                continue
-            raw = env.get(key)
-            if isinstance(raw, str) and raw.strip():
-                values[attr] = raw.strip()
+                eff_env[key] = str(overrides[attr])
+            else:
+                raw = env.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    eff_env[key] = raw.strip()
+        if missing := missing_shared_env_requirements(eff_env, groups=("llm",)):
+            raise ValueError(f"{missing[0]} is required")
+        if not any(v.strip() for v in eff_env.values()) and (
+            base := required_shared_env_group_base("llm")
+        ):
+            raise ValueError(f"{base[0]} is required")
+        values = {attr: eff_env[key] for attr, key in attr_to_key.items() if key in eff_env}
         values.update({k: v for k, v in overrides.items() if v is not None})
         return cls(**values)
 

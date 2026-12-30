@@ -188,6 +188,16 @@ def test_llm_settings_from_env_and_decoding_spec_validation() -> None:
         LlmSettings.from_env({})
     with pytest.raises(ValueError, match="LLM_API_KEY"):
         LlmSettings.from_env({"LLM_PROVIDER": "zai"})
+    with pytest.raises(ValueError, match="LLM_PROVIDER"):
+        LlmSettings.from_env({"LLM_API_KEY": "sk-only"})
+    with pytest.raises(ValueError, match="LLM_PROVIDER"):
+        LlmSettings.from_env({"LLM_SMALL_MODEL": "glm-5.3-flash"})
+    with pytest.raises(ValueError, match="LLM_BASE_URL"):
+        LlmSettings.from_env({"LLM_PROVIDER": "openai-compatible", "LLM_API_KEY": "k"})
+    with pytest.raises(ValueError, match="LLM_BASE_URL"):
+        LlmSettings.from_env({"LLM_PROVIDER": "OPENAI-COMPATIBLE", "LLM_API_KEY": "k"})
+    with pytest.raises(ValueError, match="LLM_API_KEY"):
+        LlmSettings.from_env({"LLM_PROVIDER": "zai", "LLM_API_KEY": "k"}, api_key="   ")
     with pytest.raises(ValueError, match="LLM provider"):
         LlmSettings(provider="   ", api_key="k")
     with pytest.raises(ValueError, match="unsupported LLM provider"):
