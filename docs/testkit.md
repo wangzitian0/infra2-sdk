@@ -260,6 +260,29 @@ In a sandbox with no container runtime, only tests that need no stand-in run:
   cases in `tests/test_auth.py`, `canary/todo/journeys/`, `canary/todo/stack_check.py`,
   `scripts/starter_copy_check.sh`, and `devcontainer up` / `devcontainer exec`.
 
+## Ephemeral sandboxes
+
+Run multiple isolated stand-in environments on the same machine without port collisions, with
+automatic expiration labels:
+
+```bash
+python -m infra2_sdk.testkit sandbox up postgres redis --id sbx-a --ttl 2h --json
+python -m infra2_sdk.testkit sandbox env --id sbx-a
+python -m infra2_sdk.testkit sandbox list --json
+python -m infra2_sdk.testkit sandbox down --id sbx-a
+python -m infra2_sdk.testkit sandbox reap
+```
+
+- Each sandbox runs as its own Compose project (`infra2-sandbox-<id>`), allocates collision-free
+  host ports, sets `ENVIRONMENT=sandbox`, and stamps containers, networks, and volumes with
+  `com.infra2_sdk.sandbox.{id,created_at,expires_at,public_host}` labels (default TTL `2h`).
+- `sandbox down` and `sandbox reap` remove containers, networks, and volumes by label, so expired
+  sandboxes are cleaned up even after their working directory has been deleted.
+- Pass `--bind-host` (or `TESTKIT_BIND_HOST`, default `127.0.0.1`), `--public-host` (or
+  `TESTKIT_PUBLIC_HOST`), and `--cors-origin` (or `TESTKIT_CORS_ORIGINS` / `TESTKIT_CORS_ORIGIN`)
+  when a remote browser reaches a sandbox through a private network or reverse proxy. Bare `*`
+  origins are ignored; exact origins and `<scheme>://<host>:*` port wildcards are accepted.
+
 ## In CI
 
 ```yaml

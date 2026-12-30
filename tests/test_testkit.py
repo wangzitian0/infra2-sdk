@@ -87,6 +87,26 @@ def test_openpanel_takes_the_event_of_the_sdk_and_refuses_a_broken_one() -> None
         assert exc.value.code == 404
         assert exc.value.headers.get("Access-Control-Allow-Origin") is None
 
+    with receiver(
+        "openpanel",
+        TESTKIT_OPENPANEL_CLIENT_ID="c1",
+        TESTKIT_CORS_ORIGINS="*,https://sbx.example.test,http://100.64.0.1:*",
+    ) as url:
+        for allowed_origin in ("https://sbx.example.test", "http://100.64.0.1:3000"):
+            req = urllib.request.Request(
+                f"{url}/track", method="OPTIONS", headers={"Origin": allowed_origin}
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                assert resp.status == 204
+                assert resp.headers.get("Access-Control-Allow-Origin") == allowed_origin
+        evil_req = urllib.request.Request(
+            f"{url}/track", method="OPTIONS", headers={"Origin": "https://evil.example"}
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(evil_req, timeout=10)
+        assert exc.value.code == 404
+        assert exc.value.headers.get("Access-Control-Allow-Origin") is None
+
     with receiver("otlp") as otlp_url:
         req = urllib.request.Request(
             f"{otlp_url}/signals", headers={"Origin": "http://localhost:3000"}
@@ -735,6 +755,7 @@ def test_devenv_env_defaults_match_testkit_app_and_devcontainers_avoid_copies() 
     # infra2_sdk.notify line splitting.
     assert set(devenv_env) == (set(x_settings) - {"NOTIFY_URLS"}) | {"NO_PROXY"}
     overrides = {
+        "ENVIRONMENT": "local_test",
         "S3_PUBLIC_ENDPOINT": "http://127.0.0.1:29000",
         "OPENPANEL_CLIENT_ID": "testkit-client",
         "LLM_API_KEY": "testkit-llm-key",
@@ -763,3 +784,121 @@ def test_devenv_env_defaults_match_testkit_app_and_devcontainers_avoid_copies() 
         (root / "starter/.devcontainer/devcontainer.json").read_text(encoding="utf-8")
     )
     assert starter_dc["postCreateCommand"] == "uv sync && uv run alembic upgrade head"
+
+
+def test_sandbox_cli_validation_and_mock_lifecycle(tmp_path: Path) -> None:
+    """Validate sandbox IDs, TTLs, missing-env non-zero exit, and mock docker lifecycle."""
+    bad_id = subprocess.run(
+        [*CLI, "sandbox", "up", "--id", "Bad ID!"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_id.returncode == 2
+    assert "invalid sandbox id" in bad_id.stderr
+
+    bad_ttl = subprocess.run(
+        [*CLI, "sandbox", "up", "--id", "ok-1", "--ttl", "0h"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_ttl.returncode == 2
+    assert "invalid TTL" in bad_ttl.stderr
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    state_file = tmp_path / "calls.log"
+    docker = fake_bin / "docker"
+    docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+log = pathlib.Path({str(state_file)!r})
+with log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+args = sys.argv[1:]
+if args[:2] == ["ps", "-aq"]:
+    if any("infra2-sandbox-missing" in a for a in args):
+        sys.exit(0)
+    print("cid-1")
+elif args[:1] == ["inspect"]:
+    print(json.dumps([{{
+        "Id": "cid-1",
+        "State": {{"Running": True}},
+        "Config": {{"Labels": {{
+            "com.docker.compose.project": "infra2-sandbox-demo1",
+            "com.docker.compose.service": "postgres",
+            "com.infra2_sdk.sandbox.id": "demo1",
+            "com.infra2_sdk.sandbox.created_at": "100",
+            "com.infra2_sdk.sandbox.expires_at": "200",
+            "com.infra2_sdk.sandbox.public_host": "100.64.0.9",
+        }}}},
+        "NetworkSettings": {{"Ports": {{"5432/tcp": [{{"HostPort": "45432"}}]}}}},
+    }}]))
+elif args[:2] == ["volume", "ls"]:
+    print("vol-1")
+elif args[:2] == ["volume", "inspect"]:
+    print(json.dumps([{{
+        "Name": "vol-1",
+        "Labels": {{
+            "com.docker.compose.project": "infra2-sandbox-demo1",
+            "com.infra2_sdk.sandbox.id": "demo1",
+            "com.infra2_sdk.sandbox.created_at": "100",
+            "com.infra2_sdk.sandbox.expires_at": "200",
+        }},
+    }}]))
+elif args[:2] == ["network", "ls"]:
+    print("net-1")
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    env = os.environ | {"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}
+
+    missing = subprocess.run(
+        [*CLI, "sandbox", "env", "--id", "missing"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert missing.returncode == 1
+    assert "not running" in missing.stderr
+
+    listed = subprocess.run(
+        [*CLI, "sandbox", "list", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    items = json.loads(listed.stdout)
+    assert len(items) == 1
+    assert items[0]["id"] == "demo1"
+    assert items[0]["expired"] is True
+
+    shown = subprocess.run(
+        [*CLI, "sandbox", "env", "--id", "demo1", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    resolved = json.loads(shown.stdout)
+    assert resolved["ENVIRONMENT"] == "sandbox"
+    assert resolved["TESTKIT_POSTGRES_PORT"] == "45432"
+    assert resolved["TESTKIT_PUBLIC_HOST"] == "100.64.0.9"
+    assert resolved["DATABASE_URL"].endswith("@127.0.0.1:45432/testkit")
+
+    reaped = subprocess.run(
+        [*CLI, "sandbox", "reap", "--now", "200", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(reaped.stdout) == {"reaped": ["demo1"]}
+    calls = [json.loads(line) for line in state_file.read_text(encoding="utf-8").splitlines()]
+    assert ["rm", "-f", "-v", "cid-1"] in calls
+    assert ["network", "rm", "net-1"] in calls
+    assert ["volume", "rm", "vol-1"] in calls

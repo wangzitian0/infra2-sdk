@@ -337,6 +337,7 @@ def assert_env(
     allow_code_default = effective_tier in {
         EnvironmentTier.LOCAL_DEV,
         EnvironmentTier.LOCAL_TEST,
+        EnvironmentTier.SANDBOX,
     }
     missing: list[str] = []
     checked_fields = [fld for fld in loaded.fields if fld.env not in excluded]

@@ -59,6 +59,7 @@ def _check_core() -> None:
         assert infra2_sdk.__version__ == expected_version
 
     assert resolve_tier("staging") is EnvironmentTier.STAGING
+    assert resolve_tier("sandbox") is EnvironmentTier.SANDBOX
     # The packaged shared_env.yaml has content: offline validation knows the canonical spelling.
     spelled = EnvironmentManifest.from_dict(
         {

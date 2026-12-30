@@ -188,3 +188,110 @@ def test_database_is_dropped_when_psycopg_connect_is_replaced(
             (db_name,),
         ).fetchall()
         assert remaining == [], remaining
+
+
+def test_live_concurrent_sandboxes_and_ttl_reap(tmp_path: Path) -> None:
+    """Two sandboxes run simultaneously with distinct ports; reap removes an expired sandbox
+    even after its working directory is deleted while leaving an active sibling running."""
+    import json
+    import shutil
+    import time
+    import uuid
+
+    if not shutil.which("docker"):
+        pytest.skip("docker not installed")
+    probe = subprocess.run(["docker", "info"], capture_output=True, check=False, timeout=10)
+    if probe.returncode != 0:
+        pytest.skip("docker daemon unavailable")
+
+    cli = [sys.executable, "-m", "infra2_sdk.testkit", "sandbox"]
+    suffix = uuid.uuid4().hex[:6]
+    id_a = f"t-a-{suffix}"
+    id_b = f"t-b-{suffix}"
+    dir_a = tmp_path / "sbx-a"
+    dir_b = tmp_path / "sbx-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    try:
+        up_a = subprocess.run(
+            [*cli, "up", "postgres", "redis", "--id", id_a, "--ttl", "1s", "--json"],
+            cwd=dir_a,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        assert up_a.returncode == 0, up_a.stderr
+        env_a = json.loads(up_a.stdout)
+
+        up_b = subprocess.run(
+            [*cli, "up", "postgres", "redis", "--id", id_b, "--ttl", "2h", "--json"],
+            cwd=dir_b,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        assert up_b.returncode == 0, up_b.stderr
+        env_b = json.loads(up_b.stdout)
+
+        assert env_a["ENVIRONMENT"] == "sandbox"
+        assert env_b["ENVIRONMENT"] == "sandbox"
+        assert env_a["TESTKIT_POSTGRES_PORT"] != env_b["TESTKIT_POSTGRES_PORT"]
+        assert env_a["TESTKIT_REDIS_PORT"] != env_b["TESTKIT_REDIS_PORT"]
+        assert env_a["COMPOSE_PROJECT_NAME"] != env_b["COMPOSE_PROJECT_NAME"]
+
+        with psycopg.connect(env_a["DATABASE_URL"], autocommit=True) as conn_a:
+            assert conn_a.execute("SELECT 1").fetchone() == (1,)
+        with psycopg.connect(env_b["DATABASE_URL"], autocommit=True) as conn_b:
+            assert conn_b.execute("SELECT 1").fetchone() == (1,)
+
+        # Delete sandbox A's working directory and reap it by TTL label only.
+        shutil.rmtree(dir_a)
+        reap_now = int(env_a["SANDBOX_EXPIRES_AT"]) + 1
+        assert reap_now < int(env_b["SANDBOX_EXPIRES_AT"])
+        reaped = subprocess.run(
+            [*cli, "reap", "--now", str(reap_now), "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        assert id_a in json.loads(reaped.stdout)["reaped"]
+        assert id_b not in json.loads(reaped.stdout)["reaped"]
+
+        # Sandbox A containers and labeled volumes must be gone; sandbox B stays healthy.
+        cids_a = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "-aq",
+                "--filter",
+                f"label=com.docker.compose.project={env_a['COMPOSE_PROJECT_NAME']}",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        vols_a = subprocess.run(
+            [
+                "docker",
+                "volume",
+                "ls",
+                "-q",
+                "--filter",
+                f"label=com.docker.compose.project={env_a['COMPOSE_PROJECT_NAME']}",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert cids_a == ""
+        assert vols_a == ""
+
+        with psycopg.connect(env_b["DATABASE_URL"], autocommit=True) as conn_b:
+            assert conn_b.execute("SELECT 1").fetchone() == (1,)
+        assert int(env_b["SANDBOX_EXPIRES_AT"]) > int(time.time()) + 3600
+    finally:
+        for sid in (id_a, id_b):
+            subprocess.run([*cli, "down", "--id", sid], check=False, timeout=60)

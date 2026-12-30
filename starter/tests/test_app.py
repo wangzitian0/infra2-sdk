@@ -73,11 +73,15 @@ def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
         starter_app.get_db.cache_clear()
 
 
+def _standin_port() -> int:
+    return int(os.environ.get("TESTKIT_POSTGRES_PORT", "").strip() or "25432")
+
+
 def _standin_reachable() -> bool:
     if os.environ.get("DATABASE_URL", "").strip():
         return True
     try:
-        with socket.create_connection(("127.0.0.1", 25432), timeout=0.5):
+        with socket.create_connection(("127.0.0.1", _standin_port()), timeout=0.5):
             return True
     except OSError:
         return False
@@ -85,7 +89,7 @@ def _standin_reachable() -> bool:
 
 def test_migrate_write_and_read_on_standin(monkeypatch: pytest.MonkeyPatch) -> None:
     if not _standin_reachable():
-        pytest.skip("no DATABASE_URL and 127.0.0.1:25432 stand-in not listening")
+        pytest.skip(f"no DATABASE_URL and 127.0.0.1:{_standin_port()} stand-in not listening")
     from infra2_sdk.storage import Postgres
     from infra2_sdk.testkit import test_database
     from sqlalchemy import insert

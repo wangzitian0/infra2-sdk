@@ -46,7 +46,7 @@ The SDK reads these `runtime_identity` variables (defined in
 
 Canonical `ENVIRONMENT` values accepted by `resolve_tier`:
 
-- Local / CI: `local_dev`, `local_test`, `github_ci`
+- Local / CI: `local_dev`, `local_test`, `sandbox`, `github_ci`
 - Deployed: `preview`, `staging`, `production`
 
 A platform maps its own slot names to `preview` before passing `ENVIRONMENT` to the App; the SDK

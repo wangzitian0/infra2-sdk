@@ -143,6 +143,7 @@ _REDACTION_SNAPSHOT: _Redaction | None = None
 class EnvironmentTier(StrEnum):
     LOCAL_DEV = "local_dev"
     LOCAL_TEST = "local_test"
+    SANDBOX = "sandbox"
     GITHUB_CI = "github_ci"
     PREVIEW = "preview"
     STAGING = "staging"
@@ -218,6 +219,8 @@ def resolve_tier(value: str | EnvironmentTier, *, github_actions: bool = False) 
         return EnvironmentTier.LOCAL_DEV
     if normalized in _LOCAL_TEST_VALUES:
         return EnvironmentTier.GITHUB_CI if github_actions else EnvironmentTier.LOCAL_TEST
+    if normalized == EnvironmentTier.SANDBOX.value:
+        return EnvironmentTier.SANDBOX
     if normalized == EnvironmentTier.GITHUB_CI.value:
         return EnvironmentTier.GITHUB_CI
     if normalized == EnvironmentTier.PREVIEW.value or _BRANCH_SLOT_RE.match(cleaned) is not None:
