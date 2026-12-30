@@ -23,6 +23,7 @@ from infra2_sdk._core import (
     canonical_sha256,
     is_github_actions,
     load_dotted_symbol,
+    missing_shared_env_requirements,
     redact_value,
     refresh_redaction,
     require_contract_version,
@@ -355,6 +356,14 @@ def assert_env(
         val = env.get(fld.env)
         if not (isinstance(val, str) and val.strip()):
             missing.append(fld.env)
+    smap = shared_env_map()
+    touched_groups = {str(smap[fld.env]["group"]) for fld in checked_fields if fld.env in smap}
+    if touched_groups:
+        seen_missing = set(missing)
+        for req in missing_shared_env_requirements(env, groups=touched_groups, excluded=excluded):
+            if req not in seen_missing:
+                missing.append(req)
+                seen_missing.add(req)
     if missing:
         names = ", ".join(sorted(missing))
         raise ValueError(f"{label}: missing {len(missing)} variable(s): {names}")

@@ -39,6 +39,7 @@ from infra2_sdk._core import (
     ContractModel,
     ProbeResult,
     RuntimeEnvKey,
+    missing_shared_env_requirements,
     redact_value,
     require_optional,
     validate_http_url,
@@ -242,6 +243,13 @@ class Auth:
         **kwargs: Any,
     ) -> "Auth":
         """Build an ``Auth`` wired to ``Postgres.from_env()`` and ``Redis.from_env()``."""
+        env = os.environ if environ is None else environ
+        if missing_auth := missing_shared_env_requirements(env, groups=("auth",)):
+            _LOGGER.warning(
+                "auth OAuth configuration incomplete; skipping half-configured provider routes "
+                "(missing: %s)",
+                ", ".join(missing_auth),
+            )
         prefix_fn = key_prefix if callable(key_prefix) else (lambda: key_prefix)
         db_source: Postgres | Callable[[], Postgres | None]
         if postgres is not None:

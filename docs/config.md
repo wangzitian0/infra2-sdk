@@ -28,6 +28,7 @@ The 39 shared variables are declared in [`src/infra2_sdk/data/shared_env.yaml`](
    - Non-blank `ENVIRONMENT` MUST resolve cleanly via `resolve_tier(raw, github_actions=...)`; an unknown string raises `ValueError` immediately.
    - Blank/unset `ENVIRONMENT` fails closed if any field declares `required_in`, and disallows `has_default=True` fallback for `required=True` fields.
    - Only `local_dev`, `local_test`, and `sandbox` permit absent `required=True, has_default=True` fields (without `required_in`) to fall back to code defaults.
+4. For every `shared_env.yaml` group referenced by the manifest, `assert_env` enforces co-required variables (`requires` and value-conditional `requires_when`) whenever any variable in that group is set. An app with an optional group completely unset boots normally; `OPENPANEL_API_URL` alone is also permitted for informational liveness checks when analytics is off.
 
 ## Redaction of declared values
 

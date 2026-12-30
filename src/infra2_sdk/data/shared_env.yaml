@@ -47,6 +47,8 @@ groups:
   analytics:
     - name: OPENPANEL_CLIENT_ID
       sensitive: false
+      requires:
+        - OPENPANEL_API_URL
     - name: OPENPANEL_API_URL
       sensitive: false
     - name: OPENPANEL_ENVIRONMENT
@@ -75,16 +77,35 @@ groups:
   llm:
     - name: LLM_PROVIDER
       sensitive: false
+      requires:
+        - LLM_API_KEY
+      requires_when:
+        openai-compatible:
+          - LLM_BASE_URL
     - name: LLM_BASE_URL
       sensitive: false
+      requires:
+        - LLM_PROVIDER
+        - LLM_API_KEY
     - name: LLM_API_KEY
       sensitive: true
+      requires:
+        - LLM_PROVIDER
     - name: LLM_LARGE_MODEL
       sensitive: false
+      requires:
+        - LLM_PROVIDER
+        - LLM_API_KEY
     - name: LLM_SMALL_MODEL
       sensitive: false
+      requires:
+        - LLM_PROVIDER
+        - LLM_API_KEY
     - name: LLM_MULTIMODAL_MODEL
       sensitive: false
+      requires:
+        - LLM_PROVIDER
+        - LLM_API_KEY
   jobs:
     - name: PREFECT_API_URL
       sensitive: false
@@ -100,9 +121,25 @@ groups:
       sensitive: true
     - name: GOOGLE_OAUTH_CLIENT_ID
       sensitive: false
+      requires:
+        - GOOGLE_OAUTH_CLIENT_SECRET
+        - APP_PUBLIC_URL
+        - AUTH_TOKEN_SECRET
     - name: GOOGLE_OAUTH_CLIENT_SECRET
       sensitive: true
+      requires:
+        - GOOGLE_OAUTH_CLIENT_ID
+        - APP_PUBLIC_URL
+        - AUTH_TOKEN_SECRET
     - name: GITHUB_OAUTH_CLIENT_ID
       sensitive: false
+      requires:
+        - GITHUB_OAUTH_CLIENT_SECRET
+        - APP_PUBLIC_URL
+        - AUTH_TOKEN_SECRET
     - name: GITHUB_OAUTH_CLIENT_SECRET
       sensitive: true
+      requires:
+        - GITHUB_OAUTH_CLIENT_ID
+        - APP_PUBLIC_URL
+        - AUTH_TOKEN_SECRET

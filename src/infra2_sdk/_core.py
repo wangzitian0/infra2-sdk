@@ -315,6 +315,51 @@ def shared_env_group_names(group: str) -> frozenset[str]:
     return frozenset(str(entry["name"]) for entry in entries)
 
 
+def _nonempty_env(environ: Mapping[str, str], key: str) -> str:
+    raw = environ.get(key)
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def missing_shared_env_requirements(
+    environ: Mapping[str, str],
+    *,
+    groups: Collection[str] | None = None,
+    excluded: Collection[str] = (),
+) -> tuple[str, ...]:
+    """Return missing co-required variables from ``shared_env.yaml`` for active entries."""
+    groups_data = shared_env_contract()["groups"]
+    target_groups = groups_data.keys() if groups is None else groups
+    excluded_set = set(excluded)
+    missing: list[str] = []
+    for group_name in target_groups:
+        entries = groups_data.get(group_name) or ()
+        for entry in entries:
+            name = str(entry["name"])
+            if name in excluded_set:
+                continue
+            raw_val = _nonempty_env(environ, name)
+            if not raw_val:
+                continue
+            for req in entry.get("requires") or ():
+                req_name = str(req)
+                if req_name not in excluded_set and not _nonempty_env(environ, req_name):
+                    missing.append(req_name)
+            requires_when = entry.get("requires_when") or {}
+            if isinstance(requires_when, Mapping):
+                for req in requires_when.get(raw_val.lower()) or ():
+                    req_name = str(req)
+                    if req_name not in excluded_set and not _nonempty_env(environ, req_name):
+                        missing.append(req_name)
+    return tuple(dict.fromkeys(missing))
+
+
+def required_shared_env_group_base(group: str) -> tuple[str, ...]:
+    """Return canonical base keys referenced by ``requires`` within ``group`` in YAML order."""
+    entries = shared_env_contract()["groups"].get(group) or ()
+    referenced = {str(req) for entry in entries for req in (entry.get("requires") or ())}
+    return tuple(str(entry["name"]) for entry in entries if str(entry["name"]) in referenced)
+
+
 class ContractModel(BaseModel):
     """Strict, frozen base class for versioned SDK contracts and settings."""
 

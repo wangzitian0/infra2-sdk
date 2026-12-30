@@ -1081,3 +1081,141 @@ def test_assert_env_exclude_envs_and_cli_fail_closed_on_unknown(
         )
         == 0
     )
+
+
+def test_assert_env_and_cli_enforce_shared_env_group_completeness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    canary_manifest = repo_root / "canary" / "todo" / "env.manifest.json"
+    base_canary = {
+        "DATABASE_URL": "postgresql://u:p@db:5432/todo",
+        "INFRA_SERVICE_ID": "todo/app",
+    }
+
+    # Unset LLM_* passes both assert_env and CLI on canary/todo/env.manifest.json.
+    assert_env(canary_manifest, dict(base_canary))
+    for var in (
+        "LLM_PROVIDER",
+        "LLM_BASE_URL",
+        "LLM_API_KEY",
+        "LLM_SMALL_MODEL",
+        "OPENPANEL_CLIENT_ID",
+        "OPENPANEL_API_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DATABASE_URL", base_canary["DATABASE_URL"])
+    monkeypatch.setenv("INFRA_SERVICE_ID", base_canary["INFRA_SERVICE_ID"])
+    assert _run_config_cli(monkeypatch, ["assert", str(canary_manifest)]) == 0
+
+    # LLM_API_KEY without LLM_PROVIDER fails assert_env and CLI naming LLM_PROVIDER.
+    with pytest.raises(ValueError, match="LLM_PROVIDER"):
+        assert_env(canary_manifest, {**base_canary, "LLM_API_KEY": "sk-partial-key"})
+    monkeypatch.setenv("LLM_API_KEY", "sk-partial-key")
+    assert _run_config_cli(monkeypatch, ["assert", str(canary_manifest)]) == 1
+    assert "LLM_PROVIDER" in capsys.readouterr().err
+
+    # Also enforced when llm group is added via --include-shared-env (where LLM_API_KEY is omitted).
+    class _MinimalSettings(BaseModel):
+        app_name: str = Field(default="svc")
+
+    llm_shared_manifest = EnvironmentManifest.from_model(
+        _MinimalSettings, source="llm-shared", include_shared_env=("llm",)
+    )
+    assert "LLM_API_KEY" not in {f.env for f in llm_shared_manifest.fields}
+    assert_env(llm_shared_manifest, {})
+    with pytest.raises(ValueError, match="LLM_PROVIDER"):
+        assert_env(llm_shared_manifest, {"LLM_API_KEY": "sk-partial-key"})
+    with pytest.raises(ValueError, match="LLM_API_KEY"):
+        assert_env(llm_shared_manifest, {"LLM_PROVIDER": "zai"})
+    with pytest.raises(ValueError, match="LLM_BASE_URL"):
+        assert_env(
+            llm_shared_manifest,
+            {"LLM_PROVIDER": "openai-compatible", "LLM_API_KEY": "sk-ok"},
+        )
+    with pytest.raises(ValueError, match="LLM_BASE_URL"):
+        assert_env(
+            llm_shared_manifest,
+            {"LLM_PROVIDER": "OPENAI-COMPATIBLE", "LLM_API_KEY": "sk-ok"},
+        )
+    assert_env(
+        llm_shared_manifest,
+        {
+            "LLM_PROVIDER": "openai-compatible",
+            "LLM_API_KEY": "sk-ok",
+            "LLM_BASE_URL": "https://llm.example.test/v1",
+        },
+    )
+
+    # CLI check on an exported --include-shared-env llm manifest.
+    llm_manifest_path = tmp_path / "llm-shared.manifest.json"
+    llm_manifest_path.write_text(llm_shared_manifest.to_json(), encoding="utf-8")
+    monkeypatch.setenv("LLM_API_KEY", "sk-partial-key")
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    assert _run_config_cli(monkeypatch, ["assert", str(llm_manifest_path)]) == 1
+    assert "LLM_PROVIDER" in capsys.readouterr().err
+
+    # auth group: OAuth half-configured fails naming secret/public_url/token_secret; unset passes.
+    auth_manifest = EnvironmentManifest.from_model(
+        _MinimalSettings, source="auth-shared", include_shared_env=("auth",)
+    )
+    assert_env(auth_manifest, {})
+    assert_env(
+        auth_manifest,
+        {"APP_PUBLIC_URL": "https://app.example.test", "AUTH_TOKEN_SECRET": "x" * 32},
+    )
+    with pytest.raises(ValueError) as auth_exc:
+        assert_env(auth_manifest, {"GOOGLE_OAUTH_CLIENT_ID": "google-cid"})
+    auth_msg = str(auth_exc.value)
+    for req in ("APP_PUBLIC_URL", "AUTH_TOKEN_SECRET", "GOOGLE_OAUTH_CLIENT_SECRET"):
+        assert req in auth_msg
+    assert_env(
+        auth_manifest,
+        {
+            "GOOGLE_OAUTH_CLIENT_ID": "google-cid",
+            "GOOGLE_OAUTH_CLIENT_SECRET": "google-sec",
+            "APP_PUBLIC_URL": "https://app.example.test",
+            "AUTH_TOKEN_SECRET": "x" * 32,
+        },
+    )
+
+    # analytics group: OPENPANEL_CLIENT_ID requires OPENPANEL_API_URL; API_URL alone passes.
+    analytics_manifest = EnvironmentManifest.from_model(
+        _MinimalSettings, source="analytics-shared", include_shared_env=("analytics",)
+    )
+    assert_env(analytics_manifest, {})
+    assert_env(analytics_manifest, {"OPENPANEL_API_URL": "http://openpanel.internal:3000"})
+    assert_env(canary_manifest, {**base_canary, "OPENPANEL_API_URL": "http://op.internal:3000"})
+    with pytest.raises(ValueError, match="OPENPANEL_API_URL"):
+        assert_env(analytics_manifest, {"OPENPANEL_CLIENT_ID": "op-client-id"})
+    assert_env(
+        analytics_manifest,
+        {
+            "OPENPANEL_CLIENT_ID": "op-client-id",
+            "OPENPANEL_API_URL": "http://openpanel.internal:3000",
+        },
+    )
+
+
+def test_llm_from_env_and_assert_env_report_same_missing_variable() -> None:
+    from infra2_sdk.llm import LlmSettings
+
+    class _EmptySettings(BaseModel):
+        app_name: str = Field(default="svc")
+
+    llm_manifest = EnvironmentManifest.from_model(
+        _EmptySettings, source="llm-parity", include_shared_env=("llm",)
+    )
+    cases = (
+        ({"LLM_API_KEY": "sk-only"}, "LLM_PROVIDER"),
+        ({"LLM_PROVIDER": "zai"}, "LLM_API_KEY"),
+        ({"LLM_BASE_URL": "https://llm.example.test/v1"}, "LLM_PROVIDER"),
+        ({"LLM_SMALL_MODEL": "glm-5.3-flash"}, "LLM_PROVIDER"),
+        ({"LLM_PROVIDER": "openai-compatible", "LLM_API_KEY": "sk-ok"}, "LLM_BASE_URL"),
+        ({"LLM_PROVIDER": "OPENAI-COMPATIBLE", "LLM_API_KEY": "sk-ok"}, "LLM_BASE_URL"),
+    )
+    for partial_env, expected_missing in cases:
+        with pytest.raises(ValueError, match=expected_missing):
+            assert_env(llm_manifest, partial_env)
+        with pytest.raises(ValueError, match=f"{expected_missing} is required"):
+            LlmSettings.from_env(partial_env)
