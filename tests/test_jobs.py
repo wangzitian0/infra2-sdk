@@ -6,13 +6,17 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.request
 import uuid
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +28,7 @@ import prefect.runner as pf_runner
 import prefect.runtime.flow_run as pf_runtime_fr
 import pytest
 from prefect.exceptions import ObjectNotFound
+from prefect.states import Scheduled
 
 from infra2_sdk.jobs import Jobs, JobSchedule
 from infra2_sdk.telemetry import Telemetry
@@ -398,10 +403,13 @@ def test_worker_stale_cleanup_late_run_skip_and_concurrent_cancel(monkeypatch) -
     """Exercise `Jobs.run()` end-to-end against stubbed Prefect client & runner."""
     added: list[dict[str, Any]] = []
     deleted: list[str] = []
+    deleted_limits: list[str] = []
+    state_updates: list[tuple[Any, Any, bool]] = []
     cancelled: list[str] = []
     handled: list[tuple[str, dict[str, str]]] = []
     started_flag: list[bool] = []
     active = [f"fr-{i}" for i in range(5)]
+    now = datetime.now(UTC)
 
     class _FakeProcessManager:
         def flow_run_ids(self) -> list[str]:
@@ -422,15 +430,17 @@ def test_worker_stale_cleanup_late_run_skip_and_concurrent_cancel(monkeypatch) -
             await asyncio.sleep(0.1)
             cancelled.append(flow_run.id)
 
+    tick_dep_id = uuid.uuid5(uuid.NAMESPACE_DNS, "dep-app-sched-tick")
+
     class _FakeRunner:
         def __init__(self, **kwargs: Any) -> None:
             self.kwargs = kwargs
             self._cancellation_manager = _FakeCancelManager()
             self.cancel_elapsed = 0.0
 
-        async def aadd_flow(self, fn: Any, **kwargs: Any) -> str:
+        async def aadd_flow(self, fn: Any, **kwargs: Any) -> uuid.UUID:
             added.append({"fn": fn, **kwargs})
-            return f"dep-{kwargs['name']}"
+            return uuid.uuid5(uuid.NAMESPACE_DNS, f"dep-{kwargs['name']}")
 
         async def start(self) -> None:
             t0 = time.monotonic()
@@ -458,6 +468,33 @@ def test_worker_stale_cleanup_late_run_skip_and_concurrent_cancel(monkeypatch) -
         async def delete_deployment(self, dep_id: str) -> None:
             deleted.append(dep_id)
 
+        async def delete_global_concurrency_limit_by_name(self, name: str) -> None:
+            deleted_limits.append(name)
+
+        async def read_flow_runs(self, *, flow_run_filter: Any = None, **_kwargs: Any) -> list[Any]:
+            types = flow_run_filter.state.type.any_
+            if any(t.value == "RUNNING" for t in types):
+                return [
+                    SimpleNamespace(id="orphan-1", deployment_id=tick_dep_id),
+                ]
+            if any(t.value == "SCHEDULED" for t in types):
+                return [
+                    SimpleNamespace(
+                        id="stale-1",
+                        deployment_id=tick_dep_id,
+                        expected_start_time=now - timedelta(seconds=120),
+                    ),
+                    SimpleNamespace(
+                        id="due-1",
+                        deployment_id=tick_dep_id,
+                        expected_start_time=now - timedelta(seconds=10),
+                    ),
+                ]
+            return []
+
+        async def set_flow_run_state(self, run_id: Any, state: Any, force: bool = False) -> None:
+            state_updates.append((run_id, state, force))
+
     def _fake_flow(*, name: str, retries: int = 0, log_prints: bool = False) -> Any:
         def _wrap(fn: Any) -> Any:
             fn.name = name
@@ -480,27 +517,334 @@ def test_worker_stale_cleanup_late_run_skip_and_concurrent_cancel(monkeypatch) -
 
     assert started_flag == [True]
     assert deleted == ["d-stale"]
+    assert deleted_limits == [f"deployment:{tick_dep_id}"]
+    assert [(rid, st.type.value, st.name, force) for rid, st, force in state_updates] == [
+        ("orphan-1", "CRASHED", "Crashed", True),
+        ("stale-1", "CANCELLED", "Skipped", True),
+    ]
     assert sorted(cancelled) == sorted(active)
     assert [entry["name"] for entry in added] == ["app-job", "app-sched-tick"]
     sched_entry = added[1]
     assert sched_entry["schedule"].cron == "* * * * *"
     assert sched_entry["schedule"].timezone == "America/New_York"
-    assert sched_entry["concurrency_limit"].limit == 1
-    assert sched_entry["concurrency_limit"].collision_strategy.name == "CANCEL_NEW"
+    assert sched_entry["concurrency_limit"] is None
 
-    # Late scheduled run (> 60s lag on 1-minute cron) is skipped without calling handler.
+    # Late scheduled run (> 60s lag on 1-minute cron) returns CANCELLED/Skipped, not COMPLETED.
     late_time = datetime.now(UTC) - timedelta(seconds=120)
     monkeypatch.setattr(pf_runtime_fr, "id", "run-late", raising=False)
     monkeypatch.setattr(pf_runtime_fr, "scheduled_start_time", late_time, raising=False)
-    asyncio.run(sched_entry["fn"]("tick", {"from": "late"}))
+    late_state = asyncio.run(sched_entry["fn"]("tick", {"from": "late"}))
+    assert late_state is not None
+    assert late_state.type.value == "CANCELLED"
+    assert late_state.name == "Skipped"
     assert handled == []
 
     # On-time scheduled run executes the handler.
     on_time = datetime.now(UTC) - timedelta(seconds=10)
     monkeypatch.setattr(pf_runtime_fr, "id", "run-ontime", raising=False)
     monkeypatch.setattr(pf_runtime_fr, "scheduled_start_time", on_time, raising=False)
-    asyncio.run(sched_entry["fn"]("tick", {"from": "ontime"}))
+    ok_state = asyncio.run(sched_entry["fn"]("tick", {"from": "ontime"}))
+    assert ok_state is None
     assert handled == [("tick", {"from": "ontime"})]
+
+
+def test_handler_exception_redaction_in_process_and_plain_error_preserved(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_bearer = "sk-secret-token-123456"
+    fake_db_secret = "supersecret-pg-pass"
+
+    class _LeakyError(Exception):
+        def __init__(self, message: str) -> None:
+            super().__init__(message)
+            self.raw_response = f"Bearer {fake_bearer}"
+
+    def handle_leaky(_payload: dict[str, str]) -> None:
+        raise RuntimeError(
+            f"failed auth Bearer {fake_bearer} and "
+            f"postgresql://appuser:{fake_db_secret}@db.internal:5432/app"
+        )
+
+    def handle_custom(_payload: dict[str, str]) -> None:
+        raise _LeakyError(f"upstream failed with Bearer {fake_bearer}")
+
+    def handle_plain(_payload: dict[str, str]) -> None:
+        raise ValueError("plain failure detail")
+
+    jobs = Jobs.in_process(
+        "redact-unit",
+        handlers={
+            "leaky": handle_leaky,
+            "custom": handle_custom,
+            "plain": handle_plain,
+        },
+    )
+
+    with caplog.at_level(logging.ERROR, logger="infra2_sdk.jobs"):
+        with pytest.raises(RuntimeError) as exc_info:
+            jobs.enqueue_sync("leaky", {})
+        assert fake_bearer not in str(exc_info.value)
+        assert fake_db_secret not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert exc_info.value.__suppress_context__ is True
+        assert exc_info.value.__dict__ == {}
+        assert "postgresql://db.internal:5432/app" in str(exc_info.value)
+
+        with pytest.raises(Exception) as custom_info:
+            jobs.enqueue_sync("custom", {})
+        assert type(custom_info.value).__name__ == "_LeakyError"
+        assert fake_bearer not in str(custom_info.value)
+        assert custom_info.value.__dict__ == {}
+        assert not hasattr(custom_info.value, "raw_response")
+        assert custom_info.value.__suppress_context__ is True
+
+        with pytest.raises(ValueError) as plain_info:
+            jobs.enqueue_sync("plain", {})
+        assert type(plain_info.value).__name__ == "ValueError"
+        assert str(plain_info.value) == "plain failure detail"
+
+    joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert fake_bearer not in joined_logs
+    assert fake_db_secret not in joined_logs
+    assert "error_type=ValueError" in joined_logs
+    assert "plain failure detail" in joined_logs
+
+
+def test_irregular_weekday_cron_and_dst_lateness_via_public_api(monkeypatch) -> None:
+    """Weekday cron `0 9 * * 1-5` uses a 24h interval (not 72h), and DST avoids 1h drift."""
+    added: list[dict[str, Any]] = []
+    handled: list[str] = []
+    fixed_now = {"value": datetime(2026, 12, 24, 9, 0, tzinfo=UTC)}
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            val = fixed_now["value"]
+            return val.astimezone(tz) if tz is not None else val.replace(tzinfo=None)
+
+    class _FakeRunner:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def aadd_flow(self, fn: Any, **kwargs: Any) -> uuid.UUID:
+            added.append({"fn": fn, **kwargs})
+            return uuid.uuid5(uuid.NAMESPACE_DNS, f"dep-{kwargs['name']}")
+
+        async def start(self) -> None:
+            return None
+
+    class _NoopClient:
+        def __init__(self, api: str) -> None:
+            self.api = api
+
+        async def __aenter__(self) -> _NoopClient:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+        async def read_deployments(self, **_kwargs: Any) -> list[Any]:
+            return []
+
+        async def delete_global_concurrency_limit_by_name(self, _name: str) -> None:
+            return None
+
+        async def read_flow_runs(self, **_kwargs: Any) -> list[Any]:
+            return []
+
+    monkeypatch.setattr(prefect, "flow", lambda **_kw: lambda fn: fn)
+    monkeypatch.setattr(pf_orch, "PrefectClient", _NoopClient)
+    monkeypatch.setattr(pf_runner, "Runner", _FakeRunner)
+    monkeypatch.setattr("infra2_sdk.jobs.datetime", _FakeDateTime)
+
+    weekday = JobSchedule(kind="weekday", cron="0 9 * * 1-5", timezone="UTC")
+    dst_daily = JobSchedule(kind="daily_ny", cron="0 9 * * *", timezone="America/New_York")
+    Jobs(queue="cronq", api_url="http://127.0.0.1:4299/api").run(
+        {
+            "weekday": lambda p: handled.append(p["case"]),
+            "daily_ny": lambda p: handled.append(p["case"]),
+        },
+        schedules=(weekday, dst_daily),
+    )
+
+    weekday_fn = next(e["fn"] for e in added if e["name"] == "cronq-sched-weekday")
+    dst_fn = next(e["fn"] for e in added if e["name"] == "cronq-sched-daily_ny")
+
+    thu_0900 = _FakeDateTime(2026, 12, 24, 9, 0, tzinfo=UTC)
+    fri_0900 = _FakeDateTime(2026, 12, 25, 9, 0, tzinfo=UTC)
+    monkeypatch.setattr(pf_runtime_fr, "id", "run-cron", raising=False)
+
+    # Thursday 09:00 + 47h -> late (> 24h), skipped as CANCELLED/Skipped
+    monkeypatch.setattr(pf_runtime_fr, "scheduled_start_time", thu_0900, raising=False)
+    fixed_now["value"] = thu_0900 + timedelta(hours=47)
+    st_thu_47 = asyncio.run(weekday_fn("weekday", {"case": "thu-47h"}))
+    assert st_thu_47 is not None and st_thu_47.type.value == "CANCELLED"
+    assert st_thu_47.name == "Skipped"
+
+    # Friday 09:00 + 25h -> late (> 24h), skipped as CANCELLED/Skipped
+    monkeypatch.setattr(pf_runtime_fr, "scheduled_start_time", fri_0900, raising=False)
+    fixed_now["value"] = fri_0900 + timedelta(hours=25)
+    st_fri_25 = asyncio.run(weekday_fn("weekday", {"case": "fri-25h"}))
+    assert st_fri_25 is not None and st_fri_25.type.value == "CANCELLED"
+    assert st_fri_25.name == "Skipped"
+
+    # Friday 09:00 + 23h -> within 24h interval, executes handler
+    fixed_now["value"] = fri_0900 + timedelta(hours=23)
+    st_fri_23 = asyncio.run(weekday_fn("weekday", {"case": "fri-23h"}))
+    assert st_fri_23 is None
+
+    # DST spring-forward in America/New_York (2026-03-08 09:00 UTC): 2h late must NOT be late
+    spring_utc = _FakeDateTime(2026, 3, 8, 9, 0, tzinfo=UTC)
+    monkeypatch.setattr(pf_runtime_fr, "scheduled_start_time", spring_utc, raising=False)
+    fixed_now["value"] = spring_utc + timedelta(hours=2)
+    st_dst = asyncio.run(dst_fn("daily_ny", {"case": "dst-2h"}))
+    assert st_dst is None
+
+    assert handled == ["fri-23h", "dst-2h"]
+
+
+def test_poller_guard_skips_late_and_active_overlap_and_defers_batch(monkeypatch) -> None:
+    """Stubbed runner poller guard enforces non-overlap and defers excess/future runs."""
+    now = datetime.now(UTC)
+    state_updates: list[tuple[str, str, str]] = []
+    submitted: list[str] = []
+    submit_release = asyncio.Event()
+    first_entered = asyncio.Event()
+    released_tokens: list[Any] = []
+
+    class _FakeLimitManager:
+        def release(self, token: Any) -> None:
+            released_tokens.append(token)
+
+    class _FakeClient:
+        def __init__(self, api: str) -> None:
+            self.api = api
+
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+        async def read_deployments(self, **_kwargs: Any) -> list[Any]:
+            return []
+
+        async def delete_global_concurrency_limit_by_name(self, _name: str) -> None:
+            return None
+
+        async def read_flow_runs(self, **_kwargs: Any) -> list[Any]:
+            return []
+
+        async def set_flow_run_state(self, run_id: Any, state: Any, force: bool = False) -> None:
+            assert force is True
+            state_updates.append((str(run_id), state.type.value, state.name))
+
+    class _FakePoller:
+        def __init__(self, client: _FakeClient) -> None:
+            self._client = client
+            self._limit_manager = _FakeLimitManager()
+            self._submitting_flow_run_ids: set[Any] = set()
+            self.batches: list[list[Any]] = []
+
+        async def _get_scheduled_flow_runs(self) -> list[Any]:
+            return self.batches.pop(0) if self.batches else []
+
+        async def _submit_run(self, flow_run: Any, _tg: Any, slot_token: Any) -> None:
+            submitted.append(str(flow_run.id))
+            if flow_run.id == "due-1":
+                first_entered.set()
+                await submit_release.wait()
+            self._limit_manager.release(slot_token)
+
+    fast_dep_id = uuid.uuid5(uuid.NAMESPACE_DNS, "dep-pg-sched-fast")
+    queue_dep_id = uuid.uuid5(uuid.NAMESPACE_DNS, "dep-pg-job")
+
+    class _FakeRunner:
+        def __init__(self, **_kwargs: Any) -> None:
+            self._client = _FakeClient("http://127.0.0.1:4299/api")
+            self._scheduled_run_poller = _FakePoller(self._client)
+
+        async def __aenter__(self) -> _FakeRunner:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+        async def aadd_flow(self, fn: Any, **kwargs: Any) -> uuid.UUID:
+            return uuid.uuid5(uuid.NAMESPACE_DNS, f"dep-{kwargs['name']}")
+
+        async def start(self) -> None:
+            async with self:
+                poller = self._scheduled_run_poller
+                poller.batches = [
+                    [
+                        SimpleNamespace(
+                            id="late-1",
+                            deployment_id=fast_dep_id,
+                            expected_start_time=now - timedelta(seconds=30),
+                        ),
+                        SimpleNamespace(
+                            id="due-1",
+                            deployment_id=fast_dep_id,
+                            expected_start_time=now - timedelta(seconds=1),
+                        ),
+                        SimpleNamespace(
+                            id="due-2",
+                            deployment_id=fast_dep_id,
+                            expected_start_time=now - timedelta(seconds=0.5),
+                        ),
+                        SimpleNamespace(
+                            id="queue-1",
+                            deployment_id=queue_dep_id,
+                            expected_start_time=now - timedelta(seconds=120),
+                        ),
+                    ],
+                    [
+                        SimpleNamespace(
+                            id="due-2",
+                            deployment_id=fast_dep_id,
+                            expected_start_time=now - timedelta(seconds=0.5),
+                        ),
+                        SimpleNamespace(
+                            id="future-1",
+                            deployment_id=fast_dep_id,
+                            expected_start_time=now + timedelta(seconds=5),
+                        ),
+                    ],
+                ]
+                batch1 = await poller._get_scheduled_flow_runs()
+                assert [r.id for r in batch1] == ["queue-1", "due-1"]
+                assert ("late-1", "CANCELLED", "Skipped") in state_updates
+                assert not any(rid == "due-2" for rid, _, _ in state_updates)
+
+                task = asyncio.create_task(poller._submit_run(batch1[1], None, "tok-1"))
+                await first_entered.wait()
+
+                batch2 = await poller._get_scheduled_flow_runs()
+                assert batch2 == []
+                assert ("due-2", "CANCELLED", "Skipped") in state_updates
+                assert not any(rid == "future-1" for rid, _, _ in state_updates)
+
+                submit_release.set()
+                await task
+                assert submitted == ["due-1"]
+                assert released_tokens == ["tok-1"]
+
+    monkeypatch.setattr(prefect, "flow", lambda **_kw: lambda fn: fn)
+    monkeypatch.setattr(pf_orch, "PrefectClient", _FakeClient)
+    monkeypatch.setattr(pf_runner, "Runner", _FakeRunner)
+
+    sched = JobSchedule(
+        kind="fast",
+        cron="* * * * *",
+        timezone="UTC",
+        max_lateness_seconds=5.0,
+    )
+    Jobs(queue="pg", api_url="http://127.0.0.1:4299/api").run(
+        {"fast": lambda _p: None},
+        schedules=(sched,),
+    )
 
 
 def test_import_jobs_sets_no_prefect_at_import_time() -> None:
@@ -593,6 +937,7 @@ def _start_worker(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        start_new_session=True,
     )
 
 
@@ -842,3 +1187,552 @@ if __name__ == "__main__":
         _rc2, _elapsed2, out2 = _stop_worker(worker_two)
         if not all((marker_dir / f"done-{jid}").is_file() for jid in job_ids):
             pytest.fail(f"recovery worker output:\n{out2}")
+
+
+# ---------------------------------------------------------------------------
+# Dedicated temp Prefect server tests (#599 & #600)
+# ---------------------------------------------------------------------------
+
+_CACHED_PREFECT_IMAGE = (
+    "docker.io/prefecthq/prefect@"
+    "sha256:cb6874b745d3c61b0bcfd6a1d65c6bf7bd1427aaceea203625ce5923ce8a61f8"
+)
+
+
+def _free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_health(api_url: str, *, timeout: float = 90.0) -> bool:
+    def _ok() -> bool:
+        try:
+            with urllib.request.urlopen(f"{api_url}/health", timeout=2.0) as resp:
+                return int(getattr(resp, "status", resp.getcode())) == 200
+        except Exception:  # noqa: BLE001
+            return False
+
+    return _wait_until(_ok, timeout=timeout, interval=0.5)
+
+
+class _TempPrefectServer:
+    """Ephemeral SQLite Prefect server supporting clean restart on the same PREFECT_HOME/port."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.prefect_home = tmp_path / "server_prefect_home"
+        self.prefect_home.mkdir(parents=True, exist_ok=True)
+        self.prefect_home.chmod(0o777)
+        self.port = _free_local_port()
+        self.api_url = f"http://127.0.0.1:{self.port}/api"
+        self.backend = self._detect_backend()
+        self._proc: subprocess.Popen[str] | None = None
+        self._container = f"infra2-sdk-prefect-test-{uuid.uuid4().hex[:10]}"
+
+    @staticmethod
+    def _detect_backend() -> str:
+        if shutil.which("prefect"):
+            return "cli"
+        if shutil.which("podman"):
+            probe = subprocess.run(
+                ["podman", "image", "exists", _CACHED_PREFECT_IMAGE],
+                capture_output=True,
+                check=False,
+            )
+            if probe.returncode == 0:
+                return "podman"
+        return ""
+
+    def start(self) -> None:
+        if self.backend == "cli":
+            env = {
+                **os.environ,
+                "DO_NOT_TRACK": "1",
+                "PREFECT_HOME": str(self.prefect_home),
+                "PREFECT_SERVER_ANALYTICS_ENABLED": "false",
+                "PREFECT_SERVER_API_HOST": "127.0.0.1",
+                "PREFECT_SERVER_API_PORT": str(self.port),
+            }
+            self._proc = subprocess.Popen(
+                ["prefect", "server", "start", "--host", "127.0.0.1", "--port", str(self.port)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+        elif self.backend == "podman":
+            subprocess.run(
+                ["podman", "--cgroup-manager=cgroupfs", "rm", "-f", self._container],
+                capture_output=True,
+                check=False,
+            )
+            cmd = [
+                "podman",
+                "--cgroup-manager=cgroupfs",
+                "run",
+                "-d",
+                "--name",
+                self._container,
+                "-p",
+                f"127.0.0.1:{self.port}:4200",
+                "-v",
+                f"{self.prefect_home}:/prefect-home:Z",
+                "-e",
+                "PREFECT_HOME=/prefect-home",
+                "-e",
+                "PREFECT_SERVER_ANALYTICS_ENABLED=false",
+                "-e",
+                "DO_NOT_TRACK=1",
+                _CACHED_PREFECT_IMAGE,
+                "prefect",
+                "server",
+                "start",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "4200",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                raise RuntimeError(f"failed to start temp prefect container: {res.stderr}")
+        else:
+            pytest.skip("neither prefect server CLI nor cached podman Prefect image available")
+
+        if not _wait_health(self.api_url, timeout=90.0):
+            raise RuntimeError(f"temp Prefect server failed healthcheck at {self.api_url}")
+
+    def stop(self) -> None:
+        if self.backend == "cli" and self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=5)
+            self._proc = None
+        elif self.backend == "podman":
+            subprocess.run(
+                ["podman", "--cgroup-manager=cgroupfs", "rm", "-f", self._container],
+                capture_output=True,
+                check=False,
+            )
+
+    def restart(self) -> None:
+        self.stop()
+        self.start()
+
+
+@contextmanager
+def _temp_prefect_server(tmp_path: Path) -> Any:
+    server = _TempPrefectServer(tmp_path)
+    if not server.backend:
+        pytest.skip("neither prefect server CLI nor cached podman Prefect image available")
+    try:
+        server.start()
+        yield server
+    finally:
+        server.stop()
+
+
+async def _read_flow_run_full(api_url: str, run_id: str) -> Any:
+    async with pf_orch.PrefectClient(api=api_url) as client:
+        return await client.read_flow_run(uuid.UUID(run_id))
+
+
+async def _read_flow_run_logs(api_url: str, run_id: str) -> list[str]:
+    from prefect.client.schemas.filters import LogFilter, LogFilterFlowRunId
+
+    async with pf_orch.PrefectClient(api=api_url) as client:
+        logs = await client.read_logs(
+            log_filter=LogFilter(flow_run_id=LogFilterFlowRunId(any_=[uuid.UUID(run_id)]))
+        )
+        return [str(entry.message) for entry in logs]
+
+
+async def _create_scheduled_run(
+    api_url: str,
+    dep_id: Any,
+    *,
+    kind: str,
+    payload: dict[str, str],
+    scheduled_at: datetime,
+) -> str:
+    async with pf_orch.PrefectClient(api=api_url) as client:
+        run = await client.create_flow_run_from_deployment(
+            dep_id,
+            name=f"{kind}-{uuid.uuid4().hex[:6]}",
+            parameters={"kind": kind, "payload": payload},
+            state=Scheduled(scheduled_time=scheduled_at.astimezone(UTC)),
+        )
+        return str(run.id)
+
+
+def test_live_temp_prefect_redacts_handler_exceptions_and_keeps_plain(tmp_path: Path) -> None:
+    fake_bearer = "sk-secret-token-123456"
+    fake_db_secret = "supersecret-pg-pass"
+    queue = f"live-redact-{uuid.uuid4().hex[:8]}"
+
+    with _temp_prefect_server(tmp_path) as server:
+        jobs = Jobs(queue=queue, api_url=server.api_url)
+        proc = _start_worker(
+            tmp_path,
+            server.api_url,
+            queue,
+            f"""
+from infra2_sdk.jobs import Jobs
+
+async def handle_leaky(_payload: dict[str, str]) -> None:
+    raise RuntimeError(
+        "boom Bearer {fake_bearer} "
+        "postgresql://appuser:{fake_db_secret}@db.internal:5432/app"
+    )
+
+async def handle_plain(_payload: dict[str, str]) -> None:
+    raise ValueError("plain failure detail")
+
+if __name__ == "__main__":
+    Jobs.from_env().run({{"leaky": handle_leaky, "plain": handle_plain}}, query_seconds=0.5)
+""",
+        )
+        try:
+            assert _wait_until(jobs.registered, timeout=60.0)
+            leaky_id = asyncio.run(jobs.enqueue("leaky", {}))
+            plain_id = asyncio.run(jobs.enqueue("plain", {}))
+            assert _wait_until(
+                lambda: (
+                    asyncio.run(_read_flow_run_state(server.api_url, leaky_id)) == "FAILED"
+                    and asyncio.run(_read_flow_run_state(server.api_url, plain_id)) == "FAILED"
+                ),
+                timeout=45.0,
+            )
+            leaky_run = asyncio.run(_read_flow_run_full(server.api_url, leaky_id))
+            plain_run = asyncio.run(_read_flow_run_full(server.api_url, plain_id))
+            leaky_logs = "\n".join(asyncio.run(_read_flow_run_logs(server.api_url, leaky_id)))
+        finally:
+            _rc, _elapsed, worker_out = _stop_worker(proc)
+
+        leaky_msg = str(leaky_run.state.message or "")
+        plain_msg = str(plain_run.state.message or "")
+        for surface_name, text in (
+            ("state.message", leaky_msg),
+            ("prefect.logs", leaky_logs),
+            ("worker.output", worker_out),
+        ):
+            assert fake_bearer not in text, f"bearer leaked in {surface_name}: {text}"
+            assert fake_db_secret not in text, f"db password leaked in {surface_name}: {text}"
+        assert "RuntimeError" in leaky_msg
+        assert "ValueError" in plain_msg
+        assert "plain failure detail" in plain_msg
+
+
+def test_live_temp_prefect_sigkill_restart_recovers_scheduled_kind(tmp_path: Path) -> None:
+    queue = f"live-sigkill-{uuid.uuid4().hex[:8]}"
+    sched_full = f"job-scheduled/{queue}-sched-beat"
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+
+    worker_script = f"""
+import asyncio
+from pathlib import Path
+from infra2_sdk.jobs import Jobs, JobSchedule
+
+MARKER_DIR = Path({str(marker_dir)!r})
+
+async def handle_beat(payload: dict[str, str]) -> None:
+    tag = payload.get("tag", "cron")
+    (MARKER_DIR / f"started-{{tag}}").write_text("1", encoding="utf-8")
+    if payload.get("sleep") == "1":
+        await asyncio.sleep(60.0)
+    (MARKER_DIR / f"done-{{tag}}").write_text("1", encoding="utf-8")
+
+if __name__ == "__main__":
+    Jobs.from_env().run(
+        {{"beat": handle_beat}},
+        schedules=(
+            JobSchedule(
+                kind="beat",
+                cron="* * * * *",
+                timezone="UTC",
+                max_lateness_seconds=30.0,
+            ),
+        ),
+        query_seconds=0.5,
+    )
+"""
+
+    with _temp_prefect_server(tmp_path) as server:
+        worker_one = _start_worker(tmp_path, server.api_url, queue, worker_script)
+        dep_id: Any = None
+        orphan_id = ""
+        try:
+
+            def _sched_ready() -> bool:
+                try:
+                    dep = asyncio.run(_read_deployment(server.api_url, sched_full))
+                    return bool(dep.schedules)
+                except Exception:  # noqa: BLE001
+                    return False
+
+            assert _wait_until(_sched_ready, timeout=60.0), "scheduled deployment not registered"
+            dep = asyncio.run(_read_deployment(server.api_url, sched_full))
+            dep_id = dep.id
+            assert dep.global_concurrency_limit is None
+
+            orphan_id = asyncio.run(
+                _create_scheduled_run(
+                    server.api_url,
+                    dep_id,
+                    kind="beat",
+                    payload={"tag": "orphan", "sleep": "1"},
+                    scheduled_at=datetime.now(UTC) - timedelta(seconds=1),
+                )
+            )
+            assert _wait_until(lambda: (marker_dir / "started-orphan").is_file(), timeout=45.0)
+        finally:
+            if worker_one.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(worker_one.pid, signal.SIGKILL)
+            worker_one.communicate(timeout=10)
+
+        # Restart Prefect server on the exact same PREFECT_HOME (SQLite) and port.
+        server.restart()
+
+        # Also plant a leftover server-side global concurrency limit simulating an older worker.
+        async def _plant_leftover_limit() -> None:
+            from prefect.client.schemas.actions import GlobalConcurrencyLimitCreate
+
+            async with pf_orch.PrefectClient(api=server.api_url) as client:
+                await client.create_global_concurrency_limit(
+                    GlobalConcurrencyLimitCreate(
+                        name=f"deployment:{dep_id}",
+                        limit=1,
+                        active_slots=1,
+                    )
+                )
+
+        asyncio.run(_plant_leftover_limit())
+
+        # Schedule the next tick right as the replacement worker starts.
+        next_id = asyncio.run(
+            _create_scheduled_run(
+                server.api_url,
+                dep_id,
+                kind="beat",
+                payload={"tag": "after-restart"},
+                scheduled_at=datetime.now(UTC) + timedelta(seconds=1),
+            )
+        )
+
+        worker_two = _start_worker(tmp_path, server.api_url, queue, worker_script)
+        try:
+            assert _wait_until(
+                lambda: (marker_dir / "done-after-restart").is_file(),
+                timeout=35.0,
+            ), "scheduled kind stayed wedged after SIGKILL + server restart"
+            assert _wait_until(
+                lambda: asyncio.run(_read_flow_run_state(server.api_url, next_id)) == "COMPLETED",
+                timeout=20.0,
+            )
+            orphan_run = asyncio.run(_read_flow_run_full(server.api_url, orphan_id))
+            assert orphan_run.state.type.value == "CRASHED"
+        finally:
+            _rc, _elapsed, worker_two_out = _stop_worker(worker_two)
+
+        assert orphan_id in worker_two_out or "recovering orphaned scheduled run" in worker_two_out
+
+
+def test_live_temp_prefect_downtime_skips_stale_and_runs_due(tmp_path: Path) -> None:
+    queue = f"live-downtime-{uuid.uuid4().hex[:8]}"
+    sched_full = f"job-scheduled/{queue}-sched-sweep"
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+
+    script = f"""
+from pathlib import Path
+from infra2_sdk.jobs import Jobs, JobSchedule
+
+MARKER_DIR = Path({str(marker_dir)!r})
+
+async def handle_sweep(payload: dict[str, str]) -> None:
+    (MARKER_DIR / payload["tag"]).write_text("ran", encoding="utf-8")
+
+if __name__ == "__main__":
+    Jobs.from_env().run(
+        {{"sweep": handle_sweep}},
+        schedules=(
+            JobSchedule(
+                kind="sweep",
+                cron="* * * * *",
+                timezone="UTC",
+                max_lateness_seconds=8.0,
+            ),
+        ),
+        query_seconds=0.5,
+    )
+"""
+
+    with _temp_prefect_server(tmp_path) as server:
+        # Register deployment, then stop worker to simulate downtime.
+        w1 = _start_worker(tmp_path, server.api_url, queue, script)
+        try:
+            assert _wait_until(
+                lambda: _read_dep_exists(server.api_url, sched_full),
+                timeout=60.0,
+            )
+            dep = asyncio.run(_read_deployment(server.api_url, sched_full))
+            dep_id = dep.id
+        finally:
+            _stop_worker(w1)
+
+        now = datetime.now(UTC)
+        stale1 = asyncio.run(
+            _create_scheduled_run(
+                server.api_url,
+                dep_id,
+                kind="sweep",
+                payload={"tag": "stale-1"},
+                scheduled_at=now - timedelta(seconds=45),
+            )
+        )
+        stale2 = asyncio.run(
+            _create_scheduled_run(
+                server.api_url,
+                dep_id,
+                kind="sweep",
+                payload={"tag": "stale-2"},
+                scheduled_at=now - timedelta(seconds=25),
+            )
+        )
+        due = asyncio.run(
+            _create_scheduled_run(
+                server.api_url,
+                dep_id,
+                kind="sweep",
+                payload={"tag": "due"},
+                scheduled_at=now + timedelta(seconds=1),
+            )
+        )
+
+        w2 = _start_worker(tmp_path, server.api_url, queue, script)
+        try:
+            assert _wait_until(lambda: (marker_dir / "due").is_file(), timeout=45.0)
+            assert _wait_until(
+                lambda: asyncio.run(_read_flow_run_state(server.api_url, due)) == "COMPLETED",
+                timeout=20.0,
+            )
+            for stale_id in (stale1, stale2):
+                fr = asyncio.run(_read_flow_run_full(server.api_url, stale_id))
+                assert fr.state.type.value == "CANCELLED"
+                assert fr.state.name == "Skipped"
+        finally:
+            _stop_worker(w2)
+
+        assert not (marker_dir / "stale-1").exists()
+        assert not (marker_dir / "stale-2").exists()
+
+
+def _read_dep_exists(api_url: str, full_name: str) -> bool:
+    try:
+        asyncio.run(_read_deployment(api_url, full_name))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def test_live_temp_prefect_scheduled_non_overlap(tmp_path: Path) -> None:
+    queue = f"live-overlap-{uuid.uuid4().hex[:8]}"
+    sched_full = f"job-scheduled/{queue}-sched-slow"
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+    events_file = marker_dir / "events.log"
+
+    script = f"""
+import asyncio
+import time
+from pathlib import Path
+from infra2_sdk.jobs import Jobs, JobSchedule
+
+EVENTS = Path({str(events_file)!r})
+
+async def handle_slow(payload: dict[str, str]) -> None:
+    tag = payload["tag"]
+    with EVENTS.open("a", encoding="utf-8") as fh:
+        fh.write(f"enter:{{tag}}:{{time.monotonic()}}\\n")
+    await asyncio.sleep(4.0)
+    with EVENTS.open("a", encoding="utf-8") as fh:
+        fh.write(f"exit:{{tag}}:{{time.monotonic()}}\\n")
+
+if __name__ == "__main__":
+    Jobs.from_env().run(
+        {{"slow": handle_slow}},
+        schedules=(
+            JobSchedule(
+                kind="slow",
+                cron="* * * * *",
+                timezone="UTC",
+                max_lateness_seconds=30.0,
+            ),
+        ),
+        query_seconds=0.5,
+        limit=3,
+    )
+"""
+
+    with _temp_prefect_server(tmp_path) as server:
+        worker = _start_worker(tmp_path, server.api_url, queue, script)
+        try:
+            assert _wait_until(
+                lambda: _read_dep_exists(server.api_url, sched_full),
+                timeout=60.0,
+            )
+            dep = asyncio.run(_read_deployment(server.api_url, sched_full))
+            now = datetime.now(UTC)
+            first_id = asyncio.run(
+                _create_scheduled_run(
+                    server.api_url,
+                    dep.id,
+                    kind="slow",
+                    payload={"tag": "r1"},
+                    scheduled_at=now - timedelta(seconds=1),
+                )
+            )
+            assert _wait_until(
+                lambda: events_file.is_file() and "enter:r1:" in events_file.read_text(),
+                timeout=45.0,
+            )
+            # Schedule an overlapping run due immediately while r1 sleeps 4s (worker limit=3).
+            overlap_id = asyncio.run(
+                _create_scheduled_run(
+                    server.api_url,
+                    dep.id,
+                    kind="slow",
+                    payload={"tag": "r2"},
+                    scheduled_at=datetime.now(UTC) - timedelta(seconds=0.2),
+                )
+            )
+            assert _wait_until(
+                lambda: (
+                    asyncio.run(_read_flow_run_state(server.api_url, overlap_id)) == "CANCELLED"
+                    and asyncio.run(_read_flow_run_state(server.api_url, first_id)) == "COMPLETED"
+                ),
+                timeout=45.0,
+            )
+            overlap_run = asyncio.run(_read_flow_run_full(server.api_url, overlap_id))
+            assert overlap_run.state.type.value == "CANCELLED"
+            assert overlap_run.state.name == "Skipped"
+        finally:
+            _stop_worker(worker)
+
+        lines = [ln for ln in events_file.read_text(encoding="utf-8").splitlines() if ln]
+        active = 0
+        max_active = 0
+        for line in lines:
+            kind = line.split(":", 1)[0]
+            if kind == "enter":
+                active += 1
+                max_active = max(max_active, active)
+            elif kind == "exit":
+                active -= 1
+        assert max_active == 1, f"overlapping executions observed: {lines}"
+        assert not any("enter:r2:" in ln for ln in lines)
