@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import logging
 import math
@@ -10,6 +11,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import deque
 from collections.abc import Collection, Mapping
@@ -26,11 +28,14 @@ _OPENPANEL_PII_KEY_RE = re.compile(
 _OPENPANEL_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 _QUEUE_MAXSIZE = 1024
+_FAILURE_WARN_INTERVAL_SECONDS = 300.0
 _COND = threading.Condition()
 _QUEUE: deque[tuple[str, str, dict[str, Any], float]] = deque()
 _IN_FLIGHT = 0
 _WORKER_STARTED = False
 _ATEXIT_REGISTERED = False
+_WARN_LOCK = threading.Lock()
+_LAST_FAILURE_WARN_AT: float | None = None
 
 
 def _is_pii_value(value: str) -> bool:
@@ -126,6 +131,22 @@ def _sanitize_event_properties(
     return safe
 
 
+def _warn_delivery_failure(reason: str) -> None:
+    """Log one WARNING per interval without event data when delivery fails."""
+    global _LAST_FAILURE_WARN_AT
+    with _WARN_LOCK:
+        now = time.monotonic()
+        should_warn = (
+            _LAST_FAILURE_WARN_AT is None
+            or now < _LAST_FAILURE_WARN_AT
+            or (now - _LAST_FAILURE_WARN_AT) >= _FAILURE_WARN_INTERVAL_SECONDS
+        )
+        if should_warn:
+            _LAST_FAILURE_WARN_AT = now
+    if should_warn:
+        _LOGGER.warning("OpenPanel event delivery failed (%s)", reason)
+
+
 def _post_openpanel_event(
     endpoint: str,
     client_id: str,
@@ -145,13 +166,25 @@ def _post_openpanel_event(
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310
-            return 200 <= getattr(resp, "status", 200) < 300
+            status = getattr(resp, "status", 200)
+            if 200 <= status < 300:
+                return True
+            _warn_delivery_failure(f"HTTP {status}")
+            _LOGGER.debug("OpenPanel track_event failed with HTTP %s", status)
+            return False
+    except urllib.error.HTTPError as exc:
+        with contextlib.suppress(Exception):
+            exc.close()
+        _warn_delivery_failure(f"HTTP {exc.code}")
+        _LOGGER.debug("OpenPanel track_event failed with HTTP %s", exc.code)
+        return False
     except Exception as exc:  # noqa: BLE001
-        _LOGGER.debug(
-            "OpenPanel track_event failed for %r: %s",
-            payload.get("payload", {}).get("name"),
-            _core.redact_value(exc),
-        )
+        if isinstance(exc, urllib.error.URLError) and exc.reason is not None:
+            err_type = f"URLError ({type(exc.reason).__name__})"
+        else:
+            err_type = type(exc).__name__
+        _warn_delivery_failure(err_type)
+        _LOGGER.debug("OpenPanel track_event failed: %s", _core.redact_value(exc))
         return False
 
 
