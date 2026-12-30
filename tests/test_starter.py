@@ -242,6 +242,8 @@ def test_starter_web_openapi_generation_and_drift_check(tmp_path: Path) -> None:
     assert gen.returncode == 0, gen.stdout + gen.stderr
     spec = json.loads(out_json.read_text(encoding="utf-8"))
     assert "/api/items" in spec["paths"]
+    assert "get" in spec["paths"]["/api/items"]
+    assert "post" not in spec["paths"]["/api/items"]
 
     openapi_ts = web / "node_modules" / ".bin" / "openapi-typescript"
     if not openapi_ts.is_file():

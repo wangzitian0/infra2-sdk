@@ -14,8 +14,9 @@ Node.js and no Redis dependency.
   See [docs/auth.md](../../docs/auth.md) for the proxy trust rule.
 - **Generated OpenAPI types** (`src/lib/api/schema.ts`, `src/lib/api/client.ts`): generated
   from the backend's OpenAPI JSON with `openapi-typescript`, with a drift check script.
-- **Minimal pages**: `/` lists and adds items (`/api/items`); `/login`, `/register`, and the
-  sign-out button call `/api/auth/*` and degrade cleanly when `auth` is not mounted.
+- **Minimal pages**: `/` lists items (`GET /api/items`, read-only until you add authenticated
+  writes); `/login`, `/register`, and the sign-out button call `/api/auth/*` and degrade cleanly
+  when `auth` is not mounted.
 - **Container files**: multi-stage standalone Node 22 `Dockerfile` and optional
   `compose.yaml` overlay.
 
