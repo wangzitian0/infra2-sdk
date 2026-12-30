@@ -39,11 +39,15 @@ text as SSE. Install the `fastapi` extra.
   `S3UnavailableError` and the installed storage driver classes (`psycopg.OperationalError`,
   `sqlalchemy.exc.DBAPIError` / `TimeoutError` / `DisconnectionError`,
   `redis.exceptions.ConnectionError` / `TimeoutError`, and `botocore.exceptions` network /
-  `ClientError` classes). When `storage.unavailable_store(exc)` returns `"postgres"`, `"redis"`,
-  or `"s3"`, the handler logs one redacted warning line (first line only) and answers HTTP 503
-  with `{"detail": "<store>_unavailable"}`. All other exceptions (schema errors, constraint
-  violations, statement timeouts, deadlocks, missing S3 keys, auth errors) are re-raised so they
-  stay HTTP 500 or hit a more specific App handler. Handlers already registered on `app` for the
+  `ClientError` classes). Any App exception handler registered on the error class or a parent
+  class below `Exception` (before or after `init_service`) takes precedence, even on a store
+  outage; generic `Exception` handlers do not intercept store outages. Otherwise, when
+  `storage.unavailable_store(exc)` returns `"postgres"`, `"redis"`, or `"s3"`, the handler logs
+  one redacted warning line (first line only) and produces HTTP 503 with
+  `detail="<store>_unavailable"`, delegating through the App's `HTTPException` handler (FastAPI's
+  or Starlette's) when present. All other exceptions (schema errors, constraint violations,
+  statement timeouts, deadlocks, missing S3 keys, auth errors) are re-raised so they stay HTTP
+  500 or hit the App's `Exception` / 500 handler. Handlers already registered on `app` for the
   same exact class are kept. Pass `store_error_handlers=False` to disable all of them.
 
 ## `/health`

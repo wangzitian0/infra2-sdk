@@ -451,27 +451,44 @@ def _store_error_classes() -> tuple[type[BaseException], ...]:
     return tuple(classes)
 
 
-def _register_store_error_handlers(app: Any, json_response_cls: Any) -> None:
+async def _call_handler(handler: Any, request: Any, target: BaseException) -> Any:
+    if inspect.iscoroutinefunction(handler):
+        return await handler(request, target)
+    result = await asyncio.to_thread(handler, request, target)
+    return await result if inspect.isawaitable(result) else result
+
+
+def _register_store_error_handlers(
+    app: Any, json_response_cls: Any, http_exception_cls: Any
+) -> None:
     """Map unreachable/timed-out storage errors to 503 with one redacted warning log."""
 
     async def _handle_store_unavailable(request: Any, exc: BaseException) -> Any:
+        handlers = getattr(app, "exception_handlers", {})
+        for cls in type(exc).__mro__:
+            if cls in (Exception, BaseException):
+                break
+            handler = handlers.get(cls)
+            if handler is None or handler is _handle_store_unavailable:
+                continue
+            return await _call_handler(handler, request, exc)
         store = unavailable_store(exc)
         if store is None:
-            handlers = getattr(app, "exception_handlers", {})
-            for base in type(exc).__mro__[1:]:
-                if base is Exception:
-                    break
-                handler = handlers.get(base)
-                if handler is None or handler is _handle_store_unavailable:
-                    continue
-                if inspect.iscoroutinefunction(handler):
-                    return await handler(request, exc)
-                result = await asyncio.to_thread(handler, request, exc)
-                return await result if inspect.isawaitable(result) else result
             raise exc
         said = next(iter(str(exc).splitlines()), "")
         _LOGGER.warning("store unavailable (%s): %s", store, redact(said))
-        return json_response_cls(status_code=503, content={"detail": f"{store}_unavailable"})
+        detail = f"{store}_unavailable"
+        http_exc = http_exception_cls(status_code=503, detail=detail)
+        status_handler = handlers.get(503)
+        if status_handler is not None:
+            return await _call_handler(status_handler, request, http_exc)
+        for cls in type(http_exc).__mro__:
+            if cls in (Exception, BaseException):
+                break
+            handler = handlers.get(cls)
+            if handler is not None:
+                return await _call_handler(handler, request, http_exc)
+        return json_response_cls(status_code=503, content={"detail": detail})
 
     existing = getattr(app, "exception_handlers", {})
     for exc_cls in _store_error_classes():
@@ -497,9 +514,13 @@ def init_service(
     When ``store_error_handlers`` is true (default), installs FastAPI exception handlers that map
     unreachable, lost, or timed-out PostgreSQL, Redis, and S3 errors (via
     ``infra2_sdk.storage.unavailable_store``) to HTTP 503 ``{"detail": "<store>_unavailable"}``
-    with one redacted warning log. Schema errors, constraint violations, statement timeouts,
-    deadlocks, and missing S3 keys are re-raised as 500 (or handled by a more specific App
-    handler). Handlers the App already registered for those exact classes are left untouched.
+    with one redacted warning log. Any App exception handler registered on the error class or a
+    parent class below ``Exception`` (before or after ``init_service``) takes precedence; generic
+    ``Exception`` handlers do not intercept store outages. When a 503 response is produced, it
+    delegates through the App's ``HTTPException`` handler (FastAPI's or Starlette's) when present.
+    Schema errors, constraint violations, statement timeouts, deadlocks, and missing S3 keys are
+    re-raised as 500 (or handled by an App handler). Handlers the App already registered for those
+    exact classes are left untouched.
 
     A request body is at most 1 MiB, because FastAPI reads it before it asks who sends it. A
     larger one gets 413. An App that takes more says so with FastAPI's own ``max_body_size``, on
@@ -521,6 +542,7 @@ def init_service(
     ``include_details=True`` for full redacted failure text).
     """
     JSONResponse = require_optional("fastapi.responses", extra="fastapi").JSONResponse
+    http_exception_cls = require_optional("fastapi", extra="fastapi").HTTPException
     limits = require_optional("starlette.middleware.body_limit", extra="fastapi")
     jsonable_encoder = require_optional("fastapi.encoders", extra="fastapi").jsonable_encoder
     if hasattr(app.state, _INITIALIZED_ATTR):
@@ -575,7 +597,7 @@ def init_service(
     app.state.service_release = release_info
     setattr(app.state, _INITIALIZED_ATTR, name)
     if store_error_handlers:
-        _register_store_error_handlers(app, JSONResponse)
+        _register_store_error_handlers(app, JSONResponse, http_exception_cls)
 
     orig_stack = app.build_middleware_stack
     # The default bound is outside every middleware of the App, so one that reads a body is bounded

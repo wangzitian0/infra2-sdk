@@ -1207,5 +1207,137 @@ def test_init_service_delegates_non_outage_errors_to_app_parent_handler(
         assert r_timeout.json() == {"detail": "sa:OperationalError"}
 
         r_down = client.get("/pg-conn-down")
-        assert r_down.status_code == 503
-        assert r_down.json() == {"detail": "postgres_unavailable"}
+        assert r_down.status_code == 409
+        assert r_down.json() == {"detail": "sa:OperationalError"}
+
+
+@pytest.mark.parametrize("register_after_init", [False, True])
+def test_init_service_app_psycopg_parent_handler_wins_over_store_503(
+    register_after_init: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import psycopg
+
+    app = FastAPI()
+
+    async def _psycopg_handler(_request: Request, _exc: psycopg.Error) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": "database_unavailable"})
+
+    if not register_after_init:
+        app.add_exception_handler(psycopg.Error, _psycopg_handler)
+
+    init_service(app, "psycopg-parent-handler-api", log_level=None)
+
+    if register_after_init:
+        app.add_exception_handler(psycopg.Error, _psycopg_handler)
+
+    @app.get("/pg-conn-down")
+    def pg_conn_down() -> None:
+        raise psycopg.OperationalError("connection refused")
+
+    with (
+        TestClient(app, raise_server_exceptions=False) as client,
+        caplog.at_level(logging.WARNING, logger="infra2_sdk.service"),
+    ):
+        resp = client.get("/pg-conn-down")
+        assert resp.status_code == 503
+        assert resp.json() == {"detail": "database_unavailable"}
+        assert not [r for r in caplog.records if r.name == "infra2_sdk.service"]
+
+
+def test_init_service_store_503_uses_http_exception_handler_not_catchall(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import psycopg
+    import sqlalchemy.exc
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    app = FastAPI()
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error_id": "service_unavailable",
+                "detail": exc.detail,
+                "request_id": getattr(request.state, "request_id", None),
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def _exception_handler(request: Request, _exc: Exception) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error_id": "internal_error",
+                "request_id": getattr(request.state, "request_id", None),
+            },
+        )
+
+    init_service(app, "wealth-book-style-api", log_level=None)
+
+    @app.get("/pg-conn-down")
+    def pg_conn_down() -> None:
+        raise psycopg.OperationalError("connection refused postgresql://u:pg-secret-pw@db:5432/app")
+
+    @app.get("/sa-conn-down")
+    def sa_conn_down() -> None:
+        raise sqlalchemy.exc.OperationalError(
+            "SELECT 1",
+            {},
+            psycopg.OperationalError("connection refused postgresql://u:pg-secret-pw@db:5432/app"),
+        )
+
+    @app.get("/pg-undefined-col")
+    def pg_undefined_col() -> None:
+        raise psycopg.errors.UndefinedColumn("missing")
+
+    @app.get("/sa-undefined-col")
+    def sa_undefined_col() -> None:
+        raise sqlalchemy.exc.ProgrammingError(
+            "SELECT missing FROM users", {}, psycopg.errors.UndefinedColumn("missing")
+        )
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for path in ("/pg-conn-down", "/sa-conn-down"):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="infra2_sdk.service"):
+                resp = client.get(path, headers={"X-Request-ID": "rid-outage"})
+            assert resp.status_code == 503, f"{path}: {resp.status_code} {resp.text}"
+            assert resp.json() == {
+                "error_id": "service_unavailable",
+                "detail": "postgres_unavailable",
+                "request_id": "rid-outage",
+            }
+            warnings = [r for r in caplog.records if r.name == "infra2_sdk.service"]
+            assert len(warnings) == 1, f"{path} logged {len(warnings)} warnings"
+            assert "pg-secret-pw" not in warnings[0].getMessage()
+
+        for path in ("/pg-undefined-col", "/sa-undefined-col"):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="infra2_sdk.service"):
+                resp = client.get(path, headers={"X-Request-ID": "rid-bug"})
+            assert resp.status_code == 500, f"{path}: {resp.status_code} {resp.text}"
+            assert resp.json() == {
+                "error_id": "internal_error",
+                "request_id": "rid-bug",
+            }
+            assert not [r for r in caplog.records if r.name == "infra2_sdk.service"]
+
+    status_app = FastAPI()
+
+    @status_app.exception_handler(503)
+    def _status_503(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"custom_503": exc.detail})
+
+    init_service(status_app, "status-503-api", log_level=None)
+
+    @status_app.get("/down")
+    def status_down() -> None:
+        raise psycopg.OperationalError("connection refused")
+
+    with TestClient(status_app, raise_server_exceptions=False) as client:
+        resp = client.get("/down")
+        assert resp.status_code == 503
+        assert resp.json() == {"custom_503": "postgres_unavailable"}
