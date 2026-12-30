@@ -374,8 +374,7 @@ def run(
             "base": "",
             "reason": (
                 f"origin/{branch} has no release tag yet; cut the initial tag (for example "
-                "v0.1.0) manually or via workflow_dispatch after promoting its <sha7> image "
-                "before automatic tagging starts"
+                "v0.1.0) manually after promoting its <sha7> image before automatic tagging starts"
             ),
             "warning": (
                 f"origin/{branch} has no release tag yet; skipping automatic release tagging"
