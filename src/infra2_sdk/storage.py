@@ -572,7 +572,11 @@ class Postgres(ContractModel):
 
     def _client_network_args(self, dsn: str) -> dict[str, int]:
         """Return libpq client-side dead-peer timeout kwargs respecting DSN overrides."""
-        dsn_params = _parse_postgres_conninfo(dsn)
+        dsn_params = {
+            k: v.strip()
+            for k, v in _parse_postgres_conninfo(dsn).items()
+            if isinstance(v, str) and v.strip()
+        }
         args: dict[str, int] = {}
         if self.tcp_user_timeout is not None:
             args["tcp_user_timeout"] = (
@@ -588,7 +592,7 @@ class Postgres(ContractModel):
             args["keepalives"] = 1 if _DEFAULT_KEEPALIVES else 0
             keepalives_disabled = not _DEFAULT_KEEPALIVES
         else:
-            keepalives_disabled = dsn_params["keepalives"].strip() == "0"
+            keepalives_disabled = dsn_params["keepalives"] == "0"
 
         for key, value, default in (
             ("keepalives_idle", self.keepalives_idle, _DEFAULT_KEEPALIVES_IDLE),
