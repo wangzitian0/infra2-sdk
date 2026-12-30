@@ -4594,3 +4594,204 @@ def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
     ]
     rc, payload, _ = run_case(columns=widened_cols)
     assert rc == 0 and payload["action"] == "skipped_compatible"
+
+
+def test_start_schema_canonicalizes_unmatched_checks_via_pg_savepoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PRRT_kwDOTY84x87KRTyd: unmatched declared CHECKs are deparsed by PG in rolled-back
+    pg_temp savepoints; read-only/privilege errors fall back cleanly without exit 3.
+    """
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
+    (tmp_path / "pg_chk_meta.py").write_text(
+        "\n".join(
+            [
+                "from sqlalchemy import (",
+                "    CheckConstraint, Column, Enum, Integer, MetaData, String, Table, Text,",
+                ")",
+                "METADATA = MetaData()",
+                "Table(",
+                "    'orders',",
+                "    METADATA,",
+                "    Column('id', Integer, primary_key=True),",
+                "    Column('kind', Enum('stock', 'limit', name='order_kind'), nullable=False),",
+                "    Column('amount', Integer, nullable=False),",
+                "    Column('title', String(80), nullable=False),",
+                "    Column('note', Text, nullable=True),",
+                "    CheckConstraint(\"note is null or note in ('a', 'b')\", name='note_values'),",
+                "    CheckConstraint(",
+                "        \"kind <> 'stock' or amount between 1 and 10\", name='stock_amount'",
+                "    ),",
+                "    CheckConstraint(\"title <> '' and length(title) <= 80\", name='title_len'),",
+                ")",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    pg_deparsed = {
+        "note is null or note in ('a', 'b')": (
+            "CHECK (((note IS NULL) OR (note = ANY (ARRAY['a'::text, 'b'::text]))))"
+        ),
+        "kind <> 'stock' or amount between 1 and 10": (
+            "CHECK (((kind <> 'stock'::public.order_kind) OR ((amount >= 1) AND (amount <= 10))))"
+        ),
+        "title <> '' and length(title) <= 80": (
+            "CHECK ((((title)::text <> ''::text) AND (length((title)::text) <= 80)))"
+        ),
+    }
+
+    def run_pg_case(
+        live_checks: list[tuple[str, str, str, str]],
+        *,
+        temp_table_error: Exception | None = None,
+    ) -> tuple[int, dict[str, Any], str, dict[str, Any]]:
+        trace: dict[str, Any] = {
+            "connect_options": [],
+            "canon_sql": [],
+            "rollbacks": 0,
+            "commits": 0,
+            "closes": 0,
+        }
+
+        class _Cur(AbstractContextManager["_Cur"]):
+            def __init__(self, *, is_canon: bool) -> None:
+                self._is_canon = is_canon
+                self._rows: list[tuple[Any, ...]] = []
+                self._last_check_raw = ""
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+            def execute(self, sql: str) -> None:
+                if self._is_canon:
+                    trace["canon_sql"].append(sql)
+                    if sql.startswith("CREATE TEMP TABLE") and temp_table_error is not None:
+                        raise temp_table_error
+                    if sql.startswith("ALTER TABLE") and "CHECK (" in sql:
+                        self._last_check_raw = sql.split("CHECK (", 1)[1].rsplit(")", 1)[0]
+                    elif "pg_get_constraintdef" in sql:
+                        self._rows = [(pg_deparsed[self._last_check_raw],)]
+                    else:
+                        self._rows = []
+                    return
+                if "pg_enum" in sql:
+                    self._rows = [
+                        ("public", "order_kind", "stock", False),
+                        ("public", "order_kind", "limit", False),
+                    ]
+                elif "contype = 'u'" in sql or "pg_index" in sql:
+                    self._rows = []
+                elif "contype = 'c'" in sql:
+                    self._rows = list(live_checks)
+                elif "format_type" in sql:
+                    self._rows = [
+                        ("public", "orders", "id", "integer", True, False),
+                        ("public", "orders", "kind", "public.order_kind", True, False),
+                        ("public", "orders", "amount", "integer", True, False),
+                        ("public", "orders", "title", "character varying(80)", True, False),
+                        ("public", "orders", "note", "text", False, False),
+                    ]
+                elif "to_regclass" in sql:
+                    self._rows = [("public.alembic_version",)]
+                elif "alembic_version" in sql:
+                    self._rows = [("r2newer",)]
+                else:
+                    self._rows = [(1,)]
+
+            def fetchall(self) -> list[tuple[Any, ...]]:
+                return list(self._rows)
+
+            def fetchone(self) -> tuple[Any, ...]:
+                return self._rows[0]
+
+        class _Conn(AbstractContextManager["_Conn"]):
+            def __init__(self, *, is_canon: bool) -> None:
+                self._is_canon = is_canon
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+            def cursor(self) -> _Cur:
+                return _Cur(is_canon=self._is_canon)
+
+            def rollback(self) -> None:
+                if self._is_canon:
+                    trace["rollbacks"] += 1
+
+            def commit(self) -> None:
+                if self._is_canon:
+                    trace["commits"] += 1
+
+            def close(self) -> None:
+                if self._is_canon:
+                    trace["closes"] += 1
+
+        def _connect(*_args: object, **kwargs: object) -> _Conn:
+            opts = str(kwargs.get("options", ""))
+            trace["connect_options"].append(opts)
+            is_canon = "default_transaction_read_only=on" not in opts
+            return _Conn(is_canon=is_canon)
+
+        monkeypatch.setattr(psycopg, "connect", _connect)
+        capsys.readouterr()
+        rc = _run_delivery_cli(
+            monkeypatch,
+            [
+                "start-schema",
+                "--database-url",
+                _GATE_URL,
+                "--alembic-config",
+                alembic_ini,
+                "--metadata",
+                "pg_chk_meta:METADATA",
+                "--json",
+            ],
+        )
+        captured = capsys.readouterr()
+        return rc, json.loads(captured.out.strip().splitlines()[-1]), captured.err, trace
+
+    base_live_checks = [
+        ("public", "orders", "note_values", pg_deparsed["note is null or note in ('a', 'b')"]),
+        (
+            "public",
+            "orders",
+            "stock_amount",
+            pg_deparsed["kind <> 'stock' or amount between 1 and 10"],
+        ),
+        ("public", "orders", "title_len", pg_deparsed["title <> '' and length(title) <= 80"]),
+    ]
+
+    # All 3 PG 16 deparsed checks match via rolled-back pg_temp savepoints -> exit 0.
+    rc, payload, _err, trace = run_pg_case(base_live_checks)
+    assert rc == 0 and payload["action"] == "skipped_compatible"
+    assert len(trace["connect_options"]) == 3
+    assert "default_transaction_read_only=on" in trace["connect_options"][0]
+    assert "default_transaction_read_only=on" in trace["connect_options"][1]
+    assert "default_transaction_read_only=on" not in trace["connect_options"][2]
+    assert trace["commits"] == 0 and trace["rollbacks"] == 1 and trace["closes"] == 1
+    assert any(
+        s == 'CREATE TEMP TABLE pg_temp."_sdk_check_cmp" (LIKE "public"."orders") ON COMMIT DROP'
+        for s in trace["canon_sql"]
+    )
+    assert trace["canon_sql"].count("SAVEPOINT _sdk_check_sp") == 3
+    assert trace["canon_sql"].count("ROLLBACK TO SAVEPOINT _sdk_check_sp") == 3
+    assert trace["canon_sql"].count("SET LOCAL search_path TO pg_catalog") == 3
+
+    # Genuinely new extra CHECK constraint still blocks (and does not blame the 3 matched checks).
+    rc, _payload, err, _trace = run_pg_case(
+        [*base_live_checks, ("public", "orders", "ck_orders_extra", "CHECK ((amount < 5))")]
+    )
+    assert rc == 1 and "ck_orders_extra" in err
+    for matched in ("note_values", "stock_amount", "title_len"):
+        assert matched not in err
+
+    # ReadOnlySqlTransaction / InsufficientPrivilege fall back gracefully (exit 1, not exit 3).
+    for exc in (
+        psycopg.errors.ReadOnlySqlTransaction("read-only transaction"),
+        psycopg.errors.InsufficientPrivilege("permission denied to create temporary tables"),
+    ):
+        rc, _payload, err, trace = run_pg_case(base_live_checks, temp_table_error=exc)
+        assert rc == 1 and "note_values" in err
+        assert trace["commits"] == 0 and trace["rollbacks"] == 1 and trace["closes"] == 1
