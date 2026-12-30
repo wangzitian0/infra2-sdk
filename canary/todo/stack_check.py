@@ -138,12 +138,13 @@ def check_scheduled_job(
     *,
     timeout_seconds: float = 30.0,
     seen_completed_ids: set[str] | None = None,
+    dump_logs_on_failure: bool = True,
 ) -> set[str]:
     """Wait until Prefect records at least one new completed ``auto_scheduled`` sweep run."""
-    del compose
     seen = set(seen_completed_ids or ())
     deadline = time.monotonic() + timeout_seconds
     last_summary = "deployment not queried"
+    deployment_id = None
     while True:
         try:
             deployment = _json_get(f"{PREFECT}/deployments/name/{SCHEDULED_DEPLOYMENT}")
@@ -153,7 +154,12 @@ def check_scheduled_job(
             else:
                 runs = _json_post(
                     f"{PREFECT}/flow_runs/filter",
-                    {"deployments": {"id": {"any_": [deployment_id]}}, "limit": 50},
+                    {
+                        "deployments": {"id": {"any_": [deployment_id]}},
+                        "flow_runs": {"state": {"type": {"any_": ["COMPLETED"]}}},
+                        "sort": "END_TIME_DESC",
+                        "limit": 50,
+                    },
                 )
                 completed = {
                     str(run["id"])
@@ -170,10 +176,39 @@ def check_scheduled_job(
                     ((run.get("state") or {}).get("type"), bool(run.get("auto_scheduled")))
                     for run in (runs if isinstance(runs, list) else [])
                 ]
-                last_summary = f"no new completed auto_scheduled run (runs={states[:10]})"
+                last_summary = f"no new completed auto_scheduled run (completed={states[:10]})"
         except (OSError, ValueError, urllib.error.HTTPError) as exc:
             last_summary = f"prefect query failed: {exc}"
         if time.monotonic() >= deadline:
+            if dump_logs_on_failure:
+                if deployment_id:
+                    try:
+                        earliest = _json_post(
+                            f"{PREFECT}/flow_runs/filter",
+                            {
+                                "deployments": {"id": {"any_": [deployment_id]}},
+                                "sort": "EXPECTED_START_TIME_ASC",
+                                "limit": 10,
+                            },
+                        )
+                        print(
+                            "stack: earliest scheduled runs:",
+                            [
+                                (
+                                    r.get("expected_start_time"),
+                                    (r.get("state") or {}).get("type"),
+                                    (r.get("state") or {}).get("name"),
+                                    r.get("auto_scheduled"),
+                                )
+                                for r in (earliest if isinstance(earliest, list) else [])
+                            ],
+                        )
+                    except (OSError, ValueError, urllib.error.HTTPError) as exc:
+                        print(f"stack: could not fetch earliest runs: {exc}")
+                subprocess.run(
+                    [*compose, "logs", "--no-color", "--tail", "80", "reminders", "prefect"],
+                    check=False,
+                )
             raise SystemExit(
                 f"stack: scheduled job {SCHEDULED_DEPLOYMENT} did not complete within "
                 f"{timeout_seconds:g}s: {last_summary}"
@@ -635,7 +670,12 @@ def main() -> int:
         subprocess.run([*compose, "stop", "reminders"], check=True, timeout=60)
         try:
             try:
-                check_scheduled_job(compose, timeout_seconds=7.0, seen_completed_ids=completed)
+                check_scheduled_job(
+                    compose,
+                    timeout_seconds=7.0,
+                    seen_completed_ids=completed,
+                    dump_logs_on_failure=False,
+                )
             except SystemExit:
                 print(
                     "stack: scheduled job negative control ok (stopped reminders completed no run)"

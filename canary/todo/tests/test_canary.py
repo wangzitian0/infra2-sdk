@@ -1268,7 +1268,9 @@ def test_check_scheduled_job_fails_when_runs_stay_scheduled(monkeypatch) -> None
         ],
     )
     with pytest.raises(SystemExit, match="did not complete"):
-        stack_check.check_scheduled_job(["docker", "compose"], timeout_seconds=0.01)
+        stack_check.check_scheduled_job(
+            ["docker", "compose"], timeout_seconds=0.01, dump_logs_on_failure=False
+        )
 
     monkeypatch.setattr(
         stack_check,
@@ -1278,7 +1280,9 @@ def test_check_scheduled_job_fails_when_runs_stay_scheduled(monkeypatch) -> None
         ],
     )
     with pytest.raises(SystemExit, match="did not complete"):
-        stack_check.check_scheduled_job(["docker", "compose"], timeout_seconds=0.01)
+        stack_check.check_scheduled_job(
+            ["docker", "compose"], timeout_seconds=0.01, dump_logs_on_failure=False
+        )
 
     monkeypatch.setattr(
         stack_check,
@@ -1287,9 +1291,14 @@ def test_check_scheduled_job_fails_when_runs_stay_scheduled(monkeypatch) -> None
             {"id": "run-1", "auto_scheduled": True, "state": {"type": "COMPLETED"}}
         ],
     )
-    seen = stack_check.check_scheduled_job(["docker", "compose"], timeout_seconds=0.1)
+    seen = stack_check.check_scheduled_job(
+        ["docker", "compose"], timeout_seconds=0.1, dump_logs_on_failure=False
+    )
     assert seen == {"run-1"}
     with pytest.raises(SystemExit, match="did not complete"):
         stack_check.check_scheduled_job(
-            ["docker", "compose"], timeout_seconds=0.01, seen_completed_ids=seen
+            ["docker", "compose"],
+            timeout_seconds=0.01,
+            seen_completed_ids=seen,
+            dump_logs_on_failure=False,
         )
