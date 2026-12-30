@@ -983,8 +983,8 @@ def _build(
             await super().on_after_login(user, request, response)
 
         async def on_after_reset_password(self, user: Any, request: Any = None) -> None:
-            await (await sessions()).end_all(user.id)  # whoever was signed in is not now
             await revoke_all_api_keys(user.id)
+            await (await sessions()).end_all(user.id)  # whoever was signed in is not now
             _event("password_reset", user.id)
             await super().on_after_reset_password(user, request)
 
