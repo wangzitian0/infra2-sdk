@@ -2829,3 +2829,41 @@ def test_current_api_key_refuses_unverified_user_when_require_verified(stores: S
             assert (denied.status_code, denied.json()["detail"]) == (403, "EMAIL_NOT_VERIFIED")
             assert client.post("/api/users/verify", json={"token": verify_token}).status_code == 200
             assert client.get("/api/key-only", headers=key_header).status_code == 200
+
+
+def test_account_mails_ignore_ambient_notify_urls_without_apprise_unless_required(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Apps installing infra2-sdk[auth] without [notify] must not crash on ambient NOTIFY_URLS."""
+    import importlib.util
+
+    real_find_spec = importlib.util.find_spec
+
+    def _no_apprise(name: str, package: str | None = None) -> Any:
+        if name == "apprise":
+            return None
+        return real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _no_apprise)
+    monkeypatch.setenv("NOTIFY_URLS", "mail=mailto://127.0.0.1:1025?from=a@b.test&to=c@b.test")
+
+    # 1. Without APP_PUBLIC_URL/AUTH_TOKEN_SECRET, ambient NOTIFY_URLS is ignored.
+    app = _app(stores)
+    with _browser(app) as client:
+        assert (
+            client.post("/api/users/forgot-password", json={"email": "a@b.test"}).status_code == 404
+        )
+
+    # 2. Even with APP_PUBLIC_URL + AUTH_TOKEN_SECRET, missing apprise skips mail routes.
+    monkeypatch.setenv("APP_PUBLIC_URL", _TEST_PUBLIC_URL)
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", _TEST_TOKEN_SECRET)
+    app_with_vars = _app(stores)
+    with _browser(app_with_vars) as client:
+        assert (
+            client.post("/api/users/forgot-password", json={"email": "a@b.test"}).status_code == 404
+        )
+
+    # 3. With require_verified=True, missing apprise fails closed.
+    monkeypatch.setitem(sys.modules, "apprise", None)
+    with pytest.raises(RuntimeError, match="apprise is required"):
+        _app(stores, require_verified=True)

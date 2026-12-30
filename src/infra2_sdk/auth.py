@@ -17,6 +17,7 @@ import getpass
 import hashlib
 import hmac
 import importlib
+import importlib.util
 import logging
 import math
 import os
@@ -561,11 +562,18 @@ def _build(
             raise ValueError("AUTH_TOKEN_SECRET (or token_secret=) must be at least 32 characters")
         return raw
 
+    configured_public_url = resolve_public_url()
+    configured_secret = resolve_token_secret()
+
     def resolve_notifier() -> Any | None:
         if notify is not None:
             return notify() if callable(notify) else notify
+        if not require_verified and not (configured_public_url and configured_secret):
+            return None
         raw = os.environ.get(RuntimeEnvKey.NOTIFY_URLS.value, "")
         if not raw.strip():
+            return None
+        if not require_verified and importlib.util.find_spec("apprise") is None:
             return None
         from infra2_sdk.notify import Notify
 
@@ -578,8 +586,6 @@ def _build(
             return bool(notifier._is_mail_channel(mail_tag))
         return True
 
-    configured_public_url = resolve_public_url()
-    configured_secret = resolve_token_secret()
     configured_mail = has_mail_channel(resolve_notifier())
     account_mails_enabled = bool(configured_public_url and configured_secret and configured_mail)
     if require_verified and not account_mails_enabled:
