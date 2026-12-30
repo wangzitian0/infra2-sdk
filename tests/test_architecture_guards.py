@@ -428,6 +428,21 @@ def test_every_public_name_has_a_todo_caller() -> None:
     assert not missing, f"add a canary/todo caller for: {missing}"
 
 
+def test_contract_doc_covers_runtime_identity_and_has_no_platform_names() -> None:
+    """`docs/contract.md` lists every `runtime_identity` var and names no deploy platform (#524)."""
+    contract_path = ROOT / "docs" / "contract.md"
+    assert contract_path.is_file(), "missing docs/contract.md"
+    text = contract_path.read_text(encoding="utf-8")
+    runtime_keys = [
+        str(entry["name"]) for entry in _core.shared_env_contract()["groups"]["runtime_identity"]
+    ]
+    missing = [key for key in runtime_keys if key not in text]
+    assert not missing, f"docs/contract.md missing runtime_identity var(s): {missing}"
+    assert not re.search(r"infra2([^_-]|$)|dokploy|vault|traefik", text, flags=re.IGNORECASE), (
+        "docs/contract.md must not name a specific deploy platform"
+    )
+
+
 def test_runtime_env_key_matches_shared_env_yaml_and_port() -> None:
     from infra2_sdk import config
 

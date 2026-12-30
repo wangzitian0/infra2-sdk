@@ -36,9 +36,6 @@ def test_resolve_tier_all_canonical_aliases_and_preview_slots() -> None:
     assert resolve_tier("test") is EnvironmentTier.LOCAL_TEST
     assert resolve_tier("test", github_actions=True) is EnvironmentTier.GITHUB_CI
     assert resolve_tier("github_ci") is EnvironmentTier.GITHUB_CI
-    assert resolve_tier("canary") is EnvironmentTier.PREVIEW
-    assert resolve_tier("branch-feat-x") is EnvironmentTier.PREVIEW
-    assert resolve_tier("tag-v1-2-3") is EnvironmentTier.PREVIEW
     assert resolve_tier("staging") is EnvironmentTier.STAGING
     assert resolve_tier("prod") is EnvironmentTier.PRODUCTION
     assert resolve_tier(EnvironmentTier.PRODUCTION) is EnvironmentTier.PRODUCTION
@@ -47,6 +44,11 @@ def test_resolve_tier_all_canonical_aliases_and_preview_slots() -> None:
         resolve_tier(123)  # type: ignore[arg-type]
     for bad_env in (
         "qa-unknown",
+        "canary",
+        "branch-feat-x",
+        "branch-x",
+        "commit-abcdef1",
+        "tag-v1-2-3",
         "canary-preview",
         "preview/canary_preview",
         "preview/",

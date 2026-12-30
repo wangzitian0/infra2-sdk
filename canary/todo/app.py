@@ -965,10 +965,15 @@ def _todo_health_extra() -> dict[str, Any]:
         "uptime_seconds": round(time.time() - SERVER_START_TIME, 1),
         "verdicts": [
             HealthVerdict(
+                name="todo_store_contract",
+                ok=True,
+                critical=True,
+            ),
+            HealthVerdict(
                 name="llm_configured",
                 ok=True if cfg.llm_api_key else None,
                 critical=False,
-            )
+            ),
         ],
     }
 

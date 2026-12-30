@@ -201,34 +201,6 @@ class RuntimeEnvKey(StrEnum):
 _LOCAL_DEV_VALUES = frozenset({"dev", "development", "local", "local_dev"})
 _LOCAL_TEST_VALUES = frozenset({"test", "testing", "ci", "local_ci", "local_test"})
 _PRODUCTION_VALUES = frozenset({"prod", "production"})
-_PREVIEW_RE = re.compile(
-    r"\A(?:canary|branch-[a-z0-9][a-z0-9._-]*|commit-[0-9a-f]{7,40}|tag-v[0-9]+-[0-9]+-[0-9]+)\Z"
-)
-
-
-def canonicalize_preview_name(cleaned: str) -> str:
-    """Normalize a lowercased preview slot alias into canonical hyphenated form."""
-    stripped = cleaned.removeprefix("preview/")
-    match = _UNDERSCORE_PREVIEW_RE.match(stripped)
-    if match is not None:
-        rest = match["rest"].replace("_", "-") if match["prefix"] == "tag" else match["rest"]
-        return f"{match['prefix']}-{rest}"
-    return stripped
-
-
-def is_preview_alias(value: str) -> bool:
-    """Return True when ``value`` names a canonical or shorthand preview slot."""
-    cleaned = value.strip().lower()
-    if cleaned == "canary":
-        return True
-    if cleaned.startswith("preview/"):
-        stripped = cleaned.removeprefix("preview/")
-        if not stripped:
-            return False
-        alias = canonicalize_preview_name(stripped)
-        return bool(_PREVIEW_RE.match(alias))
-    alias = canonicalize_preview_name(cleaned)
-    return bool(_PREVIEW_RE.match(alias))
 
 
 def resolve_tier(value: str | EnvironmentTier, *, github_actions: bool = False) -> EnvironmentTier:
@@ -245,7 +217,7 @@ def resolve_tier(value: str | EnvironmentTier, *, github_actions: bool = False) 
         return EnvironmentTier.GITHUB_CI if github_actions else EnvironmentTier.LOCAL_TEST
     if normalized == EnvironmentTier.GITHUB_CI.value:
         return EnvironmentTier.GITHUB_CI
-    if normalized == EnvironmentTier.PREVIEW.value or is_preview_alias(cleaned):
+    if normalized == EnvironmentTier.PREVIEW.value:
         return EnvironmentTier.PREVIEW
     if normalized == EnvironmentTier.STAGING.value:
         return EnvironmentTier.STAGING
@@ -287,8 +259,7 @@ def environment_name(raw: str, *, github_actions: bool = False) -> str:
     """The one name of an ``ENVIRONMENT`` value, for the logs, the traces and the events.
 
     A tier alias is its tier (``prod`` is ``production``; ``ci`` is ``github_ci`` in a GitHub
-    Actions run, else ``local_test``), a preview slot keeps its canonical slot name
-    (``preview/branch-x`` is ``branch-x``), a value that names no tier stays as written, and a
+    Actions run, else ``local_test``), a value that names no tier stays as written, and a
     blank value is ``""``. ``resolve_tier`` stays the owner of the tier.
     """
     cleaned = raw.strip()
@@ -298,9 +269,6 @@ def environment_name(raw: str, *, github_actions: bool = False) -> str:
         tier = resolve_tier(cleaned, github_actions=github_actions)
     except ValueError:
         return cleaned
-    if tier is EnvironmentTier.PREVIEW:
-        slot = canonicalize_preview_name(cleaned.lower())
-        return slot if slot != EnvironmentTier.PREVIEW.value else tier.value
     return tier.value
 
 
