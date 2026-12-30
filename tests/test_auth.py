@@ -1987,6 +1987,98 @@ def test_logout_all_revokes_api_keys_before_redis_end_all(
         assert client.get("/api/key-only", headers=header).status_code == 401
 
 
+def test_create_api_key_refuses_revoked_session_after_lock(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#502: if end_all revokes the caller's session before key insert, POST /api-keys is 401."""
+    import secrets
+
+    app, _auth_obj = _api_key_app(stores)
+    real_token = secrets.token_urlsafe
+
+    def revoke_all_sessions() -> None:
+        rclient = (
+            redis.Redis.from_url(REAL_REDIS)
+            if REAL_REDIS
+            else fakeredis.FakeStrictRedis(server=stores.redis)
+        )
+        for key in stores.keys("session"):
+            rclient.delete(key)
+
+    def revoke_during_create(nbytes: int = 32) -> str:
+        revoke_all_sessions()
+        return real_token(nbytes)
+
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+
+        assert _login(client).status_code == 204
+        monkeypatch.setattr(secrets, "token_urlsafe", revoke_during_create)
+        assert _create_key(client).status_code == 401
+        assert stores.rows("SELECT count(*) FROM api_keys") == [(0,)]
+
+        monkeypatch.setattr(secrets, "token_urlsafe", real_token)
+        client.cookies.clear()
+        token = _bearer_login(client).json()["access_token"]
+        monkeypatch.setattr(secrets, "token_urlsafe", revoke_during_create)
+        assert _create_key(client, headers={"Authorization": f"Bearer {token}"}).status_code == 401
+        assert stores.rows("SELECT count(*) FROM api_keys") == [(0,)]
+
+
+@pytest.mark.skipif(not REAL_DATABASE, reason="two writers at once need Postgres")
+def test_logout_all_and_create_api_key_concurrent_never_leave_active_key(stores: Stores) -> None:
+    """#502: concurrent logout-all and POST /api-keys never leave an active API key."""
+    app, _auth_obj = _api_key_app(stores)
+
+    async def run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        base_url = "https://app.example"
+        async with (
+            httpx.AsyncClient(transport=transport, base_url=base_url) as setup,
+            httpx.AsyncClient(transport=transport, base_url=base_url) as logout_client,
+            httpx.AsyncClient(transport=transport, base_url=base_url) as create_client,
+        ):
+            reg = await setup.post("/api/users/register", json=ACCOUNT)
+            assert reg.status_code == 201, reg.text
+            form = {"username": ACCOUNT["email"], "password": ACCOUNT["password"]}
+            for round_idx in range(30):
+                mode = "cookie" if round_idx % 2 == 0 else "bearer"
+                headers: dict[str, str] = {}
+                logout_client.cookies.clear()
+                create_client.cookies.clear()
+                if mode == "cookie":
+                    login_resp = await logout_client.post("/api/users/login", data=form)
+                    assert login_resp.status_code == 204, login_resp.text
+                    create_client.cookies.set("session", logout_client.cookies["session"])
+                else:
+                    login_resp = await setup.post("/api/users/bearer/login", data=form)
+                    assert login_resp.status_code == 200, login_resp.text
+                    token = login_resp.json()["access_token"]
+                    headers = {"Authorization": f"Bearer {token}"}
+
+                logout_resp, create_resp = await asyncio.gather(
+                    logout_client.post("/api/users/logout-all", headers=headers),
+                    create_client.post(
+                        "/api/users/api-keys",
+                        json={"name": f"race-{round_idx}", "password": ACCOUNT["password"]},
+                        headers=headers,
+                    ),
+                )
+                assert logout_resp.status_code == 204, (round_idx, mode, logout_resp.text)
+                assert create_resp.status_code in (201, 401), (round_idx, mode, create_resp.text)
+                assert stores.rows("SELECT count(*) FROM api_keys WHERE revoked_at IS NULL") == [
+                    (0,)
+                ], (round_idx, mode)
+                if create_resp.status_code == 201:
+                    raw_key = create_resp.json()["key"]
+                    check = await setup.get(
+                        "/api/key-only", headers={"Authorization": f"Bearer {raw_key}"}
+                    )
+                    assert check.status_code == 401, (round_idx, mode, check.text)
+
+    asyncio.run(run())
+
+
 def test_bcrypt_password_over_72_bytes_returns_400_not_500(stores: Stores) -> None:
     """Legacy bcrypt hashes must return 400 (never 500) for >72-byte passwords or `!` hashes."""
     from pwdlib.hashers.bcrypt import BcryptHasher
