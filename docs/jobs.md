@@ -27,10 +27,13 @@ Two separate deployments keep ad-hoc jobs and schedules isolated:
    so concurrent `enqueue()` calls issue a single `create_flow_run_from_deployment` call each
    and never overwrite any scheduled deployment.
 2. **Scheduled deployment (`<queue>-sched-<kind>` under flow `job-scheduled`)**: owned solely by
-   the worker (`run()`). Each scheduled deployment sets concurrency limit `1` with collision
-   strategy `CANCEL_NEW` so runs do not overlap, skips any run that starts later than its
-   schedule interval (or explicit `max_lateness_seconds`), and removes stale
-   `<queue>-sched-*` deployments for kinds no longer registered.
+   the worker (`run()`). Server-side deployment concurrency limits are intentionally **not** used
+   (`concurrency_limit=None`) because Prefect 3.9.9 global concurrency slots can stay leased for
+   minutes after a `SIGKILL` and server restart. Instead, the worker enforces non-overlap in two
+   layers (parent poller guard plus an in-flow `RUNNING` check), skips any run past the schedule's
+   minimum interval (or explicit `max_lateness_seconds`) as `CANCELLED` with `state.name == "Skipped"`
+   (never `COMPLETED`), clears leftover `deployment:<id>` limits and orphaned/stale runs on startup,
+   and removes stale `<queue>-sched-*` deployments for kinds no longer registered.
 
 `JOBS_QUEUE` is required and has **no default**; it prefixes every deployment name so two Apps
 or two environments sharing a Prefect server never consume each other's jobs.
@@ -38,9 +41,17 @@ or two environments sharing a Prefect server never consume each other's jobs.
 ## Delivery guarantees and shutdown
 
 - **Interrupted jobs are not re-run automatically.** Prefect does not re-queue a job left behind
-  by a stopped or killed worker (`SIGKILL`). Every job must be **idempotent**, the App must record
-  job state in its own database table, and `at_start` must re-enqueue unfinished work on worker
-  startup.
+  by a stopped or killed worker (`SIGKILL`). On worker startup, orphaned runs (`RUNNING`,
+  `PENDING`, `CANCELLING`) on the worker's scheduled deployments are transitioned to `CRASHED` and
+  stale queued `SCHEDULED`/`LATE` runs past their lateness bound are transitioned to `CANCELLED`
+  (`Skipped`) before polling starts. Every job must be **idempotent**, the App must record job
+  state in its own database table, and `at_start` must re-enqueue unfinished work on worker startup.
+- **Skipped scheduled runs are never `COMPLETED`.** Late or overlapping scheduled runs end in
+  `CANCELLED` (`state.name == "Skipped"`), so Prefect dashboards and alerting rules distinguish
+  skipped ticks from work that actually ran. For irregular cron expressions (such as weekday
+  schedules `0 9 * * 1-5`), the default lateness bound uses the shortest gap between consecutive
+  ticks across a 14-tick window around the scheduled time (24 h for `0 9 * * 1-5`, never a weekend
+  gap).
 - **Concurrent `SIGTERM` cancellation.** Prefect's default `Runner.cancel_all()` cancels running
   jobs sequentially. `Jobs.run()` overrides `cancel_all()` to cancel all running flow runs
   concurrently, cutting shutdown time for five running jobs from 15.8 s to 4.2 s in the measured
@@ -71,6 +82,10 @@ or two environments sharing a Prefect server never consume each other's jobs.
 - `Jobs.run()` initializes `Telemetry.init` in the worker and in each job subprocess, and binds
   `kind` and `run_id` into the structured log context.
 - `probe()` calls `GET <PREFECT_API_URL>/health`, never raises, and redacts error details.
+- Handler exceptions are redacted with `redact_value()` before leaving the handler boundary (logs,
+  Prefect server state messages, and worker stdout/stderr), preserving the exception class name
+  without chaining the unredacted original exception (`from None`) or carrying unredacted
+  attributes.
 - Prefect keeps the state of each run, so alerts for failed or missed runs belong in platform
   alerting rules, not in SDK code.
 

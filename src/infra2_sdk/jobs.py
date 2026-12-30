@@ -9,8 +9,9 @@ Two deployments keep ad-hoc jobs and cron schedules isolated:
   ``enqueue()`` only when missing, and cached per ``(api_url, queue)`` so concurrent
   ``enqueue()`` calls issue one ``create_flow_run_from_deployment`` call each.
 - Scheduled deployment ``<queue>-sched-<kind>`` under flow ``job-scheduled``: managed
-  solely by the worker with concurrency limit ``1`` (``CANCEL_NEW``), late-run skipping
-  past the schedule interval, and automatic deletion of stale deployments for removed kinds.
+  solely by the worker with worker-enforced non-overlap (no server-side concurrency slot),
+  startup orphan/stale recovery, late-run and overlap skipping as ``CANCELLED`` (``Skipped``),
+  and automatic deletion of stale deployments for removed kinds.
 """
 
 from __future__ import annotations
@@ -85,35 +86,43 @@ def _import_prefect() -> dict[str, Any]:
         "SyncPrefectClient": orchestration.SyncPrefectClient,
         "ObjectNotFound": exceptions.ObjectNotFound,
         "DeploymentFilter": filters.DeploymentFilter,
+        "DeploymentFilterId": filters.DeploymentFilterId,
         "DeploymentFilterName": filters.DeploymentFilterName,
         "FlowFilter": filters.FlowFilter,
         "FlowFilterName": filters.FlowFilterName,
-        "ConcurrencyLimitConfig": objects.ConcurrencyLimitConfig,
-        "ConcurrencyLimitStrategy": objects.ConcurrencyLimitStrategy,
+        "FlowRunFilter": filters.FlowRunFilter,
+        "FlowRunFilterId": filters.FlowRunFilterId,
+        "FlowRunFilterState": filters.FlowRunFilterState,
+        "FlowRunFilterStateType": filters.FlowRunFilterStateType,
+        "StateType": objects.StateType,
         "Runner": runner_mod.Runner,
         "flow_run": runtime_fr,
         "Cron": schedules_mod.Cron,
+        "Cancelled": states.Cancelled,
+        "Crashed": states.Crashed,
         "Scheduled": states.Scheduled,
     }
 
 
 def _cron_interval_seconds(cron: str, scheduled_at: datetime, timezone: str) -> float | None:
-    """Return seconds between consecutive ticks of ``cron`` around ``scheduled_at``."""
+    """Return the minimum interval in seconds between consecutive ticks around ``scheduled_at``."""
     try:
         from prefect._vendor.croniter import croniter  # type: ignore[import-untyped]
     except Exception:  # noqa: BLE001 - optional internal fallback
         return None
     tz = ZoneInfo(timezone)
     local_at = scheduled_at.astimezone(tz)
-    it = croniter(cron, local_at)
-    first = it.get_next(datetime)
-    second = it.get_next(datetime)
-    if first.tzinfo is None:
-        first = first.replace(tzinfo=tz)
-    if second.tzinfo is None:
-        second = second.replace(tzinfo=tz)
-    delta = (second - first).total_seconds()
-    return delta if delta > 0 else None
+    # Iterate in naive wall-clock time then re-attach tz to avoid croniter's DST get_prev drift.
+    it = croniter(cron, local_at.replace(tzinfo=None))
+    ticks = [it.get_prev(datetime)]
+    for _ in range(14):
+        ticks.append(it.get_next(datetime))
+    utc_ticks = [
+        (tick.replace(tzinfo=tz) if tick.tzinfo is None else tick).astimezone(UTC) for tick in ticks
+    ]
+    deltas = [(utc_ticks[i + 1] - utc_ticks[i]).total_seconds() for i in range(len(utc_ticks) - 1)]
+    positive = [delta for delta in deltas if delta > 0]
+    return min(positive) if positive else None
 
 
 def _get_ensure_lock(api_url: str, queue: str) -> asyncio.Lock:
@@ -258,13 +267,32 @@ async def _run_sync_in_daemon_thread(
     return await future
 
 
+def _sanitize_handler_exception(kind: str, exc: Exception) -> Exception:
+    """Return a redacted exception preserving class name with no unredacted attributes."""
+    clean_msg = redact_value(str(exc))
+    LOGGER.error("job failed: kind=%s error_type=%s detail=%s", kind, type(exc).__name__, clean_msg)
+    cls = type(exc)
+    try:
+        candidate = cls(clean_msg)
+        if (
+            type(candidate) is cls
+            and str(candidate) == clean_msg
+            and not getattr(candidate, "__dict__", {})
+        ):
+            return candidate
+    except Exception:  # noqa: BLE001 - fall back for custom exception constructors
+        pass
+    fallback_cls = type(cls.__name__, (RuntimeError,), {"__module__": cls.__module__})
+    return fallback_cls(clean_msg)
+
+
 async def _invoke_handler(
     kind: str,
     payload: dict[str, str],
     handlers: Mapping[str, JobHandler],
     timeouts: Mapping[str, float],
 ) -> Any:
-    """Execute one job handler with unknown-kind guard and optional per-kind timeout."""
+    """Execute one job handler with unknown-kind guard, redaction, and optional timeout."""
     handler = handlers.get(kind)
     if handler is None:
         LOGGER.error("unknown job kind: %s", kind)
@@ -279,13 +307,21 @@ async def _invoke_handler(
             return await result
         return result
 
+    sanitized: Exception | None = None
     if timeout is not None:
         try:
             return await asyncio.wait_for(_call(), timeout=timeout)
         except TimeoutError:
             LOGGER.error("job timed out: kind=%s timeout_seconds=%s", kind, timeout)
-            raise TimeoutError(f"job {kind!r} timed out after {timeout}s") from None
-    return await _call()
+            sanitized = TimeoutError(f"job {kind!r} timed out after {timeout}s")
+        except Exception as exc:  # noqa: BLE001 - scrub before leaving handler boundary
+            sanitized = _sanitize_handler_exception(kind, exc)
+    else:
+        try:
+            return await _call()
+        except Exception as exc:  # noqa: BLE001 - scrub before leaving handler boundary
+            sanitized = _sanitize_handler_exception(kind, exc)
+    raise sanitized from None
 
 
 def _is_late_scheduled_run(
@@ -332,10 +368,273 @@ async def _cleanup_stale_schedules(
     return removed
 
 
-def _make_concurrent_runner(runner_cls: type[Any], **kwargs: Any) -> Any:
-    """Create a Prefect ``Runner`` subclass that cancels in-flight jobs concurrently on SIGTERM."""
+async def _skip_flow_run(
+    client: Any,
+    run_id: Any,
+    *,
+    message: str,
+    pf: Mapping[str, Any],
+) -> None:
+    """Force a skipped scheduled run into ``CANCELLED`` (``name='Skipped'``)."""
+    try:
+        await client.set_flow_run_state(
+            run_id,
+            pf["Cancelled"](name="Skipped", message=message),
+            force=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - keep poll/startup moving on transient errors
+        LOGGER.warning("failed to mark run %s skipped: %s", run_id, redact_value(exc))
+
+
+def _scheduled_run_time(run: Any) -> datetime | None:
+    raw = getattr(run, "expected_start_time", None) or getattr(
+        run, "next_scheduled_start_time", None
+    )
+    return raw if isinstance(raw, datetime) else None
+
+
+async def _recover_scheduled_deployments(
+    client: Any,
+    sched_configs_by_dep_id: Mapping[str, tuple[Any, JobSchedule]],
+    pf: Mapping[str, Any],
+) -> None:
+    """Clear leftover concurrency limits, crash orphaned runs, and skip stale queued runs."""
+    if not sched_configs_by_dep_id:
+        return
+    dep_ids = [raw_id for raw_id, _ in sched_configs_by_dep_id.values()]
+    for raw_id in dep_ids:
+        with suppress(Exception):
+            await client.delete_global_concurrency_limit_by_name(f"deployment:{raw_id}")
+
+    dep_filter = pf["DeploymentFilter"](id=pf["DeploymentFilterId"](any_=dep_ids))
+    # In Prefect 3.9.9, Submitting() carries StateType.PENDING and Late() carries SCHEDULED.
+    unfinished = await client.read_flow_runs(
+        deployment_filter=dep_filter,
+        flow_run_filter=pf["FlowRunFilter"](
+            state=pf["FlowRunFilterState"](
+                type=pf["FlowRunFilterStateType"](
+                    any_=[
+                        pf["StateType"].RUNNING,
+                        pf["StateType"].PENDING,
+                        pf["StateType"].CANCELLING,
+                    ]
+                )
+            )
+        ),
+    )
+    for run in unfinished:
+        dep_key = str(getattr(run, "deployment_id", ""))
+        entry = sched_configs_by_dep_id.get(dep_key)
+        label = entry[1].kind if entry is not None else dep_key
+        LOGGER.warning("recovering orphaned scheduled run: kind=%s run_id=%s", label, run.id)
+        await client.set_flow_run_state(
+            run.id,
+            pf["Crashed"](message="Orphaned scheduled run recovered on worker startup"),
+            force=True,
+        )
+
+    now_utc = datetime.now(UTC)
+    page_size = 200
+    offset = 0
+    while True:
+        queued = await client.read_flow_runs(
+            deployment_filter=dep_filter,
+            flow_run_filter=pf["FlowRunFilter"](
+                state=pf["FlowRunFilterState"](
+                    type=pf["FlowRunFilterStateType"](any_=[pf["StateType"].SCHEDULED])
+                )
+            ),
+            limit=page_size,
+            offset=offset,
+        )
+        if not queued:
+            break
+        skipped_in_page = 0
+        for run in queued:
+            dep_key = str(getattr(run, "deployment_id", ""))
+            entry = sched_configs_by_dep_id.get(dep_key)
+            if entry is None:
+                continue
+            sched_cfg = entry[1]
+            sched_at = _scheduled_run_time(run)
+            if sched_at is None:
+                continue
+            is_late, lag, max_lateness = _is_late_scheduled_run(sched_cfg, sched_at, now_utc)
+            if is_late:
+                LOGGER.warning(
+                    "skipping stale scheduled run on startup: kind=%s run_id=%s "
+                    "lag_seconds=%.2f max_lateness_seconds=%.2f",
+                    sched_cfg.kind,
+                    run.id,
+                    lag,
+                    max_lateness or 0.0,
+                )
+                await _skip_flow_run(
+                    client,
+                    run.id,
+                    message=(
+                        f"skipped stale scheduled run on startup "
+                        f"(lag={lag:.2f}s > max={max_lateness or 0.0:.2f}s)"
+                    ),
+                    pf=pf,
+                )
+                skipped_in_page += 1
+        if len(queued) < page_size:
+            break
+        offset += len(queued) - skipped_in_page
+
+
+def _install_scheduled_poller_guard(
+    poller: Any,
+    scheduled_configs: Mapping[str, JobSchedule],
+    pf: Mapping[str, Any],
+) -> None:
+    """Enforce late-run skipping and single active run per scheduled deployment in the worker."""
+    orig_get = poller._get_scheduled_flow_runs
+    orig_submit = poller._submit_run
+    active_by_dep: dict[str, set[str]] = {}
+
+    async def _guarded_get_scheduled_flow_runs() -> list[Any]:
+        runs = await orig_get()
+        if not runs:
+            return runs
+
+        def _sort_key(run: Any) -> tuple[bool, datetime]:
+            sched_at = _scheduled_run_time(run)
+            if sched_at is None:
+                return True, datetime.max.replace(tzinfo=UTC)
+            utc_at = sched_at.replace(tzinfo=UTC) if sched_at.tzinfo is None else sched_at
+            return False, utc_at
+
+        ordered = sorted(runs, key=_sort_key)
+        now_utc = datetime.now(UTC)
+        selected: list[Any] = []
+        batch_selected: set[str] = set()
+
+        for run in ordered:
+            dep_key = str(getattr(run, "deployment_id", ""))
+            sched_cfg = scheduled_configs.get(dep_key)
+            if sched_cfg is None:
+                selected.append(run)
+                continue
+
+            run_id_str = str(run.id)
+            active_for_dep = active_by_dep.get(dep_key, set())
+            if run_id_str in active_for_dep:
+                continue
+
+            sched_at = _scheduled_run_time(run)
+            if sched_at is not None:
+                is_late, lag, max_lateness = _is_late_scheduled_run(sched_cfg, sched_at, now_utc)
+                if is_late:
+                    LOGGER.warning(
+                        "skipping late scheduled run: kind=%s run_id=%s "
+                        "lag_seconds=%.2f max_lateness_seconds=%.2f",
+                        sched_cfg.kind,
+                        run.id,
+                        lag,
+                        max_lateness or 0.0,
+                    )
+                    await _skip_flow_run(
+                        poller._client,
+                        run.id,
+                        message=(
+                            f"skipped late scheduled job "
+                            f"(lag={lag:.2f}s > max={max_lateness or 0.0:.2f}s)"
+                        ),
+                        pf=pf,
+                    )
+                    continue
+
+            has_other_active = bool(active_for_dep - {run_id_str})
+            if has_other_active:
+                if sched_at is None:
+                    is_due = True
+                else:
+                    sched_utc = (
+                        sched_at.replace(tzinfo=UTC) if sched_at.tzinfo is None else sched_at
+                    )
+                    is_due = sched_utc <= now_utc
+                if is_due:
+                    LOGGER.warning(
+                        "skipping overlapping scheduled run: kind=%s run_id=%s",
+                        sched_cfg.kind,
+                        run.id,
+                    )
+                    await _skip_flow_run(
+                        poller._client,
+                        run.id,
+                        message="previous scheduled run still active",
+                        pf=pf,
+                    )
+                continue
+
+            if dep_key in batch_selected:
+                # Defer additional runs in the same poll batch until next poll.
+                continue
+
+            batch_selected.add(dep_key)
+            selected.append(run)
+
+        return selected
+
+    async def _guarded_submit_run(flow_run: Any, task_group: Any, slot_token: Any) -> None:
+        dep_key = str(getattr(flow_run, "deployment_id", ""))
+        sched_cfg = scheduled_configs.get(dep_key)
+        if sched_cfg is None:
+            await orig_submit(flow_run, task_group, slot_token)
+            return
+
+        run_id_str = str(flow_run.id)
+        active_set = active_by_dep.setdefault(dep_key, set())
+        if active_set and run_id_str not in active_set:
+            try:
+                LOGGER.warning(
+                    "skipping overlapping scheduled run: kind=%s run_id=%s",
+                    sched_cfg.kind,
+                    flow_run.id,
+                )
+                await _skip_flow_run(
+                    poller._client,
+                    flow_run.id,
+                    message="previous scheduled run still active",
+                    pf=pf,
+                )
+            finally:
+                poller._limit_manager.release(slot_token)
+                poller._submitting_flow_run_ids.discard(flow_run.id)
+            return
+
+        active_set.add(run_id_str)
+        try:
+            await orig_submit(flow_run, task_group, slot_token)
+        finally:
+            active_set.discard(run_id_str)
+            if not active_set:
+                active_by_dep.pop(dep_key, None)
+
+    poller._get_scheduled_flow_runs = _guarded_get_scheduled_flow_runs
+    poller._submit_run = _guarded_submit_run
+
+
+def _make_concurrent_runner(
+    runner_cls: type[Any],
+    *,
+    scheduled_configs: Mapping[str, JobSchedule] | None = None,
+    pf: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Create a Prefect ``Runner`` subclass with concurrent shutdown cancel and non-overlap."""
 
     class _ConcurrentCancelRunner(runner_cls):  # type: ignore[valid-type, misc]
+        async def __aenter__(self) -> Self:
+            enter = getattr(super(), "__aenter__", None)
+            result = await enter() if enter is not None else self
+            poller = getattr(self, "_scheduled_run_poller", None)
+            if scheduled_configs and pf is not None and poller is not None:
+                _install_scheduled_poller_guard(poller, scheduled_configs, pf)
+            return result
+
         async def cancel_all(self) -> None:
             manager = getattr(self, "_cancellation_manager", None)
             if manager is None:
@@ -679,7 +978,14 @@ class Jobs(ContractModel):
                 }
                 if limit is not None:
                     runner_kwargs["limit"] = limit
-                runner = _make_concurrent_runner(pf["Runner"], **runner_kwargs)
+                sched_configs_by_dep_id: dict[str, tuple[Any, JobSchedule]] = {}
+                sched_configs_by_key: dict[str, JobSchedule] = {}
+                runner = _make_concurrent_runner(
+                    pf["Runner"],
+                    scheduled_configs=sched_configs_by_key,
+                    pf=pf,
+                    **runner_kwargs,
+                )
 
                 @flow(name=_QUEUE_FLOW, retries=0, log_prints=False)
                 async def _queue_flow(kind: str, payload: dict[str, str] | None = None) -> None:
@@ -694,7 +1000,7 @@ class Jobs(ContractModel):
                         async def _scheduled_flow(
                             kind: str,
                             payload: dict[str, str] | None = None,
-                        ) -> None:
+                        ) -> Any:
                             run_id = str(getattr(flow_run_rt, "id", "") or "")
                             scheduled_at = getattr(flow_run_rt, "scheduled_start_time", None)
                             if isinstance(scheduled_at, datetime):
@@ -709,26 +1015,81 @@ class Jobs(ContractModel):
                                             lag,
                                             max_lateness or 0.0,
                                         )
-                                    return
+                                    return pf["Cancelled"](
+                                        name="Skipped",
+                                        message=(
+                                            f"skipped late scheduled job "
+                                            f"(lag={lag:.2f}s > max={max_lateness or 0.0:.2f}s)"
+                                        ),
+                                    )
+                            run_uuid: uuid.UUID | None = None
+                            if run_id:
+                                with suppress(ValueError):
+                                    run_uuid = uuid.UUID(run_id)
+                            if run_uuid is not None:
+                                try:
+                                    async with pf["PrefectClient"](api=self.api_url) as client:
+                                        current_run = await client.read_flow_run(run_uuid)
+                                        dep_id = getattr(current_run, "deployment_id", None)
+                                        if dep_id is not None:
+                                            other_running = await client.read_flow_runs(
+                                                deployment_filter=pf["DeploymentFilter"](
+                                                    id=pf["DeploymentFilterId"](any_=[dep_id])
+                                                ),
+                                                flow_run_filter=pf["FlowRunFilter"](
+                                                    id=pf["FlowRunFilterId"](not_any_=[run_uuid]),
+                                                    state=pf["FlowRunFilterState"](
+                                                        type=pf["FlowRunFilterStateType"](
+                                                            any_=[pf["StateType"].RUNNING]
+                                                        )
+                                                    ),
+                                                ),
+                                                limit=1,
+                                            )
+                                        else:
+                                            other_running = []
+                                except Exception as exc:  # noqa: BLE001
+                                    LOGGER.warning(
+                                        "overlap check failed for kind=%s run_id=%s: %s",
+                                        kind,
+                                        run_id,
+                                        redact_value(exc),
+                                    )
+                                else:
+                                    if other_running:
+                                        with bind_log_context(kind=kind, run_id=run_id):
+                                            LOGGER.warning(
+                                                "skipping overlapping scheduled job: "
+                                                "other_run_id=%s",
+                                                other_running[0].id,
+                                            )
+                                        return pf["Cancelled"](
+                                            name="Skipped",
+                                            message=(
+                                                "another run of this scheduled kind "
+                                                "is already running"
+                                            ),
+                                        )
                             await _run_job_body(kind, payload)
+                            return None
 
                         return _scheduled_flow
 
-                    conc = pf["ConcurrencyLimitConfig"](
-                        limit=1,
-                        collision_strategy=pf["ConcurrencyLimitStrategy"].CANCEL_NEW,
-                    )
                     cron_schedule = pf["Cron"](sched.cron, timezone=sched.timezone)
-                    await runner.aadd_flow(
+                    dep_id = await runner.aadd_flow(
                         _make_scheduled_flow(sched),
                         name=self.schedule_deployment_name(sched.kind),
                         schedule=cron_schedule,
-                        concurrency_limit=conc,
+                        concurrency_limit=None,
                         parameters={"kind": sched.kind, "payload": dict(sched.payload)},
                     )
+                    dep_key = str(dep_id)
+                    sched_configs_by_dep_id[dep_key] = (dep_id, sched)
+                    sched_configs_by_key[dep_key] = sched
 
                 async with pf["PrefectClient"](api=self.api_url) as client:
                     await _cleanup_stale_schedules(client, self.queue, seen_kinds, pf)
+                    await _recover_scheduled_deployments(client, sched_configs_by_dep_id, pf)
 
                 if at_start is not None:
                     started = at_start()
