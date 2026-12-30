@@ -11,14 +11,17 @@ retries, and provider errors without provider text. Install the `llm` extra.
 |---|---|
 | `LlmSettings` | `provider`, `api_key`, `base_url`, `large_model`, `small_model`, `multimodal_model`; `from_env()` reads `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_LARGE_MODEL`, `LLM_SMALL_MODEL`, `LLM_MULTIMODAL_MODEL` |
 | `DecodingSpec` | `decoding_version`, `thinking`, `temperature`, `top_p`, `seed`, `max_tokens`, `timeout` |
-| `create_llm_agent(call_site, *, role="small", settings=None, model=None, decoding=None, max_attempts=3, model_settings=None, capabilities=(), **agent_kwargs)` | A `pydantic_ai.Agent` |
-| `LlmReplayServer(recordings=None, *, upstream_url=None, upstream_api_key=None, rewrite=False, ignore_fields=(), ignore_patterns=(), answer=None, api_key=None, host="127.0.0.1", port=0, environ=None)` | One local OpenAI-compatible stand-in with three modes (fixed answer, recordings, scripted replies): `base_url`, `port`, `served`, `recorded`, `missed`, `held`, `received`, `requests`, `checks`, `unused()`, `says(...)`, `on_request(...)`, `clear_replies()`, `StreamBreak`, `Reply`, `hold(count=1)`, `release()`, `reset()`, `start()`, `serve_forever()`, `close()` |
+| `create_llm_agent(call_site, *, role="small", settings=None, model=None, decoding=None, max_attempts=1, model_settings=None, capabilities=(), **agent_kwargs)` | A `pydantic_ai.Agent` |
+| `LlmStandIn(*, answer=None, api_key=None, host="127.0.0.1", port=0, environ=None)` | One local OpenAI-compatible stand-in with two modes (fixed answer, scripted replies): `base_url`, `port`, `missed`, `held`, `received`, `requests`, `checks`, `says(...)`, `on_request(...)`, `clear_replies()`, `StreamBreak`, `Reply`, `hold(count=1)`, `release()`, `reset()`, `start()`, `serve_forever()`, `close()` |
 | `stream_text(agent, prompt, *, usage_limits=None, usage_out=None, part_separator="", **run_kwargs)` | An async iterator of each text delta when it arrives, across tool calls |
 
 ## Settings
 
-- `provider` is `openai`, `openai-compatible`, `openrouter` or `zai`. `zai` and `openrouter`
-  have a default `base_url`; `openai-compatible` needs one.
+- `provider` is `openai`, `openai-compatible`, `openrouter` or `zai`. The SDK holds no URL of
+  a provider: with no `base_url` (`LLM_BASE_URL`), the provider of `pydantic_ai` uses its own,
+  and `openai-compatible` needs one. That of `zai` is the general API
+  `https://api.z.ai/api/paas/v4`: an App on the GLM Coding Plan sets
+  `https://api.z.ai/api/coding/paas/v4`.
 - `api_key` must be printable ASCII with no space; `repr()`, `to_dict()`, `model_dump()` and
   `model_dump_json()` hide it (`to_dict(reveal_secrets=True)` shows it).
 - `role_model("small")` gives the model of a role and names the missing variable when it is
@@ -30,12 +33,14 @@ retries, and provider errors without provider text. Install the `llm` extra.
   agent, the `invoke_agent` span, and the `infra.llm.call_site` attribute on spans, logs and
   the metric `gen_ai.client.operation.duration`. `decoding.decoding_version` goes on them too.
 - Spans hold no prompt and no answer.
-- A request waits 60 s by default; `DecodingSpec.timeout` changes it. Z.AI gets only
-  `max_tokens`.
-- `pydantic_ai` tries a transient error again, `max_attempts` times in total, with a backoff
-  from 0.5 s to 8 s. A provider wait of up to 8 s is used; a longer wait raises the error at
-  once. `isinstance(error, pydantic_ai.capabilities.TRANSIENT_MODEL_ERRORS)` tells which errors
-  are transient; an error event in a stream is not.
+- The App sets the timeout of a request, with `DecodingSpec.timeout` or
+  `model_settings={"timeout": ...}`; with none, that of `pydantic_ai` applies (600 s to read).
+  Z.AI gets only `max_tokens`.
+- A request is sent once. With `max_attempts` above 1, `pydantic_ai` tries a transient error
+  again, `max_attempts` times in total, with a backoff from 0.5 s to 8 s. A provider wait of up
+  to 8 s is used; a longer wait raises the error at once.
+  `isinstance(error, pydantic_ai.capabilities.TRANSIENT_MODEL_ERRORS)` tells which errors are
+  transient; an error event in a stream is not.
 - Use one agent for each call site, in one event loop: its requests share connections. Use
   `async with agent:` for an agent that lives for one call.
 - `FallbackModel` is refused, because it keeps provider text where the SDK cannot remove it.
@@ -92,34 +97,36 @@ result = agent.run_sync("summarize order 1")
 assert result.output == Summary(headline="ok")
 ```
 
-## Fake model server (fixed, replay, scripted)
+## Fake model server (fixed, scripted)
 
-`LlmReplayServer` is the single HTTP model stand-in shared by `infra2_sdk.llm` and
+`LlmStandIn` is the single HTTP model stand-in shared by `infra2_sdk.llm` and
 `infra2_sdk.testkit` (`python -m infra2_sdk.testkit serve llm`). Set `LLM_BASE_URL` of the App
-to `LlmReplayServer.base_url`. The App runs unchanged, with its own HTTP client, request
-shaping and response parsing. It supports three modes:
+to `LlmStandIn.base_url`. The App runs unchanged, with its own HTTP client, request
+shaping and response parsing. It supports two modes:
 
 1. **Fixed answer** (`answer=...` / `TESTKIT_LLM_ANSWER`): answers every valid request with the
    given text (or, when the request offers tools, as the arguments of the first tool call).
-2. **Recordings directory** (`recordings=...` / `TESTKIT_LLM_RECORDINGS`): serves recorded
-   answers (and records missing ones when `upstream_url` is given). A request with no matching
-   recording answers HTTP 400 (`replay_miss`), never a made-up answer.
-3. **Scripted replies** (Python methods and HTTP `/control/*` endpoints): tests register
+2. **Scripted replies** (Python methods and HTTP `/control/*` endpoints): tests register
    substring rules with `says(text_in_the_prompt, reply, tool_calls=..., once=False)` (text and
    JSON replies always stay assistant text content even when the request offers `tools`, unlike
    fixed `answer=`; pass `once=True` to consume a rule on its first match; pass
-   `LlmReplayServer.StreamBreak(text="", error="...")` as `reply` to emit a partial SSE delta
+   `LlmStandIn.StreamBreak(text="", error="...")` as `reply` to emit a partial SSE delta
    and an error event without `[DONE]`). For dynamic routing, register
    `on_request(handler)` receiving `(prompt, pictures, body)` where `pictures` holds decoded
    `bytes` from `image_url` data URLs and `body` is a deep copy; return `None` to fall through
-   to `says()` rules, recordings, or `answer=`, a string/JSON value for text,
-   `LlmReplayServer.Reply(text=..., tool_calls=..., status=..., error=...)` for tool calls or
-   non-2xx HTTP errors, or `LlmReplayServer.StreamBreak(...)` for a mid-stream SSE error.
-   Handler exceptions or invalid returns answer HTTP 500 (`replay_handler_error`) and increment
+   to `says()` rules or `answer=`, a string/JSON value for text,
+   `LlmStandIn.Reply(text=..., tool_calls=..., status=..., error=...)` for tool calls or
+   non-2xx HTTP errors, or `LlmStandIn.StreamBreak(...)` for a mid-stream SSE error.
+   Handler exceptions or invalid returns answer HTTP 500 (`standin_handler_error`) and increment
    `missed`. Use `clear_replies()` to clear `says()` rules and the `on_request` handler without
    wiping request logs, `hold(count=1)` / `release()` for in-flight holds, `received` /
    `requests` to inspect requests (including extracted `prompt` and `pictures`), and `reset()`
    to clear everything.
+
+With no `answer=`, a request that no rule and no handler answers gets HTTP 400 (`standin_miss`).
+A client can catch that error and go on, so a test also asserts `missed == 0`: it counts each
+request that got an error status.
+It does not start when `ENVIRONMENT` is a deployed tier (`preview`, `staging`, `production`).
 
 Requests matching `model == "testkit-check"` bypass holds and are isolated under `GET /checks`
 so template health checks never pollute test assertions. When `api_key=...` is set (as in
@@ -131,7 +138,7 @@ are logged under `received["refused"]`.
 
 | Request | What it does |
 |---|---|
-| `GET /stats` | `{"served", "recorded", "missed", "unused"}` |
+| `GET /stats` | `{"missed"}` |
 | `GET /received` | `{"accepted": [{"path", "body", "prompt", "pictures"}], "refused": [{"path", "why"}]}` |
 | `GET /requests` | `{"requests": [...], "held": <int>, "hold_remaining": <int>}` |
 | `GET /checks` | Isolated `testkit-check` requests |
@@ -140,29 +147,3 @@ are logged under `received["refused"]`.
 | `POST /control/hold` | Body: `{"count": 1}` — holds the next `count` non-check requests until release |
 | `POST /control/release` | Releases all held requests and clears remaining hold count |
 | `POST /control/reset` | Clears scripted rules, request logs, checks, holds, and counters |
-
-```bash
-# Replay (CI, local, compose): no key, no network.
-python -m infra2_sdk.llm replay --recordings tests/recordings --port 8081
-# Record what is missing (LLM_API_KEY holds the provider key).
-python -m infra2_sdk.llm replay --recordings tests/recordings --upstream https://api.z.ai/api/paas/v4
-```
-
-- A recording is one JSON file, named by a digest of the request path and body. The request
-  headers are never stored, and the provider key is masked in a body.
-- The match is exact. `--ignore-field` drops a top-level key of the body and `--ignore-pattern`
-  masks a regular expression in each string: name only what changes from run to run. A changed
-  prompt is a miss until it is recorded again (`--rewrite` records existing ones again).
-- A miss answers 400 and says which recording is closest and where it differs first. An App can
-  catch a provider error and go on, so a test also asserts `missed == 0`: it counts each request
-  that got no answer of the model, also an unreadable recording and a failed upstream
-  (`GET /stats` gives `served`, `recorded`, `missed` and `unused`).
-- While it records, an event stream (`text/event-stream`) reaches the client part by part, as
-  the upstream sends it, so the per-part timeout of a client does not end a long answer. The
-  end mark is sent when the recording is written. A client that leaves does not stop the
-  recording: the upstream is still read to its end.
-- The query of a request is part of the match. An answer that ends early is not recorded. A
-  JSON answer is then a 502; a stream that has started is a closed connection with no end of
-  body, and the reason is on the standard error of the server.
-- It does not start when `ENVIRONMENT` is a deployed tier (`preview`, `staging`, `production`).
-- An upstream error passes through and is not recorded.

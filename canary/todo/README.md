@@ -43,8 +43,8 @@ step (`COMPONENT_STEPS`).
 | Mail | receive the reminder email | `remind`, `reminder` |
 | OTLP and OpenPanel | nothing: they watch | `stack_check.py` finds each action of the journey in a product event, a log line and a metric |
 
-The LLM answer can be recorded and replayed (`llm.LlmReplayServer`): the report names days
-relative to `as_of`, so the same list gives the same prompt on a later day.
+The report names days relative to `as_of`, so the same list gives the same prompt on a later
+day.
 
 Each action of `operations.py` counts `canary.todo.operations{operation,outcome}` and logs
 `todo operation <name> outcome=<outcome>`, where the outcome is `ok`, `rejected` (the request was

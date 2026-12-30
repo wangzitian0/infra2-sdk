@@ -3,10 +3,10 @@
 ``python -m infra2_sdk.testkit up postgres s3 otlp`` starts them on 127.0.0.1, ``down`` removes
 them, and ``compose-file`` prints the file that an App includes in its own compose file.
 
-``serve`` is the receiver of OpenPanel, of the model (delegated to ``infra2_sdk._llm_replay``),
+``serve`` is the receiver of OpenPanel, of the model (delegated to ``infra2_sdk._llm_standin``),
 and of the collector's file. The image of the testkit (testkit.Dockerfile) holds this file as
 ``/testkit.py`` and the compose file runs it as a script, so it imports the standard library only
-at top level (``_llm_replay`` also has stdlib-only top-level imports). The receivers keep what
+at top level (``_llm_standin`` also has stdlib-only top-level imports). The receivers keep what
 the check of the App template sends apart (``GET /checks``).
 """
 
@@ -22,7 +22,6 @@ import shutil
 import socketserver
 import subprocess
 import sys
-import tempfile
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -280,25 +279,17 @@ def _serve(
     host: str,
     port: int,
     signals_file: Path,
-    recordings: Path | None,
     http_port: int = 8025,
 ) -> None:
     if kind == "mail":
         _serve_mail(host, port, http_port)
         return
     if kind == "llm":
-        from infra2_sdk import _llm_replay
+        from infra2_sdk import _llm_standin
 
-        rec_dir = recordings or (os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip() or None)
-        answer = None if rec_dir is not None else os.environ.get("TESTKIT_LLM_ANSWER", "ok")
+        answer = os.environ.get("TESTKIT_LLM_ANSWER", "ok")
         api_key = os.environ.get("TESTKIT_LLM_API_KEY", "testkit-llm-key")
-        server = _llm_replay.LlmReplayServer(
-            rec_dir,
-            answer=answer,
-            api_key=api_key,
-            host=host,
-            port=port,
-        )
+        server = _llm_standin.LlmStandIn(answer=answer, api_key=api_key, host=host, port=port)
         print(f"testkit llm on port {server.port}", flush=True)
         try:
             server.serve_forever()
@@ -388,15 +379,13 @@ def _compose_file() -> Path:
     return Path(__file__).resolve().parent / "data" / "testkit.yaml"
 
 
-def _compose(*args: str, extra_files: Sequence[Path] = ()) -> int:
+def _compose(*args: str) -> int:
     runtime = "docker" if shutil.which("docker") else "podman"
     # One project for each directory: `down` in one repository keeps the stand-ins of another.
     here = Path.cwd().resolve()
     directory = re.sub(r"[^a-z0-9_-]", "-", here.name.lower())
     name = f"infra2-testkit-{directory}-{hashlib.sha256(bytes(here)).hexdigest()[:8]}"
     project = ["--project-name", name, "--file", str(_compose_file())]
-    for extra in extra_files:
-        project += ["--file", str(extra)]
     return subprocess.run([runtime, "compose", *project, *args], check=False).returncode
 
 
@@ -422,24 +411,11 @@ def _main(argv: Sequence[str] | None = None) -> int:
         help="HTTP receiver port for mail (0 takes a free port)",
     )
     serve.add_argument("--signals-file", type=Path, default=Path("/data/signals.jsonl"))
-    serve.add_argument(
-        "--recordings",
-        type=Path,
-        default=None,
-        help="recordings directory for llm (falls back to TESTKIT_LLM_RECORDINGS)",
-    )
     args = parser.parse_args(argv)
 
     if args.command == "serve":
         try:
-            _serve(
-                args.kind,
-                args.host,
-                args.port,
-                args.signals_file,
-                args.recordings,
-                http_port=args.http_port,
-            )
+            _serve(args.kind, args.host, args.port, args.signals_file, http_port=args.http_port)
         except ValueError as exc:
             parser.error(str(exc))
     elif args.command == "compose-file":
@@ -453,44 +429,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
         services: list[str] = []
         for name in args.names:
             services += ["otlp", "otlp-signals"] if name == "otlp" else [name]
-        override_path: Path | None = None
-        raw_rec = os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip()
-        try:
-            if raw_rec and "llm" in args.names:
-                rec_path = Path(raw_rec).expanduser().resolve()
-                if not rec_path.is_dir():
-                    print(
-                        f"TESTKIT_LLM_RECORDINGS directory does not exist: {rec_path}",
-                        file=sys.stderr,
-                    )
-                    return 2
-                # `data/testkit.yaml` is published as an OCI artifact and cannot hold host bind
-                # mounts; pass a temporary override file with JSON-quoted source path instead.
-                source = json.dumps(str(rec_path).replace("$", "$$"))
-                with tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".yaml", delete=False, encoding="utf-8"
-                ) as tmp:
-                    override_path = Path(tmp.name)
-                    tmp.write(
-                        "services:\n"
-                        "  llm:\n"
-                        "    environment:\n"
-                        "      TESTKIT_LLM_RECORDINGS: /recordings\n"
-                        "    volumes:\n"
-                        "      - type: bind\n"
-                        f"        source: {source}\n"
-                        "        target: /recordings\n"
-                        "        read_only: true\n"
-                    )
-            # New containers: the receivers start empty and the collector truncates its file, so
-            # no check passes on what an earlier run sent. PostgreSQL, Redis and S3 keep their data.
-            extra_files = (override_path,) if override_path is not None else ()
-            return _compose(
-                "up", "--detach", "--wait", "--force-recreate", *services, extra_files=extra_files
-            )
-        finally:
-            if override_path is not None:
-                override_path.unlink(missing_ok=True)
+        # New containers: the receivers start empty and the collector truncates its file, so
+        # no check passes on what an earlier run sent. PostgreSQL, Redis and S3 keep their data.
+        return _compose("up", "--detach", "--wait", "--force-recreate", *services)
     return 0
 
 

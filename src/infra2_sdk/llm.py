@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import functools
 import hashlib
@@ -29,15 +28,10 @@ from infra2_sdk._core import (
     validate_http_url,
     validate_positive_float,
 )
-from infra2_sdk._llm_replay import LlmReplayServer
+from infra2_sdk._llm_standin import LlmStandIn
 from infra2_sdk.telemetry import bind_log_context
 
-_PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
-    "zai": "https://api.z.ai/api/coding/paas/v4",
-    "openrouter": "https://openrouter.ai/api/v1",
-}
 _ROLES = ("large", "small", "multimodal")
-_REQUEST_TIMEOUT_SECONDS = 60.0
 
 _CALL_SITE_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
@@ -74,11 +68,8 @@ class LlmSettings(ContractModel):
         # The error of a header that cannot be encoded holds the header, with the key in it.
         if not _HEADER_TOKEN_RE.fullmatch(self.api_key):
             raise ValueError("LLM api_key must be printable ASCII with no space")
-        resolved_base = (
-            self.base_url.strip()
-            if isinstance(self.base_url, str) and self.base_url.strip()
-            else _PROVIDER_DEFAULT_BASE_URLS.get(prov)
-        )
+        # With no URL, the provider of pydantic_ai uses its own.
+        resolved_base = (self.base_url or "").strip() or None
         if prov == "openai-compatible" and resolved_base is None:
             raise ValueError("LLM_BASE_URL is required for provider 'openai-compatible'")
         if resolved_base is not None:
@@ -283,7 +274,7 @@ def _record_llm_duration(duration_seconds: float, attrs: Mapping[str, str]) -> N
 def _build_provider_model(cfg: LlmSettings, model_name: str, settings: Mapping[str, Any]) -> Any:
     """Build the pydantic_ai model. Its provider owns the HTTP client."""
     account: dict[str, Any] = {"api_key": cfg.api_key, "base_url": cfg.base_url}
-    request: Any = {"timeout": _REQUEST_TIMEOUT_SECONDS, **settings}
+    request: Any = dict(settings)
     if cfg.provider == "zai":
         from pydantic_ai.models.zai import ZaiModel
         from pydantic_ai.providers.zai import ZaiProvider
@@ -395,7 +386,7 @@ def create_llm_agent(
     settings: LlmSettings | None = None,
     model: Any | None = None,
     decoding: DecodingSpec | None = None,
-    max_attempts: int = 3,
+    max_attempts: int = 1,
     model_settings: Mapping[str, Any] | None = None,
     capabilities: Sequence[Any] = (),
     **agent_kwargs: Any,
@@ -405,8 +396,10 @@ def create_llm_agent(
     A failed request raises the error class of pydantic_ai, for example
     ``ModelRateLimitError``, with no text of the provider. Each exception that is not a
     ``ModelAPIError`` passes unchanged. It can hold text of the model or of the provider, for
-    example ``UnexpectedModelBehavior``. ``RetryOnModelErrors`` sends a request that failed
-    with a transient error again, ``max_attempts`` times in total.
+    example ``UnexpectedModelBehavior``. A request is sent once. With ``max_attempts`` above 1,
+    ``RetryOnModelErrors`` sends a request that failed with a transient error again,
+    ``max_attempts`` times in total. A request has the timeout of ``decoding`` or
+    ``model_settings``; with none, that of pydantic_ai.
 
     Build one agent for each call site and use it again in one event loop: its requests share
     connections. To use a second model after a failure, add the ``ModelFallback`` capability.
@@ -589,61 +582,14 @@ async def stream_text(
             await producer
 
 
-def _main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m infra2_sdk.llm")
-    commands = parser.add_subparsers(dest="command")
-    replay = commands.add_parser(
-        "replay", help="serve recorded model answers; record the missing ones with --upstream"
-    )
-    replay.add_argument("--recordings", required=True, help="directory of the recordings")
-    replay.add_argument("--host", default="127.0.0.1")
-    replay.add_argument("--port", type=int, default=8081)
-    replay.add_argument(
-        "--upstream", help="provider base URL to record from; the key is read from LLM_API_KEY"
-    )
-    replay.add_argument("--rewrite", action="store_true", help="record existing ones again")
-    replay.add_argument("--ignore-field", action="append", default=[], metavar="KEY")
-    replay.add_argument("--ignore-pattern", action="append", default=[], metavar="REGEX")
-    args = parser.parse_args(argv)
-    if args.command != "replay":
-        parser.print_help()
-        return 2
-    try:
-        server = LlmReplayServer(
-            args.recordings,
-            upstream_url=args.upstream,
-            upstream_api_key=os.environ.get("LLM_API_KEY"),
-            rewrite=args.rewrite,
-            ignore_fields=args.ignore_field,
-            ignore_patterns=args.ignore_pattern,
-            host=args.host,
-            port=args.port,
-        )
-    except (ValueError, OSError, re.error) as exc:
-        parser.error(str(exc))
-    mode = "record" if args.upstream else "replay"
-    print(f"llm {mode} on {server.base_url}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.close()
-    return 0
-
-
 def __dir__() -> list[str]:
     return sorted(__all__)
 
 
 __all__ = (
     "DecodingSpec",
-    "LlmReplayServer",
     "LlmSettings",
+    "LlmStandIn",
     "create_llm_agent",
     "stream_text",
 )
-
-
-if __name__ == "__main__":
-    raise SystemExit(_main())

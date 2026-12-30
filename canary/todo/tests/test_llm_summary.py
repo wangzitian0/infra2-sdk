@@ -11,7 +11,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -44,7 +43,6 @@ from pydantic_ai.models.test import TestModel
 from report import build_prompt
 from starlette.testclient import TestClient
 
-from infra2_sdk.llm import LlmReplayServer
 from infra2_sdk.telemetry import Telemetry, redact
 
 models.ALLOW_MODEL_REQUESTS = False
@@ -672,32 +670,9 @@ def test_the_weekly_report_names_last_week_overdue_and_next_week() -> None:
     assert "Paint the walls (in 5 days)" in soon and "Install the cabinets" not in prompt
     assert count == prompt.count("\n- ") - prompt.count("- (none)")
     assert build_prompt(_demo_rows(date(2026, 12, 29)), as_of=date(2026, 12, 29), limit=3)[1] == 3
-
-
-async def test_a_recorded_weekly_report_replays_on_a_later_day(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Record the model once; the same list, weeks later, is the same prompt and replays."""
-    _configure_llm(monkeypatch, "test-zai-stub-key")
-    todo_mod = _load_todo_app()
-
-    async def report(today: date, base_url: str) -> Any:
-        monkeypatch.setenv("LLM_BASE_URL", base_url)
-        with models.override_allow_model_requests(True):
-            return await todo_mod.summarize_recent_todos(
-                limit=50, as_of=today, todos_loader=lambda _n: _demo_rows(today)
-            )
-
-    with _zai_llm_stub() as (upstream, seen):
-        with LlmReplayServer(tmp_path, upstream_url=upstream) as recording:
-            first = await report(date(2026, 12, 29), recording.base_url)
-        with LlmReplayServer(tmp_path) as replaying:
-            later = await report(date(2027, 3, 1), replaying.base_url)
-            assert (replaying.served, replaying.missed) == (1, 0)
-    assert len(seen) == 1, "the replay asked the model"
-    assert first.status == later.status == "pass", (first, later)
-    assert first.summary == later.summary and first.prompt_sha256 == later.prompt_sha256
-    assert first.todo_count == later.todo_count > 10
+    # The same list, weeks later, is the same prompt.
+    later = date(2027, 3, 1)
+    assert build_prompt(_demo_rows(later), as_of=later, limit=50) == (prompt, count)
 
 
 def test_a_long_section_does_not_read_as_an_empty_week() -> None:
