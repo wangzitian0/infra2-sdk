@@ -586,6 +586,23 @@ def test_build_includes_compose_override_yaml_when_present(app: App) -> None:
         "compose.override.yaml",
     ]
 
+    # Explicit --override-file disables automatic compose.override.yaml inclusion in build().
+    result = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "plain/compose.yaml",
+        "--override-file",
+        "override.yml",
+    )
+    assert result.returncode == 0, result.stderr
+    bake = [c for c in app.calls() if c["args"][:2] == ["buildx", "bake"]][-1]
+    assert bake["args"][:4] == ["buildx", "bake", "-f", "compose.yaml"]
+    assert "compose.override.yaml" not in bake["args"]
+
 
 # --- verify ------------------------------------------------------------------------------------
 

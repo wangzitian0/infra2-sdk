@@ -408,7 +408,7 @@ def test_run_with_no_release_tag_skips_gracefully(tmp_path: Path) -> None:
     assert result["base"] == ""
     assert "no release tag yet" in result["reason"]
     assert "v0.1.0" in result["reason"]
-    assert "workflow_dispatch" in result["reason"]
+    assert "workflow_dispatch" not in result["reason"]
     summary = art._format_summary(result)
     assert "Action: `none`" in summary
     assert "v0.1.0" in summary

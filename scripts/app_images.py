@@ -201,7 +201,7 @@ def build(args: argparse.Namespace) -> None:
     """Build with bake: load the images, or (`--cache-write`) only write `:buildcache`."""
     images = _images(args.images)
     compose = Path(args.compose_file)
-    override = _default_override(compose)
+    override = None if args.override_file else _default_override(compose)
     sets: list[str] = []
     for service, repository in images.items():
         cache = f"type=registry,ref={repository}:buildcache"
@@ -373,8 +373,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sub.add_argument("--images", required=True)
         if name in ("plan", "build"):
             sub.add_argument("--compose-file", required=True)
-        if name == "plan":
             sub.add_argument("--override-file", default="")
+        if name == "plan":
             sub.add_argument("--dir", type=Path, required=True)
         if name == "build":
             sub.add_argument("--cache-read", action="store_true")

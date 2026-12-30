@@ -108,9 +108,11 @@ jobs:
         id: build
         env:
           CACHE_READ: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          OVERRIDE_INPUT: ${{ inputs.override_file }}
         run: |
           set -euo pipefail
           args=(--images "$IMAGES" --sha "$GITHUB_SHA" --compose-file "$COMPOSE_INPUT")
+          if [ -n "$OVERRIDE_INPUT" ]; then args+=(--override-file "$OVERRIDE_INPUT"); fi
           if [ "$CACHE_READ" = "true" ]; then args+=(--cache-read); fi
           python3 -I "$RUNNER_TEMP/infra2-sdk/scripts/app_images.py" build "${args[@]}"
       # The stack and the journeys run code of the change: they get no registry token.

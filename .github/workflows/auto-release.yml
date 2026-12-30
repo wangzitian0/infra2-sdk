@@ -120,12 +120,15 @@ jobs:
 
           testkit_complete=true
           if [ -f testkit.Dockerfile ]; then
-            if [ -z "$(scripts/registry_tag_digest.sh "ghcr.io/${owner_lc}/infra2-testkit" "$tag")" ] \
-              || [ -z "$(scripts/registry_tag_digest.sh "ghcr.io/${owner_lc}/infra2-testkit-app" "$tag")" ]; then
+            testkit_digest="$(scripts/registry_tag_digest.sh "ghcr.io/${owner_lc}/infra2-testkit" "$tag")"
+            template_digest="$(scripts/registry_tag_digest.sh "ghcr.io/${owner_lc}/infra2-testkit-app" "$tag")"
+            if [ -z "$testkit_digest" ] || [ -z "$template_digest" ]; then
               testkit_complete=false
-            elif [ -f devenv.Dockerfile ] \
-              && [ -z "$(scripts/registry_tag_digest.sh "ghcr.io/${owner_lc}/infra2-devenv" "$tag")" ]; then
-              testkit_complete=false
+            elif [ -f devenv.Dockerfile ]; then
+              devenv_digest="$(scripts/registry_tag_digest.sh "ghcr.io/${owner_lc}/infra2-devenv" "$tag")"
+              if [ -z "$devenv_digest" ]; then
+                testkit_complete=false
+              fi
             fi
           fi
 
@@ -275,14 +278,14 @@ jobs:
           elif [ "$ASSETS_COMPLETE" != "true" ]; then
             present="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
             for asset in "infra2_sdk-${VERSION}-py3-none-any.whl" "infra2_sdk-${VERSION}.tar.gz"; do
-              if ! printf '%s\n' "$present" | grep -qx "$asset"; then
+              if ! printf '%s\n' "$present" | grep -Fqx "$asset"; then
                 gh release upload "$TAG" "dist/${asset}"
               fi
             done
           fi
           final_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
           for asset in "infra2_sdk-${VERSION}-py3-none-any.whl" "infra2_sdk-${VERSION}.tar.gz"; do
-            if ! printf '%s\n' "$final_assets" | grep -qx "$asset"; then
+            if ! printf '%s\n' "$final_assets" | grep -Fqx "$asset"; then
               echo "::error::release ${TAG} is still missing expected asset ${asset}" >&2
               exit 1
             fi
