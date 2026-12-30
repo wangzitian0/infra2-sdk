@@ -1,0 +1,52 @@
+{
+  "tasks": [
+    {
+      "name": "health_probe",
+      "command": [
+        "python",
+        "-m",
+        "infra2_sdk.delivery",
+        "poll",
+        "--url",
+        "http://127.0.0.1:8000/health"
+      ],
+      "writes": false,
+      "needs": [],
+      "timeout_seconds": 60
+    },
+    {
+      "name": "schema_check",
+      "command": [
+        "python",
+        "-m",
+        "infra2_sdk.delivery",
+        "check-schema",
+        "--metadata",
+        "schema:METADATA",
+        "--alembic-config",
+        "alembic.ini",
+        "--json"
+      ],
+      "writes": false,
+      "needs": [],
+      "timeout_seconds": 120
+    },
+    {
+      "name": "readonly_smoke",
+      "command": [
+        "python",
+        "-m",
+        "infra2_sdk.delivery",
+        "surface",
+        "--url",
+        "http://127.0.0.1:8000",
+        "--expect-status",
+        "GET:/api/items=200",
+        "--json"
+      ],
+      "writes": false,
+      "needs": [],
+      "timeout_seconds": 120
+    }
+  ]
+}

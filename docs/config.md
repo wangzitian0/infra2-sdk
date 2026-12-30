@@ -11,12 +11,12 @@ keeps generated/handwritten manifests synchronized. No extra is needed.
 |---|---|
 | `EnvironmentManifest` | Versioned manifest (`source`, `fields`, `contract_version=3`); `from_dict` / `from_file` reject unknown keys (such as a misspelled key or a legacy `preview_exclude`) and name them |
 | `assert_env(manifest, environ=None, *, tier=None, exclude_envs=())` | Validates the manifest, registers every declared variable for redaction, and enforces `required` + `required_in` (fail-closed if an excluded env is unknown) |
-| `RuntimeEnvKey` | Enum of the 39 canonical variables that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
+| `RuntimeEnvKey` | Enum of the canonical variables that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
 | `EnvironmentTier` | `local_dev`, `local_test`, `sandbox`, `github_ci`, `preview`, `staging`, `production` |
 | `resolve_tier(value)` | Canonicalizes a raw `ENVIRONMENT` string: `prod` → `production`, `dev` → `local_dev`, `branch-<slug>` / `branch_<slug>` → `preview` (rejects `canary`, `commit-*`, `tag-v*`, `preview/*`, `pr-*`) |
 
-The 39 shared variables are declared in [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml) across 5 groups:
-`runtime_identity` (9), `telemetry` (11), `analytics` (4), `storage` (9), and `llm` (6).
+The shared variables are declared in [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml) across these groups:
+`runtime_identity`, `telemetry`, `browser_telemetry`, `analytics`, `storage`, `llm`, `jobs`, `notify`, and `auth`.
 
 ## Fail-closed startup validation (`assert_env`)
 
@@ -59,7 +59,7 @@ A log shows the key of a declared variable, not its value. There are two tiers:
 - **Not hidden:** a config value of fewer than 8 characters; a value that is one plain word or
   one number (`localhost`, `production`, `openrouter`, `123456789012`); a value that touches a
   letter or digit (`partner.example.company`); the values of the `runtime_identity`
-  group (`shared_env.yaml`, 9 names) and of `OTEL_SERVICE_NAME`, and a copy of one under another
+  group (`shared_env.yaml`) and of `OTEL_SERVICE_NAME`, and a copy of one under another
   name; every config value in a span, a metric or an analytics event (a label that people
   search). Any other value is hidden wherever it stands as a token, also when it is common text
   (a region `us-east-1`, a type `application/json`): declare a variable for a secret or a

@@ -1,4 +1,4 @@
-"""Architecture and public-API contract guards for `infra2_sdk` (10 MECE modules)."""
+"""Architecture and public-API contract guards for `infra2_sdk` (12 modules)."""
 
 from __future__ import annotations
 
@@ -436,7 +436,8 @@ def test_contract_doc_covers_runtime_identity_and_has_no_platform_names() -> Non
     runtime_keys = [
         str(entry["name"]) for entry in _core.shared_env_contract()["groups"]["runtime_identity"]
     ]
-    missing = [key for key in runtime_keys if key not in text]
+    table_vars = set(re.findall(r"^\|\s*`([A-Z][A-Z0-9_]*)`\s*\|", text, flags=re.MULTILINE))
+    missing = [key for key in runtime_keys if key not in table_vars]
     assert not missing, f"docs/contract.md missing runtime_identity var(s): {missing}"
     assert not re.search(r"infra2([^_-]|$)|dokploy|vault|traefik", text, flags=re.IGNORECASE), (
         "docs/contract.md must not name a specific deploy platform"

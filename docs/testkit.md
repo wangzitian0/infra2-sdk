@@ -21,8 +21,8 @@ docker compose up --build --wait
 
 It builds `.`, so the folder holds the App and its `Dockerfile`; then it starts the four
 default stand-ins (`postgres`, `redis`, `s3`, `otlp`), runs one check of each running stand-in,
-and starts the App. `openpanel`, `llm` and `prefect` are on demand by Compose profile: set
-`COMPOSE_PROFILES=openpanel,llm,prefect` (or the subset you need) in `.env` next to
+and starts the App. `openpanel`, `llm`, `prefect`, `mail` and `oauth` are on demand by Compose profile: set
+`COMPOSE_PROFILES=openpanel,llm,prefect,mail,oauth` (or the subset you need) in `.env` next to
 `compose.yaml` or in your shell. No Python or SDK is needed on the machine. It is tested on Linux in CI with Docker Compose 2.38 and 5.8.
 
 - **The App** listens on port 8000 and answers `GET /health` with 200 and a JSON object whose
@@ -37,7 +37,7 @@ and starts the App. `openpanel`, `llm` and `prefect` are on demand by Compose pr
   deletes where there is something to delete. `docker compose logs check` has one line for each,
   with what it did and how long it took, and names each broken one. `up` fails when one is
   broken, and the App does not start. What the check sends is not in `/received` or `/signals`
-  (it is in `/checks` of each receiver). An optional stand-in (`openpanel`, `llm`, `prefect`)
+  (it is in `/checks` of each receiver). An optional stand-in (`openpanel`, `llm`, `prefect`, `mail`, `oauth`)
   started by service name on the command line (without `COMPOSE_PROFILES`) and later stopped reads
   `skip <name>: not started`, so the check passes; a stand-in enabled in `COMPOSE_PROFILES` fails
   the check when stopped.
@@ -75,7 +75,7 @@ auto-loaded pytest fixtures (below).
 
 ## The image of the receivers
 
-The receivers (`otlp-signals`, `openpanel`, `llm`) run in the image of the testkit,
+The receivers (`otlp-signals`, `openpanel`, `llm`, `mail`, `oauth`) run in the image of the testkit,
 `ghcr.io/wangzitian0/infra2-testkit:vX.Y.Z` with the version of the SDK, which the release
 publishes. It is the image that the App template uses, so each App runs the same receivers.
 The first `up` of a receiver, also through the compose file of an App, pulls it from ghcr.io;
@@ -108,7 +108,7 @@ Under a service name the port is the standard one (`postgres:5432`, `otlp:4318`)
 it is not, so a PostgreSQL or a Redis of the machine does not stop a stand-in. A port moves with
 `TESTKIT_<NAME>_PORT`, for example `TESTKIT_POSTGRES_PORT=55432`, as two directories that run
 stand-ins at one time need; the others are `REDIS`, `S3`, `OTLP`, `OTLP_GRPC`,
-`OTLP_SIGNALS`, `OPENPANEL`, `LLM` and `PREFECT`. `TESTKIT_PREFECT_IMAGE` gives another Prefect
+`OTLP_SIGNALS`, `OPENPANEL`, `LLM`, `PREFECT`, `MAIL`, `MAIL_SMTP` and `OAUTH`. `TESTKIT_PREFECT_IMAGE` gives another Prefect
 image, so that the server matches the client of the App.
 
 ## Read what was received
@@ -161,7 +161,7 @@ docker compose up --wait web
 
 `docker compose up web` starts `web` and what it depends on. A plain `docker compose up` starts
 the four default stand-ins (`postgres`, `redis`, `s3`, `otlp` with `otlp-signals`); `openpanel`,
-`llm` and `prefect` each have a Compose profile of their own name (`COMPOSE_PROFILES=openpanel,llm,prefect`,
+`llm`, `prefect`, `mail` and `oauth` each have a Compose profile of their own name (`COMPOSE_PROFILES=openpanel,llm,prefect,mail,oauth`,
 as `canary/todo/.env` sets).
 For the collector, depend on `otlp-signals`: the collector image
 has no shell, so that service carries its health. Values such as `TESTKIT_LLM_ANSWER` come from

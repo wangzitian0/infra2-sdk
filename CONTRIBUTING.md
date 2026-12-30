@@ -4,9 +4,9 @@
 
 ## Layout
 
-- Ten public modules, one file each: `config`, `telemetry`, `analytics`, `http`, `service`,
-  `storage`, `auth`, `llm`, `delivery`, `testkit`. Private modules: `_core`, `_llm_standin`, `_schema_gate`,
-  `_telemetry_runtime`, `_testkit_check`, `_testkit_pytest`.
+- Public modules, one file each: `config`, `telemetry`, `analytics`, `http`, `service`,
+  `storage`, `auth`, `llm`, `jobs`, `notify`, `delivery`, `testkit`. Private modules: `_core`,
+  `_llm_standin`, `_schema_gate`, `_telemetry_runtime`, `_testkit_check`, `_testkit_pytest`.
 - The SDK has no deploy logic: Vault, Traefik, deploy Compose files and the release train stay
   in infra2. Test stand-ins are the same for each App, so they are here: `testkit` and its
   compose file `data/testkit.yaml`, which no deploy reads. The App template is that file with
@@ -17,16 +17,16 @@
 | Module | May import |
 |---|---|
 | `_core` | — |
-| `_llm_standin`, `_schema_gate`, `_telemetry_runtime`, `analytics`, `config`, `storage` | `_core` |
+| `_llm_standin`, `_schema_gate`, `_telemetry_runtime`, `analytics`, `config`, `notify`, `storage` | `_core` |
 | `telemetry` | `_core`, `_telemetry_runtime`, `config` |
-| `http` | `_core`, `telemetry` |
-| `auth` | `_core`, `http`, `storage` |
+| `http`, `jobs` | `_core`, `telemetry` |
+| `auth` | `_core`, `http`, `notify`, `storage` |
 | `llm` | `_core`, `_llm_standin`, `telemetry` |
-| `service` | `_core`, `_telemetry_runtime`, `analytics`, `config`, `telemetry` |
+| `service` | `_core`, `_telemetry_runtime`, `analytics`, `config`, `storage`, `telemetry` |
 | `delivery` | `_core`, `_schema_gate` |
-| `_testkit_check` | `analytics`, `llm`, `storage`, `telemetry` |
+| `_testkit_check` | `analytics`, `llm`, `notify`, `storage`, `telemetry` |
 | `_testkit_pytest` | `testkit` |
-| `testkit` | — (the testkit image runs it as the script `/testkit.py`) |
+| `testkit` | `_llm_standin` |
 
 - The core needs `pydantic`, `pyyaml` and `opentelemetry-api` only. A module imports an optional
   package (`httpx`, `fastapi`, `psycopg`, `redis`, `boto3`, `pydantic_ai`, the OpenTelemetry

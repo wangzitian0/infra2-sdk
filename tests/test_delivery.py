@@ -3921,3 +3921,214 @@ def test_schema_gate_live_postgres_16_jsonb_and_unrenderable_predicates(
             for rev in saved_revs:
                 cleanup.append(f"INSERT INTO public.alembic_version (version_num) VALUES ('{rev}')")
         _exec(cleanup)
+
+
+def test_check_tasks_cli_accepts_starter_canary_and_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+
+    for rel, expected in (
+        ("starter/tasks.json", ["health_probe", "schema_check", "readonly_smoke"]),
+        (
+            "canary/todo/tasks.json",
+            ["health_probe", "schema_check", "app_verify", "readonly_smoke"],
+        ),
+    ):
+        rc = _run_delivery_cli(monkeypatch, ["check-tasks", str(repo_root / rel)])
+        cap = capsys.readouterr()
+        assert rc == 0, cap.err
+        assert json.loads(cap.out) == {"ok": True, "tasks": expected}
+
+    yaml_file = tmp_path / "tasks.yaml"
+    yaml_file.write_text(
+        "\n".join(
+            [
+                "- name: health_probe",
+                '  command: "curl -sf http://127.0.0.1:8000/health"',
+                "  writes: false",
+                "  needs: []",
+                "  timeout_seconds: 30",
+                "- name: app_benchmark",
+                "  command: [python, bench.py]",
+                "  writes: true",
+                "  needs: [health_probe]",
+                "  timeout_seconds: 120.5",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rc = _run_delivery_cli(monkeypatch, ["check-tasks", str(yaml_file)])
+    cap = capsys.readouterr()
+    assert rc == 0, cap.err
+    assert json.loads(cap.out) == {"ok": True, "tasks": ["health_probe", "app_benchmark"]}
+
+
+@pytest.mark.parametrize("ro_name", ["health_probe", "schema_check", "readonly_smoke"])
+def test_check_tasks_cli_rejects_writes_on_readonly_tasks(
+    ro_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / f"{ro_name}.json"
+    path.write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "name": ro_name,
+                        "command": ["python", "-V"],
+                        "writes": True,
+                        "needs": [],
+                        "timeout_seconds": 30,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = _run_delivery_cli(monkeypatch, ["check-tasks", str(path)])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert ro_name in err and "writes must be false" in err
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected"),
+    [
+        (
+            "dup.json",
+            '{"tasks": [{"name": "health_probe", "name": "health_probe", '
+            '"command": "ok", "writes": false, "needs": [], "timeout_seconds": 10}]}',
+            "duplicate key",
+        ),
+        (
+            "dup.yaml",
+            "tasks:\n  - name: health_probe\n    command: ok\n    writes: false\n"
+            "    needs: []\n    timeout_seconds: 10\n    timeout_seconds: 20\n",
+            "duplicate key",
+        ),
+        (
+            "unknown.json",
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "name": "deploy_prod",
+                            "command": "echo nope",
+                            "writes": False,
+                            "needs": [],
+                            "timeout_seconds": 10,
+                        }
+                    ]
+                }
+            ),
+            "deploy_prod",
+        ),
+        (
+            "missing_timeout.json",
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "name": "app_verify",
+                            "command": "echo hi",
+                            "writes": True,
+                            "needs": [],
+                        }
+                    ]
+                }
+            ),
+            "app_verify",
+        ),
+        (
+            "zero_timeout.json",
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "name": "app_verify",
+                            "command": "echo hi",
+                            "writes": True,
+                            "needs": [],
+                            "timeout_seconds": 0,
+                        }
+                    ]
+                }
+            ),
+            "app_verify",
+        ),
+        (
+            "negative_timeout.json",
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "name": "app_benchmark",
+                            "command": "echo hi",
+                            "writes": False,
+                            "needs": [],
+                            "timeout_seconds": -5,
+                        }
+                    ]
+                }
+            ),
+            "app_benchmark",
+        ),
+        (
+            "bool_timeout.json",
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "name": "app_verify",
+                            "command": "echo hi",
+                            "writes": True,
+                            "needs": [],
+                            "timeout_seconds": True,
+                        }
+                    ]
+                }
+            ),
+            "app_verify",
+        ),
+        (
+            "unknown_field.json",
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "name": "app_verify",
+                            "command": "echo hi",
+                            "writes": True,
+                            "needs": [],
+                            "timeout_seconds": 10,
+                            "extra_flag": 1,
+                        }
+                    ]
+                }
+            ),
+            "app_verify",
+        ),
+        (
+            "extra_top.json",
+            json.dumps({"tasks": [], "other": 1}),
+            "other",
+        ),
+    ],
+)
+def test_check_tasks_cli_rejects_invalid_inputs(
+    filename: str,
+    content: str,
+    expected: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / filename
+    path.write_text(content, encoding="utf-8")
+    rc = _run_delivery_cli(monkeypatch, ["check-tasks", str(path)])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert expected in err

@@ -211,6 +211,9 @@ jobs:
       - name: The environment manifest of the Canary
         working-directory: canary/todo
         run: uv run --no-sync python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo
+      - name: The declared tasks of the Canary
+        working-directory: canary/todo
+        run: uv run --no-sync python -m infra2_sdk.delivery check-tasks tasks.json
       - name: The unit tests of the Canary
         timeout-minutes: 3
         run: uv run --no-sync pytest canary/todo/tests -q -p no:cacheprovider -n 4
