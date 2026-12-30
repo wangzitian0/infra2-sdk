@@ -527,7 +527,11 @@ def test_auto_release_workflow_promotes_after_green_push_ci() -> None:
     assert "scripts/registry_tag_digest.sh" in runs
     assert 'if [ "$existing" != "$short_digest" ]; then' in runs
     assert 'if [ "$promoted_digest" != "$short_digest" ]; then' in runs
-    assert 'elif [ "$rc" -eq 2 ]; then' in runs
+    assert 'if [ "$rc" -eq 2 ]; then' in runs
     assert "imagetools create --prefer-index=false" in runs
     assert "gh release create" in runs
+    assert "gh release upload" in runs
     assert "X-Accepted-Github-Permissions" in runs
+    assert wf["jobs"]["testkit"]["if"] == "needs.release.outputs.testkit_complete == 'false'"
+    assert job["outputs"]["testkit_complete"] == "${{ steps.meta.outputs.testkit_complete }}"
+    assert job["outputs"]["assets_complete"] == "${{ steps.meta.outputs.assets_complete }}"

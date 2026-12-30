@@ -113,6 +113,7 @@ stopped one.
 
 ## Not covered
 
-- The first tag of an App (no release tag on `main`) is cut by hand.
+- The first tag of an App (no release tag on `main`) is cut by hand; until it exists,
+  `app_release_tag.py` exits 0 with `action: none` and a summary explaining the skip.
 - A hotfix or an older line: the workflow tags `main` only.
 - The `bump` of a minor or major version still needs a green Preview record.

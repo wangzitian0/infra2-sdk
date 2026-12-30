@@ -407,15 +407,41 @@ INFRA2_ONLY_NAMES = {
 }
 
 
+def _used_sdk_imports(source: str, *, filename: str = "<string>") -> set[str]:
+    """Return canonical ``module.name`` SDK imports that are actually referenced in ``source``."""
+    tree = ast.parse(source, filename=filename)
+    used_names = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("infra2_sdk."):
+            module = node.module.removeprefix("infra2_sdk.")
+            for alias in node.names:
+                local_name = alias.asname or alias.name
+                if local_name in used_names:
+                    imported.add(f"{module}.{alias.name}")
+    return imported
+
+
+def test_used_sdk_imports_ignores_unused_imports() -> None:
+    sample = (
+        "from infra2_sdk.http import KeyedRateLimiter  # noqa: F401\n"
+        "from infra2_sdk.service import HealthVerdict as HV  # noqa: F401\n"
+        "from infra2_sdk.storage import Postgres as Pg\n"
+        "db = Pg.from_env()\n"
+    )
+    assert _used_sdk_imports(sample) == {"storage.Postgres"}
+
+
 def test_every_public_name_has_a_todo_caller_or_an_infra2_only_reason() -> None:
-    """P3: `canary/todo` imports each public name, except the ones in INFRA2_ONLY_NAMES."""
+    """P3: `canary/todo` imports and references each public name, except INFRA2_ONLY_NAMES."""
     imported: set[str] = set()
     # Top-level modules only: `canary/todo/tests` holds tests, not the App.
     for path in sorted((ROOT / "canary" / "todo").glob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("infra2_sdk."):
-                module = node.module.removeprefix("infra2_sdk.")
-                imported.update(f"{module}.{alias.name}" for alias in node.names)
+        imported |= _used_sdk_imports(path.read_text(encoding="utf-8"), filename=str(path))
     public = {
         f"{module}.{name}"
         for module in EXPECTED_MODULES
@@ -423,8 +449,8 @@ def test_every_public_name_has_a_todo_caller_or_an_infra2_only_reason() -> None:
     }
     rows = set(INFRA2_ONLY_NAMES)
     assert public - imported == rows, (
-        "add a canary/todo import, or an INFRA2_ONLY_NAMES row with its reason, for "
-        f"{sorted(public - imported - rows)}; delete the rows that todo imports now or that "
+        "add a canary/todo caller, or an INFRA2_ONLY_NAMES row with its reason, for "
+        f"{sorted(public - imported - rows)}; delete the rows that todo uses now or that "
         f"are no longer public: {sorted((rows & imported) | (rows - public))}"
     )
 

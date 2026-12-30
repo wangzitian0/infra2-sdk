@@ -383,6 +383,37 @@ def test_no_release_tag_on_main_stops_the_run(tmp_path: Path) -> None:
         art.newest_tag(repo, "main")
 
 
+def test_run_with_no_release_tag_skips_gracefully(tmp_path: Path) -> None:
+    repo = tmp_path / "bare-app"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    c = commit(repo, "c")
+    git(repo, "update-ref", "refs/remotes/origin/main", c)
+    result = art.run(
+        checkout=repo,
+        branch="main",
+        images=["ghcr.io/owner/app"],
+        source_prefix="",
+        bump="patch",
+        dry_run=False,
+        now=NOW,
+        evidence="ci",
+        read_verdicts=lambda _commits: {},
+        digest_of=lambda _img, _tag: "",
+        retag=lambda _img, _src, _tag: None,
+        create_tag=lambda _tag, _sha: None,
+        tag_exists_remote=lambda _tag: False,
+    )
+    assert result["action"] == "none"
+    assert result["base"] == ""
+    assert "no release tag yet" in result["reason"]
+    assert "v0.1.0" in result["reason"]
+    assert "workflow_dispatch" in result["reason"]
+    summary = art._format_summary(result)
+    assert "Action: `none`" in summary
+    assert "v0.1.0" in summary
+
+
 # --- the evidence fails closed ---------------------------------------------------------------
 
 

@@ -348,7 +348,10 @@ jobs:
           curl --fail --silent http://127.0.0.1:8000/health
           running="$(docker compose ps --services)"
           for optional in openpanel llm prefect mail; do
-            ! printf '%s\n' "$running" | grep -qx "$optional"
+            if printf '%s\n' "$running" | grep -qx "$optional"; then
+              echo "::error::optional stand-in '$optional' is running by default" >&2
+              exit 1
+            fi
           done
           docker compose down --volumes
           printf 'COMPOSE_PROFILES=prefect\n' > .env

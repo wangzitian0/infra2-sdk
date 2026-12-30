@@ -133,10 +133,23 @@ def _json_object(text: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _default_override(compose: Path) -> Path | None:
+    """Return sibling `compose.override.yaml` when present and distinct from `compose`."""
+    candidate = compose.parent / "compose.override.yaml"
+    if candidate.is_file() and candidate.resolve() != compose.resolve():
+        return candidate
+    return None
+
+
 def plan(args: argparse.Namespace) -> None:
     """Make each later `docker compose` of the job use the images of this commit."""
     images = _images(args.images)
-    files = [Path(f) for f in (args.compose_file, args.override_file) if f]
+    compose_path = Path(args.compose_file)
+    files = [compose_path]
+    if args.override_file:
+        files.append(Path(args.override_file))
+    elif (override := _default_override(compose_path)) is not None:
+        files.append(override)
     for file in files:
         if not file.is_file():
             raise ReleaseError(f"no compose file {file}")
@@ -157,16 +170,18 @@ def _has_oci_include(compose: Path) -> bool:
     )
 
 
-def _resolve_compose(compose: Path, out: Path) -> Path:
+def _resolve_compose(compose: Path, out: Path, override: Path | None = None) -> Path:
     """Write a standalone compose file with `oci://` includes resolved by Compose."""
     # COMPOSE_PROFILES: include profiled services so bake can build any service in --images.
     env = {**os.environ, "COMPOSE_PROFILES": "*"}
+    file_args = ["-f", compose.name]
+    if override is not None:
+        file_args += ["-f", override.name]
     result = subprocess.run(
         [
             "docker",
             "compose",
-            "-f",
-            compose.name,
+            *file_args,
             "config",
             "--no-interpolate",
             "--no-normalize",
@@ -186,6 +201,7 @@ def build(args: argparse.Namespace) -> None:
     """Build with bake: load the images, or (`--cache-write`) only write `:buildcache`."""
     images = _images(args.images)
     compose = Path(args.compose_file)
+    override = _default_override(compose)
     sets: list[str] = []
     for service, repository in images.items():
         cache = f"type=registry,ref={repository}:buildcache"
@@ -198,11 +214,14 @@ def build(args: argparse.Namespace) -> None:
     if args.cache_write:
         sets.append("*.output=type=cacheonly")
     with contextlib.ExitStack() as stack:
-        bake_file = compose.name
+        file_args = ["-f", compose.name]
         if compose.is_file() and _has_oci_include(compose):
             temp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-            bake_file = str(_resolve_compose(compose, temp_dir / "compose.resolved.yaml"))
-        command = ["docker", "buildx", "bake", "-f", bake_file]
+            resolved = _resolve_compose(compose, temp_dir / "compose.resolved.yaml", override)
+            file_args = ["-f", str(resolved)]
+        elif override is not None:
+            file_args += ["-f", override.name]
+        command = ["docker", "buildx", "bake", *file_args]
         if not args.cache_write:
             command.append("--load")
         # Single-manifest images: an older docker host cannot pull an index with attestations.
