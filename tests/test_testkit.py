@@ -88,7 +88,9 @@ def test_openpanel_takes_the_event_of_the_sdk_and_refuses_a_broken_one() -> None
         assert exc.value.headers.get("Access-Control-Allow-Origin") is None
 
     with receiver("otlp") as otlp_url:
-        req = urllib.request.Request(f"{otlp_url}/signals", headers={"Origin": "http://localhost:3000"})
+        req = urllib.request.Request(
+            f"{otlp_url}/signals", headers={"Origin": "http://localhost:3000"}
+        )
         with urllib.request.urlopen(req, timeout=10) as resp:
             assert resp.status == 200
             assert resp.headers.get("Access-Control-Allow-Origin") is None
