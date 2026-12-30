@@ -61,6 +61,7 @@ services:
         condition: service_healthy
       mail:
         condition: service_healthy
+        required: false
       app:
         condition: service_healthy
     environment:
