@@ -2,6 +2,45 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## [4.19.8] - 2026-12-30
+
+### Added
+
+- **`config` / `testkit` / `docs`**: added `EnvironmentTier.SANDBOX` (`ENVIRONMENT=sandbox`, treated
+  alongside `local_dev` and `local_test` for local CORS, code defaults, and non-deployed clamping)
+  and `python -m infra2_sdk.testkit sandbox {up|down|env|list|reap}` with isolated dynamic host
+  ports, isolated Compose project names (`infra2-sbx-<id>`), and a 2-hour TTL reaper (#649, #653).
+
+### Fixed
+
+- **`storage` / `docs`**: `Postgres` now sets native `libpq` client-side dead-peer detection
+  defaults (`tcp_user_timeout=10s`, `keepalives=1`, `keepalives_idle=5`, `keepalives_interval=2`,
+  `keepalives_count=3`) across sync pools/connections, `probe()`, and SQLAlchemy async engines
+  while honoring explicit `Postgres(...)` overrides and non-blank `DATABASE_URL` query parameters
+  (#648, #659).
+- **`service` / `docs`**: deleted the outer Starlette `RequestBodyLimitMiddleware` wrapper in
+  `init_service` and defaulted FastAPI's built-in `app.max_body_size` to `1 MiB` (inside
+  `ExceptionTelemetryMiddleware`, outside user middleware) so refused `413` responses no longer
+  export `_RequestBodyLimitResponseSent` at `ERROR` (#647, #656).
+- **`service` / `delivery` / `docs`**: shared `failing_critical_verdicts()` across
+  `HealthResponse.critical_failures()`, `init_service` (`/health` and `/api/health` now mark
+  `status` as `"degraded"` with `verdict <name>: failed` when a `critical=True` verdict has
+  `ok=False` or `ok=None`, while leaving `critical=False` verdicts healthy), and `delivery`
+  (`poll` and `surface` now fail on failing critical verdicts) (#454, #660).
+- **`delivery`**: resolved unqualified SQLAlchemy `Enum` types to `default_schema` unless
+  `inherit_schema=True` (#645, #658); delegated non-builtin SQLAlchemy literal compilation
+  (`JSONB`, `JSON`, `ARRAY`) in `_pg_dialect()` to `psycopg.adapt.Transformer().as_literal(...)`
+  (without bypassing failing `TypeDecorator.process_bind_param` errors) while failing closed with
+  `predicate not compared` on unrenderable index predicates (#646, #661); and removed unused
+  internal schema-gate shims to keep `_schema_gate.py` below `2,066` lines (#489, #658).
+- **`config` / `llm` / `auth` / `docs`**: declared co-required shared variable rules (`requires`
+  and `requires_when`) once in `shared_env.yaml` and enforced them from a single evaluator across
+  `assert_env` and `LlmSettings.from_env` (with a startup warning in `Auth.from_env` on incomplete
+  OAuth variables), while keeping completely unset optional groups valid (#634, #657).
+- **`analytics`**: `_post_openpanel_event` now logs a rate-limited `WARNING` (first failure and
+  at most once per 300 s) with only the HTTP status or error type and zero event properties (#644,
+  #655).
+
 ## [4.19.7] - 2026-12-30
 
 ### Fixed
