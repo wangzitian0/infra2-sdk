@@ -164,7 +164,7 @@ async function resolveHostnames(
       for (const ip of cached.ips) resolved.add(ip);
       continue;
     }
-    let normalized: string[] = [];
+    let normalized: string[];
     try {
       const addresses = await lookupFn(host);
       normalized = addresses

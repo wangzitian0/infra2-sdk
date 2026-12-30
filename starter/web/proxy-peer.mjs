@@ -1,4 +1,3 @@
-/* global globalThis */
 // Preloaded via `node --import ./proxy-peer.mjs` before Next.js starts.
 // Captures the real TCP peer IP and original wire X-Forwarded-For header before
 // Next.js mutates `req.headers["x-forwarded-for"]` (`??= socket.remoteAddress`),

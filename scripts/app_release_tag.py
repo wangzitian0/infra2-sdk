@@ -538,7 +538,7 @@ def _is_self_tagger_job(job: Mapping[str, Any]) -> bool:
 
 
 def _is_cache_job(job: Mapping[str, Any]) -> bool:
-    if job.get("status") != "completed":
+    if job.get("status") != "completed" or job.get("conclusion") == "cancelled":
         return False
     name_low = str(job.get("name") or "").lower()
     return name_low == _CACHE_JOB_NAME or name_low.endswith(f" / {_CACHE_JOB_NAME}")
