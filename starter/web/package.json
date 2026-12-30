@@ -13,12 +13,18 @@
     "lint": "eslint . --max-warnings 0",
     "types": "sh scripts/check_types.sh --write",
     "types:check": "sh scripts/check_types.sh --check",
-    "test": "node --test tests/proxy.test.mjs"
+    "test": "node --test tests/proxy.test.mjs tests/telemetry.test.mjs"
   },
   "overrides": {
     "sharp": "$sharp"
   },
   "dependencies": {
+    "@openpanel/nextjs": "^1.6.0",
+    "@opentelemetry/api": "~1.9.1",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.223.3",
+    "@opentelemetry/resources": "^2.12.2",
+    "@opentelemetry/sdk-trace-base": "^2.12.2",
+    "@opentelemetry/sdk-trace-web": "^2.12.2",
     "next": "^16.5.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

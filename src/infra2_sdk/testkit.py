@@ -312,16 +312,41 @@ def _serve(
     client_id = os.environ.get("TESTKIT_OPENPANEL_CLIENT_ID", "testkit-client")
     post = partial(_openpanel, client_id) if kind == "openpanel" else None
 
+    _local_origin = re.compile(r"^http://(127\.0\.0\.1|localhost)(:\d+)?$")
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args: object) -> None:
             return
 
+        def _cors_origin(self) -> str | None:
+            origin = self.headers.get("Origin", "")
+            return origin if _local_origin.match(origin) else None
+
         def _send(self, status: int, content_type: str, payload: bytes) -> None:
             self.send_response(status)
+            if (origin := self._cors_origin()) is not None:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+
+        def do_OPTIONS(self) -> None:
+            origin = self._cors_origin()
+            if kind == "openpanel" and origin is not None:
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, openpanel-client-id, openpanel-sdk-name, openpanel-sdk-version",
+                )
+                self.send_header("Access-Control-Max-Age", "600")
+                self.send_header("Vary", "Origin")
+                self.end_headers()
+                return
+            self._send(404, "application/json", b'{"error":"no OPTIONS"}')
 
         def _json(self, status: int, value: object) -> None:
             self._send(status, "application/json", json.dumps(value).encode())

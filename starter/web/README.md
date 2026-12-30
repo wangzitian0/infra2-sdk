@@ -17,6 +17,12 @@ Node.js and no Redis dependency.
 - **Minimal pages**: `/` lists items (`GET /api/items`, read-only until you add authenticated
   writes); `/login`, `/register`, and the sign-out button call `/api/auth/*` and degrade cleanly
   when `auth` is not mounted.
+- **Optional browser telemetry** (`src/components/BrowserTelemetry.tsx`, `src/lib/telemetry.ts`,
+  `src/proxy.ts`): sends page-load spans via the official OpenTelemetry web packages when
+  `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT` is set, and screen views via `@openpanel/nextjs` when
+  `OPENPANEL_CLIENT_ID` and `OPENPANEL_API_URL` are set. When unset, both are complete no-ops.
+  `src/proxy.ts` sets `Content-Security-Policy` per request so runtime telemetry origins work in
+  `connect-src`.
 - **Container files**: multi-stage standalone Node 22 `Dockerfile` and optional
   `compose.yaml` overlay.
 
