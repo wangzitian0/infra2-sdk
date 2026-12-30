@@ -2,7 +2,33 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.19.3] - 2026-12-30
+
+### Added
+
+- **`http` / `auth`**: added `http.KeyedRateLimiter` (bounded LRU memory mode with zero
+  `limits`/`httpx` dependency, lazy Redis mode backed by `limits`) and reused it in
+  `infra2_sdk.auth` (#506).
+- **`delivery`**: added `delivery start-schema` to run `alembic upgrade head` when revision is
+  known/empty, verify schema compatibility when an unknown revision is present (failing closed on
+  empty metadata), and forward `SIGTERM`/`SIGHUP` with POSIX exit codes. Defaulted
+  `target_supports_start_schema` to `False` so `check-schema` emits exit 0 with
+  `ROLLBACK_CLASS: C` when a pending migration would move past an older release lacking
+  `start-schema` (#489).
+- **`jobs`**: added `infra2_sdk.jobs` (`Jobs`, `JobSchedule`) on optional extra `jobs`
+  (`prefect-client==3.9.9`), with two-deployment isolation preserving schedules across `enqueue()`,
+  bounded concurrent enqueue semaphore (`Semaphore(4)`), `DO_NOT_TRACK=1`, `_cron_interval_seconds`
+  period calculation, concurrent `SIGTERM` cancellation, `jobs` shared env group, and live Prefect
+  CI coverage (#499).
+- **`starter` / `ci`**: added optional `starter/web/` Next.js 16.5.3 frontend with
+  `openapi-typescript` drift check, `X-Forwarded-For`-stripping proxy (with `204`/`205`/`304`
+  null-body handling), login/register pages, and `starter-web` CI job verifying Playwright E2E,
+  OpenAPI drift counter-example, and forged `X-Forwarded-For` HTTP 429 enforcement (#522).
+- **`notify` / `testkit`**: added `infra2_sdk.notify` (`Notify`) on optional extra `notify`
+  (`apprise==2.4.0`) with single-recipient and SMTP server verification (preserving `+` in query
+  values and stripping `%2BBcc`/`%2BCc` header injection), `notify` shared env group
+  (`NOTIFY_URLS`), stdlib `testkit` `mail` stand-in sink (`TESTKIT_MAIL_URL`), and end-to-end
+  reminder email verification in `canary/todo` (#500).
 
 ### Fixed
 
@@ -10,6 +36,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `starter/` builds and serves `GET /api/items` (200) against its pinned release (`v4.19.2`),
   while keeping release PRs working with the run's wheel when the pinned tag does not exist yet
   (#560).
+- **`testkit`**: bound `psycopg.connect` at `test_database` entry so monkeypatching
+  `psycopg.connect` inside a `with test_database(...)` block still drops the temporary database
+  `WITH (FORCE)` on exit (#564).
+- **`starter`**: removed unauthenticated `POST /api/items` from `starter/app.py` (keeping
+  `GET /api/items` and DB write+read test coverage via `Postgres.async_session()`), synced
+  `starter/web/` to read-only by default, verified `POST /api/items` returns 405 in
+  `starter_pinned_check.sh`, and guarded `POST /api/items` with `Depends(auth.current_user)` in
+  `starter_web_check.sh` (#573).
 
 ## [4.19.2] - 2026-12-29
 
