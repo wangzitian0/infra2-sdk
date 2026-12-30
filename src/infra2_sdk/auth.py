@@ -14,6 +14,7 @@ import contextvars
 import functools
 import getpass
 import hashlib
+import hmac
 import importlib
 import logging
 import math
@@ -24,10 +25,11 @@ import uuid
 import weakref
 from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from infra2_sdk._core import ContractModel, redact_value, require_optional
 from infra2_sdk.http import KeyedRateLimiter
@@ -40,6 +42,10 @@ _READS = frozenset({"GET", "HEAD", "OPTIONS"})
 _ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
 _PASSWORD_MIN, _PASSWORD_MAX = 8, 128
 _NAME_MAX = 40
+_API_KEY_PREFIX = "i2k_"
+_API_KEY_DISPLAY_CHARS = 8
+_API_KEY_NAME_MAX = 80
+_API_KEY_SCOPE_MAX = 256
 # A password hash is slow on purpose and takes 64 MiB: this many run at once.
 _HASH_THREADS = 2
 _REGISTRATION = ("open", "first", "closed")
@@ -59,6 +65,15 @@ class AuthUser(ContractModel):
     display_name: str
 
 
+class _ApiKeyPrincipal(ContractModel):
+    """An authenticated personal API key: owning account, key identity, and opaque scope."""
+
+    user: AuthUser
+    scope: str | None = None
+    key_id: uuid.UUID
+    name: str
+
+
 class Auth:
     """The accounts of one App. Include ``router``; guard a route with ``current_user``.
 
@@ -72,10 +87,16 @@ class Auth:
       cookie or an ``Authorization: Bearer`` token (never falling back to the cookie when a
       ``Bearer`` header is present). It answers 401 without a session, and 403 to a cookie-backed
       request that changes data and names another origin; ``Bearer`` requests skip the origin check.
+      Personal API keys (``i2k_...``) are always refused by ``current_user``.
+    - ``current_api_key``: a dependency (when ``api_keys=True``) that validates an
+      ``Authorization: Bearer i2k_...`` personal API key and returns an object with ``user``,
+      ``scope``, ``key_id`` and ``name``.
     - ``cookie_name``: the session cookie. It is ``Secure`` and ``HttpOnly``.
     - ``library``: the ``FastAPIUsers`` object, for the routers of the library that ``router``
       does not include, such as the reset of a forgotten password.
 
+    ``api_keys`` enables personal API keys (``POST /api-keys``, ``GET /api-keys``,
+    ``DELETE /api-keys/{key_id}`` and ``current_api_key``) backed by the App's ``api_keys`` table.
     ``registration`` is who may sign up: anyone (``open``), only while there is no account
     (``first``), or nobody (``closed``). ``login_limit`` counts attempts for one email from one
     client address, ``account_login_limit`` counts attempts for one email across all client
@@ -100,13 +121,20 @@ class Auth:
         register_limit: str = "20/hour",
         client_address: Callable[[Any], str] | None = None,
         hooks: type | None = None,
+        api_keys: bool = False,
     ) -> None:
         if postgres is None and database_url is None:
             raise ValueError("pass postgres or database_url")
         if registration not in _REGISTRATION:
             raise ValueError(f"registration is one of {', '.join(_REGISTRATION)}")
         self.cookie_name = cookie_name
-        self.router, self.current_user, self.library, self._manage = _build(
+        (
+            self.router,
+            self.current_user,
+            self.current_api_key,
+            self.library,
+            self._manage,
+        ) = _build(
             postgres=postgres,
             database_url=database_url,
             redis_url=redis_url,
@@ -119,6 +147,7 @@ class Auth:
             register_limit=register_limit,
             client_address=client_address or _peer,
             hooks=hooks,
+            api_keys=api_keys,
         )
 
 
@@ -141,6 +170,34 @@ def _clean_name(value: str) -> str:
 _Name = Annotated[str, AfterValidator(_clean_name)]
 
 
+def _clean_api_key_name(value: str) -> str:
+    name = value.strip()
+    if not 1 <= len(name) <= _API_KEY_NAME_MAX or not name.isprintable():
+        raise ValueError(f"name is 1 to {_API_KEY_NAME_MAX} printable characters")
+    return name
+
+
+def _clean_api_key_scope(value: str | None) -> str | None:
+    if value is None:
+        return None
+    scope = value.strip()
+    if not scope:
+        return None
+    if len(scope) > _API_KEY_SCOPE_MAX or not _is_text(scope) or not scope.isprintable():
+        raise ValueError(f"scope is at most {_API_KEY_SCOPE_MAX} printable characters")
+    return scope
+
+
+_ApiKeyName = Annotated[str, AfterValidator(_clean_api_key_name)]
+_ApiKeyScope = Annotated[str | None, AfterValidator(_clean_api_key_scope)]
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
 def _is_text(value: str) -> bool:
     """A lone surrogate comes through JSON or a form, and no store or hash takes it."""
     return not any("\ud800" <= char <= "\udfff" for char in value)
@@ -160,9 +217,10 @@ def _rate(value: str) -> Any:
 
 
 @functools.lru_cache(maxsize=1)
-def _account_table() -> Any:
-    """The library's model of an account, on the table ``users``, with the display name."""
+def _tables() -> tuple[Any, Any]:
+    """The ORM models for ``users`` and ``api_keys`` on one declarative base."""
     library = require_optional("fastapi_users.db", extra="auth")
+    generics = require_optional("fastapi_users_db_sqlalchemy.generics", extra="auth")
     orm = require_optional("sqlalchemy.orm", extra="auth")
     sql = require_optional("sqlalchemy", extra="auth")
 
@@ -173,7 +231,44 @@ def _account_table() -> Any:
         __tablename__ = "users"
         display_name: orm.Mapped[str] = orm.mapped_column(sql.Text)
 
-    return Account
+    class ApiKey(Base):
+        __tablename__ = "api_keys"
+
+        id: orm.Mapped[uuid.UUID] = orm.mapped_column(
+            generics.GUID, primary_key=True, default=uuid.uuid4
+        )
+        user_id: orm.Mapped[uuid.UUID] = orm.mapped_column(
+            generics.GUID,
+            sql.ForeignKey("users.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+        name: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
+        prefix: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
+        key_hash: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False, unique=True)
+        scope: orm.Mapped[str | None] = orm.mapped_column(sql.Text, nullable=True)
+        expires_at: orm.Mapped[datetime | None] = orm.mapped_column(
+            sql.DateTime(timezone=True), nullable=True
+        )
+        created_at: orm.Mapped[datetime] = orm.mapped_column(
+            sql.DateTime(timezone=True),
+            nullable=False,
+            default=lambda: datetime.now(UTC),
+            server_default=sql.func.now(),
+        )
+        revoked_at: orm.Mapped[datetime | None] = orm.mapped_column(
+            sql.DateTime(timezone=True), nullable=True
+        )
+
+    return Account, ApiKey
+
+
+def _account_table() -> Any:
+    return _tables()[0]
+
+
+def _api_key_table() -> Any:
+    return _tables()[1]
 
 
 def _build(
@@ -190,7 +285,8 @@ def _build(
     register_limit: str,
     client_address: Callable[[Any], str],
     hooks: type | None,
-) -> tuple[Any, Callable[..., Any], Any, Callable[..., Any]]:
+    api_keys: bool,
+) -> tuple[Any, Callable[..., Any], Callable[..., Any], Any, Callable[..., Any]]:
     fastapi = require_optional("fastapi", extra="auth")
     forms = require_optional("fastapi.security", extra="auth")
     security_utils = require_optional("fastapi.security.utils", extra="auth")
@@ -205,10 +301,22 @@ def _build(
     require_optional("psycopg", extra="auth")
     require_optional("redis.exceptions", extra="auth")
     Depends, HTTPException, Request = fastapi.Depends, fastapi.HTTPException, fastapi.Request
-    Account = _account_table()
+    Account, ApiKey = _tables()
     _rate(login_limit)
     _rate(account_login_limit)
     _rate(register_limit)
+
+    def extract_bearer(request: Any) -> str | None:
+        """Return a single ``Bearer`` token, ``""`` for duplicate headers with Bearer, or None."""
+        values = request.headers.getlist("authorization")
+        if not values:
+            return None
+        if len(values) != 1:
+            return "" if has_bearer(request) else None
+        scheme, param = security_utils.get_authorization_scheme_param(values[0].lstrip())
+        if scheme.lower() != "bearer":
+            return None
+        return param
 
     def has_bearer(request: Any) -> bool:
         """True when any ``Authorization`` header uses the ``Bearer`` scheme."""
@@ -217,6 +325,11 @@ def _build(
             if scheme.lower() == "bearer":
                 return True
         return False
+
+    def has_api_key_bearer(request: Any) -> bool:
+        """True when a single ``Authorization: Bearer`` header carries a personal API key."""
+        token = extract_bearer(request)
+        return token is not None and token.startswith(_API_KEY_PREFIX)
 
     class Moved(HTTPException):
         """The password changed since it was read: what was read is not the password now."""
@@ -333,9 +446,29 @@ def _build(
         wait = max(1, math.ceil(retry_after))
         raise HTTPException(429, detail="Too many attempts", headers={"Retry-After": str(wait)})
 
+    async def revoke_all_api_keys(user_id: uuid.UUID) -> None:
+        """Revoke every active personal API key belonging to ``user_id``."""
+        if not api_keys:
+            return
+        now = datetime.now(UTC)
+        try:
+            async with database()() as session:
+                await session.execute(
+                    sql.update(ApiKey)
+                    .where(ApiKey.user_id == user_id, ApiKey.revoked_at.is_(None))
+                    .values(revoked_at=now)
+                )
+                await session.commit()
+        except Exception as exc:
+            if not _is_unavailable(exc):
+                raise
+            raise unavailable(exc, resolve_db_url()) from None
+
     class Table(library_db.SQLAlchemyUserDatabase):
         """The library's adapter. A database that does not answer is 503, not 500, and a password
         is written only over the one that was read."""
+
+        upgrading_hash = False
 
         async def _guard(self, work: Coroutine[Any, Any, Any]) -> Any:
             try:
@@ -373,7 +506,9 @@ def _build(
                 raise users.exceptions.UserAlreadyExists() from None
 
         async def update(self, user: Any, update_dict: dict[str, Any]) -> Any:
-            if "hashed_password" in update_dict:  # a change, a reset or a newer hash
+            changing_password = "hashed_password" in update_dict
+            disabling = update_dict.get("is_active") is False
+            if changing_password:  # a change, a reset or a newer hash
                 read = user.hashed_password
                 # The row is locked until the write is committed. FOR NO KEY UPDATE: a row of the
                 # App that names the account can still be added meanwhile.
@@ -385,6 +520,14 @@ def _build(
                     raise Moved()
                 user = held
             try:
+                if api_keys and (disabling or (changing_password and not self.upgrading_hash)):
+                    await self._guard(
+                        self.session.execute(
+                            sql.update(ApiKey)
+                            .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
+                            .values(revoked_at=datetime.now(UTC))
+                        )
+                    )
                 return await self._guard(super().update(user, update_dict))
             except sql_errors.IntegrityError as exc:
                 raise refused_by_table(exc) from None
@@ -446,6 +589,7 @@ def _build(
 
         async def on_after_reset_password(self, user: Any, request: Any = None) -> None:
             await (await sessions()).end_all(user.id)  # whoever was signed in is not now
+            await revoke_all_api_keys(user.id)
             _event("password_reset", user.id)
             await super().on_after_reset_password(user, request)
 
@@ -474,14 +618,18 @@ def _build(
 
         async def authenticate(self, credentials: Any) -> Any:
             if self.worker:
+                self.user_db.upgrading_hash = True
                 try:
-                    return await super().authenticate(credentials)
-                except Moved:  # another write came before a newer hash of it: read it again
-                    await self.user_db.session.rollback()
-                try:
-                    return await super().authenticate(credentials)
-                except Moved:
-                    return None
+                    try:
+                        return await super().authenticate(credentials)
+                    except Moved:  # another write came before a newer hash of it: read it again
+                        await self.user_db.session.rollback()
+                    try:
+                        return await super().authenticate(credentials)
+                    except Moved:
+                        return None
+                finally:
+                    self.user_db.upgrading_hash = False
             if not (_is_text(credentials.username) and _is_text(credentials.password)):
                 _event("sign_in_failed")
                 return None
@@ -573,7 +721,8 @@ def _build(
             self.listed = f"{prefix}sessions:"
 
         async def read_token(self, token: str | None, user_manager: Any) -> Any:
-            if not token:
+            # Personal API keys must never be accepted or looked up as sessions.
+            if not token or token.startswith(_API_KEY_PREFIX):
                 return None
             try:
                 held = await self.redis.get(f"{self.key_prefix}{token}")
@@ -645,15 +794,7 @@ def _build(
         """Extracts a single ``Bearer`` token; duplicate headers with Bearer yield ``""`` (401)."""
 
         async def __call__(self, request: Request) -> str | None:
-            values = request.headers.getlist("authorization")
-            if not values:
-                return None
-            if len(values) != 1:
-                return "" if has_bearer(request) else None
-            scheme, param = security_utils.get_authorization_scheme_param(values[0].lstrip())
-            if scheme.lower() != "bearer":
-                return None
-            return param
+            return extract_bearer(request)
 
     backend = transports.AuthenticationBackend(
         name="session",
@@ -744,6 +885,45 @@ def _build(
         same_origin_or_bearer(request)
         return AuthUser.model_validate(user, from_attributes=True)
 
+    async def current_api_key(request: Request) -> _ApiKeyPrincipal:
+        """Validate ``Authorization: Bearer i2k_...`` against hashed ``api_keys``."""
+        if not api_keys:
+            raise RuntimeError("pass api_keys=True to Auth to use current_api_key")
+        raw_key = extract_bearer(request)
+        if not raw_key or not raw_key.startswith(_API_KEY_PREFIX) or not _is_text(raw_key):
+            raise HTTPException(401, detail="Unauthorized")
+        candidate_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        stmt = (
+            sql.select(ApiKey, Account)
+            .join(Account, ApiKey.user_id == Account.id)
+            .where(ApiKey.key_hash == candidate_hash)
+        )
+        try:
+            async with database()() as session:
+                row = (await session.execute(stmt)).first()
+        except Exception as exc:
+            if not _is_unavailable(exc):
+                raise
+            raise unavailable(exc, resolve_db_url()) from None
+        if row is None:
+            raise HTTPException(401, detail="Unauthorized")
+        key_row, account_row = row
+        if not hmac.compare_digest(key_row.key_hash, candidate_hash):
+            raise HTTPException(401, detail="Unauthorized")
+        if key_row.revoked_at is not None:
+            raise HTTPException(401, detail="Unauthorized")
+        expires = _as_utc(key_row.expires_at)
+        if expires is not None and expires <= datetime.now(UTC):
+            raise HTTPException(401, detail="Unauthorized")
+        if not account_row.is_active:
+            raise HTTPException(401, detail="Unauthorized")
+        return _ApiKeyPrincipal(
+            user=AuthUser.model_validate(account_row, from_attributes=True),
+            scope=key_row.scope,
+            key_id=key_row.id,
+            name=key_row.name,
+        )
+
     router = fastapi.APIRouter(tags=["Users"])
 
     async def count_sign_up(request: Request) -> None:
@@ -811,6 +991,7 @@ def _build(
     @dual_router.post("/logout-all", status_code=204, response_model=None)
     async def sign_out_everywhere(request: Request, user: Signed, stored: Stored) -> Any:
         await stored.end_all(user.id)
+        await revoke_all_api_keys(user.id)
         _event("signed_out_everywhere", user.id)
         if has_bearer(request):
             return fastapi.Response(status_code=204)
@@ -828,6 +1009,137 @@ def _build(
         return await backend.transport.get_logout_response()
 
     router.include_router(dual_router)
+
+    if api_keys:
+
+        class ApiKeyCreate(ContractModel):
+            name: _ApiKeyName
+            scope: _ApiKeyScope = None
+            expires_at: datetime | None = None
+            password: str = Field(repr=False)
+
+        class ApiKeyRead(ContractModel):
+            id: uuid.UUID
+            name: str
+            prefix: str
+            scope: str | None = None
+            expires_at: datetime | None = None
+            created_at: datetime
+            revoked_at: datetime | None = None
+
+        class ApiKeyCreated(BaseModel):
+            model_config = ConfigDict(frozen=True, extra="forbid")
+
+            id: uuid.UUID
+            name: str
+            prefix: str
+            scope: str | None = None
+            expires_at: datetime | None = None
+            created_at: datetime
+            key: str = Field(repr=False)
+
+        def refuse_api_key(request: Request) -> None:
+            if has_api_key_bearer(request):
+                raise HTTPException(403, detail="API keys cannot manage API keys")
+
+        api_key_router = fastapi.APIRouter(
+            dependencies=[Depends(same_origin_or_bearer), Depends(refuse_api_key)]
+        )
+
+        @api_key_router.post("/api-keys", status_code=201, response_model=ApiKeyCreated)
+        async def create_api_key(
+            payload: ApiKeyCreate, user: Signed, accounts: Managed
+        ) -> ApiKeyCreated:
+            expires = _as_utc(payload.expires_at)
+            now = datetime.now(UTC)
+            if expires is not None and expires <= now:
+                raise HTTPException(400, detail="expires_at must be in the future")
+            await confirmed(accounts, user, payload.password)
+            raw_key = f"{_API_KEY_PREFIX}{secrets.token_urlsafe(32)}"
+            prefix = raw_key[: len(_API_KEY_PREFIX) + _API_KEY_DISPLAY_CHARS]
+            key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+            key_row = ApiKey(
+                id=uuid.uuid4(),
+                user_id=user.id,
+                name=payload.name,
+                prefix=prefix,
+                key_hash=key_hash,
+                scope=payload.scope,
+                expires_at=expires,
+                created_at=datetime.now(UTC),
+                revoked_at=None,
+            )
+            try:
+                async with database()() as session:
+                    session.add(key_row)
+                    await session.commit()
+                    await session.refresh(key_row)
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
+                raise unavailable(exc, resolve_db_url()) from None
+            _event("api_key_created", user.id)
+            return ApiKeyCreated(
+                id=key_row.id,
+                name=key_row.name,
+                prefix=key_row.prefix,
+                scope=key_row.scope,
+                expires_at=_as_utc(key_row.expires_at),
+                created_at=_as_utc(key_row.created_at) or now,
+                key=raw_key,
+            )
+
+        @api_key_router.get("/api-keys", response_model=list[ApiKeyRead])
+        async def list_api_keys(user: Signed) -> list[ApiKeyRead]:
+            stmt = (
+                sql.select(ApiKey)
+                .where(ApiKey.user_id == user.id)
+                .order_by(ApiKey.created_at.desc(), ApiKey.id.desc())
+            )
+            try:
+                async with database()() as session:
+                    rows = (await session.execute(stmt)).scalars().all()
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
+                raise unavailable(exc, resolve_db_url()) from None
+            return [
+                ApiKeyRead(
+                    id=row.id,
+                    name=row.name,
+                    prefix=row.prefix,
+                    scope=row.scope,
+                    expires_at=_as_utc(row.expires_at),
+                    created_at=_as_utc(row.created_at) or datetime.now(UTC),
+                    revoked_at=_as_utc(row.revoked_at),
+                )
+                for row in rows
+            ]
+
+        @api_key_router.delete("/api-keys/{key_id}", status_code=204, response_model=None)
+        async def revoke_api_key(key_id: uuid.UUID, user: Signed) -> Any:
+            try:
+                async with database()() as session:
+                    row = (
+                        await session.execute(
+                            sql.select(ApiKey).where(ApiKey.id == key_id, ApiKey.user_id == user.id)
+                        )
+                    ).scalar_one_or_none()
+                    if row is None:
+                        raise HTTPException(404, detail="API key not found")
+                    if row.revoked_at is None:
+                        row.revoked_at = datetime.now(UTC)
+                        await session.commit()
+                        _event("api_key_revoked", user.id)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                if not _is_unavailable(exc):
+                    raise
+                raise unavailable(exc, resolve_db_url()) from None
+            return fastapi.Response(status_code=204)
+
+        router.include_router(api_key_router)
 
     async def manage(action: str, email: str, *, name: str = "", password: str = "") -> uuid.UUID:
         """What the operator does: ``create``, ``password``, ``disable`` or ``enable``."""
@@ -850,7 +1162,7 @@ def _build(
             _event(f"account_{action}", user.id)
             return user.id
 
-    return router, current_user, library, manage
+    return router, current_user, current_api_key, library, manage
 
 
 def _new_password() -> str:

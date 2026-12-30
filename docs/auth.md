@@ -20,14 +20,14 @@ attempts, a sign-up policy, a check of the page's origin, password hashing off t
 
 **Not here:** the login wall of the platform (the access gate in front of the App), sign-in with
 another provider (OAuth), mail to a user (so no address is verified, and the operator sets a
-forgotten password), roles, a second factor, API tokens, and any other field of a user, such as an
+forgotten password), roles, a second factor, and any other field of a user, such as an
 avatar (the App adds its own column).
 
 ## Public names
 
 | Name | Takes | Gives |
 |---|---|---|
-| `Auth` | the arguments below | `.router`: the account routes; `.current_user`: a FastAPI dependency; `.cookie_name`; `.library`: the `FastAPIUsers` object, for the other routers of the library |
+| `Auth` | the arguments below | `.router`: the account routes; `.current_user`: a FastAPI dependency; `.current_api_key`: a FastAPI dependency for personal API keys (requires `api_keys=True`); `.cookie_name`; `.library`: the `FastAPIUsers` object, for the other routers of the library |
 | `AuthUser` | — | one account: `id`, `email`, `hashed_password`, `is_active`, `is_superuser`, `is_verified`, `display_name` |
 
 | Argument of `Auth` | Default | Means |
@@ -43,6 +43,7 @@ avatar (the App adds its own column).
 | `register_limit` | `20/hour` | sign-ups from one client address; one rate |
 | `client_address` | the peer of the connection | a function of the request that names the caller |
 | `hooks` | none | a class with methods of the library's `UserManager` |
+| `api_keys` | `False` | when `True`, mounts personal API key routes and enables `.current_api_key` using the App's `api_keys` table |
 
 ```python
 from fastapi import Depends, FastAPI
@@ -76,14 +77,17 @@ App's job: put `owner_id = user.id` in the `WHERE` of each change.
 | `POST /logout` | — | 204; the session of this cookie is gone |
 | `POST /bearer/login` | form `username` (the email), `password` | 200 JSON `{"access_token", "token_type": "bearer"}` on the same Redis sessions; 400 for either being wrong |
 | `POST /bearer/logout` | `Authorization: Bearer <token>` | 204; the session of this token is gone (never accepts cookies) |
-| `POST /logout-all` | — | 204; every session (cookie and bearer) of the account is gone |
+| `POST /logout-all` | — | 204; every session (cookie and bearer) and API key of the account is gone |
 | `GET /me` | — | the account |
 | `PATCH /me` | JSON `display_name`, nothing else | the account; 422 for any other field |
-| `POST /me/password` | JSON `old_password`, `new_password` | 204 and a new session cookie (or 200 with a new bearer token when called with `Bearer`); every other session is gone; 400 for a wrong old password or a weak new one |
-| `DELETE /me` | JSON `password` | 204; the account and its sessions are gone; 400 for a wrong password; 409 while a row of the App names the account |
+| `POST /me/password` | JSON `old_password`, `new_password` | 204 and a new session cookie (or 200 with a new bearer token when called with `Bearer`); every other session and API key is gone; 400 for a wrong old password or a weak new one |
+| `DELETE /me` | JSON `password` | 204; the account, its sessions and its API keys are gone; 400 for a wrong password; 409 while a row of the App names the account |
+| `POST /api-keys` | JSON `name`, `password`, optional `scope`, `expires_at` | 201 with key metadata and plaintext `key` **once** (when `api_keys=True`); session-only (API key gets 403) |
+| `GET /api-keys` | — | 200 list of the user's keys without `key` or `key_hash` (when `api_keys=True`); session-only (API key gets 403) |
+| `DELETE /api-keys/{key_id}` | — | 204 revokes the key (404 if not owned; when `api_keys=True`); session-only (API key gets 403) |
 
-`/register`, `/login`, `/bearer/login`, `/me/password` and `DELETE /me` answer 429 with
-`Retry-After` after too many attempts.
+`/register`, `/login`, `/bearer/login`, `/me/password`, `/api-keys` and `DELETE /me` answer 429
+with `Retry-After` after too many attempts.
 
 A password is 8 to 128 characters and not the email. A `display_name` is 1 to 40 printable
 characters. No route makes a superuser, verifies an address or changes an email, and a new
@@ -111,6 +115,45 @@ CREATE UNIQUE INDEX ix_users_email_lower ON users (lower(email));
 A table of the App that names an account declares `REFERENCES users (id) ON DELETE CASCADE`, or
 the App removes its rows in `on_before_delete`. Otherwise `DELETE /me` answers 409 and the account
 stays, after `on_before_delete` has run.
+
+When `api_keys=True`, the App's migration also creates `api_keys`:
+
+```sql
+CREATE TABLE api_keys (
+    id         uuid PRIMARY KEY,
+    user_id    uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    name       text NOT NULL,
+    prefix     text NOT NULL,
+    key_hash   text NOT NULL UNIQUE,
+    scope      text,
+    expires_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    revoked_at timestamptz
+);
+CREATE INDEX ix_api_keys_user_id ON api_keys (user_id);
+```
+
+## Personal API keys
+
+When `api_keys=True`, users can mint personal API keys prefixed with `i2k_` (random 256-bit
+token, stored only as a SHA-256 hex digest in `api_keys.key_hash` with a short non-secret
+`prefix` for display). The plaintext key is returned once by `POST /api-keys` and never stored or
+logged.
+
+- **Strict separation from sessions:** `current_user` always refuses `Authorization: Bearer i2k_...`
+  with 401 (never hits Redis and never falls back to a session cookie). Routes that accept keys
+  depend on `auth.current_api_key`, which returns an object with `user` (`AuthUser`), `scope`
+  (opaque string or `None`, not enforced by the SDK), `key_id`, and `name`. It rejects missing,
+  cookie-only, non-`i2k_` bearer, revoked, expired, and disabled-user keys with 401, and skips
+  `same_origin` checks.
+- **Session-only management:** `POST /api-keys`, `GET /api-keys`, and `DELETE /api-keys/{key_id}`
+  require a cookie or bearer session. Calling any of them with `Authorization: Bearer i2k_...`
+  returns 403. Creating a key requires the current `password` and counts against `login_limit` and
+  `account_login_limit`.
+- **Automatic revocation:** every act that ends all sessions revokes every active key of the
+  account: `POST /me/password`, password reset, `POST /logout-all`, operator `disable` and
+  `password`, and `DELETE /me` (`ON DELETE CASCADE`). Keys of a disabled user are also refused
+  with 401 independently.
 
 ## Limits on attempts
 

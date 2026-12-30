@@ -64,6 +64,7 @@ COMPONENT_STEPS = {
         "update",
         "delete_todo",
         "todo_gone",
+        "api_key_auth",
     ),
     "redis": ("login", "session_start", "session_view", "session_end", "bearer_auth", "logout"),
     "s3": ("avatar_upload", "avatar_download", "avatar_link", "avatar_delete", "avatar_gone"),
@@ -538,6 +539,57 @@ def run(
         _check(got == 401, f"HTTP {got}: revoked bearer token still works")
         return "signed in, cross-origin write allowed, revoked"
 
+    def api_key_auth() -> str:
+        need("user")
+        todo_id = need("todo")
+        secret = password_of.get(email, password)
+        created = call(
+            "POST",
+            "/api/users/api-keys",
+            status=201,
+            json_body={"name": "journey", "scope": "todos:read", "password": secret},
+        )
+        key_id = created.get("id", "")
+        raw_key = created.get("key", "")
+        _check(bool(key_id) and raw_key.startswith("i2k_"), "no i2k_ API key returned")
+
+        listed = call("GET", "/api/users/api-keys")
+        entry = next((row for row in listed if row["id"] == key_id), None)
+        _check(entry is not None, "created API key missing from list")
+        _check("key" not in entry and "key_hash" not in entry, "list leaked secret key fields")
+
+        key_header = {"Authorization": f"Bearer {raw_key}"}
+        got, body = send(
+            "GET", f"{base}/api/key/todos/{todo_id}", extra=key_header, opener=stranger
+        )
+        _check(got == 200, f"HTTP {got}: API key failed to read todo")
+        _check(json.loads(body)["id"] == todo_id, "API key read wrong todo")
+
+        # API keys must be refused by current_user routes (401) and key management routes (403).
+        got, _ = send("GET", f"{base}/api/todos/mine", extra=key_header, opener=stranger)
+        _check(got == 401, f"HTTP {got}: API key accepted by current_user route")
+        got, _ = send(
+            "POST",
+            f"{base}/api/users/api-keys",
+            data=json.dumps({"name": "nested", "password": secret}).encode(),
+            content_type="application/json",
+            extra=key_header,
+            opener=stranger,
+        )
+        _check(got == 403, f"HTTP {got}: API key allowed to create API key")
+        got, _ = send(
+            "DELETE",
+            f"{base}/api/users/api-keys/{key_id}",
+            extra=key_header,
+            opener=stranger,
+        )
+        _check(got == 403, f"HTTP {got}: API key allowed to revoke API key")
+
+        call("DELETE", f"/api/users/api-keys/{key_id}", status=204)
+        got, _ = send("GET", f"{base}/api/key/todos/{todo_id}", extra=key_header, opener=stranger)
+        _check(got == 401, f"HTTP {got}: revoked API key still works")
+        return "created, read todo, separated from session, revoked"
+
     def logout() -> str:
         token = session_token(app_opener)
         call("POST", "/api/users/logout", status=204)
@@ -610,6 +662,7 @@ def run(
         step("avatar_link", avatar_link)
         step("avatar_delete", avatar_delete)
         step("reminder", reminder)
+        step("api_key_auth", api_key_auth)
         step("delete_todo", delete_todo)
         step("avatar_gone", avatar_gone)
         step("todo_gone", todo_gone)

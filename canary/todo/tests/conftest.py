@@ -119,6 +119,13 @@ CREATE TABLE users (
     is_active FLAG NOT NULL, is_superuser FLAG NOT NULL, is_verified FLAG NOT NULL,
     display_name TEXT NOT NULL, avatar_key TEXT);
 CREATE UNIQUE INDEX users_email ON users (lower(email));
+CREATE TABLE api_keys (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    name TEXT NOT NULL, prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+    scope TEXT, expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT '{CREATED_AT.isoformat()}',
+    revoked_at TIMESTAMPTZ);
+CREATE INDEX ix_api_keys_user_id ON api_keys (user_id);
 CREATE TABLE todos (
     id INTEGER PRIMARY KEY, title TEXT NOT NULL, completed FLAG NOT NULL DEFAULT 0,
     capability TEXT NOT NULL DEFAULT 'general',

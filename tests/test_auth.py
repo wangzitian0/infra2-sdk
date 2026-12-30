@@ -1628,3 +1628,313 @@ def test_auth_respects_timeout_options_in_database_url(
         assert "-c lock_timeout=15000" not in opts
         assert "-c idle_in_transaction_session_timeout=9000" in opts
         assert "-c idle_in_transaction_session_timeout=60000" not in opts
+
+
+def _enable_api_keys_table(stores: Stores) -> None:
+    uid = "UUID" if REAL_DATABASE else "CHAR(36)"
+    stores.rows(
+        f"CREATE TABLE api_keys (id {uid} PRIMARY KEY, "
+        f"user_id {uid} NOT NULL REFERENCES users (id) ON DELETE CASCADE, "
+        "name TEXT NOT NULL, prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, "
+        "scope TEXT, expires_at TIMESTAMP, created_at TIMESTAMP NOT NULL, revoked_at TIMESTAMP)"
+    )
+    stores.rows("CREATE INDEX ix_api_keys_user_id ON api_keys (user_id)")
+
+
+def _api_key_app(stores: Stores, auth: Auth | None = None, **options: Any) -> tuple[FastAPI, Auth]:
+    auth = auth or _auth(stores, api_keys=True, **options)
+    app = _app(stores, auth)
+
+    @app.get("/api/key-only")
+    def key_only(principal: Annotated[Any, Depends(auth.current_api_key)]) -> dict[str, Any]:
+        return {
+            "user_id": str(principal.user.id),
+            "name": principal.name,
+            "scope": principal.scope,
+            "key_id": str(principal.key_id),
+        }
+
+    return app, auth
+
+
+def _create_key(
+    client: TestClient,
+    *,
+    name: str = "cli",
+    scope: str | None = "todos:read",
+    password: str = ACCOUNT["password"],
+    expires_at: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    body: dict[str, Any] = {"name": name, "password": password}
+    if scope is not None:
+        body["scope"] = scope
+    if expires_at is not None:
+        body["expires_at"] = expires_at
+    return client.post("/api/users/api-keys", json=body, headers=headers)
+
+
+def test_api_key_lifecycle_create_list_use_and_revoke(
+    stores: Stores, caplog: pytest.LogCaptureFixture
+) -> None:
+    import hashlib
+
+    _enable_api_keys_table(stores)
+    caplog.set_level(logging.INFO, logger="infra2_sdk.auth")
+    app, _auth_obj = _api_key_app(stores)
+    with _browser(app) as ada, _browser(app) as bob, _browser(app) as client:
+        user_id = _register(ada).json()["id"]
+        _login(ada)
+        _register(bob, email="bob@example.com")
+        _login(bob, email="bob@example.com")
+
+        # Create returns plaintext key once.
+        created = _create_key(ada, expires_at="2099-01-01T00:00:00Z")
+        assert created.status_code == 201, created.text
+        data = created.json()
+        raw_key = data["key"]
+        key_id = data["id"]
+        assert raw_key.startswith("i2k_") and len(raw_key) > 30
+        assert data["prefix"] == raw_key[:12]
+        assert data["scope"] == "todos:read" and data["name"] == "cli"
+        assert data["created_at"] and data["expires_at"]
+
+        # DB stores SHA-256 hex hash only — never plaintext.
+        ((stored_hash, stored_prefix),) = stores.rows("SELECT key_hash, prefix FROM api_keys")
+        assert stored_hash == hashlib.sha256(raw_key.encode()).hexdigest()
+        assert raw_key not in stored_hash and raw_key not in stored_prefix
+
+        # List omits key and key_hash.
+        listed = ada.get("/api/users/api-keys")
+        assert listed.status_code == 200
+        assert len(listed.json()) == 1
+        row = listed.json()[0]
+        assert row["id"] == key_id and row["prefix"] == raw_key[:12]
+        assert "key" not in row and "key_hash" not in row
+        assert raw_key not in listed.text and stored_hash not in listed.text
+
+        # current_api_key accepts Bearer i2k_... (even cross-origin) and refuses cookie/session.
+        key_headers = {
+            "Authorization": f"Bearer {raw_key}",
+            "Origin": "https://evil.example",
+            "Sec-Fetch-Site": "cross-site",
+        }
+        got = client.get("/api/key-only", headers=key_headers)
+        assert got.status_code == 200, got.text
+        assert got.json() == {
+            "user_id": user_id,
+            "name": "cli",
+            "scope": "todos:read",
+            "key_id": key_id,
+        }
+        assert ada.get("/api/key-only").status_code == 401  # cookie only
+        session_tok = _bearer_login(client).json()["access_token"]
+        assert (
+            client.get(
+                "/api/key-only", headers={"Authorization": f"Bearer {session_tok}"}
+            ).status_code
+            == 401
+        )
+
+        # Bearer session token can manage API keys cross-origin too.
+        second = _create_key(
+            client,
+            name="from-bearer",
+            headers={"Authorization": f"Bearer {session_tok}", "Origin": "https://evil.example"},
+        )
+        assert second.status_code == 201, second.text
+
+        # Another user cannot revoke Ada's key.
+        assert bob.delete(f"/api/users/api-keys/{key_id}").status_code == 404
+
+        # Revoke via session -> 204 (idempotent), then key gets 401.
+        assert ada.delete(f"/api/users/api-keys/{key_id}").status_code == 204
+        assert ada.delete(f"/api/users/api-keys/{key_id}").status_code == 204
+        assert client.get("/api/key-only", headers=key_headers).status_code == 401
+
+        assert raw_key not in caplog.text and stored_hash not in caplog.text
+        assert "auth event=api_key_created" in caplog.text
+        assert "auth event=api_key_revoked" in caplog.text
+
+
+def test_api_key_refused_by_current_user_and_management_routes(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_api_keys_table(stores)
+    app, _auth_obj = _api_key_app(stores)
+    redis_gets: list[Any] = []
+    real_get = redis.asyncio.Redis.get
+
+    async def spy_get(self: Any, name: Any) -> Any:
+        redis_gets.append(name)
+        return await real_get(self, name)
+
+    monkeypatch.setattr(redis.asyncio.Redis, "get", spy_get)
+    with _browser(app) as client:
+        _register(client)
+        _login(client)
+        created = _create_key(client).json()
+        key_id = created["id"]
+        raw_key = created["key"]
+        key_header = {"Authorization": f"Bearer {raw_key}"}
+
+        # Even with a valid session cookie, current_user refuses API keys without hitting Redis.
+        redis_gets.clear()
+        assert client.get("/api/private", headers=key_header).status_code == 401
+        assert client.get("/api/users/me", headers=key_header).status_code == 401
+        assert client.post("/api/users/logout-all", headers=key_header).status_code == 401
+        assert (
+            client.post(
+                "/api/users/me/password",
+                json={"old_password": ACCOUNT["password"], "new_password": "a longer secret"},
+                headers=key_header,
+            ).status_code
+            == 401
+        )
+        assert (
+            client.request(
+                "DELETE",
+                "/api/users/me",
+                json={"password": ACCOUNT["password"]},
+                headers=key_header,
+            ).status_code
+            == 401
+        )
+        assert redis_gets == []
+
+        # Management routes refuse API keys with 403.
+        assert _create_key(client, headers=key_header).status_code == 403
+        assert client.get("/api/users/api-keys", headers=key_header).status_code == 403
+        assert client.delete(f"/api/users/api-keys/{key_id}", headers=key_header).status_code == 403
+
+        # Cross-origin cookie write is refused with 403.
+        evil = {"Origin": "https://evil.example"}
+        assert _create_key(client, headers=evil).status_code == 403
+        assert client.delete(f"/api/users/api-keys/{key_id}", headers=evil).status_code == 403
+
+
+def test_api_key_create_requires_password_future_expiry_and_rate_limit(stores: Stores) -> None:
+    _enable_api_keys_table(stores)
+    app, _auth_obj = _api_key_app(stores, login_limit="2/minute")
+    with _browser(app) as client:
+        _register(client)
+        _login(client)
+        assert _create_key(client, expires_at="2000-01-01T00:00:00Z").status_code == 400
+        assert _create_key(client, password="wrong horse").status_code == 400
+        assert _create_key(client, password="wrong horse").status_code == 400
+        assert _create_key(client, password=ACCOUNT["password"]).status_code == 429
+
+
+def test_api_key_expired_and_disabled_user_return_401(stores: Stores) -> None:
+    _enable_api_keys_table(stores)
+    app, _auth_obj = _api_key_app(stores)
+    with _browser(app) as client:
+        _register(client)
+        _login(client)
+        raw_key = _create_key(client).json()["key"]
+        header = {"Authorization": f"Bearer {raw_key}"}
+        assert client.get("/api/key-only", headers=header).status_code == 200
+
+        stores.rows("UPDATE api_keys SET expires_at = '2000-01-01T00:00:00+00:00'")
+        assert client.get("/api/key-only", headers=header).status_code == 401
+
+        stores.rows("UPDATE api_keys SET expires_at = NULL")
+        assert client.get("/api/key-only", headers=header).status_code == 200
+        stores.rows("UPDATE users SET is_active = false")
+        assert client.get("/api/key-only", headers=header).status_code == 401
+
+
+def test_api_key_revoked_by_password_change_reset_logout_all_operator_and_delete(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_api_keys_table(stores)
+    mailed: list[str] = []
+
+    class Hooks:
+        reset_password_token_secret = "a secret of the app, long enough for a signature"
+
+        async def on_after_forgot_password(
+            self, user: Any, token: str, request: Any = None
+        ) -> None:
+            mailed.append(token)
+
+    app, auth = _api_key_app(stores, hooks=Hooks)
+    app.include_router(auth.library.get_reset_password_router(), prefix="/api/users")
+    monkeypatch.setattr(sys.modules[__name__], "OPERATED_KEYS", auth, raising=False)
+
+    def operate(action: str, password: str = "") -> None:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(password + "\n"))
+        monkeypatch.setattr(
+            sys, "argv", ["auth", f"{__name__}:OPERATED_KEYS", action, "--email", ACCOUNT["email"]]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            runpy.run_module("infra2_sdk.auth", run_name="__main__")
+
+    def mint(client: TestClient, password: str) -> dict[str, str]:
+        resp = _create_key(client, password=password)
+        assert resp.status_code == 201, resp.text
+        return {"Authorization": f"Bearer {resp.json()['key']}"}
+
+    with _browser(app) as client:
+        _register(client)
+        _login(client)
+
+        # 1. /me/password revokes existing keys.
+        h1 = mint(client, ACCOUNT["password"])
+        assert client.get("/api/key-only", headers=h1).status_code == 200
+        assert _change(client, ACCOUNT["password"], "a longer secret").status_code == 204
+        assert client.get("/api/key-only", headers=h1).status_code == 401
+
+        # 2. /logout-all revokes existing keys.
+        h2 = mint(client, "a longer secret")
+        assert client.post("/api/users/logout-all").status_code == 204
+        assert client.get("/api/key-only", headers=h2).status_code == 401
+
+        # 3. reset-password revokes existing keys.
+        _login(client, password="a longer secret")
+        h3 = mint(client, "a longer secret")
+        assert (
+            client.post("/api/users/forgot-password", json={"email": ACCOUNT["email"]}).status_code
+            == 202
+        )
+        assert (
+            client.post(
+                "/api/users/reset-password",
+                json={"token": mailed[0], "password": "a third longer secret"},
+            ).status_code
+            == 200
+        )
+        assert client.get("/api/key-only", headers=h3).status_code == 401
+
+        # 4. Operator disable revokes existing keys permanently (even after re-enable).
+        _login(client, password="a third longer secret")
+        h4 = mint(client, "a third longer secret")
+        operate("disable")
+        assert client.get("/api/key-only", headers=h4).status_code == 401
+        operate("enable")
+        assert client.get("/api/key-only", headers=h4).status_code == 401
+
+        # 5. Operator password reset revokes existing keys.
+        _login(client, password="a third longer secret")
+        h5 = mint(client, "a third longer secret")
+        operate("password", "a fourth longer secret")
+        assert client.get("/api/key-only", headers=h5).status_code == 401
+
+        # 6. DELETE /me cascades away API key rows.
+        _login(client, password="a fourth longer secret")
+        h6 = mint(client, "a fourth longer secret")
+        assert _delete(client, password="a fourth longer secret").status_code == 204
+        assert client.get("/api/key-only", headers=h6).status_code == 401
+        assert stores.rows("SELECT count(*) FROM api_keys") == [(0,)]
+
+
+def test_api_keys_disabled_by_default_without_table(stores: Stores) -> None:
+    app, _auth_obj = _api_key_app(stores, auth=_auth(stores))
+    with _browser(app) as client:
+        _register(client)
+        _login(client)
+        assert client.get("/api/users/api-keys").status_code == 404
+        assert _create_key(client).status_code == 404
+        with pytest.raises(RuntimeError, match="api_keys=True"):
+            client.get("/api/key-only")
