@@ -132,7 +132,7 @@ Each module has one document: its public names, how it behaves, and its commands
 | What does a clean new App look like? | [starter/README.md](starter/README.md) |
 | What does a complete platform Canary App look like? | [canary/todo/README.md](canary/todo/README.md) |
 | How does a Next.js / TypeScript frontend connect? | [docs/frontend.md](docs/frontend.md) |
-| How does an App cut its release tag from the Preview verdict? | [docs/app-release-tag.md](docs/app-release-tag.md) |
+| How does an App cut its release tag from green CI? | [docs/app-release-tag.md](docs/app-release-tag.md) |
 | How does an App publish only the images that passed its journeys? | [docs/app-images.md](docs/app-images.md) |
 | What changed in a release? | [CHANGELOG.md](CHANGELOG.md) |
 | How do I change the SDK or release it? | [CONTRIBUTING.md](CONTRIBUTING.md) |

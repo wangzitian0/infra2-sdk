@@ -938,7 +938,7 @@ def test_critical_health_verdicts_and_backward_compatible_parsing(
         assert parsed.critical_failures() == ()
 
 
-def test_critical_failures_cover_non_probe_verdicts_and_nightly_verdicts() -> None:
+def test_critical_failures_cover_non_probe_verdicts() -> None:
     base_body: dict[str, Any] = {
         "status": "healthy",
         "service": "truealpha",
@@ -949,40 +949,6 @@ def test_critical_failures_cover_non_probe_verdicts_and_nightly_verdicts() -> No
         },
         "reasons": [],
     }
-
-    # Exact truealpha 2026-12-17 shape: status healthy, checks ok, failing critical nightly verdict.
-    ta_body = {
-        **base_body,
-        "nightly_verdicts": [
-            {
-                "check": "output_invariants",
-                "ran_at": "2026-12-17T02:00:00+00:00",
-                "ok": False,
-                "summary": "1 invariant failed",
-                "kind": "critical",
-            }
-        ],
-    }
-    parsed_ta = HealthResponse.model_validate(ta_body)
-    assert parsed_ta.status == "healthy"
-    assert parsed_ta.critical_failures() == ("output_invariants",)
-
-    # nightly_verdicts entry with ok=None and kind="critical" counts as failing;
-    # non-critical or passing entries are excluded; critical=True with name key also works.
-    nv_mixed = {
-        **base_body,
-        "nightly_verdicts": [
-            {"check": "unknown_crit", "ok": None, "kind": "critical"},
-            {"name": "bool_crit", "ok": False, "critical": True},
-            {"check": "ok_crit", "ok": True, "kind": "critical"},
-            {"check": "non_crit_fail", "ok": False, "kind": "advisory"},
-            "not-a-mapping",
-        ],
-    }
-    assert HealthResponse.model_validate(nv_mixed).critical_failures() == (
-        "bool_crit",
-        "unknown_crit",
-    )
 
     # SDK-owned verdicts list: critical+None and critical+False fail;
     # critical+True and non-critical+False are excluded.
@@ -999,10 +965,10 @@ def test_critical_failures_cover_non_probe_verdicts_and_nightly_verdicts() -> No
     assert all(isinstance(v, HealthVerdict) for v in parsed_verdicts.verdicts)
     assert parsed_verdicts.critical_failures() == ("v_false_crit", "v_null_crit")
 
-    # Non-list nightly_verdicts (e.g., "unknown" when DB is unreachable) validates cleanly.
-    unknown_body = {**base_body, "nightly_verdicts": "unknown"}
-    parsed_unknown = HealthResponse.model_validate(unknown_body)
-    assert parsed_unknown.critical_failures() == ()
+    # Unknown extra fields still validate cleanly and are ignored by critical_failures().
+    extra_body = {**base_body, "extra_info": "unknown"}
+    parsed_extra = HealthResponse.model_validate(extra_body)
+    assert parsed_extra.critical_failures() == ()
 
 
 def test_init_service_maps_store_unavailable_to_503_with_redacted_log(caplog) -> None:

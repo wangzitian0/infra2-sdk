@@ -10,7 +10,7 @@ leaking PII/secrets. No extra is needed (pure Python stdlib).
 
 | Name | What it gives |
 |---|---|
-| `track_event(name, properties=None, *, profile_id=None, client_id=None, api_url=None, environment=None, timeout_seconds=5.0, background=True)` | Enqueues or synchronously POSTs one OpenPanel `/track` product event after PII/secret filtering; returns `False` when unconfigured |
+| `track_event(name, properties=None, *, profile_id=None, client_id=None, api_url=None, environment=None, sensitive_keys=(), timeout_seconds=5.0, background=True)` | Enqueues or synchronously POSTs one OpenPanel `/track` product event after secret/email and caller `sensitive_keys` filtering; returns `False` when unconfigured |
 | `flush_analytics(timeout_seconds=5.0)` | Blocks up to `timeout_seconds` until queued background events finish sending; returns `False` on timeout |
 
 ## Configuration (`groups.analytics`)
@@ -33,8 +33,12 @@ The 4 `OPENPANEL_*` keys are one group for both sides; the backend does not read
 - **Bounded background delivery**: the worker thread and `atexit` flush register lazily on the
   first `track_event(..., background=True)` call. Queue capacity is bounded (`1024`); overflow
   drops the oldest queued event without blocking callers.
-- **PII & secret filtering**: sensitive keys (`email`, `password`, `token`, `secret`, `amount`,
-  `account_number`, etc.), every name that the logs treat as a secret key (`private_key`, `auth`,
-  `dsn`, `signature`, `prompt`, and the keys registered as secret; the rule of the log and span
-  attributes, `is_sensitive_log_key`), email/account-number strings, and `telemetry.redact`-registered secrets
-  (not the values of other declared variables) are stripped or replaced before sending. HTTP/network errors never raise.
+- **Secret, email & caller-key filtering**: secret/email keys (`email`, `password`, `passwd`,
+  `secret`, `token`, `api_key`, `access_key`, `credential`, `authorization`, `cookie`,
+  `database_url`, `redis_url`), every name that the logs treat as a secret key (`private_key`,
+  `auth`, `dsn`, `signature`, `prompt`, and the keys registered as secret; the rule of the log and
+  span attributes, `is_sensitive_log_key`), email strings, and `telemetry.redact`-registered secrets
+  (not the values of other declared variables) are always stripped or replaced before sending.
+  Apps pass domain-specific business keys (such as `amount`, `balance`, `account_number`, `phone`)
+  via `sensitive_keys=(...)`, matched as case-insensitive regex-escaped substrings. HTTP/network
+  errors never raise.

@@ -13,7 +13,7 @@ text as SSE. Install the `fastapi` extra.
 | `ProbeResult(name, ok, detail="", duration_ms=0.0)` | The result of one check |
 | `CheckDetail(ok, detail, duration_ms, critical=False)` | One check verdict inside a `/health` body |
 | `HealthVerdict(name, ok=None, critical=False)` | One non-probe verdict inside a `/health` body (extra keys allowed); `ok=None` on a critical verdict is not a pass |
-| `HealthResponse(status, service, version, git_sha, checks, reasons, verdicts=(), image_digest=None)` | The parsed response body of `/health` and `/api/health`; `critical_failures()` returns the sorted names of failing critical entries in `checks`, `verdicts`, and extra `nightly_verdicts` |
+| `HealthResponse(status, service, version, git_sha, checks, reasons, verdicts=(), image_digest=None)` | The parsed response body of `/health` and `/api/health`; `critical_failures()` returns the sorted names of failing critical entries in `checks` and `verdicts` |
 | `sse_response(text_stream, *, meta=None, done=None, on_error=None)` | An SSE response from an async iterator of text |
 | `serve(app, *, host="0.0.0.0", port=None, environ=None, log_level=None, **kwargs)` | uvicorn on `port`, else `PORT`, else 8000, with the logs of the SDK |
 
@@ -66,14 +66,10 @@ where `status` is `healthy` or `degraded`, and `degraded` does not pass.
   `service`, the release fields above and the fields of `health_extra`. Pass `critical_checks`
   to `init_service` (a collection of check names present in `checks`) to mark those verdicts
   `critical=True`. `HealthResponse.model_validate(body).critical_failures()` returns the sorted
-  names of failing critical entries across `checks` (`critical=True` and `ok is not True`),
-  non-probe `verdicts` (a list of `HealthVerdict`, where `critical=True` and `ok is not True`),
-  and the extra `nightly_verdicts` list (when present as a list of mappings where `critical is True`
-  or `kind == "critical"`, using `check` or `name`, and `ok is not True`). On a critical non-probe
-  verdict or `nightly_verdicts` entry, `ok: null` (unknown) is treated as a failure, not a pass.
-  When `nightly_verdicts` is not a list (for example `"unknown"` while a database is unreachable),
-  `HealthResponse` still validates cleanly. A per-verdict `critical` flag cannot represent
-  an expected verdict that is missing from the body. The fields are encoded as JSON (FastAPI
+  names of failing critical entries across `checks` (`critical=True` and `ok is not True`) and
+  non-probe `verdicts` (a list of `HealthVerdict`, where `critical=True` and `ok is not True`).
+  On a critical non-probe verdict, `ok: null` (unknown) is treated as a failure, not a pass. A
+  per-verdict `critical` flag cannot represent an expected verdict that is missing from the body. The fields are encoded as JSON (FastAPI
   `jsonable_encoder`, so a `datetime` is an ISO string). Give JSON data: mappings, lists,
   strings, numbers, dates, enums, pydantic models or dataclasses. An object of another type
   (an engine, a function), a value that cannot be encoded, and a `NaN`, infinite number or

@@ -36,7 +36,6 @@
 ## Public names
 
 - A name in the `__all__` of a public module is public; prefix each other name with `_`.
-  `EXPECTED_EXPORTS` in `tests/test_architecture_guards.py` checks the public names.
 - A new public name needs a real caller. A removed one needs its callers changed in the same
   change, or a release note that names the replacement.
 - Each public name is in the document of its module (`docs/<module>.md`); the guard test checks
@@ -62,7 +61,7 @@
 
 ## Release checklist
 
-A release publishes an immutable wheel, images and App template, so check items 1 to 5 before the
+A release publishes an immutable wheel, images and App template, so check items 1 to 4 before the
 release pull request merges. **Auto** items fail CI or the release workflow by themselves.
 
 Changes wait in the `## Unreleased` part of `CHANGELOG.md`, and one release holds a batch.

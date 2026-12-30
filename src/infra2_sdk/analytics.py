@@ -12,20 +12,18 @@ import threading
 import time
 import urllib.request
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from infra2_sdk import _core
 
 _LOGGER = logging.getLogger(__name__)
 _OPENPANEL_PII_KEY_RE = re.compile(
-    r"(?:e[-_]?mail|amount|balance|account[-_]?number|acct|iban|card[-_]?number|"
-    r"ssn|phone|password|passwd|secret|token|api[-_]?key|access[-_]?key|"
+    r"(?:e[-_]?mail|password|passwd|secret|token|api[-_]?key|access[-_]?key|"
     r"credential|authorization|cookie|database_url|redis_url)",
     re.I,
 )
 _OPENPANEL_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
-_OPENPANEL_ACCOUNT_DIGITS_RE = re.compile(r"^\d{8,}$")
 
 _QUEUE_MAXSIZE = 1024
 _COND = threading.Condition()
@@ -36,11 +34,14 @@ _ATEXIT_REGISTERED = False
 
 
 def _is_pii_value(value: str) -> bool:
-    stripped = value.strip()
-    if _OPENPANEL_EMAIL_RE.match(stripped):
-        return True
-    compact = stripped.replace(" ", "").replace("-", "")
-    return bool(_OPENPANEL_ACCOUNT_DIGITS_RE.match(compact))
+    return bool(_OPENPANEL_EMAIL_RE.match(value.strip()))
+
+
+def _compile_sensitive_keys_re(sensitive_keys: Collection[str]) -> re.Pattern[str] | None:
+    cleaned = [k.strip() for k in sensitive_keys if isinstance(k, str) and k.strip()]
+    if not cleaned:
+        return None
+    return re.compile("(?:" + "|".join(re.escape(k) for k in cleaned) + ")", re.I)
 
 
 def _resolve_openpanel_target(
@@ -98,18 +99,21 @@ def _sanitize_event_properties(
     *,
     environment: str,
     default_source: str = "backend",
+    sensitive_keys: Collection[str] = (),
 ) -> dict[str, str | int | float | bool]:
     safe: dict[str, str | int | float | bool] = {"source": default_source}
     if environment:
         safe["deployment_environment"] = environment
     if not properties:
         return safe
+    extra_sensitive_re = _compile_sensitive_keys_re(sensitive_keys)
     for raw_key, value in properties.items():
         key = str(raw_key).strip()
         if (
             not key
             or value is None
             or _OPENPANEL_PII_KEY_RE.search(key)
+            or (extra_sensitive_re is not None and extra_sensitive_re.search(key))
             or _core.is_sensitive_log_key(key)
         ):
             continue
@@ -202,14 +206,17 @@ def track_event(
     client_id: str | None = None,
     api_url: str | None = None,
     environment: str | None = None,
+    sensitive_keys: Collection[str] = (),
     timeout_seconds: float = 5.0,
     background: bool = True,
 ) -> bool:
-    """Emit one OpenPanel product-analytics event without blocking or leaking PII.
+    """Emit one OpenPanel product-analytics event without blocking or leaking secrets/emails.
 
     Reads ``OPENPANEL_CLIENT_ID``, ``OPENPANEL_API_URL``, and ``OPENPANEL_ENVIRONMENT``
-    (falling back to ``ENVIRONMENT``) when keyword arguments are omitted. Returns
-    ``False`` as a no-op when unconfigured or when ``api_url`` is not ``http``/``https``.
+    (falling back to ``ENVIRONMENT``) when keyword arguments are omitted. Pass
+    ``sensitive_keys`` to drop additional application-specific property names
+    (case-insensitive substring match, regex-escaped). Returns ``False`` as a no-op when
+    unconfigured or when ``api_url`` is not ``http``/``https``.
     """
     cleaned_name = str(name or "").strip()
     target = _resolve_openpanel_target(client_id, api_url, caller="track_event")
@@ -227,7 +234,11 @@ def track_event(
 
     inner: dict[str, Any] = {
         "name": cleaned_name,
-        "properties": _sanitize_event_properties(properties, environment=resolved_env),
+        "properties": _sanitize_event_properties(
+            properties,
+            environment=resolved_env,
+            sensitive_keys=sensitive_keys,
+        ),
     }
     if safe_pid := _sanitize_profile_id(profile_id):
         inner["profileId"] = safe_pid
