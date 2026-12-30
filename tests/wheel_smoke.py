@@ -301,7 +301,11 @@ def _check_jobs() -> None:
     from infra2_sdk.jobs import Jobs, JobSchedule
 
     seen: list[dict[str, str]] = []
-    jobs = Jobs.in_process("wheel-smoke", handlers={"ping": lambda p: seen.append(p)})
+
+    async def _ping(payload: dict[str, str]) -> None:
+        seen.append(payload)
+
+    jobs = Jobs.in_process("wheel-smoke", handlers={"ping": _ping})
     asyncio.run(jobs.enqueue("ping", {"ok": "1"}))
     assert seen == [{"ok": "1"}]
     assert jobs.probe().ok is True
