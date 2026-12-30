@@ -924,6 +924,73 @@ def test_oversize_request_exports_no_error_record_while_real_crash_exports_error
     )
 
 
+def test_oversize_request_to_mounted_sub_app_exports_no_error_record() -> None:
+    """Mounted FastAPI sub-apps must not export Starlette's 413 control-flow signal as ERROR,
+    whether mounted before or after ``init_service``, while real crashes still export ERROR."""
+    from opentelemetry import _logs
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import StatusCode
+
+    log_exporter = InMemoryLogRecordExporter()
+    logger_provider = LoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    _logs.set_logger_provider(logger_provider)
+
+    span_exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    trace.set_tracer_provider(tracer_provider)
+
+    app = FastAPI()
+    sub = FastAPI()
+    after_sub = FastAPI()
+
+    @sub.post("/body")
+    def sub_body() -> dict[str, bool]:
+        return {"ok": True}
+
+    @sub.get("/boom")
+    def sub_boom() -> None:
+        raise RuntimeError("sub-boom")
+
+    @after_sub.post("/body")
+    def after_body() -> dict[str, bool]:
+        return {"ok": True}
+
+    app.mount("/sub", sub)
+    init_service(app, "mounted-telemetry-api", log_level=None)
+    app.mount("/after", after_sub)
+
+    oversize = b"x" * (2 * 1024 * 1024)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for path in ("/sub/body", "/after/body"):
+            resp = client.post(path, content=oversize)
+            assert resp.status_code == 413, (path, resp.status_code)
+
+        logs_413 = list(log_exporter.get_finished_logs())
+        spans_413 = list(span_exporter.get_finished_spans())
+        assert [
+            rec for rec in logs_413 if "exception.type" in (rec.log_record.attributes or {})
+        ] == []
+        assert [rec for rec in logs_413 if rec.log_record.severity_text == "ERROR"] == []
+        assert not any(span.status.status_code is StatusCode.ERROR for span in spans_413)
+
+        r_boom = client.get("/sub/boom")
+        assert r_boom.status_code == 500
+
+    crash_logs = [
+        rec
+        for rec in log_exporter.get_finished_logs()
+        if rec.log_record.severity_text == "ERROR"
+        and (rec.log_record.attributes or {}).get("exception.type") == "RuntimeError"
+    ]
+    assert len(crash_logs) == 1
+
+
 def test_critical_health_verdicts_and_backward_compatible_parsing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

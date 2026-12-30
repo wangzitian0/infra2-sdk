@@ -385,10 +385,45 @@ class HealthResponse(BaseModel):
         return tuple(sorted(failures))
 
 
+_BODY_LIMIT_SENT_TYPE = "starlette.middleware.body_limit._RequestBodyLimitResponseSent"
+
+
+class _BodyLimitFilteringLogger:
+    """Suppress Starlette's 413 control-flow signal raised across mounted FastAPI sub-apps."""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def emit(self, *args: Any, **kwargs: Any) -> None:
+        exc = kwargs.get("exception")
+        if (
+            exc is not None
+            and f"{type(exc).__module__}.{type(exc).__qualname__}" == _BODY_LIMIT_SENT_TYPE
+        ):
+            return
+        if (
+            args
+            and isinstance(attrs := getattr(args[0], "attributes", None), Mapping)
+            and attrs.get("exception.type") == _BODY_LIMIT_SENT_TYPE
+        ):
+            return
+        self._inner.emit(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 async def _rid_middleware(inner: Any, scope: Any, receive: Any, send: Any) -> None:
     if scope["type"] != "http":
         await inner(scope, receive, send)
         return
+    if (rt := scope.get("fastapi.telemetry")) is not None:
+        logger = getattr(rt, "logger", None)
+        if logger is not None and not isinstance(logger, _BodyLimitFilteringLogger):
+            with suppress(AttributeError):
+                rt.logger = _BodyLimitFilteringLogger(logger)
     raw = next((v for k, v in scope.get("headers") or () if k.lower() == _REQUEST_ID_HEADER), b"")
     with bind_request_id(raw.decode("latin1").strip() or None) as rid:
         scope.setdefault("state", {})["request_id"] = rid

@@ -11,14 +11,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from infra2_sdk import _schema_gate
 from infra2_sdk._core import (
     API_HEALTH_PATH,
     HEALTH_PATH,
-    ContractModel,
     compute_backoff_delay,
     default_user_agent,
     failing_critical_verdicts,
@@ -36,17 +35,6 @@ _UNHEALTHY_STATUSES = frozenset(
 )
 _HEALTHY_STATUSES = frozenset({"healthy", "ready", "alive", "ok", "pass"})
 
-_HttpGetResult = tuple[int, bytes] | tuple[int, bytes, Mapping[str, str]]
-_HttpGet = Callable[[str, float], _HttpGetResult]
-
-
-class _HealthPollResult(ContractModel):
-    ok: bool
-    attempts: int
-    status_code: int | None = None
-    observed_version: str = ""
-    detail: str = ""
-
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, hdrs: Any, newurl: str):
@@ -54,16 +42,6 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _MAX_HEALTH_BODY_BYTES = 1_048_576
-
-
-def _default_http_get(
-    url: str, timeout_seconds: float, *, include_headers: bool = False
-) -> _HttpGetResult:
-    status, body, headers = _default_http_request(url, timeout_seconds)
-    return (status, body, headers) if include_headers else (status, body)
-
-
-_DEFAULT_HTTP_GET_IMPL = _default_http_get
 
 
 def _parse_expect_status(
@@ -128,10 +106,7 @@ def _poll_until_healthy(
     timeout_seconds: float = 60.0,
     request_timeout_seconds: float = 5.0,
     interval_seconds: float = 2.0,
-    http_get: _HttpGet | None = None,
-    monotonic: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
-) -> _HealthPollResult:
+) -> dict[str, Any]:
     res = _probe_surface(
         url=url,
         expected_version=expected_version,
@@ -140,21 +115,18 @@ def _poll_until_healthy(
         timeout_seconds=timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,
         interval_seconds=interval_seconds,
-        http_get=http_get,
         quiet=True,
-        monotonic=monotonic,
-        sleep=sleep,
     )
     base = (res.get("targets") or {}).get("base") or {}
-    return _HealthPollResult(
-        ok=bool(res["ok"]),
-        attempts=int(res["attempts"]),
-        status_code=base.get("status_code"),
-        observed_version=str(base.get("observed_version") or ""),
-        detail="ok"
+    return {
+        "ok": bool(res["ok"]),
+        "attempts": int(res["attempts"]),
+        "status_code": base.get("status_code"),
+        "observed_version": str(base.get("observed_version") or ""),
+        "detail": "ok"
         if res["ok"]
         else str(base.get("detail") or res.get("detail") or "health poll timed out"),
-    )
+    }
 
 
 def _default_http_request(
@@ -244,10 +216,7 @@ def _evaluate_surface_health(
     expected_sha: str | None,
     expected_digest: str | None,
     timeout_seconds: float,
-    http_get: _HttpGet | None = None,
 ) -> tuple[dict[str, Any], float | None]:
-    use_default = http_get is None and _default_http_get is _DEFAULT_HTTP_GET_IMPL
-    getter: _HttpGet = _default_http_get if http_get is None else http_get
     candidates = _health_probe_urls(target_url)
     last_status: int | None = None
     last_body = b""
@@ -255,16 +224,7 @@ def _evaluate_surface_health(
     probed_url = candidates[0]
     for idx, cand in enumerate(candidates):
         probed_url = cand
-        raw_resp = (
-            _default_http_get(cand, timeout_seconds, include_headers=True)
-            if use_default
-            else getter(cand, timeout_seconds)
-        )
-        if len(raw_resp) == 3:
-            status_code, body, headers = raw_resp
-        else:
-            status_code, body = raw_resp
-            headers = {}
+        status_code, body, headers = _default_http_request(cand, timeout_seconds)
         last_status, last_body, last_headers = status_code, body, headers
         if idx + 1 < len(candidates) and status_code in (404, 405):
             continue
@@ -374,9 +334,6 @@ def _probe_surface(
     interval_seconds: float = 5.0,
     as_json: bool = False,
     quiet: bool = False,
-    http_get: _HttpGet | None = None,
-    monotonic: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     comp_map = dict(components or {})
     if not url and not comp_map:
@@ -409,7 +366,7 @@ def _probe_surface(
     for comp_name, comp_url in comp_map.items():
         targets.append((comp_name, comp_url, False))
 
-    deadline = monotonic() + timeout_seconds
+    deadline = time.monotonic() + timeout_seconds
     attempts = 0
     rate_limit_streak = 0
     last_targets: dict[str, dict[str, Any]] = {}
@@ -417,7 +374,7 @@ def _probe_surface(
 
     while True:
         attempts += 1
-        remaining = deadline - monotonic()
+        remaining = deadline - time.monotonic()
         eff_timeout = min(request_timeout_seconds, max(0.1, remaining))
         wait_seconds = interval_seconds
         saw_429 = False
@@ -436,7 +393,6 @@ def _probe_surface(
                     expected_sha=expected_sha,
                     expected_digest=expected_digest,
                     timeout_seconds=eff_timeout,
-                    http_get=http_get,
                 )
             except Exception as exc:  # noqa: BLE001
                 res = {
@@ -541,7 +497,7 @@ def _probe_surface(
         else:
             rate_limit_streak = 0
 
-        remaining = deadline - monotonic()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             out = {
                 "ok": False,
@@ -562,7 +518,7 @@ def _probe_surface(
                 file=progress_stream,
                 flush=True,
             )
-        sleep(min(wait_seconds, remaining))
+        time.sleep(min(wait_seconds, remaining))
 
 
 def _add_identity_probe_args(
@@ -674,8 +630,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
             timeout_seconds=args.timeout_seconds,
             interval_seconds=args.interval_seconds,
         )
-        print(json.dumps(res.to_dict(), sort_keys=True))
-        return 0 if res.ok else 1
+        print(json.dumps(res, sort_keys=True))
+        return 0 if res["ok"] else 1
     except (ValueError, OSError) as exc:
         print(f"error: {redact_value(exc)}", file=sys.stderr)
         return 1
