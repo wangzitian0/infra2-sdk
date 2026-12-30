@@ -1535,7 +1535,15 @@ def test_schema_gate_cli_scoping_alembic_and_redaction(
             return False
 
         def execute(self, sql: str) -> None:
-            if "pg_enum" in sql:
+            pg_deparsed = state.get("pg_deparsed")
+            if pg_deparsed and sql.startswith("ALTER TABLE") and "CHECK (" in sql:
+                raw_expr = sql.split("CHECK (", 1)[1].rsplit(")", 1)[0]
+                self._last_check_raw = raw_expr
+                self._rows = []
+            elif pg_deparsed and "pg_get_constraintdef" in sql:
+                val = pg_deparsed.get(getattr(self, "_last_check_raw", ""))
+                self._rows = [(val,)] if val else []
+            elif "pg_enum" in sql:
                 self._rows = [
                     ("public", CANARY_CAPABILITY_ENUM_NAME, lbl, False)
                     for lbl in state["enum_labels"]
@@ -1738,7 +1746,15 @@ def _install_gate_fakes(
             return False
 
         def execute(self, sql: str) -> None:
-            if "pg_enum" in sql:
+            pg_deparsed = state.get("pg_deparsed")
+            if pg_deparsed and sql.startswith("ALTER TABLE") and "CHECK (" in sql:
+                raw_expr = sql.split("CHECK (", 1)[1].rsplit(")", 1)[0]
+                self._last_check_raw = raw_expr
+                self._rows = []
+            elif pg_deparsed and "pg_get_constraintdef" in sql:
+                val = pg_deparsed.get(getattr(self, "_last_check_raw", ""))
+                self._rows = [(val,)] if val else []
+            elif "pg_enum" in sql:
                 self._rows = [
                     (schema, name, label, (schema, name) in state["extension_enums"])
                     for (schema, name), labels in state["enums"].items()
@@ -1765,6 +1781,12 @@ def _install_gate_fakes(
 
         def cursor(self) -> _Cur:
             return _Cur()
+
+        def rollback(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
 
     def _connect(*_args: object, **_kwargs: object) -> _Conn:
         state["connects"] += 1
@@ -3082,6 +3104,12 @@ def _install_catalog_db(monkeypatch: pytest.MonkeyPatch, db: _CatalogDb) -> None
         def cursor(self) -> _Cur:
             return _Cur()
 
+        def rollback(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
     def _connect(*_a: Any, **kwargs: Any) -> _Conn:
         db.connect_options.append(str(kwargs.get("options", "")))
         return _Conn()
@@ -3951,7 +3979,15 @@ def _install_start_schema_db(
             return False
 
         def execute(self, sql: str) -> None:
-            if "pg_enum" in sql:
+            pg_deparsed = state.get("pg_deparsed")
+            if pg_deparsed and sql.startswith("ALTER TABLE") and "CHECK (" in sql:
+                raw_expr = sql.split("CHECK (", 1)[1].rsplit(")", 1)[0]
+                self._last_check_raw = raw_expr
+                self._rows = []
+            elif pg_deparsed and "pg_get_constraintdef" in sql:
+                val = pg_deparsed.get(getattr(self, "_last_check_raw", ""))
+                self._rows = [(val,)] if val else []
+            elif "pg_enum" in sql:
                 self._rows = [
                     (schema, name, label, False)
                     for (schema, name), labels in state["enums"].items()
@@ -3959,6 +3995,8 @@ def _install_start_schema_db(
                 ]
             elif "contype = 'u'" in sql:
                 self._rows = list(state.get("unique_constraints", []))
+            elif "contype = 'f'" in sql:
+                self._rows = list(state.get("foreign_keys", []))
             elif "pg_index" in sql:
                 self._rows = list(state.get("unique_indexes", []))
             elif "contype = 'c'" in sql:
@@ -3984,6 +4022,12 @@ def _install_start_schema_db(
 
         def cursor(self) -> _Cur:
             return _Cur()
+
+        def rollback(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
 
     monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: _Conn())
 
@@ -4331,7 +4375,7 @@ def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
     monkeypatch.syspath_prepend(str(tmp_path))
 
     base_cols: list[tuple[Any, ...]] = [
-        ("public", "items", "id", "integer", True, False),
+        ("public", "items", "id", "integer", False, False),
         ("public", "items", "title", "text", True, False),
         ("public", "items", "code", "character varying(20)", True, False),
         ("public", "items", "short_code", "character varying(3)", True, False),
@@ -4681,13 +4725,13 @@ def test_start_schema_canonicalizes_unmatched_checks_via_pg_savepoint(
                         ("public", "order_kind", "stock", False),
                         ("public", "order_kind", "limit", False),
                     ]
-                elif "contype = 'u'" in sql or "pg_index" in sql:
+                elif "contype = 'u'" in sql or "contype = 'f'" in sql or "pg_index" in sql:
                     self._rows = []
                 elif "contype = 'c'" in sql:
                     self._rows = list(live_checks)
                 elif "format_type" in sql:
                     self._rows = [
-                        ("public", "orders", "id", "integer", True, False),
+                        ("public", "orders", "id", "integer", False, False),
                         ("public", "orders", "kind", "public.order_kind", True, False),
                         ("public", "orders", "amount", "integer", True, False),
                         ("public", "orders", "title", "character varying(80)", True, False),
@@ -4795,3 +4839,358 @@ def test_start_schema_canonicalizes_unmatched_checks_via_pg_savepoint(
         rc, _payload, err, trace = run_pg_case(base_live_checks, temp_table_error=exc)
         assert rc == 1 and "note_values" in err
         assert trace["commits"] == 0 and trace["rollbacks"] == 1 and trace["closes"] == 1
+
+
+def test_start_schema_blocks_new_foreign_keys_and_dropped_server_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#489: block new FKs on model tables, NO ACTION/RESTRICT FKs from extra tables,
+    and dropped server defaults (including serial PK defaults) on NOT NULL columns.
+    """
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
+    (tmp_path / "fk_def_meta.py").write_text(
+        "\n".join(
+            [
+                "from sqlalchemy import (",
+                "    BigInteger, CheckConstraint, Column, Computed, ForeignKey,",
+                "    ForeignKeyConstraint, Identity, Integer, MetaData, String, Table, Text, text,",
+                ")",
+                "METADATA = MetaData()",
+                "USERS = Table(",
+                "    'users',",
+                "    METADATA,",
+                "    Column('id', Integer, primary_key=True),",
+                "    Column('email', String(80), nullable=False),",
+                "    Column('role', String(20), nullable=False, server_default=text(\"'user'\")),",
+                "    Column('score', Integer, nullable=False),",
+                "    Column('note', Text, nullable=True),",
+                "    CheckConstraint(",
+                "        \"note IS NULL OR note IN ('a', 'b')\", name='ck_users_note'",
+                "    ),",
+                "    CheckConstraint('score BETWEEN 0 AND 100', name='ck_users_score'),",
+                "    CheckConstraint('length(email) <= 80', name='ck_users_email_len'),",
+                ")",
+                "POSTS = Table(",
+                "    'posts',",
+                "    METADATA,",
+                "    Column('id', BigInteger, Identity(), primary_key=True),",
+                "    Column('user_id', Integer, ForeignKey('users.id'), nullable=False),",
+                "    Column('title', Text, nullable=False),",
+                "    Column('title_len', Integer, Computed('length(title)'), nullable=False),",
+                ")",
+                "TAGS = Table(",
+                "    'tags',",
+                "    METADATA,",
+                "    Column('id', Integer, primary_key=True, autoincrement=False),",
+                "    Column('a', Integer, nullable=False),",
+                "    Column('b', Integer, nullable=False),",
+                "    ForeignKeyConstraint(['a', 'b'], ['users.id', 'users.score']),",
+                ")",
+                "USER_ROLES = Table(",
+                "    'user_roles',",
+                "    METADATA,",
+                "    Column('user_id', Integer, ForeignKey('users.id'), primary_key=True),",
+                "    Column('role_id', Integer, primary_key=True),",
+                ")",
+                "USER_PROFILES = Table(",
+                "    'user_profiles',",
+                "    METADATA,",
+                "    Column('user_id', Integer, ForeignKey('users.id'), primary_key=True),",
+                ")",
+                "AUTH_USERS = Table(",
+                "    'auth_users',",
+                "    METADATA,",
+                "    Column('id', Integer, primary_key=True),",
+                "    schema='auth',",
+                ")",
+                "AUTH_TOKENS = Table(",
+                "    'auth_tokens',",
+                "    METADATA,",
+                "    Column('id', Integer, primary_key=True),",
+                "    Column('auth_user_id', Integer, ForeignKey('auth_users.id'), nullable=False),",
+                "    Column('owner_id', Integer, ForeignKey(USERS.c.id), nullable=False),",
+                "    schema='auth',",
+                ")",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    base_cols: list[tuple[Any, ...]] = [
+        ("public", "users", "id", "integer", False, False),
+        ("public", "users", "email", "character varying(80)", True, False),
+        ("public", "users", "role", "character varying(20)", False, False),
+        ("public", "users", "score", "integer", True, False),
+        ("public", "users", "note", "text", False, False),
+        ("public", "posts", "id", "bigint", False, False),
+        ("public", "posts", "user_id", "integer", True, False),
+        ("public", "posts", "title", "text", True, False),
+        ("public", "posts", "title_len", "integer", False, False),
+        # No false positive for autoincrement=False, composite PK, or FK PK with needs_value=True.
+        ("public", "tags", "id", "integer", True, False),
+        ("public", "tags", "a", "integer", True, False),
+        ("public", "tags", "b", "integer", True, False),
+        ("public", "user_roles", "user_id", "integer", True, False),
+        ("public", "user_roles", "role_id", "integer", True, False),
+        ("public", "user_profiles", "user_id", "integer", True, False),
+        ("auth", "auth_users", "id", "integer", False, False),
+        ("auth", "auth_tokens", "id", "integer", False, False),
+        ("auth", "auth_tokens", "auth_user_id", "integer", True, False),
+        ("auth", "auth_tokens", "owner_id", "integer", True, False),
+    ]
+    base_fks: list[tuple[Any, ...]] = [
+        ("public", "posts", "posts_user_id_fkey", ("user_id",), "public", "users", ("id",), "a"),
+        (
+            "public",
+            "tags",
+            "tags_a_b_fkey",
+            ("a", "b"),
+            "public",
+            "users",
+            ("id", "score"),
+            "a",
+        ),
+        (
+            "public",
+            "user_roles",
+            "user_roles_user_id_fkey",
+            ("user_id",),
+            "public",
+            "users",
+            ("id",),
+            "a",
+        ),
+        (
+            "public",
+            "user_profiles",
+            "user_profiles_user_id_fkey",
+            ("user_id",),
+            "public",
+            "users",
+            ("id",),
+            "a",
+        ),
+        (
+            "auth",
+            "auth_tokens",
+            "auth_tokens_auth_user_id_fkey",
+            ("auth_user_id",),
+            "auth",
+            "auth_users",
+            ("id",),
+            "a",
+        ),
+        (
+            "auth",
+            "auth_tokens",
+            "auth_tokens_owner_id_fkey",
+            ("owner_id",),
+            "public",
+            "users",
+            ("id",),
+            "a",
+        ),
+    ]
+    base_checks: list[tuple[Any, ...]] = [
+        (
+            "public",
+            "users",
+            "ck_users_note",
+            "CHECK (((note IS NULL) OR (note = ANY (ARRAY['a'::text, 'b'::text]))))",
+        ),
+        ("public", "users", "ck_users_score", "CHECK (((score >= 0) AND (score <= 100)))"),
+        ("public", "users", "ck_users_email_len", "CHECK ((length((email)::text) <= 80))"),
+    ]
+    pg_deparsed = {
+        "note IS NULL OR note IN ('a', 'b')": (
+            "CHECK (((note IS NULL) OR (note = ANY (ARRAY['a'::text, 'b'::text]))))"
+        ),
+        "score BETWEEN 0 AND 100": "CHECK (((score >= 0) AND (score <= 100)))",
+        "length(email) <= 80": "CHECK ((length((email)::text) <= 80))",
+    }
+
+    def run_case(
+        *,
+        columns: list[tuple[Any, ...]] | None = None,
+        foreign_keys: list[tuple[Any, ...]] | None = None,
+        checks: list[tuple[Any, ...]] | None = None,
+        extra_args: Sequence[str] = (),
+    ) -> tuple[int, dict[str, Any], str]:
+        state: dict[str, Any] = {
+            "has_ver_table": True,
+            "revs": ["0005_api_keys"],
+            "columns": list(base_cols if columns is None else columns),
+            "enums": {},
+            "unique_constraints": [],
+            "unique_indexes": [],
+            "checks": list(base_checks if checks is None else checks),
+            "foreign_keys": list(base_fks if foreign_keys is None else foreign_keys),
+            "pg_deparsed": pg_deparsed,
+        }
+        calls = _install_start_schema_db(monkeypatch, state)
+        capsys.readouterr()
+        rc = _run_delivery_cli(
+            monkeypatch,
+            [
+                "start-schema",
+                "--database-url",
+                _GATE_URL,
+                "--alembic-config",
+                alembic_ini,
+                "--metadata",
+                "fk_def_meta:METADATA",
+                "--json",
+                *extra_args,
+            ],
+        )
+        captured = capsys.readouterr()
+        assert calls == []
+        return rc, json.loads(captured.out.strip().splitlines()[-1]), captured.err
+
+    # Models + nullable column + ON DELETE CASCADE api_keys child table + IN/BETWEEN/length CHECKs.
+    rc, payload, _ = run_case(
+        columns=[
+            *base_cols,
+            ("public", "users", "bio", "text", False, False),
+            ("public", "api_keys", "id", "integer", False, False),
+            ("public", "api_keys", "user_id", "integer", True, False),
+            ("public", "api_key_logs", "id", "integer", False, False),
+            ("public", "api_key_logs", "api_key_id", "integer", True, False),
+        ],
+        foreign_keys=[
+            *base_fks,
+            (
+                "public",
+                "api_keys",
+                "api_keys_user_id_fkey",
+                ("user_id",),
+                "public",
+                "users",
+                ("id",),
+                "c",
+            ),
+            # SET NULL from extra child table is also allowed.
+            (
+                "public",
+                "api_keys",
+                "api_keys_post_id_fkey",
+                ("post_id",),
+                "public",
+                "posts",
+                ("id",),
+                "n",
+            ),
+            # NO ACTION FK between two extra tables does not block deletes on model tables.
+            (
+                "public",
+                "api_key_logs",
+                "api_key_logs_api_key_id_fkey",
+                ("api_key_id",),
+                "public",
+                "api_keys",
+                ("id",),
+                "a",
+            ),
+        ],
+    )
+    assert rc == 0 and payload["action"] == "skipped_compatible"
+    assert "foreign_keys" in payload["report"]["checked"]
+    assert "server_defaults" in payload["report"]["checked"]
+
+    # (a) New FK on a model table (single, composite, self-ref, wrong column order) -> blocked.
+    for new_fk, expected_fragment in (
+        (
+            (
+                "public",
+                "posts",
+                "fk_posts_reviewer",
+                ("reviewer_id",),
+                "public",
+                "users",
+                ("id",),
+                "c",
+            ),
+            "fk_posts_reviewer on public.posts (reviewer_id) -> public.users (id)",
+        ),
+        (
+            (
+                "public",
+                "users",
+                "fk_users_parent",
+                ("parent_id",),
+                "public",
+                "users",
+                ("id",),
+                "a",
+            ),
+            "fk_users_parent on public.users (parent_id) -> public.users (id)",
+        ),
+        (
+            (
+                "public",
+                "tags",
+                "fk_tags_swapped",
+                ("a", "b"),
+                "public",
+                "users",
+                ("score", "id"),
+                "a",
+            ),
+            "fk_tags_swapped on public.tags (a, b) -> public.users (score, id)",
+        ),
+    ):
+        rc, _, err = run_case(foreign_keys=[*base_fks, new_fk])
+        assert rc == 1 and expected_fragment in err
+
+    # (b) NO ACTION ('a') or RESTRICT ('r') FK from an extra table (same/other schema) -> blocked.
+    for action in ("a", "r"):
+        rc, _, err = run_case(
+            columns=[*base_cols, ("audit", "events", "user_id", "integer", True, False)],
+            foreign_keys=[
+                *base_fks,
+                (
+                    "audit",
+                    "events",
+                    f"fk_events_user_{action}",
+                    ("user_id",),
+                    "public",
+                    "users",
+                    ("id",),
+                    action,
+                ),
+            ],
+        )
+        assert rc == 1
+        assert (
+            f"fk_events_user_{action} on audit.events referencing public.users blocks deletes"
+            in err
+        )
+
+    # --ignore-table skips FKs originating from the ignored extra table.
+    rc, payload, _ = run_case(
+        columns=[*base_cols, ("audit", "events", "user_id", "integer", True, False)],
+        foreign_keys=[
+            *base_fks,
+            ("audit", "events", "fk_events_user_a", ("user_id",), "public", "users", ("id",), "a"),
+        ],
+        extra_args=("--ignore-table", "audit.events"),
+    )
+    assert rc == 0 and payload["action"] == "skipped_compatible"
+
+    # (c) Dropped server default on NOT NULL column: server_default, serial PK, Identity, Computed.
+    for schema, table, col in (
+        ("public", "users", "role"),
+        ("public", "users", "id"),
+        ("public", "posts", "id"),
+        ("public", "posts", "title_len"),
+    ):
+        mutated = [
+            (s, t, c, typ, True, ext)
+            if (s, t, c) == (schema, table, col)
+            else (s, t, c, typ, n, ext)
+            for s, t, c, typ, n, ext in base_cols
+        ]
+        rc, _, err = run_case(columns=mutated)
+        assert rc == 1
+        assert f"dropped server default on NOT NULL column {schema}.{table}.{col}" in err
