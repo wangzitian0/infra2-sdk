@@ -190,6 +190,38 @@ WHERE i.indisunique
 ORDER BY n.nspname, t.relname, ic.relname;
 """
 
+_DB_FOREIGN_KEYS_SQL = f"""
+SELECT n.nspname,
+       c.relname,
+       k.conname,
+       ARRAY(
+           SELECT a.attname
+           FROM unnest(k.conkey) WITH ORDINALITY AS u(attnum, ord)
+           JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = u.attnum
+           ORDER BY u.ord
+       ) AS local_cols,
+       rn.nspname AS ref_schema,
+       rc.relname AS ref_table,
+       ARRAY(
+           SELECT ra.attname
+           FROM unnest(k.confkey) WITH ORDINALITY AS u(attnum, ord)
+           JOIN pg_attribute ra ON ra.attrelid = rc.oid AND ra.attnum = u.attnum
+           ORDER BY u.ord
+       ) AS ref_cols,
+       k.confdeltype::text AS on_delete
+FROM pg_constraint k
+JOIN pg_class c ON c.oid = k.conrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_class rc ON rc.oid = k.confrelid
+JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+WHERE k.contype = 'f'
+  AND c.relkind IN ('r', 'p')
+  AND {_USER_SCHEMA_SQL}
+  AND c.relname <> 'alembic_version'
+  AND NOT {_OWNED_BY_EXTENSION_SQL.format(catalog="pg_class", oid="c.oid")}
+ORDER BY n.nspname, c.relname, k.conname;
+"""
+
 _RELKIND_NAMES = {"r": "table", "p": "table", "v": "view", "m": "matview"}
 _KIND_LABELS = {
     "table": "table",
@@ -275,6 +307,38 @@ def _fetch_db_constraints(
         checks.setdefault(key, []).append((str(con_name), str(definition or "")))
 
     return unique_constraints, unique_indexes, checks
+
+
+_ForeignKeyRow = tuple[str, str, str, tuple[str, ...], str, str, tuple[str, ...], str]
+
+
+def _fetch_db_foreign_keys(cur: Any) -> list[_ForeignKeyRow]:
+    """Read live FOREIGN KEY constraints with resolved column names and ON DELETE action."""
+    cur.execute(_DB_FOREIGN_KEYS_SQL)
+    out: list[_ForeignKeyRow] = []
+    for (
+        schema_name,
+        table_name,
+        con_name,
+        local_cols,
+        ref_schema,
+        ref_table,
+        ref_cols,
+        on_delete,
+    ) in cur.fetchall():
+        out.append(
+            (
+                str(schema_name),
+                str(table_name),
+                str(con_name),
+                tuple(str(c) for c in (local_cols or ())),
+                str(ref_schema),
+                str(ref_table),
+                tuple(str(c) for c in (ref_cols or ())),
+                str(on_delete or ""),
+            )
+        )
+    return out
 
 
 _TYPE_ALIASES: dict[str, str] = {
@@ -575,7 +639,15 @@ def _compile_sa_expr(expr: Any, *, literal_binds: bool = False) -> str:
 
 
 class _TableCompatExpectation:
-    __slots__ = ("column_types", "nullable_columns", "unique_keys", "checks", "raw_checks")
+    __slots__ = (
+        "column_types",
+        "nullable_columns",
+        "columns_with_server_default",
+        "unique_keys",
+        "foreign_keys",
+        "checks",
+        "raw_checks",
+    )
 
     def __init__(
         self,
@@ -584,12 +656,67 @@ class _TableCompatExpectation:
         unique_keys: set[tuple[frozenset[str], bool, str]],
         checks: set[str],
         raw_checks: tuple[str, ...] = (),
+        columns_with_server_default: frozenset[str] = frozenset(),
+        foreign_keys: frozenset[tuple[tuple[str, ...], str, str, tuple[str, ...]]] = frozenset(),
     ) -> None:
         self.column_types = column_types
         self.nullable_columns = nullable_columns
+        self.columns_with_server_default = columns_with_server_default
         self.unique_keys = unique_keys
+        self.foreign_keys = foreign_keys
         self.checks = checks
         self.raw_checks = raw_checks
+
+
+def _has_pg_serial_default(table: Any, col: Any, col_type_raw: str) -> bool:
+    """Return True when SQLAlchemy compiles ``col`` to a PostgreSQL SERIAL/auto-increment column."""
+    if _parse_column_type(col_type_raw)[0] not in {"smallint", "integer", "bigint"}:
+        return False
+    if hasattr(table, "autoincrement_column"):
+        return getattr(table, "autoincrement_column", None) is col
+    if not getattr(col, "primary_key", False):
+        return False
+    if getattr(col, "autoincrement", "auto") in (False, "ignore_fk"):
+        return False
+    if getattr(col, "foreign_keys", ()):
+        return False
+    pk = getattr(table, "primary_key", None)
+    pk_cols = getattr(pk, "columns", ()) if pk is not None else ()
+    return len(pk_cols) <= 1
+
+
+def _parse_fk_element(
+    element: Any,
+    *,
+    table_schema: str,
+    default_schema: str,
+    metadata: Any,
+) -> tuple[str, str, str, str] | None:
+    """Extract lowercased ``(local_col, ref_schema, ref_table, ref_col)`` from a FK element."""
+    parent = getattr(element, "parent", None)
+    local_col = getattr(parent, "name", None)
+    target = getattr(element, "target_fullname", None)
+    if not local_col or not target:
+        return None
+    parts = str(target).split(".")
+    if len(parts) == 3:
+        ref_schema, ref_table, ref_col = parts
+    elif len(parts) == 2:
+        ref_table, ref_col = parts
+        meta_tables = getattr(metadata, "tables", None)
+        if isinstance(meta_tables, Mapping) and ref_table in meta_tables:
+            ref_obj_schema = getattr(meta_tables[ref_table], "schema", None)
+            ref_schema = str(ref_obj_schema or default_schema)
+        else:
+            ref_schema = table_schema
+    else:
+        return None
+    return (
+        str(local_col).lower(),
+        ref_schema.lower(),
+        ref_table.lower(),
+        ref_col.lower(),
+    )
 
 
 def _quote_ident(name: str) -> str:
@@ -688,7 +815,7 @@ def _canonicalize_checks_with_pg(
 def _extract_metadata_compat(
     metadata: Any, *, default_schema: str = "public"
 ) -> dict[tuple[str, str], _TableCompatExpectation]:
-    """Extract column types, nullability, unique keys, and CHECK expressions from metadata."""
+    """Extract column types, nullability, defaults, unique keys, FKs, and CHECKs from metadata."""
     out: dict[tuple[str, str], _TableCompatExpectation] = {}
     if metadata is None or not hasattr(metadata, "tables"):
         return out
@@ -697,15 +824,26 @@ def _extract_metadata_compat(
         table_name = str(getattr(table, "name", None) or str(table_key).rsplit(".", 1)[-1])
         column_types: dict[str, str] = {}
         nullable_columns: set[str] = set()
+        columns_with_server_default: set[str] = set()
         for col in table.columns:
             col_name = str(getattr(col, "name", None) or str(col))
-            column_types[col_name] = _compile_column_type(col.type, table_schema=schema_name)
+            col_type_raw = _compile_column_type(col.type, table_schema=schema_name)
+            column_types[col_name] = col_type_raw
             # Only flag columns whose metadata explicitly declares nullable=True (avoids false
             # positives on minimal test stubs that omit the attribute altogether).
-            if getattr(col, "nullable", None) is True:
+            col_nullable = getattr(col, "nullable", None)
+            if col_nullable is True:
                 nullable_columns.add(col_name)
+            elif (
+                getattr(col, "server_default", None) is not None
+                or getattr(col, "identity", None) is not None
+                or getattr(col, "computed", None) is not None
+                or _has_pg_serial_default(table, col, col_type_raw)
+            ):
+                columns_with_server_default.add(col_name)
 
         unique_keys: set[tuple[frozenset[str], bool, str]] = set()
+        foreign_keys: set[tuple[tuple[str, ...], str, str, tuple[str, ...]]] = set()
         checks: set[str] = set()
         raw_checks: list[str] = []
         for constraint in getattr(table, "constraints", ()):
@@ -720,6 +858,36 @@ def _extract_metadata_compat(
                     nnd = bool(pg_opts.get("nulls_not_distinct"))
                 if cols:
                     unique_keys.add((cols, nnd, ""))
+            elif cname == "ForeignKeyConstraint":
+                local_cols: list[str] = []
+                ref_cols: list[str] = []
+                ref_schemas: set[str] = set()
+                ref_tables: set[str] = set()
+                valid = True
+                for element in getattr(constraint, "elements", ()):
+                    parsed = _parse_fk_element(
+                        element,
+                        table_schema=schema_name,
+                        default_schema=default_schema,
+                        metadata=metadata,
+                    )
+                    if parsed is None:
+                        valid = False
+                        break
+                    local_col, ref_schema, ref_table, ref_col = parsed
+                    local_cols.append(local_col)
+                    ref_schemas.add(ref_schema)
+                    ref_tables.add(ref_table)
+                    ref_cols.append(ref_col)
+                if valid and local_cols and len(ref_schemas) == 1 and len(ref_tables) == 1:
+                    foreign_keys.add(
+                        (
+                            tuple(local_cols),
+                            next(iter(ref_schemas)),
+                            next(iter(ref_tables)),
+                            tuple(ref_cols),
+                        )
+                    )
             elif cname == "CheckConstraint":
                 sqltext = getattr(constraint, "sqltext", None)
                 if sqltext is not None:
@@ -759,7 +927,9 @@ def _extract_metadata_compat(
         out[(schema_name, table_name)] = _TableCompatExpectation(
             column_types=column_types,
             nullable_columns=nullable_columns,
+            columns_with_server_default=frozenset(columns_with_server_default),
             unique_keys=unique_keys,
+            foreign_keys=frozenset(foreign_keys),
             checks=checks,
             raw_checks=tuple(raw_checks),
         )
@@ -1417,8 +1587,10 @@ def check_schema(
         unique_constraints: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str]]] = {}
         unique_indexes: dict[tuple[str, str], list[tuple[str, tuple[str, ...], str, str]]] = {}
         checks: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        foreign_keys: list[_ForeignKeyRow] = []
         if assume_no_pending_migration:
             unique_constraints, unique_indexes, checks = _fetch_db_constraints(cur)
+            foreign_keys = _fetch_db_foreign_keys(cur)
         pending = (
             False
             if assume_no_pending_migration
@@ -1438,6 +1610,7 @@ def check_schema(
             unique_constraints,
             unique_indexes,
             checks,
+            foreign_keys,
             pending,
             catalog,
         )
@@ -1451,6 +1624,7 @@ def check_schema(
         live_unique_constraints,
         live_unique_indexes,
         live_checks,
+        live_foreign_keys,
         pending,
         catalog,
     ) = _read_database(database_url, connect_timeout, read)
@@ -1528,9 +1702,11 @@ def check_schema(
     ]
     if assume_no_pending_migration and target_tables:
         declared = {key: cols for key, cols in target_tables.items() if key not in ignored}
+        declared_model_tables = set(declared) & set(scoped_live_tables)
+        declared_model_lower = {(s.lower(), t.lower()) for s, t in declared_model_tables}
         pending_checks_by_table: dict[tuple[str, str], tuple[str, ...]] = {}
         unmatched_checks_by_table: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
-        for table_key in sorted(set(declared) & set(scoped_live_tables)):
+        for table_key in sorted(declared_model_tables):
             compat = compat_by_table.get(table_key)
             if compat is None:
                 continue
@@ -1550,6 +1726,19 @@ def check_schema(
                     extra_breaks_code.append(
                         f"column {schema_name}.{table_name}.{cname} changed from nullable "
                         "to NOT NULL without default"
+                    )
+                if (
+                    cname in compat.columns_with_server_default
+                    and (
+                        schema_name,
+                        table_name,
+                        cname,
+                    )
+                    in needs_value
+                ):
+                    extra_breaks_code.append(
+                        f"dropped server default on NOT NULL column "
+                        f"{schema_name}.{table_name}.{cname}"
                     )
             for con_name, col_names, definition in live_unique_constraints.get(table_key, ()):
                 ukey = (
@@ -1611,6 +1800,41 @@ def check_schema(
                     extra_breaks_code.append(
                         f"CHECK constraint {con_name} on {schema_name}.{table_name} ({definition})"
                     )
+        for (
+            schema_name,
+            table_name,
+            con_name,
+            local_cols,
+            ref_schema,
+            ref_table,
+            ref_cols,
+            on_delete,
+        ) in live_foreign_keys:
+            if (schema_name, table_name) in ignored:
+                continue
+            if (schema_name, table_name) in declared_model_tables:
+                compat = compat_by_table.get((schema_name, table_name))
+                if compat is None:
+                    continue
+                fkey = (
+                    tuple(c.lower() for c in local_cols),
+                    ref_schema.lower(),
+                    ref_table.lower(),
+                    tuple(c.lower() for c in ref_cols),
+                )
+                if fkey not in compat.foreign_keys:
+                    extra_breaks_code.append(
+                        f"FOREIGN KEY constraint {con_name} on {schema_name}.{table_name} "
+                        f"({', '.join(local_cols)}) -> {ref_schema}.{ref_table} "
+                        f"({', '.join(ref_cols)})"
+                    )
+            elif (ref_schema.lower(), ref_table.lower()) in declared_model_lower and (
+                on_delete in ("a", "r")
+            ):
+                extra_breaks_code.append(
+                    f"FOREIGN KEY constraint {con_name} on {schema_name}.{table_name} "
+                    f"referencing {ref_schema}.{ref_table} blocks deletes"
+                )
     missing_enums: list[str] = []
     for diff in enum_diffs:
         label = f"enum {diff.schema_name}.{diff.name}"
@@ -1639,7 +1863,14 @@ def check_schema(
     )
     checked = ("tables", "columns", "enum_labels") if compares_schema else ()
     if assume_no_pending_migration and compares_schema:
-        checked = (*checked, "column_types", "nullability", "constraints")
+        checked = (
+            *checked,
+            "column_types",
+            "nullability",
+            "constraints",
+            "foreign_keys",
+            "server_defaults",
+        )
     catalog_lost: tuple[str, ...] = ()
     catalog_review: tuple[str, ...] = ()
     if against is not None and catalog is not None:

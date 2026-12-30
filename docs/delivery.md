@@ -114,23 +114,27 @@ survive rollback or manual pinning against a database that already ran a newer a
     `bool` / `boolean`, `timestamptz` / `timestamp with time zone`, `numeric(p,s)`) and narrowed
     string or numeric lengths (widened `varchar(N)` -> `varchar(M)` / `text` is allowed);
   - nullable columns changed to `NOT NULL` without a default, identity, or generated expression;
+  - dropped server defaults (including serial integer primary key, identity, and generated
+    expression defaults) on `NOT NULL` columns;
   - extra `UNIQUE` constraints, standalone unique indexes (including partial/expression unique
     indexes; non-unique indexes and primary keys are ignored), and `CHECK` constraints
     (PostgreSQL auto-generated `<table>_<col>_not_null` checks on already non-nullable columns are
     ignored; matching uses columns and normalized expressions rather than auto-generated names,
     and falls back to deparsing unmatched declared `CHECK` expressions via PostgreSQL itself in a
     rolled-back `pg_temp` savepoint when permitted — read-only or restricted roles gracefully skip
-    that step).
+    that step);
+  - new `FOREIGN KEY` constraints on model tables, and `NO ACTION` / `RESTRICT` foreign keys from
+    extra (non-model) tables referencing model tables (`ON DELETE CASCADE` and `ON DELETE SET NULL`
+    foreign keys from additive child tables such as `api_keys` are allowed).
   - All checks pass: logs the unknown compatible revision(s), skips the upgrade, and exits `0`.
   - Any check fails: exits `1` without upgrading and names the offending table, column,
     constraint, index, or enum.
   - Missing `--metadata`, missing `--alembic-config`, missing `DATABASE_URL`, or connection/import
     errors fail closed with exit `3`.
-- Not seen by `start-schema`: triggers (including a trigger that raises), row-level security
-  policies, function/procedure bodies, cross-table invariants (including a new foreign key or a new
-  exclusion constraint), a dropped server default on a `NOT NULL` column, semantic drift in complex
-  expression or partial index predicates that differ syntactically from SQLAlchemy metadata, and
-  runtime behavior on existing rows.
+- Not seen by `start-schema`: triggers (including a trigger that raises), exclusion constraints,
+  row-level security policies, function/procedure bodies, semantic drift in complex expression or
+  partial index predicates that differ syntactically from SQLAlchemy metadata, and runtime
+  behavior on existing rows.
 
 - Component targets (`--component name=https://.../version.json`) ending in `.json` are probed directly
   and accept pure version manifests containing expected identity fields (`version`, `git_sha`, `image_digest`)
