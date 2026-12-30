@@ -34,7 +34,13 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, StrictInt
 
-from infra2_sdk._core import ContractModel, ProbeResult, RuntimeEnvKey, redact_value, require_optional
+from infra2_sdk._core import (
+    ContractModel,
+    ProbeResult,
+    RuntimeEnvKey,
+    redact_value,
+    require_optional,
+)
 from infra2_sdk.http import KeyedRateLimiter
 from infra2_sdk.storage import Postgres, Redis, unavailable_store
 
@@ -885,8 +891,7 @@ def _build(
             body = f"Use this link to verify your email address:\n\n{link}\n"
             event_name = "verify_mail_sent"
         try:
-            await asyncio.to_thread(
-                notifier.send,
+            await notifier.send(
                 mail_tag,
                 subject,
                 body,
@@ -1004,17 +1009,35 @@ def _build(
 
     class Accounts(users.UUIDIDMixin, users.BaseUserManager):
         # Derived from AUTH_TOKEN_SECRET when set so library tokens survive restarts/replicas;
-        # otherwise a process secret keeps them unusable unless overridden in `hooks`.
+        # empty otherwise so callers cannot fall back to a throwaway per-process secret.
         reset_password_token_secret = (
             _derive_library_secret(configured_secret, b"reset-password")
             if configured_secret
-            else secrets.token_urlsafe(32)
+            else ""
         )
         verification_token_secret = (
-            _derive_library_secret(configured_secret, b"verify-email")
-            if configured_secret
-            else secrets.token_urlsafe(32)
+            _derive_library_secret(configured_secret, b"verify-email") if configured_secret else ""
         )
+
+        async def forgot_password(self, user: Any, request: Any = None) -> None:
+            if not self.reset_password_token_secret:
+                raise RuntimeError("AUTH_TOKEN_SECRET is not configured")
+            await super().forgot_password(user, request)
+
+        async def reset_password(self, token: str, password: str, request: Any = None) -> Any:
+            if not self.reset_password_token_secret:
+                raise RuntimeError("AUTH_TOKEN_SECRET is not configured")
+            return await super().reset_password(token, password, request)
+
+        async def request_verify(self, user: Any, request: Any = None) -> None:
+            if not self.verification_token_secret:
+                raise RuntimeError("AUTH_TOKEN_SECRET is not configured")
+            await super().request_verify(user, request)
+
+        async def verify(self, token: str, request: Any = None) -> Any:
+            if not self.verification_token_secret:
+                raise RuntimeError("AUTH_TOKEN_SECRET is not configured")
+            return await super().verify(token, request)
 
         def __init__(
             self,

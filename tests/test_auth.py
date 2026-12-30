@@ -2362,6 +2362,26 @@ def test_account_mail_routes_absent_without_all_three_settings(stores: Stores) -
                     )
 
 
+def test_library_token_routes_refuse_without_token_secret(stores: Stores) -> None:
+    """No throwaway per-process secret is generated when AUTH_TOKEN_SECRET is unset."""
+    auth = _auth(stores)
+    app = _app(stores, auth)
+    app.include_router(auth.library.get_reset_password_router(), prefix="/api/users")
+    app.include_router(auth.library.get_verify_router(AuthUser), prefix="/api/users")
+    with _browser(app) as client:
+        _register(client)
+        with pytest.raises(RuntimeError, match="AUTH_TOKEN_SECRET"):
+            client.post("/api/users/forgot-password", json={"email": ACCOUNT["email"]})
+        with pytest.raises(RuntimeError, match="AUTH_TOKEN_SECRET"):
+            client.post(
+                "/api/users/reset-password", json={"token": "x", "password": "a new secret"}
+            )
+        with pytest.raises(RuntimeError, match="AUTH_TOKEN_SECRET"):
+            client.post("/api/users/request-verify-token", json={"email": ACCOUNT["email"]})
+        with pytest.raises(RuntimeError, match="AUTH_TOKEN_SECRET"):
+            client.post("/api/users/verify", json={"token": "x"})
+
+
 def test_require_verified_refuses_startup_without_mail_config(stores: Stores) -> None:
     from infra2_sdk.notify import Notify
 
@@ -2408,7 +2428,6 @@ def test_public_url_and_path_validation(stores: Stores) -> None:
 def test_password_reset_flow_revokes_sessions_bearer_and_api_keys_and_ignores_host(
     stores: Stores,
 ) -> None:
-    _enable_api_keys_table(stores)
     with _mail_standin() as (smtp_port, http_url):
         notifier = _make_mail_notifier(smtp_port)
         app, _auth_obj = _api_key_app(
@@ -2777,7 +2796,6 @@ def test_account_mails_configured_from_shared_env_vars(
 
 
 def test_current_api_key_refuses_unverified_user_when_require_verified(stores: Stores) -> None:
-    _enable_api_keys_table(stores)
     with _mail_standin() as (smtp_port, http_url):
         notifier = _make_mail_notifier(smtp_port)
         # First register & mint a key while require_verified is False (unverified account).

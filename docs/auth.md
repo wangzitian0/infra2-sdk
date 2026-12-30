@@ -124,7 +124,7 @@ Without all three, those routes are absent and nothing else changes.
 - **Constant-time answers and per-account limits:** `POST /forgot-password` and
   `POST /request-verify-token` respond `202` with `{"detail": "Accepted"}` **before** checking
   Redis or Postgres, then normalize the email, enforce `mail_limit` per normalized email across all
-  caller IPs, look up the account, and send mail via `Notify.send` in a worker thread only to the
+  caller IPs, look up the account, and send mail asynchronously via `await Notify.send` only to the
   account's stored email. `POST /register` also dispatches a verification mail off-loop when
   account mails are enabled.
 - **Optional `jobs` integration (no hard dependency):** pass `mail_dispatch(kind, user_id)` to
@@ -133,12 +133,30 @@ Without all three, those routes are absent and nothing else changes.
   calls `await auth.send_account_mail(kind, user_id)` to mint the token and send the mail.
 - **Enabling `require_verified=True`:** startup raises `ValueError` unless `APP_PUBLIC_URL`,
   `AUTH_TOKEN_SECRET`, and a mail channel are all configured. Unverified accounts are refused on
-  `POST /login` and `POST /bearer/login` (`400`, `LOGIN_USER_NOT_VERIFIED`) and on `current_user`
-  (`403`). Before turning `require_verified=True` on for an App with existing accounts (which are
-  unverified by default), mark them verified in Postgres:
+  `POST /login` and `POST /bearer/login` (`400`, `LOGIN_USER_NOT_VERIFIED`), on `current_user`
+  (`403`), and on `current_api_key` (`403`, `EMAIL_NOT_VERIFIED`). Operator `create` marks new
+  accounts verified when `require_verified=True`, and `python -m infra2_sdk.auth module:auth verify
+  --email ...` verifies an existing account. Before turning `require_verified=True` on for an App
+  with existing accounts (which are unverified by default), mark them verified in Postgres:
 
 ```sql
 UPDATE users SET is_verified = true WHERE NOT is_verified;
+```
+
+```python
+import os
+from infra2_sdk.auth import Auth
+from infra2_sdk.notify import Notify
+
+# Requires APP_PUBLIC_URL, AUTH_TOKEN_SECRET (>= 32 chars), and a mail channel in NOTIFY_URLS.
+notifier = Notify.from_env()
+auth = Auth.from_env(
+    key_prefix=lambda: "app:auth:",
+    public_url=lambda: os.environ["APP_PUBLIC_URL"],
+    token_secret=lambda: os.environ["AUTH_TOKEN_SECRET"],
+    notify=lambda: notifier,
+    require_verified=True,
+)
 ```
 
 ## The table
