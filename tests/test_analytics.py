@@ -449,3 +449,127 @@ def test_sensitive_keys_drops_caller_keys_and_always_drops_secrets_and_emails() 
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_delivery_failure_logs_rate_limited_warning_without_event_data(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """First failed send and at most one per 300 s emits WARNING with status/error type only."""
+    clock = [0.01]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+
+    class _RejectHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            self.send_response(401)
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RejectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}/api"
+    forbidden = (
+        "unique_evt_name",
+        "pro_unique_marker",
+        "a@b.com",
+        "user_unique_id",
+        "cid_unique_secret",
+    )
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="infra2_sdk.analytics"):
+            assert (
+                track_event(
+                    "unique_evt_name",
+                    {"plan": "pro_unique_marker", "email": "a@b.com"},
+                    profile_id="user_unique_id",
+                    client_id="cid_unique_secret",
+                    api_url=base_url,
+                    background=False,
+                )
+                is False
+            )
+            first_warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+            assert len(first_warnings) == 1
+            msg = first_warnings[0].getMessage()
+            assert "HTTP 401" in msg
+            for marker in forbidden:
+                assert marker not in msg
+
+            # Three more failures within the interval emit no additional WARNINGs.
+            for delta in (0.0, 10.0, 200.0):
+                clock[0] = 0.01 + delta
+                assert (
+                    track_event(
+                        "unique_evt_name",
+                        {"plan": "pro_unique_marker", "email": "a@b.com"},
+                        profile_id="user_unique_id",
+                        client_id="cid_unique_secret",
+                        api_url=base_url,
+                        background=False,
+                    )
+                    is False
+                )
+            assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    # Advancing past the 300 s interval emits one WARNING for the connection failure.
+    clock[0] = 301.01
+    with caplog.at_level(logging.WARNING, logger="infra2_sdk.analytics"):
+        assert (
+            track_event(
+                "unique_evt_name",
+                {"plan": "pro_unique_marker", "email": "a@b.com"},
+                profile_id="user_unique_id",
+                client_id="cid_unique_secret",
+                api_url=base_url,
+                timeout_seconds=0.5,
+                background=False,
+            )
+            is False
+        )
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    conn_msg = warnings[-1].getMessage()
+    assert "URLError" in conn_msg
+    for marker in forbidden:
+        assert marker not in conn_msg
+
+    # Non-2xx response returned without raising HTTPError also warns after interval.
+    class _NonOkResponse:
+        status = 429
+
+        def __enter__(self) -> _NonOkResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    clock[0] = 602.01
+    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: _NonOkResponse())
+    with caplog.at_level(logging.WARNING, logger="infra2_sdk.analytics"):
+        assert (
+            track_event(
+                "unique_evt_name",
+                {"plan": "pro_unique_marker", "email": "a@b.com"},
+                profile_id="user_unique_id",
+                client_id="cid_unique_secret",
+                api_url=base_url,
+                background=False,
+            )
+            is False
+        )
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 3
+    status_msg = warnings[-1].getMessage()
+    assert "HTTP 429" in status_msg
+    for marker in forbidden:
+        assert marker not in status_msg
