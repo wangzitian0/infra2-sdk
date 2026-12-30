@@ -226,6 +226,8 @@ async def _run_sync_in_daemon_thread(
     def _set_result(value: Any) -> None:
         if not future.done():
             future.set_result(value)
+        elif inspect.iscoroutine(value):
+            value.close()
 
     def _set_exception(exc: BaseException) -> None:
         if not future.done():
@@ -239,9 +241,13 @@ async def _run_sync_in_daemon_thread(
                 with suppress(RuntimeError):
                     loop.call_soon_threadsafe(_set_exception, exc)
         else:
+            delivered = False
             if not loop.is_closed():
                 with suppress(RuntimeError):
                     loop.call_soon_threadsafe(_set_result, result)
+                    delivered = True
+            if not delivered and inspect.iscoroutine(result):
+                result.close()
 
     thread = threading.Thread(
         target=_target,
