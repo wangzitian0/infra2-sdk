@@ -192,6 +192,8 @@ class RuntimeEnvKey(StrEnum):
     PREFECT_API_URL = "PREFECT_API_URL"
     JOBS_QUEUE = "JOBS_QUEUE"
     NOTIFY_URLS = "NOTIFY_URLS"
+    APP_PUBLIC_URL = "APP_PUBLIC_URL"
+    AUTH_TOKEN_SECRET = "AUTH_TOKEN_SECRET"
 
 
 _LOCAL_DEV_VALUES = frozenset({"dev", "development", "local", "local_dev"})

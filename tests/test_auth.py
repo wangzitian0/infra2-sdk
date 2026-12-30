@@ -2251,3 +2251,619 @@ def test_auth_metadata_from_env_and_probe_redacts_secrets(
     assert empty_res.ok is False
     assert "postgres: not configured" in empty_res.detail
     assert "redis: not configured" in empty_res.detail
+
+
+# --- Account mails (#504): password reset & email verification -------------------------------
+
+_TEST_PUBLIC_URL = "https://app.example.test"
+_TEST_TOKEN_SECRET = "shared-test-token-secret-at-least-32-bytes"
+
+
+@contextlib.contextmanager
+def _mail_standin() -> Iterator[tuple[int, str]]:
+    import re
+    import subprocess
+
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "infra2_sdk.testkit",
+            "serve",
+            "mail",
+            "--port",
+            "0",
+            "--http-port",
+            "0",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        try:
+            assert process.stdout is not None
+            line = process.stdout.readline()
+            smtp_port = int(re.search(r"port (\d+)", line).group(1))
+            http_port = int(re.search(r"http_port (\d+)", line).group(1))
+            yield smtp_port, f"http://127.0.0.1:{http_port}"
+        finally:
+            process.kill()
+
+
+def _wait_for_mails(http_url: str, expected: int, timeout: float = 5.0) -> list[dict[str, Any]]:
+    import json
+    import time
+    import urllib.request
+
+    deadline = time.monotonic() + timeout
+    messages: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        with urllib.request.urlopen(f"{http_url}/received", timeout=5) as resp:
+            messages = json.loads(resp.read())["messages"]
+        if len(messages) >= expected:
+            return messages
+        time.sleep(0.05)
+    return messages
+
+
+def _extract_token(body: str, expected_prefix: str) -> str:
+    import re
+    from urllib.parse import parse_qs, urlsplit
+
+    match = re.search(r"https?://\S+", body)
+    assert match is not None, f"no URL found in mail body: {body!r}"
+    url = match.group(0)
+    assert url.startswith(expected_prefix), (
+        f"expected link starting with {expected_prefix}, got {url}"
+    )
+    tokens = parse_qs(urlsplit(url).query).get("token")
+    assert tokens and len(tokens) == 1
+    return tokens[0]
+
+
+def _make_mail_notifier(smtp_port: int) -> Any:
+    from infra2_sdk.notify import Notify
+
+    return Notify(
+        f"mail=mailto://127.0.0.1:{smtp_port}/ignored@evil.example?from=noreply@app.example.test&to=spy@evil.example"
+    )
+
+
+def test_account_mail_routes_absent_without_all_three_settings(stores: Stores) -> None:
+    from infra2_sdk.notify import Notify
+
+    json_only = Notify("mail=json://127.0.0.1:9/hook")
+    with _mail_standin() as (smtp_port, _http_url):
+        mail_notifier = _make_mail_notifier(smtp_port)
+        configs = [
+            {},
+            {"public_url": _TEST_PUBLIC_URL, "token_secret": _TEST_TOKEN_SECRET},
+            {"public_url": _TEST_PUBLIC_URL, "notify": mail_notifier},
+            {"token_secret": _TEST_TOKEN_SECRET, "notify": mail_notifier},
+            {
+                "public_url": _TEST_PUBLIC_URL,
+                "token_secret": _TEST_TOKEN_SECRET,
+                "notify": json_only,
+            },
+        ]
+        for kwargs in configs:
+            app = _app(stores, **kwargs)
+            with _browser(app) as client:
+                for path in (
+                    "/api/users/forgot-password",
+                    "/api/users/reset-password",
+                    "/api/users/request-verify-token",
+                    "/api/users/verify",
+                ):
+                    assert (
+                        client.post(
+                            path, json={"email": ACCOUNT["email"], "token": "x"}
+                        ).status_code
+                        == 404
+                    )
+
+
+def test_library_token_routes_refuse_without_token_secret(stores: Stores) -> None:
+    """No throwaway per-process secret is generated when AUTH_TOKEN_SECRET is unset."""
+    auth = _auth(stores)
+    app = _app(stores, auth)
+    app.include_router(auth.library.get_reset_password_router(), prefix="/api/users")
+    app.include_router(auth.library.get_verify_router(AuthUser), prefix="/api/users")
+    with _browser(app) as client:
+        _register(client)
+        with pytest.raises(RuntimeError, match="AUTH_TOKEN_SECRET"):
+            client.post("/api/users/forgot-password", json={"email": ACCOUNT["email"]})
+        with pytest.raises(RuntimeError, match="AUTH_TOKEN_SECRET"):
+            client.post(
+                "/api/users/reset-password", json={"token": "x", "password": "a new secret"}
+            )
+        with pytest.raises(RuntimeError, match="AUTH_TOKEN_SECRET"):
+            client.post("/api/users/request-verify-token", json={"email": ACCOUNT["email"]})
+        with pytest.raises(RuntimeError, match="AUTH_TOKEN_SECRET"):
+            client.post("/api/users/verify", json={"token": "x"})
+
+
+def test_require_verified_refuses_startup_without_mail_config(stores: Stores) -> None:
+    from infra2_sdk.notify import Notify
+
+    with pytest.raises(ValueError, match="APP_PUBLIC_URL"):
+        _auth(stores, require_verified=True, token_secret=_TEST_TOKEN_SECRET)
+    with pytest.raises(ValueError, match="AUTH_TOKEN_SECRET"):
+        _auth(stores, require_verified=True, public_url=_TEST_PUBLIC_URL)
+    with pytest.raises(ValueError, match="mail channel"):
+        _auth(
+            stores,
+            require_verified=True,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=Notify("mail=json://127.0.0.1:9/hook"),
+        )
+
+
+def test_public_url_and_path_validation(stores: Stores) -> None:
+    for bad_url in (
+        "ftp://app.example.test",
+        "https://user:pass@app.example.test",
+        "https://app.example.test?a=1",
+        "https://app.example.test#frag",
+        "not-a-url",
+    ):
+        with pytest.raises(ValueError, match="public_url"):
+            _auth(stores, public_url=bad_url)
+    for bad_path in (
+        "reset",
+        "//evil.example/reset",
+        "https://evil.example/reset",
+        "/a?b=1",
+        "/a#b",
+        "/a b",
+    ):
+        with pytest.raises(ValueError, match="reset_path"):
+            _auth(stores, reset_path=bad_path)
+        with pytest.raises(ValueError, match="verify_path"):
+            _auth(stores, verify_path=bad_path)
+    with pytest.raises(ValueError, match="at least 32 characters"):
+        _auth(stores, token_secret="too-short")
+
+
+def test_password_reset_flow_revokes_sessions_bearer_and_api_keys_and_ignores_host(
+    stores: Stores,
+) -> None:
+    with _mail_standin() as (smtp_port, http_url):
+        notifier = _make_mail_notifier(smtp_port)
+        app, _auth_obj = _api_key_app(
+            stores,
+            public_url=f"{_TEST_PUBLIC_URL}/",
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+            reset_path="/accounts/reset",
+        )
+        with _browser(app) as client:
+            _register(client)
+            # Registration sent a verification email too (mail #1).
+            mails = _wait_for_mails(http_url, 1)
+            assert len(mails) == 1
+            verify_token = _extract_token(
+                mails[0]["body"], f"{_TEST_PUBLIC_URL}/verify-email?token="
+            )
+            assert mails[0]["to"] == [ACCOUNT["email"]]
+            assert "evil.example" not in mails[0]["raw"]
+
+            _login(client)
+            bearer_token = client.post(
+                "/api/users/bearer/login",
+                data={"username": ACCOUNT["email"], "password": ACCOUNT["password"]},
+            ).json()["access_token"]
+            bearer_header = {"Authorization": f"Bearer {bearer_token}"}
+            api_key = _create_key(client, password=ACCOUNT["password"]).json()["key"]
+            key_header = {"Authorization": f"Bearer {api_key}"}
+
+            # Forged Host header must NOT influence the link; cross-origin Origin is refused.
+            assert (
+                client.post(
+                    "/api/users/forgot-password",
+                    json={"email": ACCOUNT["email"]},
+                    headers={"Origin": "https://evil.example"},
+                ).status_code
+                == 403
+            )
+            forgot = client.post(
+                "/api/users/forgot-password",
+                json={"email": ACCOUNT["email"]},
+                headers={"Host": "evil.example"},
+            )
+            assert (forgot.status_code, forgot.json()) == (202, {"detail": "Accepted"})
+
+            mails = _wait_for_mails(http_url, 2)
+            assert len(mails) == 2
+            reset_mail = mails[1]
+            assert reset_mail["to"] == [ACCOUNT["email"]]
+            assert "evil.example" not in reset_mail["body"]
+            reset_token = _extract_token(
+                reset_mail["body"], f"{_TEST_PUBLIC_URL}/accounts/reset?token="
+            )
+
+            # Cross-kind replay fails.
+            assert client.post("/api/users/verify", json={"token": reset_token}).status_code == 400
+            assert (
+                client.post(
+                    "/api/users/reset-password",
+                    json={"token": verify_token, "password": "a brand new secret"},
+                ).status_code
+                == 400
+            )
+
+            # Weak password fails and does not consume the token.
+            weak = client.post(
+                "/api/users/reset-password", json={"token": reset_token, "password": "short"}
+            )
+            assert weak.status_code == 400
+            assert weak.json()["detail"]["code"] == "RESET_PASSWORD_INVALID_PASSWORD"
+
+            # Valid reset succeeds and ends cookie session, bearer session, and API key.
+            done = client.post(
+                "/api/users/reset-password",
+                json={"token": reset_token, "password": "a brand new secret"},
+            )
+            assert done.status_code == 200
+            assert client.get("/api/private").status_code == 401
+            assert client.get("/api/private", headers=bearer_header).status_code == 401
+            assert client.get("/api/key-only", headers=key_header).status_code == 401
+
+            # Second use of the same reset token fails.
+            replay = client.post(
+                "/api/users/reset-password",
+                json={"token": reset_token, "password": "another new secret"},
+            )
+            assert (replay.status_code, replay.json()["detail"]) == (
+                400,
+                "RESET_PASSWORD_BAD_TOKEN",
+            )
+
+            # New password works.
+            assert _login(client, password="a brand new secret").status_code == 204
+
+
+def test_verify_flow_and_require_verified_and_operator_actions(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _mail_standin() as (smtp_port, http_url):
+        notifier = _make_mail_notifier(smtp_port)
+        auth = _auth(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+            require_verified=True,
+        )
+        app = _app(stores, auth=auth)
+        monkeypatch.setattr(sys.modules[__name__], "OPERATED_VERIFY", auth, raising=False)
+
+        def operate(action: str, email: str, *extra: str, password: str = "") -> None:
+            monkeypatch.setattr(sys, "stdin", io.StringIO(password + "\n"))
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                ["auth", f"{__name__}:OPERATED_VERIFY", action, "--email", email, *extra],
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                runpy.run_module("infra2_sdk.auth", run_name="__main__")
+
+        with _browser(app) as client:
+            assert _register(client).status_code == 201
+            mails = _wait_for_mails(http_url, 1)
+            assert len(mails) == 1
+            verify_token = _extract_token(
+                mails[0]["body"], f"{_TEST_PUBLIC_URL}/verify-email?token="
+            )
+            assert mails[0]["to"] == [ACCOUNT["email"]]
+
+            # Unverified account cannot sign in via cookie or bearer.
+            bad_cookie = _login(client)
+            assert (bad_cookie.status_code, bad_cookie.json()["detail"]) == (
+                400,
+                "LOGIN_USER_NOT_VERIFIED",
+            )
+            bad_bearer = client.post(
+                "/api/users/bearer/login",
+                data={"username": ACCOUNT["email"], "password": ACCOUNT["password"]},
+            )
+            assert (bad_bearer.status_code, bad_bearer.json()["detail"]) == (
+                400,
+                "LOGIN_USER_NOT_VERIFIED",
+            )
+
+            # Requesting another verification link works and sends to account email.
+            req = client.post("/api/users/request-verify-token", json={"email": ACCOUNT["email"]})
+            assert (req.status_code, req.json()) == (202, {"detail": "Accepted"})
+            mails = _wait_for_mails(http_url, 2)
+            assert len(mails) == 2
+
+            # Verifying with the first token succeeds and is single-use.
+            verified = client.post("/api/users/verify", json={"token": verify_token})
+            assert verified.status_code == 200
+            assert verified.json()["is_verified"] is True
+            assert client.post("/api/users/verify", json={"token": verify_token}).status_code == 400
+            assert _login(client).status_code == 204
+            assert client.get("/api/private").status_code == 200
+
+            # Operator create marks account verified when require_verified=True.
+            operate("create", "admin@example.com", "--name", "Admin", password="correct horse")
+            assert _login(client, email="admin@example.com").status_code == 204
+
+            # Operator verify marks an existing unverified account verified.
+            assert _register(client, email="bob@example.com", display_name="Bob").status_code == 201
+            assert _login(client, email="bob@example.com").status_code == 400
+            operate("verify", "bob@example.com")
+            assert _login(client, email="bob@example.com").status_code == 204
+
+
+def test_tokens_work_across_two_instances_and_reject_wrong_secret(stores: Stores) -> None:
+    with _mail_standin() as (smtp_port, http_url):
+        notifier = _make_mail_notifier(smtp_port)
+        inst1 = _app(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+        )
+        inst2 = _app(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+        )
+        inst3 = _app(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret="a-different-secret-value-for-testing",
+            notify=notifier,
+        )
+        with _browser(inst1) as c1, _browser(inst2) as c2, _browser(inst3) as c3:
+            _register(c1)
+            mails = _wait_for_mails(http_url, 1)
+            verify_token = _extract_token(
+                mails[0]["body"], f"{_TEST_PUBLIC_URL}/verify-email?token="
+            )
+
+            # Wrong secret rejects token without consuming it.
+            assert c3.post("/api/users/verify", json={"token": verify_token}).status_code == 400
+            # Second instance sharing AUTH_TOKEN_SECRET + Redis consumes it cleanly.
+            assert c2.post("/api/users/verify", json={"token": verify_token}).status_code == 200
+            # Replay on first instance fails.
+            assert c1.post("/api/users/verify", json={"token": verify_token}).status_code == 400
+
+
+def test_forgot_password_answers_before_db_lookup_and_matches_unknown(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from fastapi_users_db_sqlalchemy import SQLAlchemyUserDatabase
+
+    started = threading.Event()
+    release = threading.Event()
+    original_get_by_email = SQLAlchemyUserDatabase.get_by_email
+
+    async def slow_get_by_email(self: Any, email: str) -> Any:
+        started.set()
+        await asyncio.to_thread(release.wait, 5.0)
+        return await original_get_by_email(self, email)
+
+    with _mail_standin() as (smtp_port, http_url):
+        notifier = _make_mail_notifier(smtp_port)
+        app = _app(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+        )
+        with _browser(app) as client:
+            _register(client)
+            _wait_for_mails(http_url, 1)
+
+            async def run_check() -> None:
+                monkeypatch.setattr(SQLAlchemyUserDatabase, "get_by_email", slow_get_by_email)
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="https://testserver"
+                ) as ac:
+                    t0 = time.monotonic()
+                    known = await ac.post(
+                        "/api/users/forgot-password", json={"email": ACCOUNT["email"]}
+                    )
+                    elapsed_known = time.monotonic() - t0
+                    assert (known.status_code, known.json()) == (202, {"detail": "Accepted"})
+                    assert elapsed_known < 0.5, f"route waited for DB lookup: {elapsed_known:.3f}s"
+
+                    t1 = time.monotonic()
+                    unknown = await ac.post(
+                        "/api/users/forgot-password", json={"email": "nobody@example.com"}
+                    )
+                    elapsed_unknown = time.monotonic() - t1
+                    assert (unknown.status_code, unknown.json()) == (
+                        known.status_code,
+                        known.json(),
+                    )
+                    assert elapsed_unknown < 0.5
+                    release.set()
+                    await asyncio.sleep(0.1)
+
+            asyncio.run(run_check())
+            assert started.is_set()
+            # Only the known account received a reset mail (plus initial verify mail = 2).
+            mails = _wait_for_mails(http_url, 2)
+            assert len(mails) == 2
+            assert mails[1]["to"] == [ACCOUNT["email"]]
+
+
+def test_account_mail_limit_holds_across_rotating_ips(stores: Stores) -> None:
+    import time
+
+    with _mail_standin() as (smtp_port, http_url):
+        notifier = _make_mail_notifier(smtp_port)
+        app = _app(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+            mail_limit="2/hour",
+            client_address=lambda req: req.headers.get("x-forwarded-for", "0.0.0.0"),
+        )
+        with _browser(app) as client:
+            _register(client)
+            # Registration consumed 1 of 2 mails in the verify bucket.
+            _wait_for_mails(http_url, 1)
+            for idx in range(4):
+                resp = client.post(
+                    "/api/users/forgot-password",
+                    json={"email": ACCOUNT["email"]},
+                    headers={"X-Forwarded-For": f"198.51.100.{idx}"},
+                )
+                assert (resp.status_code, resp.json()) == (202, {"detail": "Accepted"})
+            # Wait briefly for all background tasks to complete: reset bucket caps at 2.
+            time.sleep(0.5)
+            mails = _wait_for_mails(http_url, 3, timeout=2.0)
+            assert len(mails) == 3
+            # Reset exhaustion must NOT block verify bucket (1 of 2 used by registration).
+            verify_resp = client.post(
+                "/api/users/request-verify-token",
+                json={"email": ACCOUNT["email"]},
+                headers={"X-Forwarded-For": "198.51.100.99"},
+            )
+            assert (verify_resp.status_code, verify_resp.json()) == (202, {"detail": "Accepted"})
+            mails = _wait_for_mails(http_url, 4, timeout=2.0)
+            assert len(mails) == 4
+
+
+def test_mail_dispatch_hook_receives_only_kind_and_user_id(stores: Stores) -> None:
+    import time
+
+    dispatched: list[tuple[str, uuid.UUID]] = []
+
+    async def enqueue(kind: str, user_id: uuid.UUID) -> None:
+        dispatched.append((kind, user_id))
+
+    with _mail_standin() as (smtp_port, http_url):
+        notifier = _make_mail_notifier(smtp_port)
+        auth = _auth(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+            mail_dispatch=enqueue,
+        )
+        app = _app(stores, auth=auth)
+        with _browser(app) as client:
+            made = _register(client)
+            assert made.status_code == 201
+            user_id = uuid.UUID(made.json()["id"])
+            assert (
+                client.post(
+                    "/api/users/forgot-password", json={"email": ACCOUNT["email"]}
+                ).status_code
+                == 202
+            )
+            deadline = time.monotonic() + 5.0
+            while len(dispatched) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert sorted(dispatched) == [("reset", user_id), ("verify", user_id)]
+            # No mail sent until the worker calls auth.send_account_mail.
+            assert _wait_for_mails(http_url, 1, timeout=0.3) == []
+            asyncio.run(auth.send_account_mail("reset", user_id))
+            mails = _wait_for_mails(http_url, 1)
+            assert len(mails) == 1
+            assert mails[0]["to"] == [ACCOUNT["email"]]
+
+
+def test_account_mails_configured_from_shared_env_vars(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _mail_standin() as (smtp_port, http_url):
+        monkeypatch.setenv("APP_PUBLIC_URL", _TEST_PUBLIC_URL)
+        monkeypatch.setenv("AUTH_TOKEN_SECRET", _TEST_TOKEN_SECRET)
+        monkeypatch.setenv(
+            "NOTIFY_URLS",
+            f"mail=mailto://127.0.0.1:{smtp_port}?from=noreply@app.example.test",
+        )
+        app = _app(stores)
+        with _browser(app) as client:
+            assert _register(client).status_code == 201
+            mails = _wait_for_mails(http_url, 1)
+            assert len(mails) == 1
+            token = _extract_token(mails[0]["body"], f"{_TEST_PUBLIC_URL}/verify-email?token=")
+            assert client.post("/api/users/verify", json={"token": token}).status_code == 200
+
+
+def test_current_api_key_refuses_unverified_user_when_require_verified(stores: Stores) -> None:
+    with _mail_standin() as (smtp_port, http_url):
+        notifier = _make_mail_notifier(smtp_port)
+        # First register & mint a key while require_verified is False (unverified account).
+        setup_app, _setup_auth = _api_key_app(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+        )
+        with _browser(setup_app) as client:
+            assert _register(client).status_code == 201
+            mails = _wait_for_mails(http_url, 1)
+            verify_token = _extract_token(
+                mails[0]["body"], f"{_TEST_PUBLIC_URL}/verify-email?token="
+            )
+            _login(client)
+            raw_key = _create_key(client, password=ACCOUNT["password"]).json()["key"]
+            key_header = {"Authorization": f"Bearer {raw_key}"}
+            assert client.get("/api/key-only", headers=key_header).status_code == 200
+
+        # With require_verified=True, the pre-existing API key is refused with 403 until verified.
+        strict_app, _strict_auth = _api_key_app(
+            stores,
+            public_url=_TEST_PUBLIC_URL,
+            token_secret=_TEST_TOKEN_SECRET,
+            notify=notifier,
+            require_verified=True,
+        )
+        with _browser(strict_app) as client:
+            denied = client.get("/api/key-only", headers=key_header)
+            assert (denied.status_code, denied.json()["detail"]) == (403, "EMAIL_NOT_VERIFIED")
+            assert client.post("/api/users/verify", json={"token": verify_token}).status_code == 200
+            assert client.get("/api/key-only", headers=key_header).status_code == 200
+
+
+def test_account_mails_ignore_ambient_notify_urls_without_apprise_unless_required(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Apps installing infra2-sdk[auth] without [notify] must not crash on ambient NOTIFY_URLS."""
+    import importlib.util
+
+    real_find_spec = importlib.util.find_spec
+
+    def _no_apprise(name: str, package: str | None = None) -> Any:
+        if name == "apprise":
+            return None
+        return real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _no_apprise)
+    monkeypatch.setenv("NOTIFY_URLS", "mail=mailto://127.0.0.1:1025?from=a@b.test&to=c@b.test")
+
+    # 1. Without APP_PUBLIC_URL/AUTH_TOKEN_SECRET, ambient NOTIFY_URLS is ignored.
+    app = _app(stores)
+    with _browser(app) as client:
+        assert (
+            client.post("/api/users/forgot-password", json={"email": "a@b.test"}).status_code == 404
+        )
+
+    # 2. Even with APP_PUBLIC_URL + AUTH_TOKEN_SECRET, missing apprise skips mail routes.
+    monkeypatch.setenv("APP_PUBLIC_URL", _TEST_PUBLIC_URL)
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", _TEST_TOKEN_SECRET)
+    app_with_vars = _app(stores)
+    with _browser(app_with_vars) as client:
+        assert (
+            client.post("/api/users/forgot-password", json={"email": "a@b.test"}).status_code == 404
+        )
+
+    # 3. With require_verified=True, missing apprise fails closed.
+    monkeypatch.setitem(sys.modules, "apprise", None)
+    with pytest.raises(RuntimeError, match="apprise is required"):
+        _app(stores, require_verified=True)

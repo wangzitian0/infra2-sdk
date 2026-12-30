@@ -19,15 +19,14 @@ attempts, a sign-up policy, a check of the page's origin, password hashing off t
 503 for a store that does not answer, a log line for each event and a command for the operator.
 
 **Not here:** the login wall of the platform (the access gate in front of the App), sign-in with
-another provider (OAuth), mail to a user (so no address is verified, and the operator sets a
-forgotten password), roles, a second factor, and any other field of a user, such as an
+another provider (OAuth), roles, a second factor, and any other field of a user, such as an
 avatar (the App adds its own column).
 
 ## Public names
 
 | Name | Takes | Gives |
 |---|---|---|
-| `Auth` | the arguments below | `.router`: the account routes; `.current_user`: a FastAPI dependency; `.current_api_key`: a FastAPI dependency for personal API keys; `.cookie_name`; `.metadata`: SQLAlchemy `MetaData` for `users` and `api_keys` (class and instance attribute); `.library`: the `FastAPIUsers` object, for the other routers of the library; `.from_env(...)`: builds an `Auth` from `DATABASE_URL` and `REDIS_URL`; `.probe()`: checks both stores and returns a redacted `ProbeResult` |
+| `Auth` | the arguments below | `.router`: the account routes; `.current_user`: a FastAPI dependency; `.current_api_key`: a FastAPI dependency for personal API keys; `.send_account_mail(kind, user_id)`: mints a single-use token in Redis and sends a reset or verification mail; `.cookie_name`; `.metadata`: SQLAlchemy `MetaData` for `users` and `api_keys` (class and instance attribute); `.library`: the `FastAPIUsers` object, for the other routers of the library; `.from_env(...)`: builds an `Auth` from `DATABASE_URL` and `REDIS_URL`; `.probe()`: checks both stores and returns a redacted `ProbeResult` |
 | `AuthUser` | — | one account: `id`, `email`, `hashed_password`, `is_active`, `is_superuser`, `is_verified`, `display_name` |
 
 | Argument of `Auth` | Default | Means |
@@ -43,6 +42,16 @@ avatar (the App adds its own column).
 | `register_limit` | `20/hour` | sign-ups from one client address; one rate |
 | `client_address` | the peer of the connection | a function of the request that names the caller |
 | `hooks` | none | a class with methods of the library's `UserManager` |
+| `public_url` | `APP_PUBLIC_URL` env | canonical `http`/`https` base URL used in reset and verification mail links (request headers like `Host` and `Origin` are never read) |
+| `token_secret` | `AUTH_TOKEN_SECRET` env | shared secret used to HMAC-key single-use Redis reset/verification tokens across replicas and restarts |
+| `notify` | `NOTIFY_URLS` env | a `Notify` adapter (or callable returning one) with a mail channel tagged `mail_tag` |
+| `mail_tag` | `"mail"` | channel tag in `Notify` used for account mails |
+| `mail_dispatch` | `None` | optional async hook `(kind, user_id) -> None` for Apps using `jobs`; receives only the mail kind and account id (never a token), and the worker calls `auth.send_account_mail(kind, user_id)` |
+| `mail_limit` | `"5/hour"` | per-account mail rate limit independent of caller IP |
+| `token_ttl_seconds` | `3600` | lifetime of single-use reset and verification tokens in Redis |
+| `reset_path` | `"/reset-password"` | path appended to `public_url` for password reset links |
+| `verify_path` | `"/verify-email"` | path appended to `public_url` for email verification links |
+| `require_verified` | `False` | when `True`, unverified accounts cannot sign in or pass `current_user`, operator `create` marks accounts verified, and startup fails unless `public_url`, `token_secret`, and a mail channel are configured |
 
 ```python
 from fastapi import Depends, FastAPI
@@ -84,14 +93,71 @@ App's job: put `owner_id = user.id` in the `WHERE` of each change.
 | `POST /api-keys` | JSON `name`, `password`, optional `scope`, `expires_in_days` (`1` to `365`) | 201 with key metadata and plaintext `key` **once**; session-only (API key gets 403) |
 | `GET /api-keys` | — | 200 list of the user's keys without `key` or `key_hash`; session-only (API key gets 403) |
 | `DELETE /api-keys/{key_id}` | — | 204 revokes the key (404 if not owned); session-only (API key gets 403) |
+| `POST /forgot-password` | JSON `email` | 202 `{"detail": "Accepted"}` immediately before any database lookup (when account mails are configured); sends a single-use reset link off-loop only to the account's stored email |
+| `POST /reset-password` | JSON `token`, `password` | 200 (`null`); consumes the single-use token atomically, updates the password, and ends every session and API key; 400 for a bad/used/expired token or weak password |
+| `POST /request-verify-token` | JSON `email` | 202 `{"detail": "Accepted"}` immediately before any database lookup (when account mails are configured); sends a single-use verification link off-loop only to the account's stored email |
+| `POST /verify` | JSON `token` | 200 with the verified account; consumes the single-use token atomically and sets `is_verified = true`; 400 for a bad/used/expired token or already-verified account |
 
 `/register`, `/login`, `/bearer/login`, `/me/password`, `/api-keys` and `DELETE /me` answer 429
 with `Retry-After` after too many attempts.
 
 A password is 8 to 128 characters and not the email. A `display_name` is 1 to 40 printable
-characters. No route makes a superuser, verifies an address or changes an email, and a new
-password or the deletion of the account needs the old password: a stolen session alone does
-neither.
+characters. No route makes a superuser or changes an email, and a new password or the deletion of
+the account needs the old password: a stolen session alone does neither.
+
+## Account mails (password reset and email verification)
+
+The four reset and verification routes are mounted **only** when all three of the following are
+configured:
+
+1. `APP_PUBLIC_URL` (or `public_url=`): canonical `http`/`https` base URL of the App. Links are
+   built exclusively from this URL plus `reset_path` or `verify_path`; request headers (`Host`,
+   `Origin`, `X-Forwarded-Host`) are never read.
+2. `AUTH_TOKEN_SECRET` (or `token_secret=`): shared secret across replicas and restarts. Each
+   reset or verification token is stored in Redis only as its domain-separated HMAC-SHA256 digest
+   under `<key_prefix>token:<kind>:<digest>` with TTL `token_ttl_seconds`, and consumed atomically
+   with `GETDEL` so it works exactly once across processes.
+3. A mail channel in `NOTIFY_URLS` (or `notify=`) under `mail_tag` (default `"mail"`).
+
+Without all three, those routes are absent and nothing else changes.
+
+- **Constant-time answers and per-account limits:** `POST /forgot-password` and
+  `POST /request-verify-token` respond `202` with `{"detail": "Accepted"}` **before** checking
+  Redis or Postgres, then normalize the email, enforce `mail_limit` per normalized email across all
+  caller IPs, look up the account, and send mail asynchronously via `await Notify.send` only to the
+  account's stored email. `POST /register` also dispatches a verification mail off-loop when
+  account mails are enabled.
+- **Optional `jobs` integration (no hard dependency):** pass `mail_dispatch(kind, user_id)` to
+  enqueue mail delivery on a job worker. The hook receives only `"reset"` or `"verify"` and the
+  account's UUID — never a token — so the job server never stores or displays tokens. The worker
+  calls `await auth.send_account_mail(kind, user_id)` to mint the token and send the mail.
+- **Enabling `require_verified=True`:** startup raises `ValueError` unless `APP_PUBLIC_URL`,
+  `AUTH_TOKEN_SECRET`, and a mail channel are all configured. Unverified accounts are refused on
+  `POST /login` and `POST /bearer/login` (`400`, `LOGIN_USER_NOT_VERIFIED`), on `current_user`
+  (`403`), and on `current_api_key` (`403`, `EMAIL_NOT_VERIFIED`). Operator `create` marks new
+  accounts verified when `require_verified=True`, and `python -m infra2_sdk.auth module:auth verify
+  --email ...` verifies an existing account. Before turning `require_verified=True` on for an App
+  with existing accounts (which are unverified by default), mark them verified in Postgres:
+
+```sql
+UPDATE users SET is_verified = true WHERE NOT is_verified;
+```
+
+```python
+import os
+from infra2_sdk.auth import Auth
+from infra2_sdk.notify import Notify
+
+# Requires APP_PUBLIC_URL, AUTH_TOKEN_SECRET (>= 32 chars), and a mail channel in NOTIFY_URLS.
+notifier = Notify.from_env()
+auth = Auth.from_env(
+    key_prefix=lambda: "app:auth:",
+    public_url=lambda: os.environ["APP_PUBLIC_URL"],
+    token_secret=lambda: os.environ["AUTH_TOKEN_SECRET"],
+    notify=lambda: notifier,
+    require_verified=True,
+)
+```
 
 ## The table
 
@@ -251,9 +317,10 @@ address at the proxy does.
 - The logger `infra2_sdk.auth` writes `auth event=<name> user=<id or ->` with no email and no
   address: `registered`, `registration_refused`, `signed_in`, `sign_in_failed`, `login_limited`,
   `login_account_limited`, `confirm_failed`, `confirm_limited`, `register_limited`,
-  `password_changed`, `password_reset`,
-  `signed_out_everywhere`, `account_deleted`, and the operator's `account_create`,
-  `account_password`, `account_disable`, `account_enable`.
+  `password_changed`, `password_reset`, `signed_out_everywhere`, `account_deleted`,
+  `password_reset_sent`, `verify_mail_sent`, `account_mail_limited`, `email_verified`, and the
+  operator's `account_create`, `account_password`, `account_disable`, `account_enable`,
+  `account_verify`.
 
 ## Hooks and the other routers of the library
 
@@ -295,9 +362,11 @@ App's `Auth`.
 python -m infra2_sdk.auth app:AUTH create --email someone@example.com --name Someone
 ```
 
-The actions are `create`, `password`, `disable` and `enable`. The password comes from the
-terminal or the first line of a pipe, never from an argument. `password`, `disable` and `enable`
-end every session of the account. When Redis does not answer, `password` and `enable` change
-nothing and `disable` still disables. The `registration` policy does not bind the operator.
+The actions are `create`, `password`, `disable`, `enable` and `verify`. The password comes from
+the terminal or the first line of a pipe, never from an argument. `password`, `disable` and
+`enable` end every session of the account. `verify` marks the account's email as verified without
+ending its sessions (and without requiring Redis). When `require_verified=True`, `create` marks
+the new account as verified. When Redis does not answer, `password` and `enable` change nothing
+and `disable` still disables. The `registration` policy does not bind the operator.
 
 FastAPI Users is in maintenance mode: it gets security and dependency updates, no new features.

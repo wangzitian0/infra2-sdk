@@ -118,3 +118,36 @@ export async function logout(): Promise<void> {
     throw new Error(errorMessage(body, response.status));
   }
 }
+
+export async function resetPassword(token: string, password: string): Promise<void> {
+  const response = await fetch("/api/auth/reset-password", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token, password }),
+  });
+  if (response.status === 404 || response.status === 405) {
+    throw new Error("Password reset is not enabled on this backend (/api/auth).");
+  }
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(errorMessage(body, response.status));
+  }
+}
+
+export async function verifyEmail(token: string): Promise<AuthUser> {
+  const response = await fetch("/api/auth/verify", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  if (response.status === 404 || response.status === 405) {
+    throw new Error("Email verification is not enabled on this backend (/api/auth).");
+  }
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(errorMessage(body, response.status));
+  }
+  return (await response.json()) as AuthUser;
+}

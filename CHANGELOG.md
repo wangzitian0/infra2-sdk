@@ -2,6 +2,23 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Added
+
+- **`auth` / `starter/web`**: added password reset and email verification flows backed by
+  `APP_PUBLIC_URL`, `AUTH_TOKEN_SECRET`, and a mail channel (`Notify._is_mail_channel`),
+  async `await notifier.send(...)` dispatch outside the request, constant-time `202` responses
+  before DB lookup, per-account mail rate limiting, single-use `GETDEL` tokens, cross-instance
+  verification, `require_verified=True` gating, operator `verify` CLI action, and
+  `/reset-password` + `/verify-email` pages in `starter/web/` (#504).
+
+### Removed
+
+- **Incompatible**: removed throwaway per-process token secret fallbacks inside `auth`; the
+  reset and verification library routes now fail closed with `RuntimeError` when
+  `AUTH_TOKEN_SECRET` is unset (#504).
+
 ## [4.19.4] - 2026-12-30
 
 ### Removed
