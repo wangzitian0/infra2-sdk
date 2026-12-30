@@ -58,7 +58,10 @@ or two environments sharing a Prefect server never consume each other's jobs.
   control how many jobs execute simultaneously.
 - Pass `timeouts={"<kind>": <seconds>}` to `Jobs.run()` (or `Jobs.in_process()`). A run that
   exceeds its limit fails (`TimeoutError`, `retries=0`) and immediately frees its runner slot.
-  Without a timeout, a stuck job holds one of the 5 slots until the worker stops.
+  Plain sync handlers execute on a dedicated daemon thread so blocking calls cannot stall the
+  event loop or interpreter exit; after a timeout, the daemon thread continues in Python until its
+  blocking call returns (since Python cannot forcibly kill a thread). Without a timeout, a stuck
+  job holds one of the 5 slots until the worker stops.
 
 ## Telemetry and privacy
 
