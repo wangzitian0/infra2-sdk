@@ -284,6 +284,9 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
             "principal_kind": "admin",
             "count": 2,
             "valid": True,
+            "amount": 100.5,
+            "account_number": "12345678",
+            "reference": "1234-5678-9012",
             "note": "ok [REDACTED:CUSTOM_TOKEN]",
             "upstream": upstream,
         }
@@ -316,15 +319,18 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
         assert flush_analytics(timeout_seconds=5.0) is True
         assert received[-1][2]["payload"]["profileId"] == "user-42"
 
-        # PII / secret profile_id values (emails, 8+ digits, secrets) are omitted.
+        # Secret/email profile_id values are omitted; plain digit strings are allowed.
         for unsafe_pid in (
             "alice@example.com",
-            "1234-5678-9012",
             secret,
             "sk_live_abcdefgh1234",
         ):
             assert track_event("safe_pid_test", {}, profile_id=unsafe_pid, background=False) is True
             assert "profileId" not in received[-1][2]["payload"]
+        assert (
+            track_event("digit_pid_test", {}, profile_id="1234-5678-9012", background=False) is True
+        )
+        assert received[-1][2]["payload"]["profileId"] == "1234-5678-9012"
 
         # Server 500 returns False synchronously without raising.
         status_code = 500
@@ -346,3 +352,91 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
         )
         is False
     )
+
+
+def test_sensitive_keys_drops_caller_keys_and_always_drops_secrets_and_emails() -> None:
+    received: list[dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            received.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{server.server_port}/api"
+    props = {
+        "amount": 42.0,
+        "total_amount": 99.0,
+        "balance": 10.0,
+        "account_number": "12345678",
+        "acct": "999",
+        "iban": "DE89370400440532013000",
+        "card_number": "4111111111111111",
+        "ssn": "123-45-6789",
+        "phone": "555-0100",
+        "foo.bar": "drop-me",
+        "fooxbar": "keep-me",
+        "password": "pw",
+        "token": "tok",
+        "email": "user@example.com",
+        "contact": "alice@example.com",
+    }
+    try:
+        # Without sensitive_keys, business/finance fields are sent; secrets/emails stay dropped.
+        assert track_event(
+            "checkout",
+            props,
+            client_id="cid-1",
+            api_url=base_url,
+            background=False,
+        )
+        default_sent = received[-1]["payload"]["properties"]
+        for key in (
+            "amount",
+            "total_amount",
+            "balance",
+            "account_number",
+            "acct",
+            "iban",
+            "card_number",
+            "ssn",
+            "phone",
+            "foo.bar",
+            "fooxbar",
+        ):
+            assert key in default_sent
+        for secret_key in ("password", "token", "email", "contact"):
+            assert secret_key not in default_sent
+
+        # With sensitive_keys, matched keys are dropped (case-insensitive, regex-escaped);
+        # secrets and emails are still dropped.
+        assert track_event(
+            "checkout",
+            props,
+            client_id="cid-1",
+            api_url=base_url,
+            sensitive_keys=("AMOUNT", "foo.bar"),
+            background=False,
+        )
+        filtered_sent = received[-1]["payload"]["properties"]
+        for dropped in (
+            "amount",
+            "total_amount",
+            "foo.bar",
+            "password",
+            "token",
+            "email",
+            "contact",
+        ):
+            assert dropped not in filtered_sent
+        assert filtered_sent["fooxbar"] == "keep-me"
+        assert filtered_sent["balance"] == 10.0
+    finally:
+        server.shutdown()
+        server.server_close()
