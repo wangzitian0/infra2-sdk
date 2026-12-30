@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import hashlib
 import http.client
 import json
@@ -714,9 +715,9 @@ class LlmReplayServer:
             )
             return 200, content_type, answer
         if isinstance(result, LlmReplayServer.Reply):
-            if result.error is not None or result.status != 200:
-                if result.status == 200:
-                    raise ValueError("Reply with error requires a non-200 HTTP status")
+            if result.error is not None or not (200 <= result.status < 300):
+                if 200 <= result.status < 300:
+                    raise ValueError("Reply with error requires a non-2xx HTTP status")
                 message = (
                     result.error if result.error is not None else f"scripted HTTP {result.status}"
                 )
@@ -730,7 +731,7 @@ class LlmReplayServer:
                 )
                 content_type, answer = _completion(body, text_reply, wrap_tool=False)
                 return 200, content_type, answer
-            raise ValueError("Reply needs text, tool_calls, or error/non-200 status")
+            raise ValueError("Reply needs text, tool_calls, or error/non-2xx status")
         text_reply = result if isinstance(result, str) else json.dumps(result)
         content_type, answer = _completion(body, text_reply, wrap_tool=False)
         return 200, content_type, answer
@@ -785,13 +786,13 @@ class LlmReplayServer:
             handler = self._request_handler
         if handler is not None:
             try:
-                result = handler(prompt, _decode_picture_bytes(pictures), body)
+                result = handler(prompt, _decode_picture_bytes(pictures), copy.deepcopy(body))
+                if result is not None:
+                    return self._format_handler_result(body, result)
             except Exception as error:  # noqa: BLE001
                 message = f"{type(error).__name__}: {error}"
                 print(f"llm replay handler failed: {message}", file=sys.stderr, flush=True)
                 return _error(500, "replay_handler_error", message)
-            if result is not None:
-                return self._format_handler_result(body, result)
         scripted = self._match_script(prompt)
         if scripted is not None:
             text_reply, tool_calls, stream_break = scripted

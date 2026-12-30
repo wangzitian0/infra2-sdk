@@ -1492,13 +1492,36 @@ async def test_on_request_handler_pictures_tools_stream_break_and_clear_replies(
             server.says("x", "y", once="yes")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="StreamBreak"):
             server.says("x", LlmReplayServer.StreamBreak(), tool_calls=[{"name": "t"}])
-        server.on_request(lambda _p, _pics, _b: LlmReplayServer.Reply(status=200, error="bad"))
-        s8, _ = _post(
-            server.base_url, {"model": "m", "messages": [{"role": "user", "content": "x"}]}
+        # Handler format errors return 500 replay_handler_error (never replay_bad_recording).
+        for bad_result in (
+            LlmReplayServer.Reply(status=200, error="bad"),
+            LlmReplayServer.Reply(status=201, error="bad"),
+            LlmReplayServer.Reply(),
+            object(),
+        ):
+            server.on_request(lambda _p, _pics, _b, r=bad_result: r)
+            s_bad, r_bad = _post(
+                server.base_url, {"model": "m", "messages": [{"role": "user", "content": "x"}]}
+            )
+            assert s_bad == 500
+            assert json.loads(r_bad)["error"]["type"] == "replay_handler_error"
+
+        # Mutating body inside on_request must not corrupt server.requests.
+        def mutator(_p: str, _pics: list[bytes], body: dict[str, Any]) -> str:
+            body["messages"].clear()
+            body["mutated"] = True
+            return "ok"
+
+        server.on_request(mutator)
+        s_mut, _ = _post(
+            server.base_url, {"model": "m", "messages": [{"role": "user", "content": "keep me"}]}
         )
-        assert s8 == 500
+        assert s_mut == 200
+        assert server.requests[-1]["body"]["messages"] == [{"role": "user", "content": "keep me"}]
+        assert "mutated" not in server.requests[-1]["body"]
+
         server.on_request(None)
         server.clear_replies()
-        assert len(server.requests) == 10
+        assert len(server.requests) == 14
         server.reset()
         assert server.requests == [] and server.missed == 0
