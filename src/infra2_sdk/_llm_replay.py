@@ -9,10 +9,11 @@ Modes:
 2. **Recordings directory** (``recordings=...``): replays recorded answers (and records missing
    ones when ``upstream_url`` is given). A request with no matching recording is an HTTP 400
    error, never a made-up answer.
-3. **Scripted replies** (``says(...)``, ``hold(...)`` / ``release()``, ``received`` /
-   ``requests``, ``reset()``): tests set prompt-substring replies, hold/release requests, and
-   inspect received requests (including image/picture parts) via Python methods or HTTP
-   ``/control/*`` routes.
+3. **Scripted replies** (``says(...)``, ``on_request(...)``, ``clear_replies()``, ``hold(...)`` /
+   ``release()``, ``received`` / ``requests``, ``reset()``): tests set prompt-substring replies
+   (with optional ``once=True``), register a dynamic request handler, inject mid-stream SSE errors
+   via ``LlmReplayServer.StreamBreak``, hold/release requests, and inspect received requests
+   (including image/picture parts) via Python methods or HTTP ``/control/*`` routes.
 
 This module imports only the Python standard library at top level so ``testkit`` can run
 without the ``llm`` extra (``pydantic-ai``) installed.
@@ -20,6 +21,8 @@ without the ``llm`` extra (``pydantic-ai``) installed.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import http.client
 import json
@@ -29,7 +32,9 @@ import sys
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -101,11 +106,24 @@ def _extract_prompt_and_pictures(body: Any) -> tuple[str, list[dict[str, str]]]:
     return "".join(texts), pictures
 
 
+def _decode_picture_bytes(pictures: Sequence[Mapping[str, str]]) -> list[bytes]:
+    """Decode base64 payloads from extracted ``image_url`` data URL entries."""
+    decoded: list[bytes] = []
+    for picture in pictures:
+        data_base64 = picture.get("data_base64") or ""
+        if not data_base64:
+            continue
+        with suppress(binascii.Error, ValueError):
+            decoded.append(base64.b64decode(data_base64))
+    return decoded
+
+
 def _completion(
     request: Mapping[str, Any],
     answer: str | None = None,
     *,
     tool_calls: Sequence[Mapping[str, Any]] | None = None,
+    wrap_tool: bool = True,
 ) -> tuple[str, bytes]:
     """Format ``answer`` or ``tool_calls`` as an OpenAI chat completion (JSON or SSE)."""
     model = request.get("model") or "testkit"
@@ -138,7 +156,7 @@ def _completion(
         text = "" if answer is None else answer
         message = {"role": "assistant", "content": text}
         finish = "stop"
-        if tools := request.get("tools"):
+        if wrap_tool and (tools := request.get("tools")):
             try:
                 function = {"name": tools[0]["function"]["name"], "arguments": text}
             except (KeyError, IndexError, TypeError) as exc:
@@ -164,6 +182,31 @@ def _completion(
     chunks.append({**chunk, "choices": [last], "usage": usage})
     events = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
     return "text/event-stream", events.encode("utf-8")
+
+
+def _stream_break_completion(
+    request: Mapping[str, Any], *, text: str, error_message: str
+) -> tuple[str, bytes]:
+    """Emit an optional partial SSE text delta followed by an error event without ``[DONE]``."""
+    model = request.get("model") or "testkit"
+    events: list[str] = []
+    if text:
+        chunk = {
+            "id": "testkit",
+            "created": 1,
+            "model": model,
+            "object": "chat.completion.chunk",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": text},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        events.append(f"data: {json.dumps(chunk)}\n\n")
+    events.append(f"data: {json.dumps({'error': {'message': error_message}})}\n\n")
+    return "text/event-stream", "".join(events).encode("utf-8")
 
 
 def _validate_chat_request(
@@ -286,8 +329,10 @@ class LlmReplayServer:
       ones when ``upstream_url`` is given). While recording, an event stream reaches the client
       part by part, and the recording is written when the answer is whole. A request with no
       matching recording answers 400, never a made-up answer.
-    - **Scripted replies** (``says(...)``, ``hold(...)`` / ``release()``, ``received`` /
-      ``requests``, ``reset()``): tests match substrings of the prompt, hold/release in-flight
+    - **Scripted replies** (``says(...)``, ``on_request(...)``, ``clear_replies()``,
+      ``hold(...)`` / ``release()``, ``received`` / ``requests``, ``reset()``): tests match
+      substrings of the prompt (optionally ``once=True``), register a dynamic request handler,
+      inject mid-stream SSE errors with ``LlmReplayServer.StreamBreak``, hold/release in-flight
       requests, and inspect received requests including image/picture parts. The same controls
       are available over HTTP under ``/control/*``.
 
@@ -301,6 +346,22 @@ class LlmReplayServer:
     failed upstream) counts in ``missed``. An App can catch that error and degrade, so a test
     that uses the server asserts ``missed == 0`` (or reads ``GET /stats``).
     """
+
+    @dataclass(frozen=True)
+    class StreamBreak:
+        """Mid-stream SSE error directive: emit ``text`` then an error event with no ``[DONE]``."""
+
+        text: str = ""
+        error: str = "the stand-in broke off"
+
+    @dataclass(frozen=True)
+    class Reply:
+        """Explicit scripted response for ``on_request`` handlers (tool calls or HTTP error)."""
+
+        text: Any = None
+        tool_calls: Sequence[Mapping[str, Any]] | None = None
+        status: int = 200
+        error: str | None = None
 
     def __init__(
         self,
@@ -357,7 +418,16 @@ class LlmReplayServer:
         self._served = 0
         self._recorded = 0
         self._missed = 0
-        self._replies: list[tuple[str, str | None, list[dict[str, Any]] | None]] = []
+        self._replies: list[
+            tuple[
+                str,
+                str | None,
+                list[dict[str, Any]] | None,
+                LlmReplayServer.StreamBreak | None,
+                bool,
+            ]
+        ] = []
+        self._request_handler: Callable[[str, list[bytes], dict[str, Any]], Any] | None = None
         self._accepted: list[dict[str, Any]] = []
         self._refused: list[dict[str, str]] = []
         self._checks: list[dict[str, Any]] = []
@@ -429,12 +499,27 @@ class LlmReplayServer:
         reply: Any = None,
         *,
         tool_calls: Sequence[Mapping[str, Any]] | None = None,
+        once: bool = False,
     ) -> None:
-        """Script a reply for prompts containing ``text_in_the_prompt``."""
+        """Script a reply for prompts containing ``text_in_the_prompt``.
+
+        When ``reply`` is a string or JSON value, it is always returned as assistant text content
+        (even when the request offers ``tools``). Pass ``LlmReplayServer.StreamBreak(...)`` as
+        ``reply`` to inject a mid-stream SSE error without ``[DONE]``. Pass ``once=True`` to
+        consume the rule on its first matching request.
+        """
         if not isinstance(text_in_the_prompt, str):
             raise TypeError("text_in_the_prompt must be a string")
+        if not isinstance(once, bool):
+            raise TypeError("once must be a bool")
         if reply is None and tool_calls is None:
             raise ValueError("give reply or tool_calls")
+        if isinstance(reply, LlmReplayServer.StreamBreak):
+            if tool_calls is not None:
+                raise ValueError("pass either StreamBreak or tool_calls, not both")
+            with self._lock:
+                self._replies.append((text_in_the_prompt, None, None, reply, once))
+            return
         normalized_tools: list[dict[str, Any]] | None = None
         if tool_calls is not None:
             normalized_tools = [dict(call) for call in tool_calls]
@@ -445,7 +530,30 @@ class LlmReplayServer:
         if tool_calls is None:
             text_reply = reply if isinstance(reply, str) else json.dumps(reply)
         with self._lock:
-            self._replies.append((text_in_the_prompt, text_reply, normalized_tools))
+            self._replies.append((text_in_the_prompt, text_reply, normalized_tools, None, once))
+
+    def on_request(
+        self,
+        handler: Callable[[str, list[bytes], dict[str, Any]], Any] | None,
+    ) -> None:
+        """Register a dynamic handler called with ``(prompt, pictures, body)``.
+
+        ``pictures`` holds decoded bytes of each ``image_url`` data URL in the last message.
+        Return ``None`` to fall through to scripted ``says()`` rules, recordings, or ``answer``.
+        Return a string or JSON value for an assistant text reply, ``LlmReplayServer.Reply(...)``
+        for tool calls or an HTTP error response, or ``LlmReplayServer.StreamBreak(...)`` for a
+        mid-stream SSE error without ``[DONE]``. Pass ``None`` to clear the handler.
+        """
+        if handler is not None and not callable(handler):
+            raise TypeError("handler must be callable or None")
+        with self._lock:
+            self._request_handler = handler
+
+    def clear_replies(self) -> None:
+        """Clear scripted ``says()`` rules and the ``on_request`` handler, keeping request logs."""
+        with self._lock:
+            self._replies.clear()
+            self._request_handler = None
 
     def hold(self, count: int = 1) -> None:
         """Hold the next ``count`` non-check requests until ``release()`` is called."""
@@ -465,9 +573,10 @@ class LlmReplayServer:
         return released
 
     def reset(self) -> None:
-        """Clear scripted replies, recorded request logs, holds, and counters."""
+        """Clear scripted replies, request handler, recorded request logs, holds, and counters."""
         with self._lock:
             self._replies.clear()
+            self._request_handler = None
             self._accepted.clear()
             self._refused.clear()
             self._checks.clear()
@@ -583,12 +692,48 @@ class LlmReplayServer:
             with self._lock:
                 self._held_count -= 1
 
-    def _match_script(self, prompt: str) -> tuple[str | None, list[dict[str, Any]] | None] | None:
+    def _match_script(
+        self, prompt: str
+    ) -> tuple[str | None, list[dict[str, Any]] | None, LlmReplayServer.StreamBreak | None] | None:
         with self._lock:
-            for needle, text_reply, tool_calls in self._replies:
+            for index, (needle, text_reply, tool_calls, stream_break, once) in enumerate(
+                self._replies
+            ):
                 if needle in prompt:
-                    return text_reply, tool_calls
+                    if once:
+                        self._replies.pop(index)
+                    return text_reply, tool_calls, stream_break
         return None
+
+    def _format_handler_result(
+        self, body: Mapping[str, Any], result: Any
+    ) -> tuple[int, str, bytes]:
+        if isinstance(result, LlmReplayServer.StreamBreak):
+            content_type, answer = _stream_break_completion(
+                body, text=result.text, error_message=result.error
+            )
+            return 200, content_type, answer
+        if isinstance(result, LlmReplayServer.Reply):
+            if result.error is not None or result.status != 200:
+                if result.status == 200:
+                    raise ValueError("Reply with error requires a non-200 HTTP status")
+                message = (
+                    result.error if result.error is not None else f"scripted HTTP {result.status}"
+                )
+                return _error(result.status, "replay_error", message)
+            if result.tool_calls is not None:
+                content_type, answer = _completion(body, None, tool_calls=result.tool_calls)
+                return 200, content_type, answer
+            if result.text is not None:
+                text_reply = (
+                    result.text if isinstance(result.text, str) else json.dumps(result.text)
+                )
+                content_type, answer = _completion(body, text_reply, wrap_tool=False)
+                return 200, content_type, answer
+            raise ValueError("Reply needs text, tool_calls, or error/non-200 status")
+        text_reply = result if isinstance(result, str) else json.dumps(result)
+        content_type, answer = _completion(body, text_reply, wrap_tool=False)
+        return 200, content_type, answer
 
     def _answer_request(
         self, full_path: str, path: str, headers: Any, raw: bytes, relay: _Relay
@@ -630,16 +775,34 @@ class LlmReplayServer:
                 body = json.loads(raw.decode("utf-8"))
             except ValueError:
                 return _error(400, "replay_bad_request", "the request body is not JSON")
-        prompt, _pictures, is_check = self._record_accepted(full_path, body)
+        prompt, pictures, is_check = self._record_accepted(full_path, body)
         if is_check:
             content_type, answer = _completion(body, "ok" if self._answer is None else self._answer)
             return 200, content_type, answer
         if not self._maybe_hold():
             return _error(504, "replay_hold_timeout", "request hold timed out before release")
+        with self._lock:
+            handler = self._request_handler
+        if handler is not None:
+            try:
+                result = handler(prompt, _decode_picture_bytes(pictures), body)
+            except Exception as error:  # noqa: BLE001
+                message = f"{type(error).__name__}: {error}"
+                print(f"llm replay handler failed: {message}", file=sys.stderr, flush=True)
+                return _error(500, "replay_handler_error", message)
+            if result is not None:
+                return self._format_handler_result(body, result)
         scripted = self._match_script(prompt)
         if scripted is not None:
-            text_reply, tool_calls = scripted
-            content_type, answer = _completion(body, text_reply, tool_calls=tool_calls)
+            text_reply, tool_calls, stream_break = scripted
+            if stream_break is not None:
+                content_type, answer = _stream_break_completion(
+                    body, text=stream_break.text, error_message=stream_break.error
+                )
+                return 200, content_type, answer
+            content_type, answer = _completion(
+                body, text_reply, tool_calls=tool_calls, wrap_tool=False
+            )
             return 200, content_type, answer
         if self._dir is not None:
             return self._respond_recording(path, raw, body, relay)
@@ -763,10 +926,14 @@ class LlmReplayServer:
                     body["match"],
                     body.get("reply"),
                     tool_calls=body.get("tool_calls"),
+                    once=body.get("once", False),
                 )
                 with self._lock:
                     count = len(self._replies)
                 return _json_ok({"rules": count})
+            if action == "clear_replies":
+                self.clear_replies()
+                return _json_ok({"ok": True})
             if action == "hold":
                 count = body.get("count", 1)
                 self.hold(count)

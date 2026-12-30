@@ -1290,3 +1290,215 @@ def test_docs_llm_testmodel_example_runs() -> None:
     assert "TestModel" in example
     namespace: dict[str, Any] = {}
     exec(compile(example, "docs/llm.md", "exec"), namespace)  # noqa: S102
+
+
+async def test_scripted_says_returns_text_with_tools_and_supports_once() -> None:
+    tools = [{"type": "function", "function": {"name": "get_balance"}}]
+    with LlmReplayServer(answer="fallback") as server:
+        server.says("hello", "first reply", once=True)
+        server.says("hello", "second reply")
+
+        for expected in ("first reply", "second reply", "second reply"):
+            status, raw = _post(
+                server.base_url,
+                {
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": tools,
+                },
+            )
+            assert status == 200
+            choice = json.loads(raw)["choices"][0]
+            assert choice["finish_reason"] == "stop"
+            assert choice["message"] == {"role": "assistant", "content": expected}
+
+        # /control/says supports once=True and /control/clear_replies keeps request history.
+        before_count = len(server.requests)
+        ctl = urllib.request.Request(
+            f"{server.base_url.removesuffix('/v1')}/control/clear_replies",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(ctl, timeout=5) as resp:
+            assert resp.status == 200
+        assert len(server.requests) == before_count
+
+        ctl_says = urllib.request.Request(
+            f"{server.base_url.removesuffix('/v1')}/control/says",
+            data=json.dumps({"match": "ping", "reply": "pong once", "once": True}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(ctl_says, timeout=5) as resp:
+            assert resp.status == 200
+        s1, r1 = _post(
+            server.base_url, {"model": "m", "messages": [{"role": "user", "content": "ping"}]}
+        )
+        s2, r2 = _post(
+            server.base_url, {"model": "m", "messages": [{"role": "user", "content": "ping"}]}
+        )
+        assert (s1, json.loads(r1)["choices"][0]["message"]["content"]) == (200, "pong once")
+        assert (s2, json.loads(r2)["choices"][0]["message"]["content"]) == (200, "fallback")
+
+
+async def test_on_request_handler_pictures_tools_stream_break_and_clear_replies() -> None:
+    import base64
+
+    image_bytes = b"\x89PNG\r\n\x1a\npayload"
+    image_url = f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"
+    tools = [{"type": "function", "function": {"name": "search"}}]
+    seen_calls: list[tuple[str, list[bytes], bool, int]] = []
+    turns: list[Any] = [
+        LlmReplayServer.Reply(tool_calls=[{"name": "search", "arguments": {"q": "coffee"}}]),
+        "Plain answer with tools.",
+        LlmReplayServer.StreamBreak(text="It was a ", error="the stand-in broke off"),
+    ]
+
+    with LlmReplayServer(answer="fallback") as server:
+        server.says("fallthrough", [{"index": 0, "category": "FOOD"}])
+
+        def handle(prompt: str, pictures: list[bytes], body: dict[str, Any]) -> Any:
+            seen_calls.append((prompt, pictures, bool(body.get("tools")), len(server.requests)))
+            if body.get("tools"):
+                return turns.pop(0) if turns else "no more turns"
+            if pictures:
+                return {"saw_bytes": len(pictures[0])}
+            if "fail-http" in prompt:
+                return LlmReplayServer.Reply(status=503, error="busy")
+            if "boom" in prompt:
+                raise RuntimeError("handler exploded")
+            return None
+
+        server.on_request(handle)
+
+        # 1. Pictures decoded to bytes and JSON dict returned as assistant text.
+        status, raw = _post(
+            server.base_url,
+            {
+                "model": "m",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "describe"},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                        ],
+                    }
+                ],
+            },
+        )
+        assert status == 200
+        assert json.loads(raw)["choices"][0]["message"]["content"] == json.dumps(
+            {"saw_bytes": len(image_bytes)}
+        )
+        assert seen_calls[-1][1] == [image_bytes]
+
+        # 2. Sequential turns with tools: tool_calls -> plain text -> SSE StreamBreak.
+        s1, r1 = _post(
+            server.base_url,
+            {
+                "model": "m",
+                "tools": tools,
+                "messages": [{"role": "user", "content": "find coffee"}],
+            },
+        )
+        assert s1 == 200
+        assert json.loads(r1)["choices"][0]["message"]["tool_calls"][0]["function"] == {
+            "name": "search",
+            "arguments": '{"q": "coffee"}',
+        }
+        s2, r2 = _post(
+            server.base_url,
+            {
+                "model": "m",
+                "tools": tools,
+                "messages": [{"role": "user", "content": "summarize"}],
+            },
+        )
+        assert s2 == 200
+        c2 = json.loads(r2)["choices"][0]
+        assert (c2["finish_reason"], c2["message"]) == (
+            "stop",
+            {"role": "assistant", "content": "Plain answer with tools."},
+        )
+
+        # StreamBreak raw SSE check (no [DONE]) and real pydantic-ai stream_text check.
+        s3, r3 = _post(
+            server.base_url,
+            {
+                "model": "m",
+                "tools": tools,
+                "stream": True,
+                "messages": [{"role": "user", "content": "break here"}],
+            },
+        )
+        assert s3 == 200
+        assert '"It was a "' in r3
+        assert '{"error": {"message": "the stand-in broke off"}}' in r3
+        assert "[DONE]" not in r3
+
+        # 3. Returning None falls through to scripted says() rules (JSON list kept as text).
+        s4, r4 = _post(
+            server.base_url,
+            {"model": "m", "messages": [{"role": "user", "content": "fallthrough prompt"}]},
+        )
+        assert s4 == 200
+        assert json.loads(r4)["choices"][0]["message"]["content"] == json.dumps(
+            [{"index": 0, "category": "FOOD"}]
+        )
+
+        # 4. Explicit HTTP error and raised handler exception both count in missed.
+        s5, r5 = _post(
+            server.base_url,
+            {"model": "m", "messages": [{"role": "user", "content": "fail-http"}]},
+        )
+        assert s5 == 503 and "busy" in r5
+        s6, r6 = _post(
+            server.base_url,
+            {"model": "m", "messages": [{"role": "user", "content": "boom"}]},
+        )
+        assert s6 == 500 and "replay_handler_error" in r6
+        assert server.missed == 2
+
+        # 5. says(..., StreamBreak, once=True) works end-to-end through stream_text().
+        server.clear_replies()
+        assert len(server.requests) == 7
+        server.says("cut", LlmReplayServer.StreamBreak(text="part ", error="cut off"), once=True)
+        settings = LlmSettings(
+            provider="openai-compatible",
+            api_key="sk-local",
+            base_url=server.base_url,
+            small_model="model-s",
+        )
+        agent = create_llm_agent("tests.streambreak", settings=settings, max_attempts=1)
+        seen_deltas: list[str] = []
+        with models.override_allow_model_requests(True), pytest.raises(ModelAPIError):
+            async for delta in stream_text(agent, "cut"):
+                seen_deltas.append(delta)
+        assert "".join(seen_deltas) == "part "
+        # After once=True consumed the break and clear_replies cleared handler, fallback answers.
+        s7, r7 = _post(
+            server.base_url,
+            {"model": "m", "messages": [{"role": "user", "content": "cut"}]},
+        )
+        assert s7 == 200
+        assert json.loads(r7)["choices"][0]["message"]["content"] == "fallback"
+
+        # 6. Input validation checks.
+        with pytest.raises(TypeError, match="callable"):
+            server.on_request("not-callable")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="once"):
+            server.says("x", "y", once="yes")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="StreamBreak"):
+            server.says("x", LlmReplayServer.StreamBreak(), tool_calls=[{"name": "t"}])
+        server.on_request(lambda _p, _pics, _b: LlmReplayServer.Reply(status=200, error="bad"))
+        s8, _ = _post(
+            server.base_url, {"model": "m", "messages": [{"role": "user", "content": "x"}]}
+        )
+        assert s8 == 500
+        server.on_request(None)
+        server.clear_replies()
+        assert len(server.requests) == 10
+        server.reset()
+        assert server.requests == [] and server.missed == 0
