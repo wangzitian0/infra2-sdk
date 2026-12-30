@@ -457,34 +457,29 @@ async def test_request_with_retry_sends_one_attempt_through_a_client_that_retrie
         assert aresp.status_code == 503
     assert len(sent) == 3
 
-    # A client that does not retry still gets the retries of the function, also when it has
-    # an `around_attempt` hook and no more than one attempt.
-    for options in ({}, {"around_attempt": lambda attempt, send: send()}):
-        sent.clear()
-        with create_http_client(transport=httpx.MockTransport(_unavailable), **options) as plain:
-            assert (
-                request_with_retry(plain, "GET", url, max_attempts=3, backoff_base=0.0).status_code
-                == 503
-            )
-        assert len(sent) == 3, options
+    # A client that does not retry still gets the retries of the function.
+    sent.clear()
+    with create_http_client(transport=httpx.MockTransport(_unavailable)) as plain:
+        assert (
+            request_with_retry(plain, "GET", url, max_attempts=3, backoff_base=0.0).status_code
+            == 503
+        )
+    assert len(sent) == 3
 
 
-async def test_request_with_retry_sync_async_hooks_and_validation() -> None:
-    """request_with_retry handles sync/async retries, hooks, body read, and trace default."""
+async def test_request_with_retry_sync_async_and_validation() -> None:
+    """request_with_retry handles sync/async retries, Retry-After clamping, and trace default."""
     with create_http_client(timeout=2.0) as default_sync:
         assert default_sync.event_hooks["request"] == []
 
-    # Transport pre-reads response body so should_retry_response sees content without ReadError.
-    seen_bodies: list[bytes] = []
     calls = {"sync": 0}
 
     def _sync_transport(req: httpx.Request) -> httpx.Response:
         calls["sync"] += 1
         if calls["sync"] == 1:
-            return httpx.Response(200, content=b'{"retry": true}', request=req)
+            return httpx.Response(503, content=b'{"retry": true}', request=req)
         return httpx.Response(200, content=b'{"ok": true}', request=req)
 
-    hooks_log: list[int] = []
     sleeps: list[float] = []
     with create_http_client(transport=httpx.MockTransport(_sync_transport)) as client:
         resp = request_with_retry(
@@ -496,13 +491,9 @@ async def test_request_with_retry_sync_async_hooks_and_validation() -> None:
             max_backoff=1.0,
             retry_non_idempotent=True,
             sleep=sleeps.append,
-            around_attempt=lambda attempt, fn: (hooks_log.append(attempt), fn())[1],
-            should_retry_response=lambda r: (
-                seen_bodies.append(r.content) is None and b'"retry": true' in r.content
-            ),
         )
         assert resp.status_code == 200 and resp.json() == {"ok": True}
-    assert hooks_log == [1, 2] and seen_bodies == [b'{"retry": true}', b'{"ok": true}']
+    assert calls["sync"] == 2
     assert sleeps == [0.5]
 
     # Async request_with_retry honors Retry-After clamped to max_backoff and async sleep.

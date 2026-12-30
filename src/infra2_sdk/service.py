@@ -373,10 +373,9 @@ class HealthResponse(BaseModel):
     reasons: list[str]
 
     def critical_failures(self) -> tuple[str, ...]:
-        """Sorted names of critical probe checks, verdicts, and ``nightly_verdicts`` that failed.
+        """Sorted names of critical probe checks and verdicts that failed.
 
-        On non-probe verdicts (``verdicts`` and extra ``nightly_verdicts``), ``ok=None`` counts
-        as a failure, not a pass.
+        On non-probe ``verdicts``, ``ok=None`` counts as a failure, not a pass.
         """
         failures = {
             name for name, check in self.checks.items() if check.critical and check.ok is not True
@@ -384,15 +383,6 @@ class HealthResponse(BaseModel):
         failures.update(
             verdict.name for verdict in self.verdicts if verdict.critical and verdict.ok is not True
         )
-        nv = (self.__pydantic_extra__ or {}).get("nightly_verdicts")
-        if isinstance(nv, list):
-            for item in nv:
-                if not isinstance(item, Mapping):
-                    continue
-                v_name = str(item.get("check") or item.get("name") or "").strip()
-                is_crit = (item.get("critical") is True) or (item.get("kind") == "critical")
-                if v_name and is_crit and item.get("ok") is not True:
-                    failures.add(v_name)
         return tuple(sorted(failures))
 
 
