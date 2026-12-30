@@ -552,6 +552,41 @@ jobs:
           PY
           devcontainer up --workspace-folder "$app"
           devcontainer exec --workspace-folder "$app" uv run pytest
+          devcontainer exec --workspace-folder "$app" bash -euo pipefail -c '
+            uv run --no-sync python app.py >/tmp/starter-app.log 2>&1 &
+            pid=$!
+            ok=0
+            cleanup() {
+              if [ "$ok" -ne 1 ]; then
+                echo "starter app log:" >&2
+                cat /tmp/starter-app.log >&2 || true
+              fi
+              kill "$pid" >/dev/null 2>&1 || true
+              wait "$pid" >/dev/null 2>&1 || true
+            }
+            trap cleanup EXIT
+            ready=0
+            for _ in $(seq 1 30); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                echo "starter app exited early" >&2
+                exit 1
+              fi
+              if curl -fsS --max-time 2 http://127.0.0.1:8000/health >/tmp/starter-health.json 2>/dev/null; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$ready" -ne 1 ]; then
+              echo "starter app did not become healthy in time" >&2
+              exit 1
+            fi
+            python3 -c "import json; d = json.load(open(\"/tmp/starter-health.json\", encoding=\"utf-8\")); assert d.get(\"status\") == \"healthy\", d"
+            curl -fsS --max-time 5 http://127.0.0.1:8000/api/items >/tmp/starter-items.json
+            python3 -c "import json; d = json.load(open(\"/tmp/starter-items.json\", encoding=\"utf-8\")); assert d == [], d"
+            ok=1
+            echo "STARTER_DEVCONTAINER_APP_OK"
+          '
       - name: Tear down starter devcontainer
         if: always()
         run: |

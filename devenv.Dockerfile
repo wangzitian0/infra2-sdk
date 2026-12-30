@@ -44,6 +44,31 @@ RUN groupadd --gid 1000 dev \
 USER dev
 WORKDIR /workspace
 
+# Default local testkit stand-in settings (mirroring src/infra2_sdk/data/testkit_app.yaml
+# x-settings plus NO_PROXY="*"). NOTIFY_URLS is omitted because Dockerfile ENV cannot hold a
+# literal newline for multi-line <tag>=<url> values without breaking infra2_sdk.notify.
+# S3_PUBLIC_ENDPOINT uses the in-network service address so presigned URLs work inside the
+# devcontainer; OPENPANEL_CLIENT_ID and LLM_API_KEY use literal defaults because Dockerfile ENV
+# expands ${...} at build time.
+ENV ENVIRONMENT=local_test \
+    DATABASE_URL=postgresql://testkit:testkit-postgres@postgres:5432/testkit \
+    REDIS_URL=redis://:testkit-redis@redis:6379/0 \
+    S3_ENDPOINT=http://s3:9000 \
+    S3_PUBLIC_ENDPOINT=http://s3:9000 \
+    S3_BUCKET=testkit \
+    S3_ACCESS_KEY=testkit-s3 \
+    S3_SECRET_KEY=testkit-s3-secret \
+    OTEL_EXPORTER_OTLP_ENDPOINT=http://otlp:4318 \
+    OPENPANEL_API_URL=http://openpanel:4400 \
+    OPENPANEL_CLIENT_ID=testkit-client \
+    LLM_PROVIDER=openai-compatible \
+    LLM_BASE_URL=http://llm:8081/v1 \
+    LLM_API_KEY=testkit-llm-key \
+    LLM_LARGE_MODEL=testkit \
+    LLM_SMALL_MODEL=testkit \
+    PREFECT_API_URL=http://prefect:4200/api \
+    NO_PROXY="*"
+
 RUN uv --version \
     && node --version \
     && npm --version \

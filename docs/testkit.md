@@ -238,17 +238,22 @@ contains Python 3.12, `uv`, Node 22 with `npm`/`npx`, `bun`/`bunx`, `ruff`, `act
 not a base image for deployment.
 
 Apps join the devcontainer as one more Compose service beside the stand-ins (no Docker inside
-Docker), with stand-in environment variables preset:
+Docker). `infra2-devenv` presets the default local stand-in environment variables (`x-settings`
+from `src/infra2_sdk/data/testkit_app.yaml` plus `NO_PROXY="*"`, with
+`S3_PUBLIC_ENDPOINT=http://s3:9000` for in-network access; multi-line `NOTIFY_URLS` stays in
+Compose because Dockerfile `ENV` has no literal newlines), so `.devcontainer/compose.yaml` only
+lists overrides:
 
 - [`starter/.devcontainer/`](../starter/.devcontainer/devcontainer.json): overlays
   `starter/compose.yaml` (`oci://ghcr.io/wangzitian0/infra2-testkit-app:vX.Y.Z`). Run
-  `devcontainer up --workspace-folder starter` and
-  `devcontainer exec --workspace-folder starter uv run pytest`. Override the dev image with
+  `devcontainer up --workspace-folder starter` (syncs dependencies and runs `alembic upgrade head`)
+  and `devcontainer exec --workspace-folder starter uv run pytest`. Override the dev image with
   `TESTKIT_DEVENV_IMAGE`.
 - [`canary/todo/.devcontainer/`](../canary/todo/.devcontainer/devcontainer.json): overlays
   `canary/todo/compose.yaml`, shares `app`'s network namespace so `http://127.0.0.1:8000` reaches
-  `app`, and sets `S3_PUBLIC_ENDPOINT=http://s3:9000` so `journey.py` opens presigned URLs from
-  inside the container. No platform variable is required.
+  `app`, sets `S3_PUBLIC_ENDPOINT=http://s3:9000` on `app` so `journey.py` opens presigned URLs
+  from inside the container, and only overrides Canary-specific values on `dev`. No platform
+  variable is required.
 
 In a sandbox with no container runtime, only tests that need no stand-in run:
 
