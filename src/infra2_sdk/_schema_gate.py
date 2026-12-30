@@ -458,14 +458,32 @@ def _is_sqlalchemy_metadata(metadata: Any) -> bool:
     return isinstance(metadata, sa.MetaData)
 
 
+def _array_dims_and_base(column_type: Any, sa: Any) -> tuple[int, Any]:
+    dims = 0
+    cur = column_type
+    while isinstance(cur, sa.ARRAY):
+        explicit = getattr(cur, "dimensions", None)
+        dims += int(explicit) if explicit is not None else 1
+        cur = cur.item_type
+    return dims, cur
+
+
 def _same_enum_type(
     db_type: Any,
     model_type: Any,
     *,
     table_schema: str,
 ) -> bool:
-    db_enum = _unwrap_native_enum(db_type)
-    model_enum = _unwrap_native_enum(model_type)
+    try:
+        sa = importlib.import_module("sqlalchemy")
+    except ImportError:
+        return False
+    db_dims, db_base = _array_dims_and_base(db_type, sa)
+    model_dims, model_base = _array_dims_and_base(model_type, sa)
+    if db_dims != model_dims:
+        return False
+    db_enum = _unwrap_native_enum(db_base)
+    model_enum = _unwrap_native_enum(model_base)
     if db_enum is None or model_enum is None:
         return False
     db_schema = str(getattr(db_enum, "schema", None) or table_schema).lower()
@@ -479,12 +497,28 @@ def _is_safe_type_widening(db_type: Any, model_type: Any) -> bool:
         sa = importlib.import_module("sqlalchemy")
     except ImportError:
         return False
+    # Exclude SQLAlchemy subclasses that share String/Numeric inheritance with incompatible types.
+    excluded_string = (sa.Enum,)
+    try:
+        pg = importlib.import_module("sqlalchemy.dialects.postgresql")
+        excluded_string = (sa.Enum, pg.ENUM, pg.CITEXT)
+    except ImportError:
+        pass
+    db_dims, db_base = _array_dims_and_base(db_type, sa)
+    model_dims, model_base = _array_dims_and_base(model_type, sa)
+    if db_dims != model_dims:
+        return False
+    db_type, model_type = db_base, model_base
+    if isinstance(db_type, excluded_string) or isinstance(model_type, excluded_string):
+        return False
+    if isinstance(db_type, sa.Float) or isinstance(model_type, sa.Float):
+        return False
     if isinstance(db_type, sa.CHAR) or isinstance(model_type, sa.CHAR):
         if not (isinstance(db_type, sa.CHAR) and isinstance(model_type, sa.CHAR)):
             return False
-        if db_type.length is None:
-            return True
-        return model_type.length is not None and db_type.length >= model_type.length
+        db_len = 1 if db_type.length is None else db_type.length
+        model_len = 1 if model_type.length is None else model_type.length
+        return db_len >= model_len
     if isinstance(db_type, sa.String) and isinstance(model_type, sa.String):
         if db_type.length is None:
             return True
@@ -494,8 +528,12 @@ def _is_safe_type_widening(db_type: Any, model_type: Any) -> bool:
             return True
         if model_type.precision is None:
             return False
-        exp_s = int(model_type.scale or 0)
-        act_s = int(db_type.scale or 0)
+        if db_type.scale is None or model_type.scale is None:
+            return db_type.scale == model_type.scale and int(db_type.precision) >= int(
+                model_type.precision
+            )
+        exp_s = int(model_type.scale)
+        act_s = int(db_type.scale)
         return act_s >= exp_s and (int(db_type.precision) - act_s) >= (
             int(model_type.precision) - exp_s
         )
@@ -511,6 +549,47 @@ def _is_safe_type_widening(db_type: Any, model_type: Any) -> bool:
             exp_eff = 6 if exp_p is None else int(exp_p)
             return act_eff >= exp_eff
     return False
+
+
+def _custom_compare_type(
+    _context: Any,
+    _inspected_column: Any,
+    _metadata_column: Any,
+    inspected_type: Any,
+    metadata_type: Any,
+) -> bool | None:
+    """Catch length/precision/scale/array narrowing that Alembic's default comparator skips."""
+    try:
+        sa = importlib.import_module("sqlalchemy")
+    except ImportError:
+        return None
+    db_dims, db_base = _array_dims_and_base(inspected_type, sa)
+    model_dims, model_base = _array_dims_and_base(metadata_type, sa)
+    if db_dims != model_dims:
+        return True
+    if isinstance(db_base, (sa.Enum,)) or isinstance(model_base, (sa.Enum,)):
+        return None
+    if isinstance(db_base, sa.CHAR) and isinstance(model_base, sa.CHAR):
+        db_len = 1 if db_base.length is None else db_base.length
+        model_len = 1 if model_base.length is None else model_base.length
+        if db_len != model_len:
+            return True
+    elif isinstance(db_base, sa.String) and isinstance(model_base, sa.String):
+        if getattr(db_base, "length", None) != getattr(model_base, "length", None):
+            return True
+    elif isinstance(db_base, sa.Numeric) and isinstance(model_base, sa.Numeric):
+        if isinstance(db_base, sa.Float) or isinstance(model_base, sa.Float):
+            return None
+        if (db_base.precision, db_base.scale) != (model_base.precision, model_base.scale):
+            return True
+    elif isinstance(db_base, (sa.DateTime, sa.Time)) and type(db_base) is type(model_base):
+        act_p = getattr(db_base, "precision", None)
+        exp_p = getattr(model_base, "precision", None)
+        act_eff = 6 if act_p is None else int(act_p)
+        exp_eff = 6 if exp_p is None else int(exp_p)
+        if act_eff != exp_eff:
+            return True
+    return None
 
 
 def _has_pg_serial_default(table: Any, col: Any) -> bool:
@@ -797,6 +876,13 @@ def _run_compare_metadata(
     def _creator() -> Any:
         return psycopg.connect(target_dsn, connect_timeout=timeout_arg, options=opts)
 
+    scoped_schemas = {schema for schema, _name in declared_model_tables}
+
+    def _include_name(name: str | None, type_: str, _parent_names: dict[str, Any]) -> bool:
+        if type_ == "schema":
+            return (name or default_schema) in scoped_schemas
+        return True
+
     def _include_object(
         obj: Any, name: str | None, type_: str, _reflected: bool, _compare_to: Any
     ) -> bool:
@@ -814,8 +900,9 @@ def _run_compare_metadata(
                 conn,
                 opts={
                     "include_schemas": True,
+                    "include_name": _include_name,
                     "include_object": _include_object,
-                    "compare_type": True,
+                    "compare_type": _custom_compare_type,
                     "compare_server_default": False,
                 },
             )
