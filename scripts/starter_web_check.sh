@@ -7,7 +7,9 @@
 #   3. Playwright browser journey against http://localhost:<web_port>:
 #      anonymous POST /api/items is 401 -> register -> sign in -> authenticated POST /api/items
 #      (persists across reload and renders in UI) -> sign out -> POST /api/items is 401.
-#   4. Forged X-Forwarded-For check through web (/api/auth/login): 10 failed logins with distinct
+#   4. Browser telemetry check: verifies at least 1 trace from starter-web lands in otlp-signals
+#      and at least 1 screen_view event lands in the testkit openpanel receiver.
+#   5. Forged X-Forwarded-For check through web (/api/auth/login): 10 failed logins with distinct
 #      forged X-Forwarded-For headers return 400, the 11th returns 429 with Retry-After, and a
 #      different email still returns 400.
 #
@@ -241,19 +243,37 @@ cp "$wheel" "$work/sdk/dist/"
 "$repo/scripts/testkit_template.sh" "$repo/src/infra2_sdk/data/testkit.yaml" "$name-sdk" \
   >"$work/template.yaml"
 
-for port in POSTGRES REDIS OTLP OTLP_GRPC OTLP_SIGNALS OPENPANEL LLM PREFECT APP; do
+for port in POSTGRES REDIS OTLP_GRPC OTLP_SIGNALS LLM PREFECT APP; do
   export "TESTKIT_${port}_PORT=0"
 done
-TESTKIT_S3_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-export TESTKIT_S3_PORT
+free_port() {
+  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+TESTKIT_S3_PORT="$(free_port)"
+TESTKIT_OTLP_PORT="$(free_port)"
+TESTKIT_OPENPANEL_PORT="$(free_port)"
+export TESTKIT_S3_PORT TESTKIT_OTLP_PORT TESTKIT_OPENPANEL_PORT
+export NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:${TESTKIT_OTLP_PORT}"
+export NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT="local_test"
+export NEXT_PUBLIC_GIT_SHA="0000000"
+export OPENPANEL_CLIENT_ID="testkit-client"
+export OPENPANEL_API_URL="http://127.0.0.1:${TESTKIT_OPENPANEL_PORT}"
+export OPENPANEL_ENVIRONMENT="local_test"
+export OTEL_SERVICE_NAME="starter-web"
 export WEB_PORT=0
 
-compose up --build --wait || fail "compose up --build --wait failed"
+compose --profile openpanel up --build --wait || fail "compose up --build --wait failed"
 web_port="$(compose port web 3000)"
 web_port="${web_port##*:}"
+otlp_signals_port="$(compose port otlp-signals 4319)"
+otlp_signals_port="${otlp_signals_port##*:}"
+openpanel_port="$(compose port openpanel 4400)"
+openpanel_port="${openpanel_port##*:}"
 [ -n "$web_port" ] || fail "no host port for the web container"
+[ -n "$otlp_signals_port" ] || fail "no host port for the otlp-signals container"
+[ -n "$openpanel_port" ] || fail "no host port for the openpanel container"
 base_url="http://localhost:${web_port}"
-echo "web listening at $base_url"
+echo "web listening at $base_url (otlp-signals=$otlp_signals_port openpanel=$openpanel_port)"
 echo "::endgroup::"
 
 echo "::group::Playwright browser E2E (register -> sign in -> items -> sign out)"
@@ -342,6 +362,44 @@ with sync_playwright() as p:
 
 assert not page_errors, f"unexpected page errors: {page_errors}"
 print("Playwright E2E: register -> sign in -> item -> reload -> sign out passed")
+PY
+echo "::endgroup::"
+
+echo "::group::verify browser trace in otlp-signals and event in openpanel"
+python3 - "http://127.0.0.1:${otlp_signals_port}" "http://127.0.0.1:${openpanel_port}" <<'PY' || fail "browser telemetry check failed"
+import json
+import sys
+import time
+import urllib.request
+
+signals_url, openpanel_url = sys.argv[1], sys.argv[2]
+deadline = time.monotonic() + 15.0
+last_signals = {}
+last_received = {}
+
+while time.monotonic() < deadline:
+    with urllib.request.urlopen(f"{signals_url}/signals", timeout=5) as resp:
+        last_signals = json.loads(resp.read())
+    with urllib.request.urlopen(f"{openpanel_url}/received", timeout=5) as resp:
+        last_received = json.loads(resp.read())
+
+    has_trace = "traces" in last_signals.get("starter-web", [])
+    accepted = last_received.get("accepted", [])
+    has_event = any(
+        entry.get("body", {}).get("type") == "track"
+        and entry.get("body", {}).get("payload", {}).get("name") == "screen_view"
+        for entry in accepted
+    )
+    if has_trace and has_event:
+        refused = last_received.get("refused", [])
+        assert not refused, f"openpanel refused requests: {refused}"
+        print(f"browser telemetry verified: otlp-signals={last_signals} openpanel_accepted={len(accepted)}")
+        sys.exit(0)
+    time.sleep(0.5)
+
+raise AssertionError(
+    f"timed out waiting for browser telemetry: otlp-signals={last_signals} openpanel={last_received}"
+)
 PY
 echo "::endgroup::"
 

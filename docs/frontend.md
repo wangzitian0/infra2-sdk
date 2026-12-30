@@ -1,26 +1,18 @@
 # Frontend Integration (Next.js / TypeScript)
 
-`infra2-sdk` is Python-only for backend services. Frontend containers (such as Next.js) integrate with the platform through two standard browser telemetry capabilities and a hand-written environment manifest.
+`infra2-sdk` is Python-only for backend services. Frontend containers (such as Next.js) integrate through the shared browser telemetry environment variables and a hand-written environment manifest.
 
-## 1. Environment variables (`x-capabilities`)
+## 1. Environment variables
 
-In your `infra2` `compose.yaml`, enable `browser_otel` and (optionally) `openpanel` under `x-capabilities`:
+Configure the frontend container with the shared environment variables from [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml):
 
-```yaml
-services:
-  frontend:
-    x-capabilities:
-      browser_otel: {}
-      openpanel:
-        script: true
-```
-
-`infra2` injects these variables automatically at deploy time:
-
-- `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT`: public OTLP HTTP traces URL (CORS origins come from `harness/apps.yaml`).
+- `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT`: public OTLP HTTP traces URL (with CORS allowing the frontend origin).
 - `NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT`: canonical environment name (`production`, `staging`, `canary`, or `commit-<sha>`).
 - `NEXT_PUBLIC_GIT_SHA`: deployed short SHA or release tag.
-- `OPENPANEL_CLIENT_ID`, `OPENPANEL_API_URL`, `OPENPANEL_SCRIPT_URL`, `OPENPANEL_ENVIRONMENT` (when registered in `infra2`).
+- `OTEL_SERVICE_NAME`: service name reported on browser spans (defaults to `starter-web` in `starter/web/`).
+- `OPENPANEL_CLIENT_ID`, `OPENPANEL_API_URL`, `OPENPANEL_SCRIPT_URL`, `OPENPANEL_ENVIRONMENT` (optional; when unset, browser analytics is a no-op).
+
+In Next.js App Router, read these values in a dynamic Server Component (`export const dynamic = "force-dynamic"`) and pass them to the client telemetry component so a single prebuilt container image accepts runtime values without build-time inlining.
 
 ## 2. Manifest (`env.manifest.json`)
 
@@ -44,10 +36,12 @@ For a new App, copy the optional Next.js (App Router, TypeScript) frontend from
 [`starter/web/`](../starter/web/README.md). It includes `openapi-typescript` generation with a
 drift check (`npm run types` / `npm run types:check`), a same-origin `/api/*` proxy that strips
 untrusted `X-Forwarded-For` headers (see [docs/auth.md](auth.md)), optional `/login`, `/register`,
-and sign-out flows for `/api/auth/*`, a standalone Node 22 `Dockerfile`, and an optional
+and sign-out flows for `/api/auth/*`, optional browser telemetry via the official OpenTelemetry web
+packages and `@openpanel/nextjs` (no-op when endpoints are unset), a dynamic runtime
+`Content-Security-Policy` in `src/proxy.ts`, a standalone Node 22 `Dockerfile`, and an optional
 `compose.yaml` overlay. Removing `web/` leaves `starter/` with no Node and no Redis.
 
 ## 4. Browser telemetry in Next.js vs SSR HTML
 
 - **Server-rendered Python HTML**: render `op1.js` (`window.op('init', ...)` + `window.op('setGlobalProperties', ...)`) and browser OTLP spans in the application UI layer (see `canary/todo/ui.py` and `canary/todo/app.py`), while backend product events go through `infra2_sdk.analytics.track_event()`.
-- **Next.js App**: use the official `@openpanel/nextjs` package with `OPENPANEL_CLIENT_ID` / `OPENPANEL_API_URL`; the package does the sending, so the App keeps no event queue of its own, and the backend sends its events with `track_event` only (`docs/analytics.md`). Send browser page-load spans to `process.env.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT` (standard OTLP/HTTP JSON `resourceSpans` payload with `service.name`, `deployment.environment.name`, and `service.version`).
+- **Next.js App**: use the official `@openpanel/nextjs` package (`OpenPanel`) with `OPENPANEL_CLIENT_ID` / `OPENPANEL_API_URL`, and the official OpenTelemetry web packages (`@opentelemetry/sdk-trace-web`, `@opentelemetry/sdk-trace-base`, `@opentelemetry/exporter-trace-otlp-http`, `@opentelemetry/resources`, `@opentelemetry/api`) with `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT`. The official packages handle sending, so the App keeps no custom exporter or event queue of its own, and the backend sends its events with `track_event` only (`docs/analytics.md`).

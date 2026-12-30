@@ -1,18 +1,5 @@
-/* global process */
-const evaluated = process.env.NODE_ENV === "development" ? " 'unsafe-eval'" : "";
-const policy = [
-  "default-src 'self'",
-  `script-src 'self' 'unsafe-inline'${evaluated}`,
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data:",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-].join("; ");
-
+// Content-Security-Policy is set per request in src/proxy.ts so runtime telemetry origins work.
 const headers = [
-  { key: "Content-Security-Policy", value: policy },
   { key: "X-Frame-Options", value: "DENY" },
   { key: "X-Content-Type-Options", value: "nosniff" },
   // Do not use `no-referrer`: browsers then send `Origin: null` on same-origin writes.
