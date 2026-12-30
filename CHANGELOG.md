@@ -36,6 +36,9 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   a string value or a `profile_id` of 8 or more digits. An App passes its own names in
   `sensitive_keys=(...)`; only case is ignored, so it names `account_number` and `accountNumber`
   both (#512).
+- **Incompatible**: `HealthResponse.critical_failures()` no longer reads an extra
+  `nightly_verdicts` field of the health body; an App that wants such an entry counted puts it in
+  `verdicts` (`name`, `ok`, `critical`) (#454).
 
 `delivery` holds no stage of a platform (#509). An App runs its checks as plain steps of its CI.
 
