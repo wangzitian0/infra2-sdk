@@ -169,9 +169,11 @@ services:
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_PREFECT_PORT:-24200}", target: 4200}
     healthcheck:
-      interval: 2s
-      timeout: 5s
-      retries: 60
+      interval: 15s
+      start_period: 30s
+      start_interval: 2s
+      timeout: 8s
+      retries: 10
       test: ["CMD", "python", "-c", "(u:=__import__('urllib.request').request,j:=__import__('json').dumps,b:='http://127.0.0.1:4200/api',n:='testkit_health_'+__import__('secrets').token_hex(4),u.urlopen(b+'/health',timeout=2).read(),u.urlopen(u.Request(b+'/variables/',data=j({'name':n,'value':'ok'}).encode(),headers={'Content-Type':'application/json'},method='POST'),timeout=2).read(),u.urlopen(u.Request(b+'/variables/name/'+n,method='DELETE'),timeout=2).read())"]
 
   mail:
