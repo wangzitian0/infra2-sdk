@@ -39,10 +39,6 @@ from pydantic import (
     model_validator,
 )
 
-_UNDERSCORE_PREVIEW_RE = re.compile(
-    r"\A(?P<prefix>branch|commit|tag)_(?P<rest>[a-z0-9][a-z0-9._-]*)\Z"
-)
-
 _SENSITIVE_WORD_STEMS = (
     r"secret|token|password|passwd|apikey|api[_-]?key|access[_-]?key|"
     r"secret[_-]?key|private[_-]?key|credential|authorization|auth|cookies?|"

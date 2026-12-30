@@ -14,7 +14,9 @@ python -m infra2_sdk.config export <module>:<Settings> --json env.manifest.json
 
 Each variable entry declares:
 
-- `name`: environment variable name.
+- `env`: environment variable name (`shared_env.yaml` uses `name`).
+- `field`: Python model field name.
+- `group`: logical variable group.
 - `sensitive`: whether the value must be stored as a secret and redacted from logs/errors.
 - `required_in`: list of `ENVIRONMENT` tiers where the variable must be set and non-empty.
 - `empty_ok`: whether an explicitly empty string is permitted where optional.

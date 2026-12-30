@@ -7,7 +7,7 @@
 Configure the frontend container with the shared environment variables from [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml):
 
 - `NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT`: public OTLP HTTP traces URL (with CORS allowing the frontend origin).
-- `NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT`: canonical environment name (`production`, `staging`, `canary`, or `commit-<sha>`).
+- `NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT`: canonical environment name (`production`, `staging`, `preview`, `github_ci`, `local_test`, or `local_dev`).
 - `NEXT_PUBLIC_GIT_SHA`: deployed short SHA or release tag.
 - `OTEL_SERVICE_NAME`: service name reported on browser spans (defaults to `starter-web` in `starter/web/`).
 - `OPENPANEL_CLIENT_ID`, `OPENPANEL_API_URL`, `OPENPANEL_SCRIPT_URL`, `OPENPANEL_ENVIRONMENT` (optional; when unset, browser analytics is a no-op).
@@ -23,9 +23,9 @@ For a non-Python frontend component, declare its injected `NEXT_PUBLIC_*` and Op
   "contract_version": 3,
   "source": "apps/frontend",
   "fields": [
-    {"field": "next_public_otel_exporter_otlp_endpoint", "env": "NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT", "required": false, "has_default": true, "sensitive": false, "empty_ok": true, "group": "telemetry"},
-    {"field": "next_public_deployment_environment", "env": "NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT", "required": false, "has_default": true, "sensitive": false, "empty_ok": true, "group": "telemetry"},
-    {"field": "next_public_git_sha", "env": "NEXT_PUBLIC_GIT_SHA", "required": false, "has_default": true, "sensitive": false, "empty_ok": true, "group": "telemetry"}
+    {"field": "next_public_otel_exporter_otlp_endpoint", "env": "NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT", "required": false, "has_default": true, "sensitive": false, "empty_ok": true, "group": "browser_telemetry"},
+    {"field": "next_public_deployment_environment", "env": "NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT", "required": false, "has_default": true, "sensitive": false, "empty_ok": true, "group": "browser_telemetry"},
+    {"field": "next_public_git_sha", "env": "NEXT_PUBLIC_GIT_SHA", "required": false, "has_default": true, "sensitive": false, "empty_ok": true, "group": "browser_telemetry"}
   ]
 }
 ```
