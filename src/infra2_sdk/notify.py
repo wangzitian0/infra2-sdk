@@ -248,7 +248,7 @@ class Notify:
             duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
         )
 
-    def send(
+    async def send(
         self,
         to: str,
         title: str,
@@ -256,12 +256,15 @@ class Notify:
         *,
         recipient: str | None = None,
     ) -> None:
-        """Send one notification to channel tag ``to``.
+        """Send one notification to channel tag ``to``, in a worker thread.
 
         Raises ``ValueError`` when ``to`` is unknown, ``recipient`` is malformed or not a single
         plain email address, or a built mail channel fails server/recipient verification.
         Raises ``RuntimeError`` with a redacted message when delivery fails.
         """
+        await asyncio.to_thread(self._send, to, title, body, recipient)
+
+    def _send(self, to: str, title: str, body: str, recipient: str | None) -> None:
         urls = self._channels.get(to)
         if not urls:
             raise ValueError(f"unknown notify tag: {to!r}")
@@ -282,17 +285,6 @@ class Notify:
                 raise RuntimeError(f"notify send failed for tag {to!r}: {scrubbed}") from None
             if not result:
                 raise RuntimeError(f"notify send failed for tag {to!r}")
-
-    async def asend(
-        self,
-        to: str,
-        title: str,
-        body: str,
-        *,
-        recipient: str | None = None,
-    ) -> None:
-        """Async wrapper around ``send`` executed in a worker thread."""
-        await asyncio.to_thread(self.send, to, title, body, recipient=recipient)
 
 
 def __dir__() -> list[str]:

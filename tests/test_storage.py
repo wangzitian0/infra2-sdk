@@ -699,17 +699,11 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
             return (1,)
 
     class _FakePooledConn:
-        def __init__(self) -> None:
-            self.autocommit = False
-            self.autocommit_history: list[bool] = []
-
         def transaction(self) -> _FakeTx:
             return _FakeTx()
 
         def cursor(self) -> _FakeCur:
             return _FakeCur()
-
-    pooled_conns: list[_FakePooledConn] = []
 
     class _FakePool:
         def __init__(self, dsn: str, **kwargs: Any) -> None:
@@ -719,12 +713,9 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
         @contextmanager
         def connection(self, timeout: float | None = None):
             events.append(f"borrow:{timeout}")
-            conn = _FakePooledConn()
-            pooled_conns.append(conn)
             try:
-                yield conn
+                yield _FakePooledConn()
             finally:
-                conn.autocommit_history.append(conn.autocommit)
                 events.append("return")
 
         def close(self) -> None:
@@ -755,10 +746,8 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
         with pg.connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT 42")
 
-        with pg.read_connection(timeout=1.0) as rconn, rconn.cursor() as cur:
-            assert rconn.autocommit is True
+        with pg.connection(timeout=1.0) as conn, conn.cursor() as cur:
             cur.execute("SELECT 99")
-        assert pooled_conns[-1].autocommit_history == [False]
 
         res = pg.probe(pooled=True, name="database")
         assert res.ok is True and res.name == "database" and res.detail == "ok"
@@ -769,6 +758,8 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
             "tx_exit",
             "return",
             "borrow:1.0",
+            "tx_enter",
+            "tx_exit",
             "return",
             "borrow:2.5",
             "tx_enter",
@@ -799,15 +790,9 @@ def test_postgres_pool_connection_monkeypatch_fallback_close_and_pooled_probe(
     )
     with pg.connection(direct=True) as conn:
         assert isinstance(conn, _FakeDirectConn)
-    with pg.read_connection(direct=True) as conn:
-        assert isinstance(conn, _FakeDirectConn)
     with pg.connection() as conn:
         assert isinstance(conn, _FakeDirectConn)
-    with pg.read_connection() as conn:
-        assert isinstance(conn, _FakeDirectConn)
-    assert len(direct_calls) == 4
-    assert direct_calls[1][1]["autocommit"] is True
-    assert direct_calls[3][1]["autocommit"] is True
+    assert len(direct_calls) == 2
     assert len(pool_inits) == 2
 
     # Unpooled Postgres.probe merges existing ?options=... instead of overwriting it.
@@ -972,26 +957,9 @@ def test_s3_put_and_get_bytes_sync_async_not_found_and_redaction(
         secret_access_key=secret_key,
     )
     with s3:
-        s3.put_bytes("reports/a.bin", b"\x00\x01hello", content_type="application/octet-stream")
-        assert s3.get_bytes("reports/a.bin") == b"\x00\x01hello"
-        assert objects[("bytes-bucket", "reports/a.bin")][1] == "application/octet-stream"
-        assert closed_bodies == 1
-
-        async def _roundtrip() -> bytes:
-            await s3.aput_bytes("avatars/u1.png", b"png-bytes", content_type="image/png")
-            return await s3.aget_bytes("avatars/u1.png")
-
-        assert asyncio.run(_roundtrip()) == b"png-bytes"
-        assert objects[("bytes-bucket", "avatars/u1.png")][1] == "image/png"
-        assert closed_bodies == 2
-
-        with pytest.raises(ValueError, match="key"):
-            s3.put_bytes("   ", b"x")
-        with pytest.raises(ValueError, match="key"):
-            s3.get_bytes("   ")
-
-        # #592: empty / whitespace-only keys are rejected with a message naming blank/empty,
-        # while non-blank keys keep leading/trailing spaces verbatim.
+        # Byte round-trips and trailing/leading space preservation are covered against the live
+        # `s3` stand-in in `test_live_s3_standin_bytes_round_trip` (#592). Here we keep only
+        # validation and offline/error-mapping checks that require no running stand-in.
         for bad_key in ("", "   ", "\t\n"):
             with pytest.raises(ValueError, match=r"empty|blank"):
                 s3.put_bytes(bad_key, b"x")
@@ -1004,30 +972,10 @@ def test_s3_put_and_get_bytes_sync_async_not_found_and_redaction(
             with pytest.raises(ValueError, match=r"empty|blank"):
                 s3.presign_get(bad_key)
 
-        s3.put_bytes("doc/report", b"plain")
-        s3.put_bytes("doc/report ", b"trailing")
-        s3.put_bytes(" doc/report", b"leading")
-        assert s3.get_bytes("doc/report") == b"plain"
-        assert s3.get_bytes("doc/report ") == b"trailing"
-        assert s3.get_bytes(" doc/report") == b"leading"
-
-        async def _spaced_async() -> tuple[bytes, bytes, bytes]:
-            await s3.aput_bytes("async/k", b"a0")
-            await s3.aput_bytes("async/k ", b"a1")
-            await s3.aput_bytes(" async/k", b"a2")
-            return (
-                await s3.aget_bytes("async/k"),
-                await s3.aget_bytes("async/k "),
-                await s3.aget_bytes(" async/k"),
-            )
-
-        assert asyncio.run(_spaced_async()) == (b"a0", b"a1", b"a2")
-        assert objects[("bytes-bucket", "doc/report ")][0] == b"trailing"
-        assert objects[("bytes-bucket", " doc/report")][0] == b"leading"
-        assert objects[("bytes-bucket", "async/k ")][0] == b"a1"
-        assert objects[("bytes-bucket", " async/k")][0] == b"a2"
         assert "doc/report " in s3.presign_get("doc/report ")
         assert " doc/report" in s3.presign_get(" doc/report")
+        del closed_bodies
+        assert objects == {}
 
         with pytest.raises(S3NotFoundError) as nf_sync:
             s3.get_bytes("missing/object")

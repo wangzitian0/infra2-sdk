@@ -20,6 +20,34 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `scripts/app_release_tag.py`). An App deletes the input.
 - `validate_offline()` and `assert_env` no longer refuse the variable names `APP_ENV`,
   `IMAGE_TAG` and `SERVICE_NAME`. An App changes nothing.
+- **Incompatible**: `create_http_client`, `create_async_http_client` and `request_with_retry` take
+  no `around_attempt` and no `should_retry_response`; an App that passed one wraps its own call
+  (#511).
+- **Incompatible**: `analytics.flush_analytics` is no longer public. Queued events are still sent
+  at FastAPI shutdown and at process exit; a job or a script that must have an event sent before it
+  goes on passes `track_event(..., background=False)` (#511).
+- **Incompatible**: `Postgres.read_connection` is removed; use `Postgres.connection()` (a
+  transaction) or `Postgres.connect(autocommit=True)` (#505).
+- **Incompatible**: `Notify.send` is a coroutine and `Notify.asend` is removed: call
+  `await notify.send(...)`, or `asyncio.run(notify.send(...))` where no event loop runs. A call
+  without `await`, also through `asyncio.to_thread(notify.send, ...)`, sends nothing (#500).
+- **Incompatible**: `analytics.track_event` no longer drops a property by itself because its name
+  holds `amount`, `balance`, `account_number`, `acct`, `iban`, `card_number`, `ssn` or `phone`, nor
+  a string value or a `profile_id` of 8 or more digits. An App passes its own names in
+  `sensitive_keys=(...)`; only case is ignored, so it names `account_number` and `accountNumber`
+  both (#512).
+- **Incompatible**: `llm` and `jobs` policy/name removals (see #513, #589, #600):
+  - `llm`: provider base URLs removed (`zai` uses `pydantic_ai` default unless `LLM_BASE_URL` or
+    `base_url` is set), 60 s request timeout removed, `create_llm_agent` `max_attempts` default
+    changed from `3` to `1`, record/replay removed (`LlmReplayServer` -> `LlmStandIn`,
+    `standin_*` errors, `python -m infra2_sdk.llm replay` and `TESTKIT_LLM_RECORDINGS` removed)
+    (#513).
+  - `jobs`: non-`async def` handlers raise `TypeError` at start (use `await asyncio.to_thread(...)`
+    for blocking work, noting timeouts do not preempt threads holding the slot);
+    `Jobs.queue_deployment_name` and `Jobs.schedule_deployment_name` removed (#589, #600).
+- **Incompatible**: `HealthResponse.critical_failures()` no longer reads an extra
+  `nightly_verdicts` field of the health body; an App that wants such an entry counted puts it in
+  `verdicts` (`name`, `ok`, `critical`) (#454).
 
 `delivery` holds no stage of a platform (#509). An App runs its checks as plain steps of its CI.
 
