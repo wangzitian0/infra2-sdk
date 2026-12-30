@@ -575,7 +575,7 @@ def _compile_sa_expr(expr: Any, *, literal_binds: bool = False) -> str:
 
 
 class _TableCompatExpectation:
-    __slots__ = ("column_types", "nullable_columns", "unique_keys", "checks")
+    __slots__ = ("column_types", "nullable_columns", "unique_keys", "checks", "raw_checks")
 
     def __init__(
         self,
@@ -583,11 +583,106 @@ class _TableCompatExpectation:
         nullable_columns: set[str],
         unique_keys: set[tuple[frozenset[str], bool, str]],
         checks: set[str],
+        raw_checks: tuple[str, ...] = (),
     ) -> None:
         self.column_types = column_types
         self.nullable_columns = nullable_columns
         self.unique_keys = unique_keys
         self.checks = checks
+        self.raw_checks = raw_checks
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _canonicalize_checks_with_pg(
+    database_url: str,
+    connect_timeout: float,
+    pending_by_table: Mapping[tuple[str, str], Sequence[str]],
+) -> dict[tuple[str, str], set[str]]:
+    """Ask PostgreSQL to deparse unmatched declared CHECK expressions inside rolled-back
+    savepoints on ``pg_temp``. Returns normalized deparsed definitions per table.
+
+    Never commits; on read-only/restricted databases it returns gracefully so callers fall
+    back to normalized-text comparison.
+    """
+    if not pending_by_table:
+        return {}
+    psycopg = require_optional("psycopg", extra="postgres")
+    dsn = normalize_postgres_dsn(database_url)
+    timeout_arg = ceil_min_one(connect_timeout)
+    target_dsn, opts = merge_postgres_options(dsn, f"-c statement_timeout={timeout_arg * 1000}")
+    pg_errors = getattr(psycopg, "errors", None)
+    abort_exc_types = tuple(
+        cls
+        for cls in (
+            getattr(pg_errors, "ReadOnlySqlTransaction", None),
+            getattr(pg_errors, "InsufficientPrivilege", None),
+            getattr(pg_errors, "FeatureNotSupported", None),
+        )
+        if cls is not None
+    )
+    psycopg_error_cls = getattr(psycopg, "Error", Exception)
+    try:
+        conn = psycopg.connect(target_dsn, connect_timeout=timeout_arg, options=opts)
+    except Exception:  # noqa: BLE001
+        return {}
+    out: dict[tuple[str, str], set[str]] = {}
+    try:
+        with conn.cursor() as cur:
+            for (schema_name, table_name), raw_checks in sorted(pending_by_table.items()):
+                qualified = f"{_quote_ident(schema_name)}.{_quote_ident(table_name)}"
+                deparsed: set[str] = set()
+                aborted = False
+                for raw_sqltext in raw_checks:
+                    try:
+                        cur.execute("SAVEPOINT _sdk_check_sp")
+                        cur.execute(
+                            'CREATE TEMP TABLE pg_temp."_sdk_check_cmp" '
+                            f"(LIKE {qualified}) ON COMMIT DROP"
+                        )
+                        cur.execute(
+                            'ALTER TABLE pg_temp."_sdk_check_cmp" '
+                            f'ADD CONSTRAINT "_sdk_c" CHECK ({raw_sqltext})'
+                        )
+                        cur.execute("SET LOCAL search_path TO pg_catalog")
+                        cur.execute(
+                            "SELECT pg_catalog.pg_get_constraintdef(k.oid) "
+                            "FROM pg_catalog.pg_constraint k "
+                            "WHERE k.conrelid = pg_catalog.to_regclass("
+                            "'pg_temp.\"_sdk_check_cmp\"') "
+                            "AND k.conname = '_sdk_c'"
+                        )
+                        row = cur.fetchone()
+                        if row and row[0]:
+                            deparsed.add(_normalize_sql_expr(str(row[0]), table_name=table_name))
+                    except abort_exc_types:
+                        aborted = True
+                        with contextlib.suppress(Exception):
+                            cur.execute("ROLLBACK TO SAVEPOINT _sdk_check_sp")
+                            cur.execute("RELEASE SAVEPOINT _sdk_check_sp")
+                        break
+                    except psycopg_error_cls:
+                        with contextlib.suppress(Exception):
+                            cur.execute("ROLLBACK TO SAVEPOINT _sdk_check_sp")
+                            cur.execute("RELEASE SAVEPOINT _sdk_check_sp")
+                        continue
+                    with contextlib.suppress(Exception):
+                        cur.execute("ROLLBACK TO SAVEPOINT _sdk_check_sp")
+                        cur.execute("RELEASE SAVEPOINT _sdk_check_sp")
+                if deparsed:
+                    out[(schema_name, table_name)] = deparsed
+                if aborted:
+                    break
+    except Exception:  # noqa: BLE001
+        return out
+    finally:
+        with contextlib.suppress(Exception):
+            conn.rollback()
+        with contextlib.suppress(Exception):
+            conn.close()
+    return out
 
 
 def _extract_metadata_compat(
@@ -612,6 +707,7 @@ def _extract_metadata_compat(
 
         unique_keys: set[tuple[frozenset[str], bool, str]] = set()
         checks: set[str] = set()
+        raw_checks: list[str] = []
         for constraint in getattr(table, "constraints", ()):
             cname = type(constraint).__name__
             if cname in {"UniqueConstraint", "PrimaryKeyConstraint"}:
@@ -631,6 +727,7 @@ def _extract_metadata_compat(
                     norm = _normalize_sql_expr(raw_text, table_name=table_name)
                     if norm:
                         checks.add(norm)
+                        raw_checks.append(raw_text)
 
         table_col_ids = {id(col) for col in table.columns}
         for index in getattr(table, "indexes", ()):
@@ -664,6 +761,7 @@ def _extract_metadata_compat(
             nullable_columns=nullable_columns,
             unique_keys=unique_keys,
             checks=checks,
+            raw_checks=tuple(raw_checks),
         )
     return out
 
@@ -1430,6 +1528,8 @@ def check_schema(
     ]
     if assume_no_pending_migration and target_tables:
         declared = {key: cols for key, cols in target_tables.items() if key not in ignored}
+        pending_checks_by_table: dict[tuple[str, str], tuple[str, ...]] = {}
+        unmatched_checks_by_table: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
         for table_key in sorted(set(declared) & set(scoped_live_tables)):
             compat = compat_by_table.get(table_key)
             if compat is None:
@@ -1476,12 +1576,38 @@ def check_schema(
                         f"unique index {idx_name} on {schema_name}.{table_name} "
                         f"({', '.join(key_exprs)}){where_desc}"
                     )
+            unmatched_checks: list[tuple[str, str, str]] = []
+            matched_norms: set[str] = set()
             for con_name, definition in live_checks.get(table_key, ()):
                 if _is_pg_auto_not_null_check(
                     table_name, con_name, definition, nullable_columns=compat.nullable_columns
                 ):
                     continue
-                if _normalize_sql_expr(definition, table_name=table_name) not in compat.checks:
+                norm_def = _normalize_sql_expr(definition, table_name=table_name)
+                if norm_def in compat.checks:
+                    matched_norms.add(norm_def)
+                else:
+                    unmatched_checks.append((con_name, definition, norm_def))
+            if unmatched_checks:
+                unmatched_checks_by_table[table_key] = unmatched_checks
+                if compat.raw_checks:
+                    pending_raw = tuple(
+                        raw
+                        for raw in compat.raw_checks
+                        if _normalize_sql_expr(raw, table_name=table_name) not in matched_norms
+                    )
+                    if pending_raw:
+                        pending_checks_by_table[table_key] = pending_raw
+        deparsed_by_table = (
+            _canonicalize_checks_with_pg(database_url, connect_timeout, pending_checks_by_table)
+            if pending_checks_by_table
+            else {}
+        )
+        for table_key, unmatched_checks in sorted(unmatched_checks_by_table.items()):
+            schema_name, table_name = table_key
+            deparsed = deparsed_by_table.get(table_key, set())
+            for con_name, definition, norm_def in unmatched_checks:
+                if norm_def not in deparsed:
                     extra_breaks_code.append(
                         f"CHECK constraint {con_name} on {schema_name}.{table_name} ({definition})"
                     )
