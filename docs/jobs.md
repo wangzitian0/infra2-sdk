@@ -77,12 +77,15 @@ or two environments sharing a Prefect server never consume each other's jobs.
 - Set `PREFECT_RUNNER_PROCESS_LIMIT` (Prefect default: `5`) or pass `limit=` to `Jobs.run()` to
   control how many jobs execute simultaneously.
 - Pass `timeouts={"<kind>": <seconds>}` to `Jobs.run()` (or `Jobs.in_process()`). In
-  `Jobs.run()` (`mode="prefect"`), when a handler hits its timeout, the run is cancelled at its
-  `await`, recorded `FAILED` (`TimeoutError`, `retries=0`), telemetry is flushed, and the job
-  subprocess exits immediately after Prefect records the outcome so an orphaned
-  `asyncio.to_thread` call does not keep writing, overlap the next scheduled tick, or hold a runner
-  slot. Because the blocking thread is terminated with its subprocess, give each blocking call its
-  own timeout (such as PostgreSQL `statement_timeout`) and keep work idempotent.
+  `Jobs.run()` (`mode="prefect"`), when a run exceeds its configured deadline, the run is cancelled
+  at its `await`, `Telemetry.init` flushes buffered telemetry, Prefect records `FAILED`
+  (`TimeoutError`, `retries=0`), and—once Prefect confirms the engine outcome was handled—the job
+  subprocess exits immediately (`os._exit(0)`) so an orphaned `asyncio.to_thread` call does not keep
+  writing, overlap the next scheduled tick, or hold a runner slot. If Prefect did not handle the
+  outcome, normal shutdown proceeds so Prefect can mark the run `CRASHED`. Because a deadline hit
+  skips `atexit` cleanup and terminates the thread with its subprocess, give each blocking call its
+  own timeout (such as PostgreSQL `statement_timeout`) and keep work idempotent. A `TimeoutError`
+  raised by handler code itself (rather than by the configured deadline) follows normal shutdown.
   - A blocking call made directly on the event loop (without `asyncio.to_thread`) still stalls the
     event loop until it yields: a run of 8 s with a limit of 2 s ended `COMPLETED` (Prefect 3.9.9).
   - In `Jobs.in_process()`, threads share the caller's process, so `enqueue_sync()` and `run()`

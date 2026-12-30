@@ -1823,3 +1823,23 @@ if __name__ == "__main__":
                 active -= 1
         assert max_active == 1, f"overlapping executions observed: {lines}"
         assert not any("enter:r2:" in ln for ln in lines)
+
+
+def test_handler_raised_timeout_error_is_redacted_not_treated_as_deadline() -> None:
+    """A TimeoutError raised by handler code (not asyncio.timeout) is scrubbed, not rewritten."""
+
+    async def raise_timeout(_payload: dict[str, str]) -> None:
+        raise TimeoutError("upstream token=top-secret-99 timed out")
+
+    for timeouts in (None, {"k": 10.0}):
+        jobs = Jobs.in_process(
+            "handler-timeout",
+            handlers={"k": raise_timeout},
+            timeouts=timeouts,
+        )
+        with pytest.raises(TimeoutError) as exc_info:
+            jobs.enqueue_sync("k", {})
+        msg = str(exc_info.value)
+        assert "top-secret-99" not in msg
+        assert "timed out after 10.0s" not in msg
+        assert "[REDACTED]" in msg

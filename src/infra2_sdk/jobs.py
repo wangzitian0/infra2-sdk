@@ -253,12 +253,20 @@ def _sanitize_handler_exception(kind: str, exc: Exception) -> Exception:
 
 
 def _arm_post_engine_exit_on_timeout() -> None:
-    """Exit a Prefect flow-run child process once Prefect records Failed and outcome receipt."""
+    """Exit a Prefect flow-run child process once Prefect records a handled terminal outcome."""
     if multiprocessing.parent_process() is None:
         return
     loop = asyncio.get_running_loop()
+    orig_shutdown = loop.shutdown_default_executor
 
-    async def _exit_after_engine(*_args: Any, **_kwargs: Any) -> None:
+    async def _exit_after_engine(*args: Any, **kwargs: Any) -> Any:
+        handled = False
+        with contextlib.suppress(Exception):
+            from prefect._internal import control_listener
+
+            handled = bool(control_listener.engine_outcome_is_handled())
+        if not handled:
+            return await orig_shutdown(*args, **kwargs)
         with contextlib.suppress(Exception):
             sys.stdout.flush()
             sys.stderr.flush()
@@ -283,6 +291,8 @@ async def _invoke_handler(
     payload: dict[str, str],
     handlers: Mapping[str, JobHandler],
     timeouts: Mapping[str, float],
+    *,
+    on_timeout: Callable[[], None] | None = None,
 ) -> Any:
     """Execute one job handler with unknown-kind guard, redaction, and optional timeout."""
     handler = handlers.get(kind)
@@ -292,11 +302,18 @@ async def _invoke_handler(
     timeout = timeouts.get(kind)
     sanitized: Exception | None = None
     if timeout is not None:
+        deadline = asyncio.timeout(timeout)
         try:
-            return await asyncio.wait_for(handler(payload), timeout=timeout)
-        except TimeoutError:
-            LOGGER.error("job timed out: kind=%s timeout_seconds=%s", kind, timeout)
-            sanitized = TimeoutError(f"job {kind!r} timed out after {timeout}s")
+            async with deadline:
+                return await handler(payload)
+        except TimeoutError as exc:
+            if deadline.expired():
+                LOGGER.error("job timed out: kind=%s timeout_seconds=%s", kind, timeout)
+                if on_timeout is not None:
+                    on_timeout()
+                sanitized = TimeoutError(f"job {kind!r} timed out after {timeout}s")
+            else:
+                sanitized = _sanitize_handler_exception(kind, exc)
         except Exception as exc:  # noqa: BLE001 - scrub before leaving handler boundary
             sanitized = _sanitize_handler_exception(kind, exc)
     else:
@@ -814,18 +831,26 @@ class Jobs(ContractModel):
 
         async def _run_job_body(kind: str, payload: dict[str, str] | None = None) -> None:
             run_id = str(getattr(flow_run_rt, "id", "") or "")
-            timed_out = False
+            hit_limit = False
+
+            def _mark_timeout() -> None:
+                nonlocal hit_limit
+                hit_limit = True
+
             try:
                 with (
                     Telemetry.init(worker_name, manifest=manifest, log_level=None),
                     bind_log_context(kind=kind, run_id=run_id),
                 ):
-                    await _invoke_handler(kind, dict(payload or {}), handler_map, timeout_map)
-            except TimeoutError:
-                timed_out = True
-                raise
+                    await _invoke_handler(
+                        kind,
+                        dict(payload or {}),
+                        handler_map,
+                        timeout_map,
+                        on_timeout=_mark_timeout,
+                    )
             finally:
-                if timed_out:
+                if hit_limit:
                     _arm_post_engine_exit_on_timeout()
 
         async def _serve() -> None:
