@@ -34,6 +34,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 
 from infra2_sdk._core import ContractModel, redact_value, require_optional
 from infra2_sdk.http import KeyedRateLimiter
+from infra2_sdk.service import ProbeResult
 from infra2_sdk.storage import Postgres, Redis, unavailable_store
 
 __all__ = ("Auth", "AuthUser")
@@ -97,6 +98,11 @@ class Auth:
     - ``cookie_name``: the session cookie. It is ``Secure`` and ``HttpOnly``.
     - ``library``: the ``FastAPIUsers`` object, for the routers of the library that ``router``
       does not include, such as the reset of a forgotten password.
+    - ``metadata``: the SQLAlchemy ``MetaData`` holding the SDK ``users`` and ``api_keys``
+      tables so an App generates migrations from the SDK's own models.
+    - ``from_env(...)``: builds an ``Auth`` wired to ``Postgres.from_env()`` and
+      ``Redis.from_env()`` (using ``REDIS_URL`` and ``key_prefix``).
+    - ``probe()``: checks both PostgreSQL and Redis and returns a combined ``ProbeResult``.
 
     ``api_keys`` enables personal API keys (``POST /api-keys``, ``GET /api-keys``,
     ``DELETE /api-keys/{key_id}`` and ``current_api_key``) backed by the App's ``api_keys`` table.
@@ -132,6 +138,10 @@ class Auth:
         if registration not in _REGISTRATION:
             raise ValueError(f"registration is one of {', '.join(_REGISTRATION)}")
         self.cookie_name = cookie_name
+        self._postgres_source = postgres
+        self._database_url_source = database_url
+        self._redis_url_source = redis_url
+        self._key_prefix_source = key_prefix
         (
             self.router,
             self.current_user,
@@ -153,6 +163,93 @@ class Auth:
             hooks=hooks,
             api_keys=api_keys,
         )
+
+    @property
+    def metadata(self) -> Any:
+        """Return the SQLAlchemy ``MetaData`` defining ``users`` and ``api_keys``."""
+        return _tables()[0].metadata
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        key_prefix: str | Callable[[], str] = "auth:",
+        postgres: Postgres | Callable[[], Postgres | None] | None = None,
+        environ: Any = None,
+        **kwargs: Any,
+    ) -> "Auth":
+        """Build an ``Auth`` wired to ``Postgres.from_env()`` and ``Redis.from_env()``."""
+        prefix_fn = key_prefix if callable(key_prefix) else (lambda: key_prefix)
+        db_source: Postgres | Callable[[], Postgres | None]
+        if postgres is not None:
+            db_source = postgres
+        else:
+
+            def _env_pg() -> Postgres:
+                return Postgres.from_env(environ)
+
+            db_source = _env_pg
+
+        def _env_redis_url() -> str:
+            return Redis.from_env(environ).url
+
+        return cls(
+            postgres=db_source,
+            redis_url=_env_redis_url,
+            key_prefix=prefix_fn,
+            **kwargs,
+        )
+
+    def probe(self, *, name: str = "auth") -> ProbeResult:
+        """Check both PostgreSQL and Redis backing stores and return a redacted ``ProbeResult``."""
+        start = time.monotonic()
+        failures: list[str] = []
+        pg: Postgres | None = None
+        try:
+            if self._postgres_source is not None:
+                pg = (
+                    self._postgres_source()
+                    if callable(self._postgres_source)
+                    else self._postgres_source
+                )
+            elif self._database_url_source is not None:
+                raw_db = self._database_url_source().strip()
+                pg = Postgres(url=raw_db) if raw_db else None
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"postgres: {redact_value(exc)}")
+            pg = None
+        if pg is None and not failures:
+            failures.append("postgres: not configured")
+        elif pg is not None:
+            pg_res = pg.probe(name="postgres")
+            if not pg_res.ok:
+                failures.append(f"postgres: {pg_res.detail}")
+
+        rd: Redis | None = None
+        try:
+            raw_redis = self._redis_url_source().strip()
+            rd = (
+                Redis(url=raw_redis, connect_timeout=2.0, socket_timeout=2.0) if raw_redis else None
+            )
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"redis: {redact_value(exc)}")
+            rd = None
+        if rd is None and not any(item.startswith("redis:") for item in failures):
+            failures.append("redis: not configured")
+        elif rd is not None:
+            rd_res = rd.probe(name="redis")
+            if not rd_res.ok:
+                failures.append(f"redis: {rd_res.detail}")
+
+        duration_ms = round((time.monotonic() - start) * 1000.0, 2)
+        if failures:
+            return ProbeResult(
+                name=name,
+                ok=False,
+                detail="; ".join(failures),
+                duration_ms=duration_ms,
+            )
+        return ProbeResult(name=name, ok=True, detail="ok", duration_ms=duration_ms)
 
 
 def _peer(request: Any) -> str:
@@ -246,7 +343,20 @@ def _tables() -> tuple[Any, Any]:
 
     class Account(library.SQLAlchemyBaseUserTableUUID, Base):
         __tablename__ = "users"
-        display_name: orm.Mapped[str] = orm.mapped_column(sql.Text)
+        email: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
+        hashed_password: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
+        is_active: orm.Mapped[bool] = orm.mapped_column(
+            sql.Boolean, nullable=False, default=True, server_default=sql.text("true")
+        )
+        is_superuser: orm.Mapped[bool] = orm.mapped_column(
+            sql.Boolean, nullable=False, default=False, server_default=sql.text("false")
+        )
+        is_verified: orm.Mapped[bool] = orm.mapped_column(
+            sql.Boolean, nullable=False, default=False, server_default=sql.text("false")
+        )
+        display_name: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
+
+    sql.Index("ix_users_email_lower", sql.func.lower(Account.__table__.c.email), unique=True)
 
     class ApiKey(Base):
         __tablename__ = "api_keys"
@@ -262,7 +372,7 @@ def _tables() -> tuple[Any, Any]:
         )
         name: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
         prefix: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
-        key_hash: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False, unique=True)
+        key_hash: orm.Mapped[str] = orm.mapped_column(sql.Text, nullable=False)
         scope: orm.Mapped[str | None] = orm.mapped_column(sql.Text, nullable=True)
         expires_at: orm.Mapped[datetime | None] = orm.mapped_column(
             sql.DateTime(timezone=True), nullable=True
@@ -276,6 +386,8 @@ def _tables() -> tuple[Any, Any]:
         revoked_at: orm.Mapped[datetime | None] = orm.mapped_column(
             sql.DateTime(timezone=True), nullable=True
         )
+
+    sql.Index("ix_api_keys_key_hash", ApiKey.__table__.c.key_hash, unique=True)
 
     return Account, ApiKey
 

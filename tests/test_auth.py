@@ -2245,3 +2245,38 @@ def test_api_key_far_expires_at_returns_422_and_stores_no_row(stores: Stores) ->
         listed = client.get("/api/users/api-keys")
         assert listed.status_code == 200
         assert len(listed.json()) == 1
+
+
+def test_auth_metadata_from_env_and_probe_redacts_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#501: Auth exposes metadata, from_env(), and probe() with secret redaction."""
+    env = {
+        "DATABASE_URL": "postgresql://user:super-secret-db-pw@127.0.0.1:1/app",
+        "REDIS_URL": "redis://:super-secret-redis-pw@127.0.0.1:1/0",
+    }
+    auth = Auth.from_env(key_prefix="test:auth:", environ=env, api_keys=True)
+    assert list(auth.metadata.tables) == ["users", "api_keys"]
+    users_tbl = auth.metadata.tables["users"]
+    assert users_tbl.c.is_active.server_default is not None
+    assert any(idx.name == "ix_users_email_lower" and idx.unique for idx in users_tbl.indexes)
+    api_keys_tbl = auth.metadata.tables["api_keys"]
+    assert any(idx.name == "ix_api_keys_key_hash" and idx.unique for idx in api_keys_tbl.indexes)
+
+    result = auth.probe()
+    assert result.name == "auth"
+    assert result.ok is False
+    assert "postgres:" in result.detail
+    assert "redis:" in result.detail
+    assert "super-secret-db-pw" not in result.detail
+    assert "super-secret-redis-pw" not in result.detail
+
+    empty_auth = Auth(
+        postgres=lambda: None,
+        redis_url=lambda: "",
+        key_prefix=lambda: "test:auth:",
+    )
+    empty_res = empty_auth.probe()
+    assert empty_res.ok is False
+    assert "postgres: not configured" in empty_res.detail
+    assert "redis: not configured" in empty_res.detail

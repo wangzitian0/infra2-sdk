@@ -27,7 +27,7 @@ avatar (the App adds its own column).
 
 | Name | Takes | Gives |
 |---|---|---|
-| `Auth` | the arguments below | `.router`: the account routes; `.current_user`: a FastAPI dependency; `.current_api_key`: a FastAPI dependency for personal API keys (requires `api_keys=True`); `.cookie_name`; `.library`: the `FastAPIUsers` object, for the other routers of the library |
+| `Auth` | the arguments below | `.router`: the account routes; `.current_user`: a FastAPI dependency; `.current_api_key`: a FastAPI dependency for personal API keys (requires `api_keys=True`); `.cookie_name`; `.metadata`: SQLAlchemy `MetaData` for `users` and `api_keys`; `.library`: the `FastAPIUsers` object, for the other routers of the library; `.from_env(...)`: builds an `Auth` from `DATABASE_URL` and `REDIS_URL`; `.probe()`: checks both stores and returns a redacted `ProbeResult` |
 | `AuthUser` | — | one account: `id`, `email`, `hashed_password`, `is_active`, `is_superuser`, `is_verified`, `display_name` |
 
 | Argument of `Auth` | Default | Means |
@@ -96,42 +96,26 @@ neither.
 
 ## The table
 
-The App's migration makes it; the module runs no DDL. More columns are the App's own, and each
-needs a default or allows NULL.
+The App's migration makes the tables from `auth.metadata` (which defines `users` and
+`api_keys`); the module runs no DDL. Do not copy the table definitions by hand — pass
+`target_metadata = [Base.metadata, auth.metadata]` in Alembic `migrations/env.py`, or clone the
+SDK tables with `.to_metadata(metadata)` when appending App-specific columns (each extra column
+needs a server default or allows NULL):
 
-```sql
-CREATE TABLE users (
-    id              uuid PRIMARY KEY,
-    email           text NOT NULL,
-    hashed_password text NOT NULL,
-    is_active       boolean NOT NULL DEFAULT true,
-    is_superuser    boolean NOT NULL DEFAULT false,
-    is_verified     boolean NOT NULL DEFAULT false,
-    display_name    text NOT NULL
-);
-CREATE UNIQUE INDEX ix_users_email_lower ON users (lower(email));
+```python
+from sqlalchemy import Column, MetaData, Text
+from infra2_sdk.auth import Auth
+
+auth = Auth.from_env(key_prefix="app:auth:", api_keys=True)
+metadata = MetaData()
+users = auth.metadata.tables["users"].to_metadata(metadata)
+users.append_column(Column("avatar_key", Text, nullable=True))
+auth.metadata.tables["api_keys"].to_metadata(metadata)
 ```
 
 A table of the App that names an account declares `REFERENCES users (id) ON DELETE CASCADE`, or
 the App removes its rows in `on_before_delete`. Otherwise `DELETE /me` answers 409 and the account
 stays, after `on_before_delete` has run.
-
-When `api_keys=True`, the App's migration also creates `api_keys`:
-
-```sql
-CREATE TABLE api_keys (
-    id         uuid PRIMARY KEY,
-    user_id    uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    name       text NOT NULL,
-    prefix     text NOT NULL,
-    key_hash   text NOT NULL UNIQUE,
-    scope      text,
-    expires_at timestamptz,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    revoked_at timestamptz
-);
-CREATE INDEX ix_api_keys_user_id ON api_keys (user_id);
-```
 
 ## Personal API keys
 
