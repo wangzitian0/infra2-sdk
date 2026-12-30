@@ -203,6 +203,7 @@ class RuntimeEnvKey(StrEnum):
 _LOCAL_DEV_VALUES = frozenset({"dev", "development", "local", "local_dev"})
 _LOCAL_TEST_VALUES = frozenset({"test", "testing", "ci", "local_ci", "local_test"})
 _PRODUCTION_VALUES = frozenset({"prod", "production"})
+_BRANCH_SLOT_RE = re.compile(r"\Abranch[-_](?:[a-z0-9][a-z0-9._-]*)\Z")
 
 
 def resolve_tier(value: str | EnvironmentTier, *, github_actions: bool = False) -> EnvironmentTier:
@@ -219,7 +220,7 @@ def resolve_tier(value: str | EnvironmentTier, *, github_actions: bool = False) 
         return EnvironmentTier.GITHUB_CI if github_actions else EnvironmentTier.LOCAL_TEST
     if normalized == EnvironmentTier.GITHUB_CI.value:
         return EnvironmentTier.GITHUB_CI
-    if normalized == EnvironmentTier.PREVIEW.value:
+    if normalized == EnvironmentTier.PREVIEW.value or _BRANCH_SLOT_RE.match(cleaned) is not None:
         return EnvironmentTier.PREVIEW
     if normalized == EnvironmentTier.STAGING.value:
         return EnvironmentTier.STAGING
