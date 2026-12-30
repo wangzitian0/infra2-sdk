@@ -2,7 +2,7 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.19.4] - 2026-12-30
 
 ### Removed
 
@@ -71,6 +71,31 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   `start-schema --manifest`). It no longer reads or checks `schema_version`, `service`,
   `artifacts_dir`, `required_env`, `optional_env`, `inherit` or `checks`. An App that infra2 runs
   keeps the file: infra2 reads it.
+- **Incompatible**: `delivery` removes `--write-snapshot`, `--against`, and `CatalogSnapshot`
+  from schema checks (#515). Structural comparison now delegates to
+  `alembic.autogenerate.compare_metadata` with custom type-narrowing and schema-scoping checks
+  (#489).
+- **Incompatible**: `resolve_tier()` removes preview slot aliases (e.g. `branch-x` now raises
+  `ValueError`), and `shared_env.yaml` splits `browser_telemetry` from `telemetry` (#514).
+- **Incompatible**: `Auth` removes the `api_keys=` constructor switch and checks on startup that
+  both `users` and `api_keys` tables exist when a database is configured (#612); API key creation
+  replaces caller-supplied `expires_at` with server-computed `expires_in_days` (`1..365`) (#613).
+
+### Added
+
+- **`auth`**: added `Auth.metadata` (class and instance descriptor exposing `users` and
+  `api_keys`), `Auth.from_env()`, and redacted `Auth.probe()`, and deleted duplicated DDL/schema
+  definitions from docs, `canary/todo/canary_schema.py`, and `scripts/starter_web_check.sh`
+  (#501, #502).
+- **`docs` / `canary`**: added `docs/contract.md` covering `runtime_identity`, manifest keys, and
+  critical health verdicts without platform-specific names (#524), and updated `canary/todo` to
+  emit a `critical=True` `HealthVerdict` (`todo_store_contract`) (#454).
+
+### Fixed
+
+- **`delivery`**: hardened `_custom_compare_type`, `_is_safe_type_widening`, `_array_dims_and_base`,
+  and `include_name` schema scoping in `_schema_gate.py` so narrowing, SQLAlchemy subclass traps,
+  array dimensions, and cross-schema tables are handled accurately under `compare_metadata` (#587).
 
 ## [4.19.3] - 2026-12-30
 
