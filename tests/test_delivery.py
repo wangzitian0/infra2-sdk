@@ -2613,3 +2613,544 @@ def test_start_schema_supplementary_checks_nnd_blocking_fks_checks_and_defaults(
         rc, _, err = run_case(columns=mutated)
         assert rc == 1
         assert f"dropped server default on NOT NULL column {schema}.{table}.{col}" in err
+
+
+def test_schema_gate_pr5_unit_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#489 (SDK-PR5): black-box CLI checks for CHECK %, btrim, numeric/float/array,
+    Sequence/FetchedValue, relispartition, null_on_omit, additive UNIQUE/CHECK,
+    and same-name unique indexes.
+    """
+    import alembic.autogenerate
+    import alembic.migration
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import postgresql as pg
+
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
+    (tmp_path / "pr5_meta.py").write_text(
+        "\n".join(
+            [
+                "from sqlalchemy import (",
+                "    ARRAY, DECIMAL, CheckConstraint, Column, FetchedValue, Float,",
+                "    Index, Integer, MetaData, Numeric, Sequence, Table, Text, func, text,",
+                ")",
+                "METADATA = MetaData()",
+                "T = Table(",
+                "    'items', METADATA,",
+                "    Column('id', Integer, Sequence('items_id_seq'), primary_key=True),",
+                "    Column('mail', Text, nullable=False),",
+                "    Column('a', Text, nullable=True),",
+                "    Column('b', Text, nullable=True),",
+                "    Column('num10', Numeric(10), nullable=True),",
+                "    Column('dec20', DECIMAL(20), nullable=True),",
+                "    Column('flt10', Float(10), nullable=True),",
+                "    Column('mat', ARRAY(Integer, dimensions=2), nullable=True),",
+                "    Column('fv', Text, nullable=False, server_default=FetchedValue()),",
+                "    Column('role', Text, nullable=False, server_default=text(\"'user'\")),",
+                "    CheckConstraint(\"mail LIKE '%@%'\", name='ck_mail_like'),",
+                "    Index(",
+                "        'ix_u_partial', 'a', unique=True, postgresql_where=text('a IS NOT NULL')",
+                "    ),",
+                "    Index('ix_plain', 'b', unique=False),",
+                ")",
+                "Index('uq_b_norm', func.lower(func.trim(T.c.b)), unique=True)",
+                "PENDING_FV = MetaData()",
+                "Table(",
+                "    'items', PENDING_FV,",
+                "    Column('id', Integer, Sequence('items_id_seq'), primary_key=True),",
+                "    Column('fv', Text, nullable=False, server_default=FetchedValue()),",
+                ")",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    # Capture compare_type hook passed to MigrationContext.configure by the real CLI.
+    captured_cmp_opts: dict[str, Any] = {}
+    pending_diffs: list[Any] = []
+
+    class _DummyConn(AbstractContextManager["_DummyConn"]):
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+    class _DummyEngine:
+        def connect(self) -> _DummyConn:
+            return _DummyConn()
+
+        def dispose(self) -> None:
+            return None
+
+    def _capture_configure(_conn: Any, *, opts: dict[str, Any]) -> object:
+        captured_cmp_opts.update(opts)
+        return object()
+
+    monkeypatch.setattr(sa, "create_engine", lambda *_a, **_k: _DummyEngine())
+    monkeypatch.setattr(alembic.migration.MigrationContext, "configure", _capture_configure)
+    monkeypatch.setattr(alembic.autogenerate, "compare_metadata", lambda *_a, **_k: pending_diffs)
+
+    # 7-tuple live rows: id (seq PK), mail, a, b, num10, dec20, flt10, mat, fv, role.
+    base_cols: list[tuple[Any, ...]] = [
+        ("public", "items", "id", "integer", True, False, False),
+        ("public", "items", "mail", "text", True, False, False),
+        ("public", "items", "a", "text", False, False, True),
+        ("public", "items", "b", "text", False, False, True),
+        ("public", "items", "num10", "numeric(10,0)", False, False, True),
+        ("public", "items", "dec20", "numeric(20,0)", False, False, True),
+        ("public", "items", "flt10", "real", False, False, True),
+        ("public", "items", "mat", "integer[]", False, False, True),
+        ("public", "items", "fv", "text", True, False, False),
+        ("public", "items", "role", "text", False, False, False),
+    ]
+    base_idx: list[tuple[Any, ...]] = [
+        ("public", "items", "ix_u_partial", ("a",), "(a IS NOT NULL)", False),
+        ("public", "items", "uq_b_norm", ("lower(btrim((b)::text))",), "", False),
+    ]
+    base_checks: list[tuple[Any, ...]] = [
+        ("public", "items", "ck_mail_like", "CHECK ((mail ~~ '%@%'::text))"),
+    ]
+
+    def run_pr5(
+        *,
+        columns: list[tuple[Any, ...]] = base_cols,
+        indexes: list[tuple[Any, ...]] = base_idx,
+        checks: list[tuple[Any, ...]] = base_checks,
+        diffs: list[Any] = (),  # type: ignore[assignment]
+        fail_insert: bool = False,
+        cli_cmd: str = "start-schema",
+        metadata_spec: str = "pr5_meta:METADATA",
+        alembic_rev: str = "0002_future",
+    ) -> tuple[int, str, dict[str, Any]]:
+        pending_diffs[:] = list(diffs)
+        seen: dict[str, Any] = {"sql": [], "sp_sql": []}
+
+        class _Cur(AbstractContextManager["_Cur"]):
+            def __init__(self, is_sp: bool) -> None:
+                self._is_sp = is_sp
+                self._rows: list[tuple[Any, ...]] = []
+                self._last_check_raw = ""
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+            def execute(self, sql: str) -> None:
+                if self._is_sp:
+                    seen["sp_sql"].append(sql)
+                    if fail_insert and sql.startswith("INSERT INTO"):
+                        raise psycopg.errors.CheckViolation("new row violates check")
+                    if sql.startswith("ALTER TABLE") and "CHECK (" in sql:
+                        self._last_check_raw = sql.split("CHECK (", 1)[1].rsplit(")", 1)[0]
+                    elif "pg_get_constraintdef" in sql:
+                        if self._last_check_raw == "mail LIKE '%@%'":
+                            self._rows = [("CHECK ((mail ~~ '%@%'::text))",)]
+                        else:
+                            self._rows = []
+                        return
+                    self._rows = []
+                    return
+                seen["sql"].append(sql)
+                if "pg_enum" in sql or "contype = 'f'" in sql:
+                    self._rows = []
+                elif "nulls not distinct" in sql.lower():
+                    self._rows = list(indexes)
+                elif "contype = 'c'" in sql:
+                    self._rows = list(checks)
+                elif "format_type" in sql:
+                    self._rows = list(columns)
+                elif "to_regclass" in sql:
+                    self._rows = [("public.alembic_version",)]
+                elif "alembic_version" in sql:
+                    self._rows = [(alembic_rev,)]
+                else:
+                    self._rows = [(1,)]
+
+            def fetchall(self) -> list[tuple[Any, ...]]:
+                return list(self._rows)
+
+            def fetchone(self) -> tuple[Any, ...]:
+                return self._rows[0]
+
+        class _Conn(AbstractContextManager["_Conn"]):
+            def __init__(self, is_sp: bool) -> None:
+                self._is_sp = is_sp
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+            def cursor(self) -> _Cur:
+                return _Cur(self._is_sp)
+
+            def rollback(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(
+            psycopg,
+            "connect",
+            lambda *_a, **kw: _Conn(
+                "default_transaction_read_only=on" not in str(kw.get("options", ""))
+            ),
+        )
+        capsys.readouterr()
+        rc = _run_delivery_cli(
+            monkeypatch,
+            [
+                cli_cmd,
+                "--database-url",
+                _GATE_URL,
+                "--alembic-config",
+                alembic_ini,
+                "--metadata",
+                metadata_spec,
+                "--json",
+            ],
+        )
+        cap = capsys.readouterr()
+        return rc, cap.err + cap.out, seen
+
+    # 1. Baseline: CHECK '%', lower(trim(b)) vs btrim, Sequence PK (needs_value=True),
+    #    FetchedValue (not treated as server_default), and SQL guards all pass.
+    rc, out, seen = run_pr5()
+    assert rc == 0, out
+    assert any("mail LIKE '%@%'" in s for s in seen["sp_sql"])
+    assert not any("%%@%%" in s for s in seen["sp_sql"])
+    tables_sql = next(s for s in seen["sql"] if "format_type" in s)
+    checks_sql = next(s for s in seen["sql"] if "contype = 'c'" in s)
+    fks_sql = next(s for s in seen["sql"] if "contype = 'f'" in s)
+    idx_sql = next(s for s in seen["sql"] if "nulls not distinct" in s.lower())
+    assert "NOT c.relispartition" in tables_sql and "AS null_on_omit" in tables_sql
+    assert "NOT c.relispartition" in checks_sql
+    assert "NOT c.relispartition" in fks_sql and "NOT rc.relispartition" in fks_sql
+    assert "NOT t.relispartition" in idx_sql and "AS is_nnd" in idx_sql
+
+    # Verify compare_type hook semantics captured from the real CLI call.
+    cmp_t = captured_cmp_opts["compare_type"]
+    assert cmp_t(None, None, None, sa.Numeric(10, 0), sa.Numeric(10)) is False
+    assert cmp_t(None, None, None, sa.Numeric(20, 0), sa.DECIMAL(20)) is False
+    assert cmp_t(None, None, None, sa.Numeric(20, 2), sa.DECIMAL(20)) is True
+    assert cmp_t(None, None, None, pg.REAL(), sa.Float(10)) is False
+    assert cmp_t(None, None, None, pg.DOUBLE_PRECISION(), sa.Float(10)) is True
+    assert cmp_t(None, None, None, sa.ARRAY(sa.Integer), sa.ARRAY(sa.Integer, dimensions=2)) is None
+    assert cmp_t(None, None, None, sa.Integer(), sa.ARRAY(sa.Integer, dimensions=2)) is True
+
+    # Verify widening / narrowing through modify_type diffs.
+    assert (
+        run_pr5(
+            diffs=[
+                (
+                    "modify_type",
+                    "public",
+                    "items",
+                    "dec20",
+                    None,
+                    sa.Numeric(22, 2),
+                    sa.DECIMAL(20),
+                ),
+                (
+                    "modify_type",
+                    "public",
+                    "items",
+                    "flt10",
+                    None,
+                    pg.DOUBLE_PRECISION(),
+                    sa.Float(10),
+                ),
+                (
+                    "modify_type",
+                    "public",
+                    "items",
+                    "mat",
+                    None,
+                    sa.ARRAY(sa.String(20)),
+                    sa.ARRAY(sa.String(10), dimensions=2),
+                ),
+            ]
+        )[0]
+        == 0
+    )
+    for col, db_t, mod_t in (
+        ("dec20", sa.Numeric(20, 2), sa.DECIMAL(20)),
+        ("flt10", pg.REAL(), sa.Float(53)),
+        ("mat", sa.Integer(), sa.ARRAY(sa.Integer, dimensions=2)),
+    ):
+        rc, err, _ = run_pr5(diffs=[("modify_type", "public", "items", col, None, db_t, mod_t)])
+        assert rc == 1 and f"public.items.{col}" in err
+
+    # 2. check-schema treats bare FetchedValue() as lacking server_default (Class C).
+    rc, out, _ = run_pr5(
+        columns=[("public", "items", "id", "integer", True, False, False)],
+        cli_cmd="check-schema",
+        metadata_spec="pr5_meta:PENDING_FV",
+        alembic_rev="0000_old",
+    )
+    assert rc == 1 and "public.items.fv" in out
+
+    # 3. Additive nullable-without-default column + UNIQUE + compatible CHECK passes.
+    extra_null_col = [*base_cols, ("public", "items", "c", "text", False, False, True)]
+    assert (
+        run_pr5(
+            columns=extra_null_col,
+            indexes=[*base_idx, ("public", "items", "uq_c", ("c",), "", False)],
+            checks=[
+                *base_checks,
+                ("public", "items", "ck_c_len", "CHECK ((c IS NULL OR length(c) > 0))"),
+            ],
+        )[0]
+        == 0
+    )
+    # Counter-examples:
+    rc, err, _ = run_pr5(
+        columns=extra_null_col,
+        checks=[*base_checks, ("public", "items", "ck_c_nn", "CHECK ((c IS NOT NULL))")],
+        fail_insert=True,
+    )
+    assert rc == 1 and "ck_c_nn" in err
+    rc, err, _ = run_pr5(
+        columns=[*base_cols, ("public", "items", "c", "text", False, False, False)],
+        indexes=[*base_idx, ("public", "items", "uq_c", ("c",), "", False)],
+    )
+    assert rc == 1 and "uq_c" in err
+    rc, err, _ = run_pr5(
+        columns=extra_null_col,
+        indexes=[*base_idx, ("public", "items", "uq_c_nnd", ("c",), "", True)],
+    )
+    assert rc == 1 and "uq_c_nnd" in err
+    rc, err, _ = run_pr5(
+        indexes=[
+            ("public", "items", "ix_u_partial", ("a",), "", False),
+            ("public", "items", "uq_b_norm", ("lower(btrim((b)::text))",), "", False),
+        ]
+    )
+    assert rc == 1 and "ix_u_partial" in err
+    rc, err, _ = run_pr5(indexes=[*base_idx, ("public", "items", "ix_plain", ("b",), "", False)])
+    assert rc == 1 and "ix_plain" in err
+
+
+def test_schema_gate_live_postgres_16(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Live PostgreSQL 16 black-box ``start-schema`` CLI test covering all SDK-PR5 cases.
+
+    Gated on ``SCHEMA_GATE_TEST_DATABASE_URL`` or ``DATABASE_URL``; skips when unset.
+    """
+    import os
+    import uuid
+
+    dsn = os.environ.get("SCHEMA_GATE_TEST_DATABASE_URL") or os.environ.get("DATABASE_URL") or ""
+    if not dsn:
+        pytest.skip("SCHEMA_GATE_TEST_DATABASE_URL / DATABASE_URL not set")
+
+    schema = f"sdk_pr5_{uuid.uuid4().hex[:12]}"
+    alembic_ini = _write_real_alembic_project(tmp_path, ("0001_init",))
+    (tmp_path / "live_pr5_meta.py").write_text(
+        "\n".join(
+            [
+                "from sqlalchemy import (",
+                "    ARRAY, DECIMAL, CheckConstraint, Column, DateTime, FetchedValue, Float,",
+                "    Index, Integer, MetaData, Numeric, Sequence, Table, Text, func, text,",
+                ")",
+                f"SCHEMA = {schema!r}",
+                "METADATA = MetaData()",
+                "ITEMS = Table(",
+                "    'items', METADATA,",
+                "    Column(",
+                "        'id', Integer, Sequence('items_id_seq', schema=SCHEMA), primary_key=True",
+                "    ),",
+                "    Column('mail', Text, nullable=False),",
+                "    Column('b', Text, nullable=True),",
+                "    Column('num10', Numeric(10), nullable=True),",
+                "    Column('dec20', DECIMAL(20), nullable=True),",
+                "    Column('flt10', Float(10), nullable=True),",
+                "    Column('mat', ARRAY(Integer, dimensions=2), nullable=True),",
+                "    Column('fv', Text, nullable=False, server_default=FetchedValue()),",
+                "    Column('a', Text, nullable=True),",
+                "    Column('p', Text, nullable=True),",
+                "    CheckConstraint(\"mail LIKE '%@%'\", name='ck_mail_like'),",
+                "    Index('ix_u_part', 'a', unique=True, postgresql_where=text('a IS NOT NULL')),",
+                "    Index('ix_plain_p', 'p', unique=False),",
+                "    schema=SCHEMA,",
+                ")",
+                "Index('uq_b_norm', func.lower(func.trim(ITEMS.c.b)), unique=True)",
+                "Table(",
+                "    'events', METADATA,",
+                "    Column('id', Integer, primary_key=True, autoincrement=False),",
+                "    Column('created_at', DateTime(timezone=True), primary_key=True),",
+                "    schema=SCHEMA,",
+                "    postgresql_partition_by='RANGE (created_at)',",
+                ")",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    def _exec(stmts: Sequence[str]) -> None:
+        with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+            for stmt in stmts:
+                cur.execute(stmt)
+
+    # Snapshot public schema state so we leave the DB exactly as we found it.
+    ignore_args: list[str] = []
+    saved_revs: list[str] | None = None
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+            "AND tablename <> 'alembic_version'"
+        )
+        for (tbl_name,) in cur.fetchall():
+            ignore_args.extend(["--ignore-table", f"public.{tbl_name}"])
+        cur.execute("SELECT to_regclass('public.alembic_version')")
+        if cur.fetchone()[0] is not None:
+            cur.execute("SELECT version_num FROM public.alembic_version")
+            saved_revs = [str(r[0]) for r in cur.fetchall()]
+
+    def _run_cli() -> tuple[int, str]:
+        capsys.readouterr()
+        rc = _run_delivery_cli(
+            monkeypatch,
+            [
+                "start-schema",
+                "--database-url",
+                dsn,
+                "--alembic-config",
+                alembic_ini,
+                "--metadata",
+                "live_pr5_meta:METADATA",
+                "--json",
+                *ignore_args,
+            ],
+        )
+        cap = capsys.readouterr()
+        return rc, cap.err + cap.out
+
+    try:
+        _exec(
+            [
+                "CREATE TABLE IF NOT EXISTS public.alembic_version "
+                "(version_num varchar(32) NOT NULL PRIMARY KEY)",
+                "DELETE FROM public.alembic_version",
+                "INSERT INTO public.alembic_version (version_num) VALUES ('0002_future')",
+                f'DROP SCHEMA IF EXISTS "{schema}" CASCADE',
+                f'CREATE SCHEMA "{schema}"',
+                f'CREATE SEQUENCE "{schema}"."items_id_seq"',
+                f'''CREATE TABLE "{schema}"."items" (
+                    id integer NOT NULL PRIMARY KEY,
+                    mail text NOT NULL,
+                    b text,
+                    num10 numeric(10, 0),
+                    dec20 numeric(20, 0),
+                    flt10 real,
+                    mat integer[],
+                    fv text NOT NULL,
+                    a text,
+                    p text,
+                    CONSTRAINT ck_mail_like CHECK (mail LIKE '%@%')
+                )''',
+                f'CREATE UNIQUE INDEX uq_b_norm ON "{schema}"."items" (lower(trim(b)))',
+                f'CREATE UNIQUE INDEX ix_u_part ON "{schema}"."items" (a) WHERE a IS NOT NULL',
+                f'CREATE INDEX ix_plain_p ON "{schema}"."items" (p)',
+                f'''CREATE TABLE "{schema}"."events" (
+                    id integer NOT NULL,
+                    created_at timestamptz NOT NULL,
+                    PRIMARY KEY (id, created_at)
+                ) PARTITION BY RANGE (created_at)''',
+                f'''CREATE TABLE "{schema}"."events_2026"
+                    PARTITION OF "{schema}"."events"
+                    FOR VALUES FROM ('2026-01-01T00:00:00Z') TO ('2027-01-01T00:00:00Z')''',
+            ]
+        )
+
+        # Baseline: all 6 reviewer cases + partitioned table pass.
+        rc, out = _run_cli()
+        assert rc == 0, out
+
+        # Additive nullable-without-default column + UNIQUE + compatible CHECK passes.
+        _exec(
+            [
+                f'ALTER TABLE "{schema}"."items" ADD COLUMN extra_ok text',
+                f'CREATE UNIQUE INDEX uq_extra_ok ON "{schema}"."items" (extra_ok)',
+                f'ALTER TABLE "{schema}"."items" ADD CONSTRAINT ck_extra_ok '
+                "CHECK (extra_ok IS NULL OR length(extra_ok) > 0)",
+            ]
+        )
+        rc, out = _run_cli()
+        assert rc == 0, out
+
+        # Counter-example: CHECK (extra_ok IS NOT NULL) blocks.
+        _exec(
+            [
+                f'ALTER TABLE "{schema}"."items" ADD CONSTRAINT ck_extra_nn '
+                "CHECK (extra_ok IS NOT NULL)"
+            ]
+        )
+        rc, out = _run_cli()
+        assert rc == 1 and "ck_extra_nn" in out
+        _exec([f'ALTER TABLE "{schema}"."items" DROP CONSTRAINT ck_extra_nn'])
+
+        # Counter-example: nullable DEFAULT 'x' UNIQUE blocks.
+        _exec([f'''ALTER TABLE "{schema}"."items" ADD COLUMN extra_def text DEFAULT 'x' UNIQUE'''])
+        rc, out = _run_cli()
+        assert rc == 1 and "extra_def" in out
+        _exec([f'ALTER TABLE "{schema}"."items" DROP COLUMN extra_def'])
+
+        # Counter-example: nullable UNIQUE NULLS NOT DISTINCT blocks.
+        _exec(
+            [
+                f'CREATE UNIQUE INDEX uq_extra_nnd ON "{schema}"."items" (extra_ok) '
+                "NULLS NOT DISTINCT"
+            ]
+        )
+        rc, out = _run_cli()
+        assert rc == 1 and "uq_extra_nnd" in out
+        _exec([f'DROP INDEX "{schema}"."uq_extra_nnd"'])
+
+        # Counter-example: nullable FK (NO ACTION) from extra table blocks.
+        _exec(
+            [
+                f'''CREATE TABLE "{schema}"."refs" (
+                    id integer PRIMARY KEY,
+                    item_id integer REFERENCES "{schema}"."items"(id)
+                )'''
+            ]
+        )
+        rc, out = _run_cli()
+        assert rc == 1 and "refs" in out
+        _exec([f'DROP TABLE "{schema}"."refs"'])
+
+        # Counter-example: same-name unique index dropped WHERE blocks.
+        _exec(
+            [
+                f'DROP INDEX "{schema}"."ix_u_part"',
+                f'CREATE UNIQUE INDEX ix_u_part ON "{schema}"."items" (a)',
+            ]
+        )
+        rc, out = _run_cli()
+        assert rc == 1 and "ix_u_part" in out
+        _exec(
+            [
+                f'DROP INDEX "{schema}"."ix_u_part"',
+                f'CREATE UNIQUE INDEX ix_u_part ON "{schema}"."items" (a) WHERE a IS NOT NULL',
+            ]
+        )
+
+        # Counter-example: same-name plain -> unique index blocks.
+        _exec(
+            [
+                f'DROP INDEX "{schema}"."ix_plain_p"',
+                f'CREATE UNIQUE INDEX ix_plain_p ON "{schema}"."items" (p)',
+            ]
+        )
+        rc, out = _run_cli()
+        assert rc == 1 and "ix_plain_p" in out
+    finally:
+        cleanup = [f'DROP SCHEMA IF EXISTS "{schema}" CASCADE']
+        if saved_revs is None:
+            cleanup.append("DROP TABLE IF EXISTS public.alembic_version")
+        else:
+            cleanup.append("DELETE FROM public.alembic_version")
+            for rev in saved_revs:
+                cleanup.append(f"INSERT INTO public.alembic_version (version_num) VALUES ('{rev}')")
+        _exec(cleanup)
