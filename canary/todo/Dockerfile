@@ -40,7 +40,8 @@ RUN set -eu; \
 
 COPY canary/todo/app.py canary/todo/ui.py canary/todo/canary_settings.py \
      canary/todo/canary_schema.py canary/todo/worker.py canary/todo/gate.py \
-     canary/todo/journey.py canary/todo/runtime-hooks.manifest.json canary/todo/alembic.ini /app/
+     canary/todo/journey.py canary/todo/runtime-hooks.manifest.json \
+     canary/todo/env.manifest.json canary/todo/alembic.ini /app/
 COPY canary/todo/operations.py canary/todo/report.py canary/todo/demo_data.py \
      canary/todo/reminders.py canary/todo/feed.py /app/
 COPY canary/todo/migrations /app/migrations
@@ -54,4 +55,4 @@ USER 65532:65532
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "python -m infra2_sdk.delivery start-schema --manifest /app/runtime-hooks.manifest.json && exec python /app/app.py"]
+CMD ["sh", "-c", "python -m infra2_sdk.config assert /app/env.manifest.json && python -m infra2_sdk.delivery start-schema --manifest /app/runtime-hooks.manifest.json && exec python /app/app.py"]

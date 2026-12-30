@@ -1,11 +1,16 @@
 # On top of the two files of the template, in the `include` of compose.yaml: what the Canary
-# changes in their services. canary/todo/.env enables the openpanel, llm and prefect profiles.
+# changes in their services. canary/todo/.env enables the openpanel, llm, prefect, mail and oauth profiles.
 services:
   # The SDK image of the template, built from this tree.
   check:
     build:
       context: ../..
       dockerfile: testkit.Dockerfile
+
+  prefect:
+    environment:
+      PREFECT_SERVER_SERVICES_SCHEDULER_RECENT_DEPLOYMENTS_LOOP_SECONDS: "1"
+      PREFECT_SERVER_SERVICES_SCHEDULER_LOOP_SECONDS: "2"
 
   app:
     build:
@@ -24,6 +29,12 @@ services:
       INFRA_SERVICE_ID: "${INFRA_SERVICE_ID:-todo/app}"
       SERVICE_VERSION: ${SERVICE_VERSION:-local-standalone}
       S3_BUCKET: ${S3_BUCKET:-canary-todo}
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:-http://127.0.0.1:${TESTKIT_APP_PORT:-8000}}
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:-testkit-canary-oauth-token-secret-32chars}
+      GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-canary-google-client}
+      GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-canary-google-secret}
+      OAUTH_ENDPOINT: http://oauth:8085
+      OAUTH_PUBLIC_ENDPOINT: ${OAUTH_PUBLIC_ENDPOINT:-http://127.0.0.1:${TESTKIT_OAUTH_PORT:-28085}}
       OTEL_SERVICE_NAME: platform-todo
       OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
       OTEL_METRIC_EXPORT_INTERVAL: "1000"

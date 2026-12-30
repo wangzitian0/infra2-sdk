@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -32,6 +33,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         await Postgres.aclose_engines()
+        await asyncio.to_thread(Postgres.close_pools)
 
 
 app = FastAPI(title="starter-app", lifespan=_lifespan)

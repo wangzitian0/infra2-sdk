@@ -11,5 +11,7 @@ runs:
         enable-cache: true
     - run: uv sync --frozen --group dev
       shell: bash
+    - run: uv run --no-sync playwright install --with-deps chromium
+      shell: bash
     - run: uv build --wheel --out-dir dist
       shell: bash

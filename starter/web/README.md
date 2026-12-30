@@ -6,11 +6,14 @@ Node.js and no Redis dependency.
 
 ## What is included
 
-- **Same-origin `/api/*` proxy** (`src/app/api/[...path]/route.ts`, `proxy.ts`): forwards
-  `/api/*` to `${API_URL}` (default `http://app:8000`). Preserves `Sec-Fetch-Site`, `Origin`,
-  `Cookie`, `Authorization`, `Content-Type`, and `Set-Cookie`. Strips hop-by-hop headers and
-  **strips client-supplied `X-Forwarded-For`** (and `X-Forwarded-Host`, `X-Forwarded-Proto`,
-  `X-Real-IP`, `Forwarded`) because Next.js preserves an incoming `X-Forwarded-For` header.
+- **Same-origin `/api/*` proxy** (`src/app/api/[...path]/route.ts`, `proxy.ts`, `proxy-peer.mjs`):
+  forwards `/api/*` to `${API_URL}` (default `http://app:8000`). Preserves `Sec-Fetch-Site`,
+  `Origin`, `Cookie`, `Authorization`, `Content-Type`, and `Set-Cookie`. Preloaded `proxy-peer.mjs`
+  captures the TCP peer IP and original wire `X-Forwarded-For` before Next.js mutates headers,
+  signed with a per-process token. `proxy.ts` strips hop-by-hop, `x-starter-*`, and client-supplied
+  forwarding headers, then sets `X-Forwarded-For` to the real peer IP unless that peer matches
+  `FORWARDED_ALLOW_IPS` (default empty: trust no proxy; `compose.yaml` sets
+  `APP_FORWARDED_ALLOW_IPS:-web` on `app` and `WEB_FORWARDED_ALLOW_IPS:-` on `web`).
   See [docs/auth.md](../../docs/auth.md) for the proxy trust rule.
 - **Generated OpenAPI types** (`src/lib/api/schema.ts`, `src/lib/api/client.ts`): generated
   from the backend's OpenAPI JSON with `openapi-typescript`, with a drift check script.

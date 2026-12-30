@@ -94,6 +94,22 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
         == "postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit"
     )
 
+    assert checks["outputs"]["web"] == "${{ steps.detect-web.outputs.web }}"
+    web_steps = [s for s in checks["steps"] if "hashFiles('web/package.json')" in str(s.get("if"))]
+    assert len(web_steps) == 2
+    web_run = str(web_steps[1]["run"])
+    for cmd in (
+        "npm ci --no-audit --no-fund",
+        "npm run types:check",
+        "npm run lint",
+        "npm run typecheck",
+        "npm test",
+        "npm run build",
+    ):
+        assert cmd in web_run, cmd
+    assert web_steps[1]["working-directory"] == "web"
+    assert web_steps[1]["env"]["OPENAPI_PYTHON"] == "${{ github.workspace }}/.venv/bin/python"
+
     assert doc[True]["workflow_dispatch"]["inputs"]["bump"]["options"] == [
         "patch",
         "minor",
@@ -105,14 +121,20 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
     assert tag_match is not None
     sdk_tag = tag_match.group(1)
 
+    for wf in ("images-verify", "images-publish", "release-tag"):
+        assert len(re.findall(rf"app-{wf}\.yml@", ci_text)) == 1, wf
+
     images = jobs["images"]
     assert images["needs"] == "checks"
     assert (
         images["uses"]
         == f"wangzitian0/infra2-sdk/.github/workflows/app-images-verify.yml@{sdk_tag}"
     )
-    assert images["with"]["compose_file"] == "compose.yaml"
-    assert json.loads(images["with"]["images"]) == {"app": "ghcr.io/OWNER/starter-app"}
+    assert "needs.checks.outputs.web == 'true'" in images["with"]["compose_file"]
+    assert "compose.yaml:web/compose.yaml" in images["with"]["compose_file"]
+    assert "ghcr.io/OWNER/starter-app" in images["with"]["images"]
+    assert "ghcr.io/OWNER/starter-web" in images["with"]["images"]
+    assert "web/compose.yaml" in images["with"]["start_command"]
 
     verdict = jobs["verdict"]
     assert verdict["if"] == "${{ always() }}"
@@ -123,7 +145,7 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
         assert f"contains(needs.*.result, '{result}')" in verdict_step["if"]
 
     publish = jobs["publish"]
-    assert set(publish["needs"]) == {"images", "verdict"}
+    assert set(publish["needs"]) == {"checks", "images", "verdict"}
     assert (
         publish["uses"]
         == f"wangzitian0/infra2-sdk/.github/workflows/app-images-publish.yml@{sdk_tag}"
@@ -136,7 +158,7 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
         assert cond in publish["if"]
 
     release_tag = jobs["release-tag"]
-    assert set(release_tag["needs"]) == {"verdict", "publish"}
+    assert set(release_tag["needs"]) == {"checks", "verdict", "publish"}
     assert release_tag["permissions"] == {
         "contents": "write",
         "packages": "write",
@@ -146,7 +168,9 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
         release_tag["uses"]
         == f"wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@{sdk_tag}"
     )
-    assert json.loads(release_tag["with"]["images"]) == ["ghcr.io/OWNER/starter-app"]
+    assert "needs.checks.outputs.web == 'true'" in release_tag["with"]["images"]
+    assert "ghcr.io/OWNER/starter-app" in release_tag["with"]["images"]
+    assert "ghcr.io/OWNER/starter-web" in release_tag["with"]["images"]
     assert release_tag["with"]["ci_workflow"] == "ci.yml"
     assert release_tag["with"]["bump"] == "${{ inputs.bump || 'patch' }}"
     assert "github.event_name == 'push' && needs.publish.result == 'success'" in release_tag["if"]
@@ -169,16 +193,21 @@ def test_starter_journey_command_writes_junit_and_fails_on_bad_health(tmp_path: 
             return
 
         def do_GET(self) -> None:
-            if self.path in ("/health", "/api/health"):
+            if self.path == "/":
+                payload = b"<html>ok</html>"
+                ctype = "text/html"
+            elif self.path in ("/health", "/api/health"):
                 payload = json.dumps(state["health"]).encode("utf-8")
+                ctype = "application/json"
             elif self.path == "/api/items":
                 payload = json.dumps(state["items"]).encode("utf-8")
+                ctype = "application/json"
             else:
                 self.send_response(404)
                 self.end_headers()
                 return
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -188,20 +217,36 @@ def test_starter_journey_command_writes_junit_and_fails_on_bad_health(tmp_path: 
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        cmd = journey.replace("127.0.0.1:8000", f"127.0.0.1:{port}")
+        cmd = journey.replace("127.0.0.1:8000", f"127.0.0.1:{port}").replace(
+            "127.0.0.1:3000", f"127.0.0.1:{port}"
+        )
         junit = tmp_path / "junit.xml"
         env = {**os.environ, "JOURNEY_JUNIT": str(junit)}
 
-        ok = subprocess.run(["bash", "-euo", "pipefail", "-c", cmd], env=env, text=True, timeout=15)
+        ok = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", cmd], cwd=tmp_path, env=env, text=True, timeout=15
+        )
         assert ok.returncode == 0
         suite = ET.parse(junit).getroot().find("testsuite")
         assert suite is not None
         assert suite.attrib["tests"] == "3"
         assert suite.attrib["failures"] == "0"
 
+        # With web/compose.yaml present, web checks run too (5 total).
+        (tmp_path / "web").mkdir()
+        (tmp_path / "web" / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+        ok_web = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", cmd], cwd=tmp_path, env=env, text=True, timeout=15
+        )
+        assert ok_web.returncode == 0
+        suite = ET.parse(junit).getroot().find("testsuite")
+        assert suite is not None
+        assert suite.attrib["tests"] == "5"
+        assert suite.attrib["failures"] == "0"
+
         state["health"] = {"status": "degraded"}
         bad = subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", cmd], env=env, text=True, timeout=15
+            ["bash", "-euo", "pipefail", "-c", cmd], cwd=tmp_path, env=env, text=True, timeout=15
         )
         assert bad.returncode == 1
         suite = ET.parse(junit).getroot().find("testsuite")
@@ -306,7 +351,12 @@ def test_starter_web_proxy_unit_tests() -> None:
     if not node:
         pytest.skip("node not installed")
     res = subprocess.run(
-        [node, "--test", str(STARTER / "web" / "tests" / "proxy.test.mjs")],
+        [
+            node,
+            "--test",
+            str(STARTER / "web" / "tests" / "proxy.test.mjs"),
+            str(STARTER / "web" / "tests" / "telemetry.test.mjs"),
+        ],
         capture_output=True,
         text=True,
         timeout=30,

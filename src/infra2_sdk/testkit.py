@@ -864,19 +864,13 @@ def _sandbox_containers(runtime: str, *, project: str | None = None) -> list[dic
     return _docker_inspect_json(runtime, None, ids)
 
 
-def _sandbox_volumes(runtime: str, *, project: str | None = None) -> list[dict[str, Any]]:
-    label_filter = (
-        f"label={_COMPOSE_PROJECT_LABEL}={project}" if project else f"label={_SANDBOX_ID_LABEL}"
-    )
-    names = _docker_lines(runtime, "volume", "ls", "-q", "--filter", label_filter)
+def _sandbox_volumes(runtime: str) -> list[dict[str, Any]]:
+    names = _docker_lines(runtime, "volume", "ls", "-q", "--filter", f"label={_SANDBOX_ID_LABEL}")
     return _docker_inspect_json(runtime, "volume", names)
 
 
-def _sandbox_networks(runtime: str, *, project: str | None = None) -> list[dict[str, Any]]:
-    label_filter = (
-        f"label={_COMPOSE_PROJECT_LABEL}={project}" if project else f"label={_SANDBOX_ID_LABEL}"
-    )
-    ids = _docker_lines(runtime, "network", "ls", "-q", "--filter", label_filter)
+def _sandbox_networks(runtime: str) -> list[dict[str, Any]]:
+    ids = _docker_lines(runtime, "network", "ls", "-q", "--filter", f"label={_SANDBOX_ID_LABEL}")
     return _docker_inspect_json(runtime, "network", ids)
 
 

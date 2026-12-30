@@ -9,6 +9,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -61,107 +64,131 @@ FULL_JOURNEY = [
     "sign_out_everywhere",
     "sign_in_limit",
     "bearer_auth",
+    "oauth_login",
     "logout",
     "account_delete",
 ]
 FULL_JOURNEY[1:1] = ["register", "login"]
 
 
+@contextlib.contextmanager
+def _oauth_standin() -> Iterator[str]:
+    with subprocess.Popen(
+        [sys.executable, "-m", "infra2_sdk.testkit", "serve", "oauth", "--port", "0"],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.stdout is not None
+            match = re.search(r"port (\d+)", proc.stdout.readline())
+            assert match is not None
+            yield f"http://127.0.0.1:{match.group(1)}"
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 @pytest.fixture
 def stack(monkeypatch) -> Iterator[SimpleNamespace]:
-    todo_mod = load_todo_module("todo_app_journey")
-    state = SimpleNamespace(
-        module=todo_mod,
-        app=todo_mod.fastapi_app,
-        todos=wire_fake_todo_pg(monkeypatch),
-        events=[],  # (name, properties) of each product event
-        scheduled=[],  # (todo id, traceparent) of each reminder run that the App asked for
-        objects={},
-        downloads=[],  # the traceparent of each GET of a presigned URL
-        gate_at_store=[],  # the gate header as the object store got it
-        corrupt=False,
-    )
+    with _oauth_standin() as oauth_url:
+        monkeypatch.setenv("APP_PUBLIC_URL", "http://127.0.0.1:8000")
+        monkeypatch.setenv("AUTH_TOKEN_SECRET", "testkit-canary-oauth-token-secret-32chars")
+        monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "canary-google-client")
+        monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "canary-google-secret")
+        monkeypatch.setenv("OAUTH_ENDPOINT", oauth_url)
+        todo_mod = load_todo_module("todo_app_journey")
+        state = SimpleNamespace(
+            module=todo_mod,
+            app=todo_mod.fastapi_app,
+            todos=wire_fake_todo_pg(monkeypatch),
+            events=[],  # (name, properties) of each product event
+            scheduled=[],  # (todo id, traceparent) of each reminder run that the App asked for
+            objects={},
+            downloads=[],  # the traceparent of each GET of a presigned URL
+            gate_at_store=[],  # the gate header as the object store got it
+            corrupt=False,
+        )
 
-    class Files(BaseHTTPRequestHandler):
-        def log_message(self, *_a: object) -> None:
-            return
+        class Files(BaseHTTPRequestHandler):
+            def log_message(self, *_a: object) -> None:
+                return
 
-        def do_GET(self) -> None:  # noqa: N802
-            state.downloads.append(self.headers.get("traceparent"))
-            state.gate_at_store.append(self.headers.get("X-Gate"))
-            data = state.objects.get(self.path.split("?")[0].lstrip("/"))
-            body = b"" if data is None else (b"other bytes" if state.corrupt else data)
-            self.send_response(404 if data is None else 200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            def do_GET(self) -> None:  # noqa: N802
+                state.downloads.append(self.headers.get("traceparent"))
+                state.gate_at_store.append(self.headers.get("X-Gate"))
+                data = state.objects.get(self.path.split("?")[0].lstrip("/"))
+                body = b"" if data is None else (b"other bytes" if state.corrupt else data)
+                self.send_response(404 if data is None else 200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-    files = ThreadingHTTPServer(("127.0.0.1", 0), Files)
-    # A short poll: `shutdown` of each test waits for one.
-    threading.Thread(
-        target=files.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
-    ).start()
+        files = ThreadingHTTPServer(("127.0.0.1", 0), Files)
+        # A short poll: `shutdown` of each test waits for one.
+        threading.Thread(
+            target=files.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
 
-    class FakeS3:
-        bucket = "canary"
+        class FakeS3:
+            bucket = "canary"
 
-        @classmethod
-        def from_env(cls, *_a: Any, **_k: Any) -> FakeS3:
-            return cls()
+            @classmethod
+            def from_env(cls, *_a: Any, **_k: Any) -> FakeS3:
+                return cls()
 
-        def __enter__(self) -> FakeS3:
-            return self
+            def __enter__(self) -> FakeS3:
+                return self
 
-        def __exit__(self, *_a: object) -> bool:
-            return False
+            def __exit__(self, *_a: object) -> bool:
+                return False
 
-        def client(self) -> FakeS3:
-            return self
+            def client(self) -> FakeS3:
+                return self
 
-        def delete_object(self, *, Bucket: str, Key: str) -> None:
-            state.objects.pop(Key, None)
+            def delete_object(self, *, Bucket: str, Key: str) -> None:
+                state.objects.pop(Key, None)
 
-        async def aput_bytes(
-            self, key: str, data: bytes, *, content_type: str = "application/octet-stream"
-        ) -> None:
-            assert content_type == "image/png"
-            state.objects[key] = data
+            async def aput_bytes(
+                self, key: str, data: bytes, *, content_type: str = "application/octet-stream"
+            ) -> None:
+                assert content_type == "image/png"
+                state.objects[key] = data
 
-        async def aget_bytes(self, key: str) -> bytes:
-            data = state.objects.get(key)
-            if data is None:
-                raise S3NotFoundError(key)
-            return b"other bytes" if state.corrupt else data
+            async def aget_bytes(self, key: str) -> bytes:
+                data = state.objects.get(key)
+                if data is None:
+                    raise S3NotFoundError(key)
+                return b"other bytes" if state.corrupt else data
 
-        def presign_get(self, key: str, **_k: Any) -> str:
-            return f"http://127.0.0.1:{files.server_address[1]}/{key}?X-Amz-Signature=secret"
+            def presign_get(self, key: str, **_k: Any) -> str:
+                return f"http://127.0.0.1:{files.server_address[1]}/{key}?X-Amz-Signature=secret"
 
-    monkeypatch.setattr(todo_mod, "S3", FakeS3)
-    state.redis = wire_fake_redis(monkeypatch, todo_mod)
-    monkeypatch.setattr(reminders, "Redis", lambda **_k: state.redis)
-    monkeypatch.setattr(
-        todo_mod, "track_event", lambda name, props=None: state.events.append((name, props))
-    )
+        monkeypatch.setattr(todo_mod, "S3", FakeS3)
+        state.redis = wire_fake_redis(monkeypatch, todo_mod)
+        monkeypatch.setattr(reminders, "Redis", lambda **_k: state.redis)
+        monkeypatch.setattr(
+            todo_mod, "track_event", lambda name, props=None: state.events.append((name, props))
+        )
 
-    # Prefect is stood in for: the run that the App asks for happens at once, and does what
-    # the flow does to the database (`reminders.mark_delivered`).
-    def schedule(todo_id: int, at: Any, _service: str) -> None:
-        state.scheduled.append(todo_id)
-        assert reminders.mark_delivered(todo_id, at, os.environ["DATABASE_URL"])
+        # Prefect is stood in for: the run that the App asks for happens at once, and does what
+        # the flow does to the database (`reminders.mark_delivered`).
+        def schedule(todo_id: int, at: Any, _service: str) -> None:
+            state.scheduled.append(todo_id)
+            assert reminders.mark_delivered(todo_id, at, os.environ["DATABASE_URL"])
 
-    monkeypatch.setattr(todo_mod, "_schedule_reminder", schedule)
-    monkeypatch.setattr(todo_mod.SUMMARY_RATE_LIMIT, "acquire", lambda cost=1: (True, 0.0))
-    monkeypatch.setenv("PREFECT_API_URL", "http://prefect:4200/api")
-    for name in S3_ENV:
-        monkeypatch.setenv(name, "http://s3:9000")
-    passing = {"status": "pass", "latency_ms": 1.0, "detail": "ok"}
-    for check in ("_check_postgres", "_check_redis", "_check_s3"):
-        monkeypatch.setattr(todo_mod, check, lambda _arg: passing)
-    try:
-        yield state
-    finally:
-        files.shutdown()
-        files.server_close()
+        monkeypatch.setattr(todo_mod, "_schedule_reminder", schedule)
+        monkeypatch.setattr(todo_mod.SUMMARY_RATE_LIMIT, "acquire", lambda cost=1: (True, 0.0))
+        monkeypatch.setenv("PREFECT_API_URL", "http://prefect:4200/api")
+        for name in S3_ENV:
+            monkeypatch.setenv(name, "http://s3:9000")
+        passing = {"status": "pass", "latency_ms": 1.0, "detail": "ok"}
+        for check in ("_check_postgres", "_check_redis", "_check_s3"):
+            monkeypatch.setattr(todo_mod, check, lambda _arg: passing)
+        try:
+            yield state
+        finally:
+            files.shutdown()
+            files.server_close()
 
 
 @contextlib.contextmanager
@@ -183,14 +210,29 @@ def _served(app: Any, seen: list[tuple[str, str, str]]) -> Iterator[str]:
         while not server.started:
             assert thread.is_alive() and time.monotonic() < deadline, "the App did not start"
             time.sleep(0.01)
-        yield f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+        url = f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+        previous_public_url = os.environ.get("APP_PUBLIC_URL")
+        os.environ["APP_PUBLIC_URL"] = url
+        try:
+            yield url
+        finally:
+            if previous_public_url is None:
+                os.environ.pop("APP_PUBLIC_URL", None)
+            else:
+                os.environ["APP_PUBLIC_URL"] = previous_public_url
     finally:
         server.should_exit = True
         thread.join(10)  # each request is done, so each of its spans has ended
 
 
 def _accounts(stack: SimpleNamespace) -> int:
-    return stack.todos.db.execute("SELECT count(*) FROM users").fetchone()[0]
+    return stack.todos.db.execute(
+        "SELECT count(*) FROM users WHERE hashed_password != '!oauth'"
+    ).fetchone()[0]
+
+
+def _oauth_accounts(stack: SimpleNamespace) -> int:
+    return stack.todos.db.execute("SELECT count(*) FROM oauth_accounts").fetchone()[0]
 
 
 def _signed_in_client(stack: SimpleNamespace) -> TestClient:
@@ -220,6 +262,7 @@ def test_the_journey_passes_and_the_server_spans_carry_its_trace_id(
     assert list(report) == ["trace_id", "started_at", "finished_at", "ok", "steps"]
     assert [step["name"] for step in report["steps"]] == FULL_JOURNEY
     assert stack.objects == {} and stack.todos.rows == [] and _accounts(stack) == 0
+    assert _oauth_accounts(stack) == 1
     assert stack.redis.keys("*probe:session:*") == []  # the view session ended
     # Each sign-in session was signed out, or went with its account.
     assert stack.redis.keys("*auth:session:*") == []
@@ -388,8 +431,7 @@ def test_each_component_of_the_testkit_has_a_step_of_the_journey() -> None:
     testkit = Path(journey.__file__).parents[2] / "src/infra2_sdk/data/testkit.yaml"
     services = set(yaml.safe_load(testkit.read_text(encoding="utf-8"))["services"])
     observers = {"otlp", "otlp-signals", "openpanel"}  # they watch every step
-    not_in_journey = {"oauth"}  # optional stand-in not yet wired into canary/todo (#503)
-    assert set(journey.COMPONENT_STEPS) == services - observers - not_in_journey
+    assert set(journey.COMPONENT_STEPS) == services - observers
     names = set(FULL_JOURNEY) | {"seed", "summary"}
     for component, steps in journey.COMPONENT_STEPS.items():
         assert steps and set(steps) <= names, component
@@ -471,6 +513,7 @@ def test_each_route_that_does_something_has_a_name_in_the_table(stack) -> None:
         "/api/health",
         "/api/users/me",
         "/api/users/api-keys",
+        "/api/users/oauth/google/authorize",
         "/api/users/me/avatar",
         "/api/users/{user_id}/avatar",
     }

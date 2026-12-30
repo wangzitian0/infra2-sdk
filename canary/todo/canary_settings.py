@@ -88,6 +88,55 @@ class CanarySettings(BaseModel):
         empty_ok=True,
         group="reminders",
     )
+    reminder_sweep_cron: str = _field(
+        "0 * * * *",
+        "Cron expression for the scheduled reminder-sweep job.",
+        group="reminders",
+    )
+
+    # Optional OAuth sign-in wired to the SDK Auth router.
+    app_public_url: str = _shared(
+        RuntimeEnvKey.APP_PUBLIC_URL,
+        "",
+        "Public origin of the App for OAuth callbacks and account mail links.",
+        empty_ok=True,
+        group="auth",
+    )
+    auth_token_secret: str = _shared(
+        RuntimeEnvKey.AUTH_TOKEN_SECRET,
+        "",
+        "Signing secret (>=32 chars) for OAuth state and account mail tokens.",
+        sensitive=True,
+        empty_ok=True,
+        group="auth",
+    )
+    google_oauth_client_id: str = _shared(
+        RuntimeEnvKey.GOOGLE_OAUTH_CLIENT_ID,
+        "",
+        "Google OAuth client ID.",
+        empty_ok=True,
+        group="auth",
+    )
+    google_oauth_client_secret: str = _shared(
+        RuntimeEnvKey.GOOGLE_OAUTH_CLIENT_SECRET,
+        "",
+        "Google OAuth client secret.",
+        sensitive=True,
+        empty_ok=True,
+        group="auth",
+    )
+    oauth_endpoint: str = _field(
+        "",
+        "Optional internal OAuth provider base URL override for local/testkit runs.",
+        empty_ok=True,
+        group="auth",
+    )
+    oauth_public_endpoint: str = _field(
+        "",
+        "Optional browser-facing OAuth provider base URL override for local/testkit runs.",
+        empty_ok=True,
+        group="auth",
+    )
 
     # The service key that the platform gives each App container. No default: without it the
     # Canary does not start.

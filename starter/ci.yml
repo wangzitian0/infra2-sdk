@@ -25,6 +25,8 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      web: ${{ steps.detect-web.outputs.web }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -51,6 +53,30 @@ jobs:
       - env:
           DATABASE_URL: postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit
         run: uv run --no-sync pytest tests -q -p no:cacheprovider
+      - id: detect-web
+        run: |
+          if [ -f web/package.json ]; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "web=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: hashFiles('web/package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - if: hashFiles('web/package.json') != ''
+        working-directory: web
+        env:
+          OPENAPI_PYTHON: "${{ github.workspace }}/.venv/bin/python"
+        run: |
+          npm ci --no-audit --no-fund
+          npm run types:check
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run build
 
   images:
     needs: checks
@@ -59,29 +85,34 @@ jobs:
       packages: write # for the cache job; the journey job itself gets packages: read
     uses: wangzitian0/infra2-sdk/.github/workflows/app-images-verify.yml@v4.19.8
     with:
-      images: '{"app": "ghcr.io/OWNER/starter-app"}'
-      compose_file: compose.yaml
-      start_command: docker compose up -d --wait --no-build app
+      images: ${{ needs.checks.outputs.web == 'true' && '{"app":"ghcr.io/OWNER/starter-app","web":"ghcr.io/OWNER/starter-web"}' || '{"app":"ghcr.io/OWNER/starter-app"}' }}
+      compose_file: ${{ needs.checks.outputs.web == 'true' && 'compose.yaml:web/compose.yaml' || 'compose.yaml' }}
+      start_command: docker compose up -d --wait --no-build $(test -f web/compose.yaml && echo "app web" || echo "app")
       journey_command: |
         python3 - <<'PY'
         import json, os, sys, urllib.request, xml.etree.ElementTree as ET
 
         checks = [
-            ("/health", lambda data: isinstance(data, dict) and data.get("status") == "healthy"),
-            ("/api/health", lambda data: isinstance(data, dict) and data.get("status") == "healthy"),
-            ("/api/items", lambda data: isinstance(data, list)),
+            ("GET /health", "http://127.0.0.1:8000/health", lambda body: isinstance(json.loads(body), dict) and json.loads(body).get("status") == "healthy"),
+            ("GET /api/health", "http://127.0.0.1:8000/api/health", lambda body: isinstance(json.loads(body), dict) and json.loads(body).get("status") == "healthy"),
+            ("GET /api/items", "http://127.0.0.1:8000/api/items", lambda body: isinstance(json.loads(body), list)),
         ]
+        if os.path.isfile("web/compose.yaml"):
+            checks.extend([
+                ("GET web /", "http://127.0.0.1:3000/", lambda body: len(body.strip()) > 0),
+                ("GET web /api/items", "http://127.0.0.1:3000/api/items", lambda body: isinstance(json.loads(body), list)),
+            ])
         suite = ET.Element("testsuite", name="starter-smoke", tests=str(len(checks)))
         failed = 0
-        for path, predicate in checks:
-            case = ET.SubElement(suite, "testcase", name=f"GET {path}")
+        for name, url, predicate in checks:
+            case = ET.SubElement(suite, "testcase", name=name)
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:8000{path}", timeout=5) as resp:
+                with urllib.request.urlopen(url, timeout=5) as resp:
                     if resp.status != 200:
                         raise AssertionError(f"HTTP {resp.status}")
-                    body = json.loads(resp.read().decode("utf-8"))
+                    body = resp.read().decode("utf-8")
                 if not predicate(body):
-                    raise AssertionError(f"unexpected body: {body!r}")
+                    raise AssertionError(f"unexpected body: {body[:200]!r}")
             except Exception as exc:
                 failed += 1
                 ET.SubElement(case, "failure", message=str(exc)).text = str(exc)
@@ -108,7 +139,7 @@ jobs:
         run: exit 1
 
   publish:
-    needs: [images, verdict]
+    needs: [checks, images, verdict]
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     permissions:
@@ -116,16 +147,15 @@ jobs:
       packages: write
     uses: wangzitian0/infra2-sdk/.github/workflows/app-images-publish.yml@v4.19.8
     with:
-      images: '{"app": "ghcr.io/OWNER/starter-app"}'
+      images: ${{ needs.checks.outputs.web == 'true' && '{"app":"ghcr.io/OWNER/starter-app","web":"ghcr.io/OWNER/starter-web"}' || '{"app":"ghcr.io/OWNER/starter-app"}' }}
       verdict: ${{ needs.verdict.result }}
       verified: ${{ needs.images.outputs.verified }}
 
-  # This job checks completed `push` runs of `ci.yml` on `main`. While it runs
-  # inside `ci.yml`, the current commit's run is still in progress, so it tags the newest earlier
-  # green commit. For immediate tagging after each merge, move this job into a separate
-  # `workflow_run` workflow (docs/app-release-tag.md).
+  # This job checks `push` runs of `ci.yml` on `main`. While running inside `ci.yml`,
+  # it inspects the sibling jobs of the current run so the merged commit is tagged immediately
+  # once all check jobs succeed (docs/app-release-tag.md).
   release-tag:
-    needs: [verdict, publish]
+    needs: [checks, verdict, publish]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main'
       && needs.verdict.result == 'success'
@@ -137,6 +167,6 @@ jobs:
       actions: read
     uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@v4.19.8
     with:
-      images: '["ghcr.io/OWNER/starter-app"]'
+      images: ${{ needs.checks.outputs.web == 'true' && '["ghcr.io/OWNER/starter-app","ghcr.io/OWNER/starter-web"]' || '["ghcr.io/OWNER/starter-app"]' }}
       ci_workflow: ci.yml
       bump: ${{ inputs.bump || 'patch' }}

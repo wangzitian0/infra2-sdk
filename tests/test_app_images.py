@@ -1234,3 +1234,92 @@ def test_the_verdict_of_the_documented_caller_fails_with_a_needed_job() -> None:
         assert f"contains(needs.*.result, '{result}')" in step["if"]
     assert caller["publish"]["with"]["verified"] == "${{ needs.images.outputs.verified }}"
     assert "images" in caller["publish"]["needs"]
+
+
+def test_colon_separated_compose_files_preserve_relpaths_skip_default_override_and_resolve_oci(
+    app: App,
+) -> None:
+    root_compose = app.path / "compose.yaml"
+    web_dir = app.path / "web"
+    web_dir.mkdir()
+    web_compose = web_dir / "compose.yaml"
+    root_compose.write_text("services: {}\n", encoding="utf-8")
+    web_compose.write_text("services: {}\n", encoding="utf-8")
+    # Sibling compose.override.yaml must NOT be auto-included when multiple files are supplied.
+    (app.path / "compose.override.yaml").write_text("services: {}\n", encoding="utf-8")
+
+    plan_res = app.run(
+        "plan",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "compose.yaml:web/compose.yaml",
+        "--dir",
+        "state",
+    )
+    assert plan_res.returncode == 0, plan_res.stderr
+    pin = app.path / "state" / "compose.images.json"
+    assert (app.path / "github_env").read_text().splitlines()[0] == (
+        f"COMPOSE_FILE={root_compose}:{web_compose}:{pin}"
+    )
+
+    build_res = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "compose.yaml:web/compose.yaml",
+    )
+    assert build_res.returncode == 0, build_res.stderr
+    bake = [c for c in app.calls() if c["args"][:2] == ["buildx", "bake"]][-1]
+    assert bake["cwd"] == str(app.path)
+    assert bake["args"][:6] == ["buildx", "bake", "-f", "compose.yaml", "-f", "web/compose.yaml"]
+    assert "compose.override.yaml" not in bake["args"]
+
+    # OCI include in the second compose file triggers `docker compose -f ... config`.
+    web_compose.write_text(
+        "include:\n  - path: oci://ghcr.io/wangzitian0/infra2-testkit-app:v4.19.0\n",
+        encoding="utf-8",
+    )
+    oci_res = app.run(
+        "build",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        "compose.yaml:web/compose.yaml",
+    )
+    assert oci_res.returncode == 0, oci_res.stderr
+    cfg = [c for c in app.calls() if c["args"][0] == "compose" and "config" in c["args"]][-1]
+    assert cfg["cwd"] == str(app.path)
+    assert cfg["args"] == [
+        "compose",
+        "-f",
+        "compose.yaml",
+        "-f",
+        "web/compose.yaml",
+        "config",
+        "--no-interpolate",
+        "--no-normalize",
+    ]
+
+
+def test_empty_compose_file_argument_is_rejected(app: App) -> None:
+    res = app.run(
+        "plan",
+        "--images",
+        json.dumps(IMAGES),
+        "--sha",
+        SHA,
+        "--compose-file",
+        " : ",
+        "--dir",
+        "state",
+    )
+    assert res.returncode == 1
+    assert "compose-file must not be empty" in res.stderr

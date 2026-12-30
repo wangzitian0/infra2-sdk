@@ -192,6 +192,16 @@ jobs:
         run: |
           set -euo pipefail
           docker compose -f canary/todo/compose.yaml --profile prefect up -d --wait postgres redis prefect
+          sudo modprobe veth || true
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          uv run --no-sync pytest tests/test_storage.py -k dropped_packets --junitxml="$RUNNER_TEMP/dropped-packets.xml" -x
+          python3 -c 'import sys, xml.etree.ElementTree as ET; s = ET.parse(sys.argv[1]).find(".//testsuite"); assert s is not None and int(s.attrib["tests"]) == 1 and int(s.attrib["skipped"]) == 0 and int(s.attrib["failures"]) == 0 and int(s.attrib["errors"]) == 0, s.attrib if s is not None else "missing"' "$RUNNER_TEMP/dropped-packets.xml"
+          POSTGRES_TEST_DATABASE_URL="$AUTH_TEST_DATABASE_URL" uv run --no-sync pytest tests/test_storage.py -k test_live_postgres_session_round_trip --junitxml="$RUNNER_TEMP/pg-session-live.xml" -x
+          python3 -c 'import sys, xml.etree.ElementTree as ET; s = ET.parse(sys.argv[1]).find(".//testsuite"); assert s is not None and int(s.attrib["tests"]) == 1 and int(s.attrib["skipped"]) == 0 and int(s.attrib["failures"]) == 0 and int(s.attrib["errors"]) == 0, s.attrib if s is not None else "missing"' "$RUNNER_TEMP/pg-session-live.xml"
+          REDIS_TEST_URL="$AUTH_TEST_REDIS_URL" uv run --no-sync pytest tests/test_http.py -k test_live_redis_keyed_rate_limiter --junitxml="$RUNNER_TEMP/redis-limiter-live.xml" -x
+          python3 -c 'import sys, xml.etree.ElementTree as ET; s = ET.parse(sys.argv[1]).find(".//testsuite"); assert s is not None and int(s.attrib["tests"]) == 1 and int(s.attrib["skipped"]) == 0 and int(s.attrib["failures"]) == 0 and int(s.attrib["errors"]) == 0, s.attrib if s is not None else "missing"' "$RUNNER_TEMP/redis-limiter-live.xml"
           uv run --no-sync pytest tests/test_auth.py -q
           DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit uv run --no-sync pytest tests/test_testkit_fixtures.py -x
           SCHEMA_GATE_TEST_DATABASE_URL=postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit uv run --no-sync pytest tests/test_delivery.py -k test_schema_gate_live_postgres_16 --junitxml="$RUNNER_TEMP/schema-gate-live.xml" -x
@@ -398,6 +408,20 @@ jobs:
           test "$degraded_code" -ne 0
           test "$app_health" = unhealthy
           COMPOSE_PROFILES=openpanel,llm,prefect,mail,oauth docker compose down --volumes
+      - name: Print testkit container logs on failure
+        if: failure()
+        env:
+          COMPOSE_PROFILES: "*"
+        run: |
+          docker ps -a || true
+          if [ -f "$RUNNER_TEMP/new-app/compose.yaml" ]; then
+            docker compose -f "$RUNNER_TEMP/new-app/compose.yaml" ps -a || true
+            docker compose -f "$RUNNER_TEMP/new-app/compose.yaml" logs --no-color --tail 200 check prefect app || true
+          fi
+          for cid in $(docker ps -aq --filter "name=infra2-testkit"); do
+            echo "=== logs: $cid ==="
+            docker logs --tail 200 "$cid" || true
+          done
       - name: Log in to GHCR
         if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
@@ -610,6 +634,17 @@ jobs:
               ;;
           esac
           curl -fsS "$url" | python3 -c 'import sys; b = sys.stdin.buffer.read(); assert b == b"hello-host", repr(b); print("PRESIGN_HOST_OK")'
+      - name: Print starter devcontainer logs on failure
+        if: failure()
+        env:
+          COMPOSE_PROFILES: "*"
+        run: |
+          app="$RUNNER_TEMP/starter-devenv"
+          docker ps -a || true
+          if [ -f "$app/compose.yaml" ]; then
+            docker compose --project-name starter-devenv -f "$app/compose.yaml" -f "$app/.devcontainer/compose.yaml" ps -a || true
+            docker compose --project-name starter-devenv -f "$app/compose.yaml" -f "$app/.devcontainer/compose.yaml" logs --no-color --tail 200 check prefect dev || true
+          fi
       - name: Tear down starter devcontainer
         if: always()
         run: |
@@ -639,9 +674,11 @@ jobs:
             uv run --project /workspace --no-sync pytest journeys -q
       - name: Print Canary Todo devcontainer logs on failure
         if: failure()
+        env:
+          COMPOSE_PROFILES: "*"
         run: |
-          docker compose -f canary/todo/compose.yaml -f canary/todo/.devcontainer/compose.yaml ps || true
-          docker compose -f canary/todo/compose.yaml -f canary/todo/.devcontainer/compose.yaml logs --tail 60 || true
+          docker compose -f canary/todo/compose.yaml -f canary/todo/.devcontainer/compose.yaml ps -a || true
+          docker compose -f canary/todo/compose.yaml -f canary/todo/.devcontainer/compose.yaml logs --no-color --tail 200 check prefect app reminders || true
       - name: Tear down Canary Todo devcontainer
         if: always()
         run: |
@@ -717,9 +754,16 @@ jobs:
         with:
           python-version: "3.12"
           enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install devcontainer CLI
+        run: npm install -g @devcontainers/cli@0.93.0
       - name: Copy starter/ out, lock, build, start, read health, add a revision
         run: scripts/starter_copy_check.sh "$(find dist -name 'infra2_sdk-*-py3-none-any.whl' -print -quit)"
       - name: Copy starter/ out and verify image build and /api/items with its pinned release
+        env:
+          REQUIRE_DEVCONTAINER: "1"
         run: scripts/starter_pinned_check.sh
 
   # Verify optional starter/web/ end-to-end (#522): OpenAPI drift counter-example, Playwright

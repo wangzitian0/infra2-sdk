@@ -48,8 +48,10 @@ APP = "http://127.0.0.1:8000"
 _DEFAULTS = standin_env({})
 LLM = _DEFAULTS["LLM_BASE_URL"].removesuffix("/v1")
 OPENPANEL = _DEFAULTS["OPENPANEL_API_URL"]
+PREFECT = _DEFAULTS["PREFECT_API_URL"].rstrip("/")
 OTLP_SIGNALS = "http://127.0.0.1:24319"
 MAIL = "http://127.0.0.1:28025"
+SCHEDULED_DEPLOYMENT = "job-scheduled/platform-todo-sched-reminder-sweep"
 # The App and the SDK image of the template.
 IMAGES = ("infra2-canary-todo:local", "infra2-testkit:local")
 MANIFEST = "canary/todo/runtime-hooks.manifest.json"
@@ -120,6 +122,63 @@ def _wait(what: str, ready: Callable[[], bool], tries: int, pause: float) -> Non
 def _json_get(url: str) -> dict:
     with urllib.request.urlopen(url, timeout=5) as resp:
         return json.loads(resp.read().decode())
+
+
+def _json_post(url: str, payload: object) -> object:
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode())
+
+
+def check_scheduled_job(
+    compose: list[str],
+    *,
+    timeout_seconds: float = 30.0,
+    seen_completed_ids: set[str] | None = None,
+) -> set[str]:
+    """Wait until Prefect records at least one new completed ``auto_scheduled`` sweep run."""
+    del compose
+    seen = set(seen_completed_ids or ())
+    deadline = time.monotonic() + timeout_seconds
+    last_summary = "deployment not queried"
+    while True:
+        try:
+            deployment = _json_get(f"{PREFECT}/deployments/name/{SCHEDULED_DEPLOYMENT}")
+            deployment_id = deployment.get("id")
+            if not deployment_id:
+                last_summary = f"deployment missing id: {deployment}"
+            else:
+                runs = _json_post(
+                    f"{PREFECT}/flow_runs/filter",
+                    {"deployments": {"id": {"any_": [deployment_id]}}, "limit": 50},
+                )
+                completed = {
+                    str(run["id"])
+                    for run in (runs if isinstance(runs, list) else [])
+                    if run.get("auto_scheduled") is True
+                    and (run.get("state") or {}).get("type") == "COMPLETED"
+                }
+                if new_ids := completed - seen:
+                    print(
+                        f"stack: scheduled job completed {len(new_ids)} new auto_scheduled run(s)"
+                    )
+                    return seen | completed
+                states = [
+                    ((run.get("state") or {}).get("type"), bool(run.get("auto_scheduled")))
+                    for run in (runs if isinstance(runs, list) else [])
+                ]
+                last_summary = f"no new completed auto_scheduled run (runs={states[:10]})"
+        except (OSError, ValueError, urllib.error.HTTPError) as exc:
+            last_summary = f"prefect query failed: {exc}"
+        if time.monotonic() >= deadline:
+            raise SystemExit(
+                f"stack: scheduled job {SCHEDULED_DEPLOYMENT} did not complete within "
+                f"{timeout_seconds:g}s: {last_summary}"
+            )
+        time.sleep(0.5)
 
 
 def check_app(compose: list[str]) -> None:
@@ -567,10 +626,25 @@ def main() -> int:
             subprocess.run(["uv", "build", "--wheel", "--out-dir", "dist"], check=True, timeout=300)
             up = subprocess.run([*compose, "up", "--build", "-d"], check=False, timeout=900)
         # One line for each component of the SDK's check; a broken one stops the App.
-        subprocess.run([*compose, "logs", "--no-log-prefix", "check"], check=False)
+        log_services = ["check"] if up.returncode == 0 else ["check", "prefect"]
+        subprocess.run([*compose, "logs", "--no-log-prefix", *log_services], check=False)
         up.check_returncode()
         check_app(compose)
         check_journey(compose)
+        completed = check_scheduled_job(compose)
+        subprocess.run([*compose, "stop", "reminders"], check=True, timeout=60)
+        try:
+            try:
+                check_scheduled_job(compose, timeout_seconds=7.0, seen_completed_ids=completed)
+            except SystemExit:
+                print(
+                    "stack: scheduled job negative control ok (stopped reminders completed no run)"
+                )
+            else:
+                raise SystemExit("stack: scheduled job completed while reminders was stopped")
+        finally:
+            subprocess.run([*compose, "start", "reminders"], check=True, timeout=60)
+        check_scheduled_job(compose, seen_completed_ids=completed)
         check_llm_standin()
         check_smoke()
         check_gate()

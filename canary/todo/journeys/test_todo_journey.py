@@ -27,3 +27,25 @@ def test_a_todo_is_created_summarised_by_the_stubbed_model_and_deleted() -> None
     report = json.loads(done.stdout)
     details = {step["name"]: step["detail"] for step in report["steps"]}
     assert report["ok"] is True and details["summary"] == "Stub summary ok", report
+
+
+def test_oauth_provider_browser_sign_in() -> None:
+    from playwright.sync_api import expect, sync_playwright
+
+    errors: list[str] = []
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            page.goto(APP, wait_until="networkidle")
+            page.get_by_role("button", name="Sign in with Google").click()
+            page.wait_for_url(f"{APP}/**", timeout=15_000)
+            account = page.locator("#account")
+            expect(account).to_be_visible()
+            expect(account).to_contain_text("ada@oauth.example.com")
+            assert errors == [], errors
+            account.get_by_role("button", name="Sign out", exact=True).click()
+            expect(page.locator("#guest")).to_be_visible()
+        finally:
+            browser.close()

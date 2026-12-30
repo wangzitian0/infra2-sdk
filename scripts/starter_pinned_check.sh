@@ -107,11 +107,23 @@ sha="${GITHUB_SHA:-0000000000000000000000000000000000000000}"
 image_repo="ghcr.io/wangzitian0/infra2-starter-pinned-check"
 image_ref="${image_repo}:${sha:0:7}"
 compose_started=0
+dc_copy=""
+dc_project=""
 
 compose() { (cd "$app" && docker compose --project-name "$name" "$@"); }
 cleanup() {
   if [ "$compose_started" -eq 1 ]; then
     compose --profile openpanel --profile llm --profile prefect down --volumes --remove-orphans >/dev/null 2>&1 || true
+  fi
+  if [ -n "$dc_project" ] && command -v docker >/dev/null 2>&1; then
+    docker compose --project-name "$dc_project" down --volumes --remove-orphans >/dev/null 2>&1 || true
+  fi
+  if [ -n "$dc_copy" ] && command -v docker >/dev/null 2>&1; then
+    dc_ids="$(docker ps -aq --filter "label=devcontainer.local_folder=${dc_copy}" 2>/dev/null || true)"
+    if [ -n "$dc_ids" ]; then
+      # shellcheck disable=SC2086
+      docker rm -fv $dc_ids >/dev/null 2>&1 || true
+    fi
   fi
   if command -v docker >/dev/null 2>&1; then
     docker rmi -f "$image_ref" "${name}-app" >/dev/null 2>&1 || true
@@ -204,4 +216,33 @@ code="$(curl -sS --max-time 10 -X POST -H 'Content-Type: application/json' -d '{
 [ "$code" = 405 ] || fail "POST /api/items gave HTTP $code, not 405: $(cat "$work/created.json" 2>/dev/null || true)"
 echo "POST /api/items: HTTP 405 (read-only starter)"
 echo "::endgroup::"
+
+echo "::group::devcontainer up and pytest on fresh starter/ copy"
+compose --profile openpanel --profile llm --profile prefect down --volumes --remove-orphans >/dev/null 2>&1 || true
+compose_started=0
+
+if ! command -v devcontainer >/dev/null 2>&1; then
+  if [ "${REQUIRE_DEVCONTAINER:-0}" = "1" ]; then
+    echo "::error::devcontainer CLI is required (REQUIRE_DEVCONTAINER=1) but not installed" >&2
+    exit 1
+  fi
+  echo "starter-pinned: devcontainer CLI not installed; skipping devcontainer verification"
+else
+  dc_copy="$work/starter-devcontainer"
+  dc_project="$(basename "$dc_copy")_devcontainer"
+  mkdir -p "$dc_copy"
+  cp -R "$repo/starter/." "$dc_copy/"
+  rm -rf "$dc_copy/web"
+  find "$dc_copy" -name __pycache__ -prune -exec rm -rf {} +
+
+  env -u TESTKIT_IMAGE -u TESTKIT_DEVENV_IMAGE -u TESTKIT_PREFECT_IMAGE \
+    -u TESTKIT_POSTGRES_PORT -u TESTKIT_REDIS_PORT -u TESTKIT_S3_PORT \
+    -u TESTKIT_OTLP_GRPC_PORT -u TESTKIT_OTLP_HTTP_PORT \
+    -u TESTKIT_OTLP_SIGNALS_PORT -u TESTKIT_APP_PORT \
+    devcontainer up --workspace-folder "$dc_copy"
+  devcontainer exec --workspace-folder "$dc_copy" uv run pytest -q
+  echo "devcontainer verification: passed"
+fi
+echo "::endgroup::"
+
 echo "starter-pinned: passed (${tag})"

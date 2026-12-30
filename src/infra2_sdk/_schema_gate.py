@@ -1919,11 +1919,7 @@ def run_check_schema_cli(argv: Sequence[str] | None = None) -> int:
     return EXIT_OK
 
 
-def run_start_schema_cli(
-    argv: Sequence[str] | None = None,
-    *,
-    run_upgrade: Callable[[str, str], int] | None = None,
-) -> int:
+def run_start_schema_cli(argv: Sequence[str] | None = None) -> int:
     """Execute the ``start-schema`` startup migration command.
 
     - Runs ``alembic -c <config> upgrade head`` when the database has no ``alembic_version``
@@ -1960,31 +1956,28 @@ def run_start_schema_cli(
         return EXIT_NOT_EVALUATED
 
     if not unknown_revs:
-        if run_upgrade is not None:
-            rc = int(run_upgrade(alembic_config, args.database_url))
-        else:
-            env = {**os.environ, "DATABASE_URL": args.database_url}
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "alembic", "-c", alembic_config, "upgrade", "head"],
-                env=env,
-            )
-            previous_handlers: dict[int, Any] = {}
-            if threading.current_thread() is threading.main_thread():
+        env = {**os.environ, "DATABASE_URL": args.database_url}
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "alembic", "-c", alembic_config, "upgrade", "head"],
+            env=env,
+        )
+        previous_handlers: dict[int, Any] = {}
+        if threading.current_thread() is threading.main_thread():
 
-                def _forward_signal(signum: int, _frame: Any) -> None:
-                    if proc.poll() is None:
-                        with contextlib.suppress(OSError):
-                            proc.send_signal(signum)
+            def _forward_signal(signum: int, _frame: Any) -> None:
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        proc.send_signal(signum)
 
-                for sig in (signal.SIGTERM, signal.SIGHUP):
-                    previous_handlers[sig] = signal.getsignal(sig)
-                    signal.signal(sig, _forward_signal)
-            try:
-                raw_rc = proc.wait()
-            finally:
-                for sig, handler in previous_handlers.items():
-                    signal.signal(sig, handler)
-            rc = 128 + (-raw_rc) if raw_rc < 0 else raw_rc
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                previous_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _forward_signal)
+        try:
+            raw_rc = proc.wait()
+        finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
+        rc = 128 + (-raw_rc) if raw_rc < 0 else raw_rc
         if args.as_json:
             print(
                 json.dumps(

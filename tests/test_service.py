@@ -1615,3 +1615,133 @@ def test_init_service_store_503_uses_http_exception_handler_not_catchall(
         resp = client.get("/down")
         assert resp.status_code == 503
         assert resp.json() == {"custom_503": "postgres_unavailable"}
+
+
+def test_serve_proxy_headers_default_untrusted_cidr_star_and_lazy_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    import uvicorn
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: captured.update({"app": app, **kw}))
+
+    def _capture_serve(environ: dict[str, str]) -> Any:
+        captured.clear()
+        seen: list[tuple[str, int]] = []
+
+        async def inner(scope: Any, _receive: Any, _send: Any) -> None:
+            seen.append(scope["client"])
+
+        serve(inner, environ=environ)
+        assert captured["proxy_headers"] is False
+        return captured["app"], seen
+
+    async def _invoke(
+        wrapped: Any,
+        seen: list[tuple[str, int]],
+        peer: tuple[str, int],
+        headers: list[tuple[bytes, bytes]],
+    ) -> tuple[str, int]:
+        seen.clear()
+        scope = {"type": "http", "client": peer, "headers": headers}
+
+        async def _recv() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(_msg: Any) -> None:
+            return None
+
+        await wrapped(scope, _recv, _send)
+        assert len(seen) == 1
+        return seen[0]
+
+    # Default empty FORWARDED_ALLOW_IPS trusts NO proxy (even 127.0.0.1).
+    wrapped, seen = _capture_serve({})
+    assert asyncio.run(
+        _invoke(wrapped, seen, ("127.0.0.1", 5000), [(b"x-forwarded-for", b"203.0.113.9")])
+    ) == ("127.0.0.1", 5000)
+
+    # CIDR + literal + duplicate XFF headers: picks rightmost untrusted valid IP.
+    wrapped, seen = _capture_serve({"FORWARDED_ALLOW_IPS": "10.0.0.0/8, 192.0.2.1"})
+    assert asyncio.run(
+        _invoke(
+            wrapped,
+            seen,
+            ("::ffff:10.0.0.2", 4000),
+            [
+                (b"x-forwarded-for", b"203.0.113.99"),
+                (b"x-forwarded-for", b"198.51.100.7, 10.0.0.3"),
+            ],
+        )
+    ) == ("198.51.100.7", 4000)
+    # Untrusted peer is never overwritten.
+    assert asyncio.run(
+        _invoke(wrapped, seen, ("172.18.0.1", 4000), [(b"x-forwarded-for", b"198.51.100.7")])
+    ) == ("172.18.0.1", 4000)
+    # Invalid trailing entry stops walk safely (keeps peer).
+    assert asyncio.run(
+        _invoke(
+            wrapped, seen, ("10.0.0.2", 4000), [(b"x-forwarded-for", b"198.51.100.7, not-an-ip")]
+        )
+    ) == ("10.0.0.2", 4000)
+
+    # Wildcard `*`: picks leftmost valid IP.
+    wrapped, seen = _capture_serve({"FORWARDED_ALLOW_IPS": "*"})
+    assert asyncio.run(
+        _invoke(
+            wrapped, seen, ("172.18.0.5", 4000), [(b"x-forwarded-for", b"203.0.113.5, 10.0.0.1")]
+        )
+    ) == ("203.0.113.5", 4000)
+
+    # Lazy short-TTL (2s) DNS hostname resolution: starts unresolved, then resolves web IP.
+    clock = [100.0]
+    dns_answers: list[str | None] = [None]
+    dns_calls = [0]
+
+    def _fake_monotonic() -> float:
+        return clock[0]
+
+    def _fake_getaddrinfo(host: str, _port: Any, **_kw: Any) -> list[Any]:
+        assert host == "web"
+        dns_calls[0] += 1
+        ip = dns_answers[0]
+        if ip is None:
+            raise socket.gaierror("name not resolved")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    monkeypatch.setattr("infra2_sdk.service.time.monotonic", _fake_monotonic)
+    monkeypatch.setattr("infra2_sdk.service.socket.getaddrinfo", _fake_getaddrinfo)
+
+    wrapped, seen = _capture_serve({"FORWARDED_ALLOW_IPS": "web"})
+    # Unresolved -> host gateway rejected, result cached for 2s.
+    assert asyncio.run(
+        _invoke(wrapped, seen, ("172.18.0.1", 4000), [(b"x-forwarded-for", b"198.51.100.1")])
+    ) == ("172.18.0.1", 4000)
+    assert dns_calls[0] == 1
+    # Still within 2s TTL -> cache hit.
+    dns_answers[0] = "172.18.0.5"
+    clock[0] = 101.0
+    assert asyncio.run(
+        _invoke(wrapped, seen, ("172.18.0.5", 4000), [(b"x-forwarded-for", b"198.51.100.1")])
+    ) == ("172.18.0.5", 4000)
+    assert dns_calls[0] == 1
+    # Past 2s TTL -> re-resolves: trusts web container IP, still rejects host gateway.
+    clock[0] = 103.0
+    assert asyncio.run(
+        _invoke(wrapped, seen, ("172.18.0.5", 4000), [(b"x-forwarded-for", b"198.51.100.1")])
+    ) == ("198.51.100.1", 4000)
+    assert dns_calls[0] == 2
+    assert asyncio.run(
+        _invoke(wrapped, seen, ("172.18.0.1", 4000), [(b"x-forwarded-for", b"198.51.100.1")])
+    ) == ("172.18.0.1", 4000)
+    assert dns_calls[0] == 2
+
+    # Explicit forwarded_allow_ips kwarg bypasses env middleware wrapping.
+    captured.clear()
+    sentinel_app = FastAPI()
+    serve(sentinel_app, forwarded_allow_ips="10.0.0.1")
+    assert captured["app"] is sentinel_app
+    assert captured["forwarded_allow_ips"] == "10.0.0.1"
+    assert "proxy_headers" not in captured

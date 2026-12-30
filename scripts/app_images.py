@@ -146,14 +146,20 @@ def _default_override(compose: Path) -> Path | None:
     return None
 
 
+def _split_compose_files(raw: str) -> list[Path]:
+    parts = [part.strip() for part in raw.split(":") if part.strip()]
+    if not parts:
+        raise ReleaseError("compose-file must not be empty")
+    return [Path(part) for part in parts]
+
+
 def plan(args: argparse.Namespace) -> None:
     """Make each later `docker compose` of the job use the images of this commit."""
     images = _images(args.images)
-    compose_path = Path(args.compose_file)
-    files = [compose_path]
+    files = _split_compose_files(args.compose_file)
     if args.override_file:
         files.append(Path(args.override_file))
-    elif (override := _default_override(compose_path)) is not None:
+    elif len(files) == 1 and (override := _default_override(files[0])) is not None:
         files.append(override)
     for file in files:
         if not file.is_file():
@@ -175,13 +181,26 @@ def _has_oci_include(compose: Path) -> bool:
     )
 
 
-def _resolve_compose(compose: Path, out: Path, override: Path | None = None) -> Path:
+def _compose_file_args(
+    compose_files: Sequence[Path], base_dir: Path, override: Path | None = None
+) -> list[str]:
+    base_resolved = base_dir.resolve()
+    file_args: list[str] = []
+    for f in compose_files:
+        file_args += ["-f", os.path.relpath(f.resolve(), base_resolved)]
+    if override is not None:
+        file_args += ["-f", os.path.relpath(override.resolve(), base_resolved)]
+    return file_args
+
+
+def _resolve_compose(
+    compose_files: Sequence[Path], out: Path, override: Path | None = None
+) -> Path:
     """Write a standalone compose file with `oci://` includes resolved by Compose."""
     # COMPOSE_PROFILES: include profiled services so bake can build any service in --images.
     env = {**os.environ, "COMPOSE_PROFILES": "*"}
-    file_args = ["-f", compose.name]
-    if override is not None:
-        file_args += ["-f", override.name]
+    base_dir = compose_files[0].parent
+    file_args = _compose_file_args(compose_files, base_dir, override)
     result = subprocess.run(
         [
             "docker",
@@ -191,7 +210,7 @@ def _resolve_compose(compose: Path, out: Path, override: Path | None = None) -> 
             "--no-interpolate",
             "--no-normalize",
         ],
-        cwd=compose.parent,
+        cwd=base_dir,
         env=env,
         capture_output=True,
         text=True,
@@ -205,8 +224,13 @@ def _resolve_compose(compose: Path, out: Path, override: Path | None = None) -> 
 def build(args: argparse.Namespace) -> None:
     """Build with bake: load the images, or (`--cache-write`) only write `:buildcache`."""
     images = _images(args.images)
-    compose = Path(args.compose_file)
-    override = None if args.override_file else _default_override(compose)
+    compose_files = _split_compose_files(args.compose_file)
+    base_dir = compose_files[0].parent
+    override = (
+        None
+        if args.override_file or len(compose_files) != 1
+        else _default_override(compose_files[0])
+    )
     sets: list[str] = []
     for service, repository in images.items():
         cache = f"type=registry,ref={repository}:buildcache"
@@ -219,13 +243,12 @@ def build(args: argparse.Namespace) -> None:
     if args.cache_write:
         sets.append("*.output=type=cacheonly")
     with contextlib.ExitStack() as stack:
-        file_args = ["-f", compose.name]
-        if compose.is_file() and _has_oci_include(compose):
+        if any(f.is_file() and _has_oci_include(f) for f in compose_files):
             temp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-            resolved = _resolve_compose(compose, temp_dir / "compose.resolved.yaml", override)
+            resolved = _resolve_compose(compose_files, temp_dir / "compose.resolved.yaml", override)
             file_args = ["-f", str(resolved)]
-        elif override is not None:
-            file_args += ["-f", override.name]
+        else:
+            file_args = _compose_file_args(compose_files, base_dir, override)
         command = ["docker", "buildx", "bake", *file_args]
         if not args.cache_write:
             command.append("--load")
@@ -238,8 +261,8 @@ def build(args: argparse.Namespace) -> None:
             command += ["--set", value]
         # Compose-YAML bake -f resolves relative build contexts against dirname(-f);
         # _resolve_compose omits --no-path-resolution so contexts resolve to absolute paths
-        # anchored at compose.parent.
-        if subprocess.run([*command, *images], cwd=compose.parent).returncode != 0:
+        # anchored at base_dir.
+        if subprocess.run([*command, *images], cwd=base_dir).returncode != 0:
             raise ReleaseError("the image build failed")
     if not args.cache_write:
         # The IDs of this step: what the stack runs and publish pushes is compared with them.

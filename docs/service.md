@@ -15,7 +15,7 @@ text as SSE. Install the `fastapi` extra.
 | `HealthVerdict(name, ok=None, critical=False)` | One non-probe verdict inside a `/health` body (extra keys allowed); `ok=None` on a critical verdict is not a pass |
 | `HealthResponse(status, service, version, git_sha, checks, reasons, verdicts=(), image_digest=None)` | The parsed response body of `/health` and `/api/health`; `critical_failures()` returns the sorted names of failing critical entries in `checks` and `verdicts` |
 | `sse_response(text_stream, *, meta=None, done=None, on_error=None)` | An SSE response from an async iterator of text |
-| `serve(app, *, host="0.0.0.0", port=None, environ=None, log_level=None, **kwargs)` | uvicorn on `port`, else `PORT`, else 8000, with the logs of the SDK |
+| `serve(app, *, host="0.0.0.0", port=None, environ=None, log_level=None, **kwargs)` | uvicorn on `port`, else `PORT`, else 8000, with the logs of the SDK; honors `FORWARDED_ALLOW_IPS` (default `""`, trusting no proxy) with IP/CIDR and lazy DNS hostname matching |
 
 ## `init_service`
 

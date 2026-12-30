@@ -118,8 +118,23 @@ echo "::group::install web dependencies and verify OpenAPI schema drift counter-
   cd "$app/web"
   npm ci --no-audit --no-fund
   OPENAPI_PYTHON="$app/.venv/bin/python" OPENAPI_APP_DIR="$app" npm run types:check
+  npm run lint
+  npm run typecheck
   npm test
+  npm run build
 )
+
+# Counter-example: a TypeScript error must make `npm run typecheck` fail.
+tc_probe="$app/web/src/__typecheck_probe__.ts"
+printf 'export const broken: number = "not-a-number";\n' >"$tc_probe"
+tc_rc=0
+(cd "$app/web" && npm run typecheck) >"$work/typecheck_probe.out" 2>&1 || tc_rc=$?
+rm -f "$tc_probe"
+if [ "$tc_rc" -eq 0 ]; then
+  cat "$work/typecheck_probe.out"
+  fail "npm run typecheck passed despite intentional type error"
+fi
+echo "typecheck counter-example: failed as expected (exit $tc_rc)"
 
 # Mount infra2_sdk.auth at /api/auth and add the users table migration in the temp copy only.
 python3 - "$app" <<'PY'
@@ -274,7 +289,40 @@ openpanel_port="${openpanel_port##*:}"
 [ -n "$otlp_signals_port" ] || fail "no host port for the otlp-signals container"
 [ -n "$openpanel_port" ] || fail "no host port for the openpanel container"
 base_url="http://localhost:${web_port}"
-echo "web listening at $base_url (otlp-signals=$otlp_signals_port openpanel=$openpanel_port)"
+app_port="$(compose port app 8000)"
+app_port="${app_port##*:}"
+[ -n "$app_port" ] || fail "no host port for the app container"
+app_url="http://127.0.0.1:${app_port}"
+echo "web listening at $base_url (app=$app_port otlp-signals=$otlp_signals_port openpanel=$openpanel_port)"
+echo "::endgroup::"
+
+echo "::group::verify app image refuses startup when WEBHOOK_SECRET missing in production"
+app_container="$(compose ps -q app)"
+pg_container="$(compose ps -q postgres)"
+app_image="$("$runtime" inspect --format '{{.Image}}' "$app_container")"
+compose_net="$("$runtime" inspect --format '{{range $k, $_ := .NetworkSettings.Networks}}{{$k}} {{end}}' "$pg_container" | awk '{print $1}')"
+fresh_db="assert_check_$$"
+compose exec -T postgres psql -U testkit -d testkit -v ON_ERROR_STOP=1 -c "CREATE DATABASE ${fresh_db};" >/dev/null
+drop_fresh_db() {
+  compose exec -T postgres psql -U testkit -d testkit -c "DROP DATABASE IF EXISTS ${fresh_db};" >/dev/null 2>&1 || true
+}
+assert_rc=0
+"$runtime" run --rm --network "$compose_net" \
+  -e ENVIRONMENT=production \
+  -e "DATABASE_URL=postgresql://testkit:testkit-postgres@postgres:5432/${fresh_db}" \
+  "$app_image" >"$work/assert_env.out" 2>&1 || assert_rc=$?
+table_count="$(compose exec -T postgres psql -U testkit -d "$fresh_db" -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public';" | tr -d '[:space:]')"
+drop_fresh_db
+if [ "$assert_rc" -eq 0 ]; then
+  cat "$work/assert_env.out"
+  fail "app image started in production without WEBHOOK_SECRET"
+fi
+grep -q "WEBHOOK_SECRET" "$work/assert_env.out" || {
+  cat "$work/assert_env.out"
+  fail "app image failure without WEBHOOK_SECRET did not name WEBHOOK_SECRET"
+}
+[ "$table_count" = "0" ] || fail "expected 0 tables in ${fresh_db} after failed env assert, found ${table_count}"
+echo "env assert check: failed before migrations (exit ${assert_rc}), named WEBHOOK_SECRET, 0 tables created"
 echo "::endgroup::"
 
 echo "::group::Playwright browser E2E (register -> sign in -> items -> sign out)"
@@ -429,7 +477,55 @@ other_code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
   -H "Content-Type: application/x-www-form-urlencoded" \
   --data "username=other@example.com&password=wrongpassword" || true)"
 [ "$other_code" = "400" ] || fail "different email expected HTTP 400, got ${other_code}"
-echo "forged X-Forwarded-For check: 10x400 then 429 (+Retry-After), other email 400"
+echo "forged X-Forwarded-For check through web: 10x400 then 429 (+Retry-After), other email 400"
+
+# Direct to app: app trusts FORWARDED_ALLOW_IPS=web, so host-gateway requests with forged XFF still hit 429.
+for i in $(seq 1 10); do
+  code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+    -X POST "${app_url}/api/auth/login" \
+    -H "X-Forwarded-For: 198.51.100.${i}" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    --data "username=direct-rl@example.com&password=wrongpassword" || true)"
+  [ "$code" = "400" ] || fail "direct app attempt ${i} expected HTTP 400, got ${code}"
+done
+direct_code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+  -X POST "${app_url}/api/auth/login" \
+  -H "X-Forwarded-For: 198.51.100.11" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  --data "username=direct-rl@example.com&password=wrongpassword" || true)"
+[ "$direct_code" = "429" ] || fail "direct app attempt 11 with forged X-Forwarded-For expected HTTP 429, got ${direct_code}"
+echo "forged X-Forwarded-For check direct to app: 10x400 then 429"
+
+# Trusted proxy mode: WEB_FORWARDED_ALLOW_IPS=* separates rate-limit buckets by client X-Forwarded-For.
+WEB_FORWARDED_ALLOW_IPS="*" compose --profile openpanel up -d --no-build --wait web \
+  || fail "recreating web with WEB_FORWARDED_ALLOW_IPS=* failed"
+web_port_trusted="$(compose port web 3000)"
+web_port_trusted="${web_port_trusted##*:}"
+[ -n "$web_port_trusted" ] || fail "no host port for recreated web container"
+trusted_url="http://localhost:${web_port_trusted}"
+
+for i in $(seq 1 10); do
+  code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+    -X POST "${trusted_url}/api/auth/login" \
+    -H "X-Forwarded-For: 198.51.100.10" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    --data "username=xff-split@example.com&password=wrongpassword" || true)"
+  [ "$code" = "400" ] || fail "trusted proxy address A attempt ${i} expected HTTP 400, got ${code}"
+done
+addr_a_code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+  -X POST "${trusted_url}/api/auth/login" \
+  -H "X-Forwarded-For: 198.51.100.10" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  --data "username=xff-split@example.com&password=wrongpassword" || true)"
+[ "$addr_a_code" = "429" ] || fail "trusted proxy address A attempt 11 expected HTTP 429, got ${addr_a_code}"
+
+addr_b_code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+  -X POST "${trusted_url}/api/auth/login" \
+  -H "X-Forwarded-For: 203.0.113.20" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  --data "username=xff-split@example.com&password=wrongpassword" || true)"
+[ "$addr_b_code" = "400" ] || fail "trusted proxy address B same email expected HTTP 400, got ${addr_b_code}"
+echo "trusted proxy WEB_FORWARDED_ALLOW_IPS=* check: address A 10x400 then 429, address B same email 400"
 echo "::endgroup::"
 
 echo "starter-web: passed"

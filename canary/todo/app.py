@@ -182,10 +182,6 @@ class _LlmNotConfigured(RuntimeError):
     """Raised when ``LLM_API_KEY`` is set and another LLM variable is missing or wrong."""
 
 
-class _TodoStoreUnavailable(RuntimeError):
-    """Raised when persistent PostgreSQL storage for todos is not configured."""
-
-
 def _settings() -> CanarySettings:
     return CanarySettings.from_environ(os.environ)
 
@@ -197,12 +193,7 @@ class _AccountHooks:
     avatar_key: str | None = None
 
     async def on_before_delete(self, user: Any, request: Any = None) -> None:
-        try:
-            self.avatar_key = await asyncio.to_thread(_avatar_key, user.id)
-        except Exception as exc:  # noqa: BLE001
-            if _db_unavailable_response(exc) is None:
-                raise
-            raise StarletteHTTPException(503, detail="Account store unavailable") from None
+        self.avatar_key = await asyncio.to_thread(_avatar_key, user.id)
 
     async def on_after_delete(self, user: Any, request: Any = None) -> None:
         def forget() -> None:
@@ -219,6 +210,14 @@ def _auth_postgres() -> Postgres | None:
     return _get_postgres(raw)
 
 
+def _oauth_provider_urls() -> dict[str, tuple[str, str]] | None:
+    internal = _BOOT_CFG.oauth_endpoint.rstrip("/")
+    if not internal:
+        return None
+    public = (_BOOT_CFG.oauth_public_endpoint or internal).rstrip("/")
+    return {"google": (f"{internal}/google", f"{public}/google")}
+
+
 # The accounts: FastAPI Users on the Postgres and the Redis of this slot.
 AUTH = Auth(
     postgres=_auth_postgres,
@@ -229,6 +228,7 @@ AUTH = Auth(
     # together.
     register_limit="60/hour",
     hooks=_AccountHooks,
+    oauth_provider_urls=_oauth_provider_urls(),
 )
 
 
@@ -324,16 +324,16 @@ def _close_storage_clients() -> None:
 def _with_todo_conn(fn: Callable[[Any], Any]) -> Any:
     raw = CanarySettings.read(os.environ, "database_url").strip()
     if not raw:
-        raise _TodoStoreUnavailable("Missing PostgreSQL todo storage configuration")
+        raise StarletteHTTPException(503, detail="Missing PostgreSQL todo storage configuration")
     try:
         pg = _get_postgres(raw)
     except ValueError as exc:
-        raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
+        raise StarletteHTTPException(503, detail=redact(exc, extra_secrets=(raw,))) from None
     with pg.connection() as conn:
         exists_row = conn.execute("SELECT to_regclass('public.todos')").fetchone()
         if not exists_row or not exists_row[0]:
             # The app makes no table: a request has no right to, and two would race.
-            raise _TodoStoreUnavailable(_MISSING_TABLE)
+            raise StarletteHTTPException(503, detail=_MISSING_TABLE)
         return fn(conn)
 
 
@@ -977,28 +977,6 @@ def _todo_health_extra() -> dict[str, Any]:
     }
 
 
-def _db_unavailable_response(exc: Exception) -> JSONResponse | None:
-    if not (
-        isinstance(exc, (_TodoStoreUnavailable, ConnectionError, TimeoutError))
-        or unavailable_store(exc) == "postgres"
-    ):
-        return None
-    scrubbed = redact(exc, extra_secrets=(CanarySettings.read(os.environ, "database_url"),))
-    LOGGER.warning("Todo PostgreSQL storage unavailable: %s", scrubbed)
-    return JSONResponse(
-        status_code=503, content={"error": "Todo database unavailable", "detail": scrubbed}
-    )
-
-
-def _run_todo_db(fn: Callable[[], Response]) -> Response:
-    try:
-        return fn()
-    except Exception as exc:  # noqa: BLE001
-        if (resp := _db_unavailable_response(exc)) is not None:
-            return resp
-        raise
-
-
 @asynccontextmanager
 async def _canary_lifespan(_app: FastAPI) -> AsyncIterator[None]:
     try:
@@ -1224,7 +1202,7 @@ def fastapi_api_canary_status() -> Response:
 @fastapi_app.head("/api/todos", include_in_schema=False)
 def fastapi_get_todos() -> Response:
     """Everyone's todos, newest first, from the Redis feed. No session needed."""
-    return _run_todo_db(lambda: JSONResponse(status_code=200, content=_list_feed()))
+    return JSONResponse(status_code=200, content=_list_feed())
 
 
 @fastapi_app.get(
@@ -1234,9 +1212,7 @@ def fastapi_get_todos() -> Response:
     responses={401: {"model": TodoErrorResponse}, 503: {"model": TodoErrorResponse}},
 )
 def fastapi_get_my_todos(user: AuthUser = Depends(AUTH.current_user)) -> Response:
-    return _run_todo_db(
-        lambda: JSONResponse(status_code=200, content=_list_todos_db(owner=user.id))
-    )
+    return JSONResponse(status_code=200, content=_list_todos_db(owner=user.id))
 
 
 @fastapi_app.get(
@@ -1254,19 +1230,16 @@ def fastapi_get_todo_by_api_key(
 ) -> Response:
     """Read one todo belonging to the API key owner."""
 
-    def _do() -> Response:
-        def _read(conn: Any) -> dict[str, Any] | None:
-            todo = _todo_by_id(conn, todo_id)
-            if todo is None or todo["author_id"] != str(principal.user.id):
-                return None
-            return todo
+    def _read(conn: Any) -> dict[str, Any] | None:
+        todo = _todo_by_id(conn, todo_id)
+        if todo is None or todo["author_id"] != str(principal.user.id):
+            return None
+        return todo
 
-        found = _with_todo_conn(_read)
-        if found is None:
-            return JSONResponse(status_code=404, content={"error": "Todo not found"})
-        return JSONResponse(status_code=200, content=found)
-
-    return _run_todo_db(_do)
+    found = _with_todo_conn(_read)
+    if found is None:
+        return JSONResponse(status_code=404, content={"error": "Todo not found"})
+    return JSONResponse(status_code=200, content=found)
 
 
 @fastapi_app.post(
@@ -1289,44 +1262,39 @@ def fastapi_create_todo(
 
     completed_at = payload.completed_at or (datetime.now(UTC) if payload.completed else None)
 
-    def _do() -> Response:
-        def _insert(conn: Any) -> dict[str, Any] | Response:
-            # The lock makes the creates of one account wait for each other, so the count holds.
-            locked = conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user.id,))
-            if not locked.fetchone():  # deleted since the session was read
-                return JSONResponse(status_code=401, content={"error": "Unauthorized"})
-            held = conn.execute(
-                "SELECT count(*) FROM todos WHERE owner_id = %s", (user.id,)
-            ).fetchone()
-            if held and held[0] >= TODOS_PER_ACCOUNT:
-                full = f"An account holds at most {TODOS_PER_ACCOUNT} todos; delete one first"
-                return JSONResponse(status_code=409, content={"error": full})
-            row = conn.execute(
-                "INSERT INTO todos (title, completed, capability, project, due_at, completed_at, "
-                "owner_id) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
-                (
-                    title,
-                    bool(payload.completed),
-                    str(payload.capability),
-                    payload.project,
-                    payload.due_at,
-                    completed_at,
-                    user.id,
-                ),
-            ).fetchone()
-            made = _todo_by_id(conn, row[0]) if row else None
-            if made is None:
-                raise _TodoStoreUnavailable("INSERT into todos returned no row")
-            return made
+    def _insert(conn: Any) -> dict[str, Any] | Response:
+        # The lock makes the creates of one account wait for each other, so the count holds.
+        locked = conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user.id,))
+        if not locked.fetchone():  # deleted since the session was read
+            return JSONResponse(status_code=401, content={"error": "Unauthorized"})
+        held = conn.execute("SELECT count(*) FROM todos WHERE owner_id = %s", (user.id,)).fetchone()
+        if held and held[0] >= TODOS_PER_ACCOUNT:
+            full = f"An account holds at most {TODOS_PER_ACCOUNT} todos; delete one first"
+            return JSONResponse(status_code=409, content={"error": full})
+        row = conn.execute(
+            "INSERT INTO todos (title, completed, capability, project, due_at, completed_at, "
+            "owner_id) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            (
+                title,
+                bool(payload.completed),
+                str(payload.capability),
+                payload.project,
+                payload.due_at,
+                completed_at,
+                user.id,
+            ),
+        ).fetchone()
+        made = _todo_by_id(conn, row[0]) if row else None
+        if made is None:
+            raise RuntimeError("INSERT into todos returned no row")
+        return made
 
-        created = _with_todo_conn(_insert)
-        if isinstance(created, Response):
-            return created
-        _feed_changed()
-        request.state.event_properties = {"capability": created["capability"]}
-        return JSONResponse(status_code=201, content=created)
-
-    return _run_todo_db(_do)
+    created = _with_todo_conn(_insert)
+    if isinstance(created, Response):
+        return created
+    _feed_changed()
+    request.state.event_properties = {"capability": created["capability"]}
+    return JSONResponse(status_code=201, content=created)
 
 
 @fastapi_app.patch(
@@ -1349,47 +1317,41 @@ def fastapi_update_todo(
     if patch.title is not None and not title:
         return JSONResponse(status_code=400, content={"error": "Field 'title' must not be blank"})
 
-    def _do() -> Response:
-        def _update(conn: Any) -> dict[str, Any] | Response:
-            updates, params = [], []
-            for col, val in (
-                ("title", title),
-                ("completed", patch.completed),
-                ("capability", patch.capability),
-            ):
-                if val is not None:
-                    updates.append(f"{col} = %s")
-                    params.append(val)
-            if patch.completed:  # a task that was done keeps the day it was done
-                updates.append(
-                    "completed_at = CASE WHEN completed THEN completed_at ELSE now() END"
-                )
-            elif patch.completed is not None:
-                updates.append("completed_at = NULL")
-            for col in ("project", "due_at"):
-                if col in patch.model_fields_set:
-                    updates.append(f"{col} = %s")
-                    params.append(getattr(patch, col))
-            if not updates:
-                updates.append("completed = NOT completed")
-                updates.append("completed_at = CASE WHEN completed THEN NULL ELSE now() END")
-            params += [todo_id, user.id]
-            row = conn.execute(
-                f"UPDATE todos SET {', '.join(updates)} WHERE id = %s AND owner_id = %s "
-                "RETURNING id",
-                tuple(params),
-            ).fetchone()
-            if not row:
-                return _not_changed(conn, todo_id)
-            return _todo_by_id(conn, todo_id) or _not_changed(conn, todo_id)
+    def _update(conn: Any) -> dict[str, Any] | Response:
+        updates, params = [], []
+        for col, val in (
+            ("title", title),
+            ("completed", patch.completed),
+            ("capability", patch.capability),
+        ):
+            if val is not None:
+                updates.append(f"{col} = %s")
+                params.append(val)
+        if patch.completed:  # a task that was done keeps the day it was done
+            updates.append("completed_at = CASE WHEN completed THEN completed_at ELSE now() END")
+        elif patch.completed is not None:
+            updates.append("completed_at = NULL")
+        for col in ("project", "due_at"):
+            if col in patch.model_fields_set:
+                updates.append(f"{col} = %s")
+                params.append(getattr(patch, col))
+        if not updates:
+            updates.append("completed = NOT completed")
+            updates.append("completed_at = CASE WHEN completed THEN NULL ELSE now() END")
+        params += [todo_id, user.id]
+        row = conn.execute(
+            f"UPDATE todos SET {', '.join(updates)} WHERE id = %s AND owner_id = %s RETURNING id",
+            tuple(params),
+        ).fetchone()
+        if not row:
+            return _not_changed(conn, todo_id)
+        return _todo_by_id(conn, todo_id) or _not_changed(conn, todo_id)
 
-        updated = _with_todo_conn(_update)
-        if isinstance(updated, Response):
-            return updated
-        _feed_changed()
-        return JSONResponse(status_code=200, content=updated)
-
-    return _run_todo_db(_do)
+    updated = _with_todo_conn(_update)
+    if isinstance(updated, Response):
+        return updated
+    _feed_changed()
+    return JSONResponse(status_code=200, content=updated)
 
 
 @fastapi_app.delete(
@@ -1399,24 +1361,21 @@ def fastapi_update_todo(
     responses={404: {"model": TodoErrorResponse}, 503: {"model": TodoErrorResponse}},
 )
 def fastapi_delete_todo(todo_id: int, user: AuthUser = Depends(AUTH.current_user)) -> Response:
-    def _do() -> Response:
-        def _delete(conn: Any) -> dict[str, Any] | Response:
-            before = _todo_by_id(conn, todo_id)
-            row = conn.execute(
-                "DELETE FROM todos WHERE id = %s AND owner_id = %s RETURNING id",
-                (todo_id, user.id),
-            ).fetchone()
-            return before if row and before else _not_changed(conn, todo_id)
+    def _delete(conn: Any) -> dict[str, Any] | Response:
+        before = _todo_by_id(conn, todo_id)
+        row = conn.execute(
+            "DELETE FROM todos WHERE id = %s AND owner_id = %s RETURNING id",
+            (todo_id, user.id),
+        ).fetchone()
+        return before if row and before else _not_changed(conn, todo_id)
 
-        removed = _with_todo_conn(_delete)
-        if isinstance(removed, Response):
-            return removed
-        _feed_changed()
-        return JSONResponse(
-            status_code=200, content={"ok": True, "deleted_id": todo_id, "item": removed}
-        )
-
-    return _run_todo_db(_do)
+    removed = _with_todo_conn(_delete)
+    if isinstance(removed, Response):
+        return removed
+    _feed_changed()
+    return JSONResponse(
+        status_code=200, content={"ok": True, "deleted_id": todo_id, "item": removed}
+    )
 
 
 def _schedule_reminder(todo_id: int, at: datetime, service: str) -> None:
@@ -1489,25 +1448,22 @@ def fastapi_remind_todo(
             )
         )
 
-    def _do() -> Response:
-        asked = _with_todo_conn(_ask)
-        if isinstance(asked, Response):
-            return asked
-        todo, before = asked
+    asked = _with_todo_conn(_ask)
+    if isinstance(asked, Response):
+        return asked
+    todo, before = asked
+    _feed_changed()
+    try:
+        _schedule_reminder(todo_id, at, cfg.canary_service_name)
+    except Exception as exc:  # noqa: BLE001 - no run: the todo must not wait for this one
+        _put_back(before)
         _feed_changed()
-        try:
-            _schedule_reminder(todo_id, at, cfg.canary_service_name)
-        except Exception as exc:  # noqa: BLE001 - no run: the todo must not wait for this one
-            _put_back(before)
-            _feed_changed()
-            detail = redact(exc)
-            LOGGER.warning("reminder not scheduled: %s", detail)
-            return JSONResponse(
-                status_code=502, content={"error": "Reminder not scheduled", "detail": detail}
-            )
-        return JSONResponse(status_code=202, content=todo)
-
-    return _run_todo_db(_do)
+        detail = redact(exc)
+        LOGGER.warning("reminder not scheduled: %s", detail)
+        return JSONResponse(
+            status_code=502, content={"error": "Reminder not scheduled", "detail": detail}
+        )
+    return JSONResponse(status_code=202, content=todo)
 
 
 def _with_session_redis(fn: Callable[[Any, str], Response]) -> Response:
@@ -1802,8 +1758,8 @@ def _summary_error(exc: BaseException) -> tuple[int, str, str]:
 
 
 def _summary_error_response(exc: Exception) -> Response:
-    if (db_resp := _db_unavailable_response(exc)) is not None:
-        return db_resp
+    if isinstance(exc, StarletteHTTPException) or unavailable_store(exc) is not None:
+        raise exc
     status, error, detail = _summary_error(exc)
     LOGGER.warning("todo summary failed: %s", detail)
     retry_after = getattr(exc, "retry_after", None)
@@ -1868,29 +1824,25 @@ async def _set_avatar_async(user_id: uuid.UUID, key: str | None) -> str | None:
     """Name the new avatar of a user via the SQLAlchemy session. Returns the replaced key."""
     raw = CanarySettings.read(os.environ, "database_url").strip()
     if not raw:
-        raise _TodoStoreUnavailable("Missing PostgreSQL todo storage configuration")
+        raise StarletteHTTPException(503, detail="Missing PostgreSQL todo storage configuration")
     try:
         pg = _get_postgres(raw)
     except ValueError as exc:
-        raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
+        raise StarletteHTTPException(503, detail=redact(exc, extra_secrets=(raw,))) from None
     from sqlalchemy import text
-    from sqlalchemy.exc import SQLAlchemyError
 
-    try:
-        async with pg.async_session() as session, session.begin():
-            lock_clause = " FOR UPDATE" if session.get_bind().dialect.name == "postgresql" else ""
-            row = (
-                await session.execute(
-                    text(f"SELECT avatar_key FROM users WHERE id = :user_id{lock_clause}"),
-                    {"user_id": str(user_id)},
-                )
-            ).first()
+    async with pg.async_session() as session, session.begin():
+        lock_clause = " FOR UPDATE" if session.get_bind().dialect.name == "postgresql" else ""
+        row = (
             await session.execute(
-                text("UPDATE users SET avatar_key = :key WHERE id = :user_id"),
-                {"key": key, "user_id": str(user_id)},
+                text(f"SELECT avatar_key FROM users WHERE id = :user_id{lock_clause}"),
+                {"user_id": str(user_id)},
             )
-    except SQLAlchemyError as exc:
-        raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
+        ).first()
+        await session.execute(
+            text("UPDATE users SET avatar_key = :key WHERE id = :user_id"),
+            {"key": key, "user_id": str(user_id)},
+        )
     return row[0] if row else None
 
 
@@ -1905,23 +1857,19 @@ def _avatar_key(user_id: uuid.UUID) -> str | None:
 async def _avatar_key_async(user_id: uuid.UUID) -> str | None:
     raw = CanarySettings.read(os.environ, "database_url").strip()
     if not raw:
-        raise _TodoStoreUnavailable("Missing PostgreSQL todo storage configuration")
+        raise StarletteHTTPException(503, detail="Missing PostgreSQL todo storage configuration")
     try:
         pg = _get_postgres(raw)
     except ValueError as exc:
-        raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
+        raise StarletteHTTPException(503, detail=redact(exc, extra_secrets=(raw,))) from None
     from sqlalchemy import text
-    from sqlalchemy.exc import SQLAlchemyError
 
-    try:
-        async with pg.async_session() as session:
-            result = await session.execute(
-                text("SELECT avatar_key FROM users WHERE id = :user_id"),
-                {"user_id": str(user_id)},
-            )
-            row = result.first()
-    except SQLAlchemyError as exc:
-        raise _TodoStoreUnavailable(redact(exc, extra_secrets=(raw,))) from None
+    async with pg.async_session() as session:
+        result = await session.execute(
+            text("SELECT avatar_key FROM users WHERE id = :user_id"),
+            {"user_id": str(user_id)},
+        )
+        row = result.first()
     return row[0] if row else None
 
 
@@ -1934,15 +1882,6 @@ def _delete_object(cfg: CanarySettings, key: str | None) -> None:
             s3.client().delete_object(Bucket=s3.bucket, Key=f"{cfg.s3_key_prefix}{key}")
     except Exception as exc:  # noqa: BLE001
         LOGGER.warning("old avatar not removed: %s", type(exc).__name__)
-
-
-def _s3_unavailable(cfg: CanarySettings, exc: Exception) -> JSONResponse:
-    LOGGER.warning(
-        "Object store unavailable: %s", redact(exc, extra_secrets=(cfg.s3_secret_key or "",))
-    )
-    return JSONResponse(
-        status_code=503, content={"error": "Object store unavailable", "detail": "s3_unavailable"}
-    )
 
 
 def _avatar_not_found() -> JSONResponse:
@@ -1989,15 +1928,11 @@ async def fastapi_put_avatar(
                 bytes(body),
                 content_type=content_type,
             )
-    except S3UnavailableError as exc:
-        return _s3_unavailable(cfg, exc)
-
-    try:
-        old_key = await _set_avatar_async(user.id, key)
-    except Exception as exc:  # noqa: BLE001
-        if (resp := _db_unavailable_response(exc)) is not None:
-            return resp
+    except S3UnavailableError:
+        # Bubbles to init_service's 503 handler ({"detail": "s3_unavailable"}).
         raise
+
+    old_key = await _set_avatar_async(user.id, key)
     await asyncio.to_thread(_delete_object, cfg, old_key)
     await asyncio.to_thread(_feed_changed)
     return JSONResponse(status_code=200, content={"avatar": _avatar_url(user.id, key)})
@@ -2006,21 +1941,14 @@ async def fastapi_put_avatar(
 @fastapi_app.get("/api/users/me/avatar", tags=["Users"])
 def fastapi_get_my_avatar(user: AuthUser = Depends(AUTH.current_user)) -> Response:
     """The address of the avatar of the signed-in user, or null."""
-    return _run_todo_db(
-        lambda: JSONResponse(
-            status_code=200, content={"avatar": _avatar_url(user.id, _avatar_key(user.id))}
-        )
+    return JSONResponse(
+        status_code=200, content={"avatar": _avatar_url(user.id, _avatar_key(user.id))}
     )
 
 
 @fastapi_app.delete("/api/users/me/avatar", tags=["Users"])
 async def fastapi_delete_avatar(user: AuthUser = Depends(AUTH.current_user)) -> Response:
-    try:
-        old_key = await _set_avatar_async(user.id, None)
-    except Exception as exc:  # noqa: BLE001
-        if (resp := _db_unavailable_response(exc)) is not None:
-            return resp
-        raise
+    old_key = await _set_avatar_async(user.id, None)
     await asyncio.to_thread(_delete_object, _settings(), old_key)
     await asyncio.to_thread(_feed_changed)
     return JSONResponse(status_code=200, content={"avatar": None})
@@ -2032,12 +1960,7 @@ async def fastapi_get_avatar(user_id: uuid.UUID) -> Response:
     cfg = _settings()
     if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
         return unconfigured
-    try:
-        key = await _avatar_key_async(user_id)
-    except Exception as exc:  # noqa: BLE001
-        if (resp := _db_unavailable_response(exc)) is not None:
-            return resp
-        raise
+    key = await _avatar_key_async(user_id)
     if not key:
         return _avatar_not_found()
     try:
@@ -2045,8 +1968,6 @@ async def fastapi_get_avatar(user_id: uuid.UUID) -> Response:
             body = await s3.aget_bytes(f"{cfg.s3_key_prefix}{key}")
     except S3NotFoundError:
         return _avatar_not_found()
-    except S3UnavailableError as exc:
-        return _s3_unavailable(cfg, exc)
     suffix = key.rsplit(".", 1)[-1]
     media = next(media for media, (_, known) in AVATAR_TYPES.items() if known == suffix)
     return Response(
@@ -2067,16 +1988,13 @@ def fastapi_link_avatar(
     if (unconfigured := _s3_unconfigured_response(cfg)) is not None:
         return unconfigured
 
-    def _do() -> Response:
-        if not (key := _avatar_key(user_id)):
-            return _avatar_not_found()
-        with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
-            url = s3.presign_get(
-                f"{cfg.s3_key_prefix}{key}", expires_in=300, public=bool(cfg.s3_public_endpoint)
-            )
-        return JSONResponse(status_code=200, content={"url": url, "expires_in": 300})
-
-    return _run_todo_db(_do)
+    if not (key := _avatar_key(user_id)):
+        return _avatar_not_found()
+    with S3.from_env(os.environ, connect_timeout=3.0, read_timeout=3.0) as s3:
+        url = s3.presign_get(
+            f"{cfg.s3_key_prefix}{key}", expires_in=300, public=bool(cfg.s3_public_endpoint)
+        )
+    return JSONResponse(status_code=200, content={"url": url, "expires_in": 300})
 
 
 def _extract_auth_identity(headers: Mapping[str, str]) -> dict[str, Any]:

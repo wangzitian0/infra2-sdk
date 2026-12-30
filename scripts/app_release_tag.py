@@ -53,6 +53,7 @@ IMAGE_RE = re.compile(r"^ghcr\.io/[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)+$"
 EXIT_STEP, EXIT_EVIDENCE = 1, 3
 BUMPS = ("patch", "minor", "major")
 _RELEASE_TAG_WORKFLOW_SUFFIXES = ("/release-tag.yml", "/app-release-tag.yml")
+_CACHE_JOB_NAME = "write the image build cache"
 
 DigestOf = Callable[[str, str], str]
 Retag = Callable[[str, str, str], None]
@@ -484,6 +485,95 @@ def _fetch_workflow_runs(url: str, token: str) -> list[Mapping[str, Any]]:
     return runs
 
 
+def _fetch_run_jobs(url: str, token: str) -> list[Mapping[str, Any]]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "infra2-sdk-app-release-tag",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+            if response.status != 200:
+                raise EvidenceError(f"GET {url}: HTTP {response.status}")
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise EvidenceError(f"GET {url}: HTTP {exc.code} {exc.read()[:200]!r}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        raise EvidenceError(f"GET {url}: {exc}") from exc
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("jobs"), list):
+        raise EvidenceError(f"GET {url}: missing 'jobs' list")
+    jobs: list[Mapping[str, Any]] = []
+    for item in payload["jobs"]:
+        if not isinstance(item, Mapping):
+            raise EvidenceError(f"GET {url}: job item is not an object")
+        for key in ("name", "status"):
+            if not isinstance(item.get(key), str):
+                raise EvidenceError(f"GET {url}: job field {key!r} is not a string")
+        if "conclusion" not in item or not isinstance(item["conclusion"], str | None):
+            raise EvidenceError(f"GET {url}: job field 'conclusion' invalid")
+        steps = item.get("steps")
+        if steps is not None and not isinstance(steps, list):
+            raise EvidenceError(f"GET {url}: job field 'steps' is not a list")
+        jobs.append(item)
+    return jobs
+
+
+def _is_self_tagger_job(job: Mapping[str, Any]) -> bool:
+    if job.get("status") == "completed":
+        return False
+    name_low = str(job.get("name") or "").lower()
+    if (
+        name_low == "tag (newest commit with passing ci)"
+        or name_low.endswith(" / tag (newest commit with passing ci)")
+        or "release-tag" in name_low
+        or "app-release-tag" in name_low
+    ):
+        return True
+    for step in job.get("steps") or ():
+        if isinstance(step, Mapping) and str(step.get("name") or "") == "Cut the tag":
+            return True
+    return False
+
+
+def _is_cache_job(job: Mapping[str, Any]) -> bool:
+    if job.get("status") != "completed":
+        return False
+    name_low = str(job.get("name") or "").lower()
+    return name_low == _CACHE_JOB_NAME or name_low.endswith(f" / {_CACHE_JOB_NAME}")
+
+
+def _effective_current_run_conclusion(repo: str, token: str, run_id: int) -> str | None:
+    jobs_url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs"
+    all_jobs: list[Mapping[str, Any]] = []
+    for page in range(1, 11):
+        page_jobs = _fetch_run_jobs(f"{jobs_url}?per_page=100&page={page}", token)
+        all_jobs.extend(page_jobs)
+        if len(page_jobs) < 100:
+            break
+    else:
+        raise EvidenceError(f"more than 1000 jobs in workflow run {run_id}; cannot prove verdict")
+    self_jobs = [job for job in all_jobs if _is_self_tagger_job(job)]
+    if len(self_jobs) > 1:
+        raise EvidenceError(
+            f"ambiguous release-tag jobs in workflow run {run_id}: "
+            f"{[job.get('name') for job in self_jobs]}"
+        )
+    self_ids = {id(job) for job in self_jobs}
+    check_jobs = [job for job in all_jobs if id(job) not in self_ids and not _is_cache_job(job)]
+    if not check_jobs:
+        return None
+    if any(job.get("status") != "completed" for job in check_jobs):
+        return None
+    conclusions = [job.get("conclusion") for job in check_jobs]
+    if any(c == "success" for c in conclusions) and all(
+        c in ("success", "skipped") for c in conclusions
+    ):
+        return "success"
+    return "failure"
+
+
 def read_ci_verdicts_from_api(
     repo: str,
     branch: str,
@@ -492,6 +582,7 @@ def read_ci_verdicts_from_api(
     *,
     ci_workflow: str = "",
     self_workflow: str = "",
+    current_run_id: int | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Evaluate post-merge push CI workflow verdicts for candidate commits on `branch`."""
     if not commits:
@@ -526,7 +617,11 @@ def read_ci_verdicts_from_api(
             if not _workflow_matches(item, ci_workflow):
                 continue
         else:
-            if self_workflow and _workflow_matches(item, self_workflow):
+            if (
+                self_workflow
+                and self_workflow.endswith(_RELEASE_TAG_WORKFLOW_SUFFIXES)
+                and _workflow_matches(item, self_workflow)
+            ):
                 continue
             if path.endswith(_RELEASE_TAG_WORKFLOW_SUFFIXES):
                 continue
@@ -546,10 +641,23 @@ def read_ci_verdicts_from_api(
         if not per_wf:
             continue
         newest_runs = list(per_wf.values())
-        if any(r.get("status") != "completed" for r in newest_runs):
+        conclusions: list[str | None] = []
+        pending = False
+        for run_item in newest_runs:
+            if run_item.get("status") == "completed":
+                conclusions.append(run_item.get("conclusion"))
+            elif current_run_id is not None and int(run_item.get("id") or 0) == current_run_id:
+                eff = _effective_current_run_conclusion(repo, token, current_run_id)
+                if eff is None:
+                    pending = True
+                    break
+                conclusions.append(eff)
+            else:
+                pending = True
+                break
+        if pending:
             continue
         finished_at = max(str(r.get("updated_at") or "") for r in newest_runs)
-        conclusions = [r.get("conclusion") for r in newest_runs]
         if any(c == "success" for c in conclusions) and all(
             c in ("success", "skipped") for c in conclusions
         ):
@@ -681,6 +789,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     self_wf = _self_workflow_path(os.environ.get("GITHUB_WORKFLOW_REF", "")) or os.environ.get(
         "GITHUB_WORKFLOW", ""
     )
+    raw_run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    current_run_id = int(raw_run_id) if raw_run_id.isdigit() else None
     try:
         result = run(
             checkout=args.checkout,
@@ -696,6 +806,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 commits,
                 ci_workflow=args.ci_workflow,
                 self_workflow=self_wf,
+                current_run_id=current_run_id,
             ),
             digest_of=_registry_digest(Path(__file__).with_name("registry_tag_digest.sh")),
             retag=_registry_retag,
