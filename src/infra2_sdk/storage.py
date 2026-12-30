@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import functools
 import inspect
 import os
 import re
@@ -1116,6 +1117,13 @@ _PG_UNAVAILABLE_SQLSTATES = frozenset({"57P01", "57P02", "57P03", "53300"})
 _S3_SERVER_ERROR_CODES = frozenset({"InternalError", "ServiceUnavailable", "SlowDown"})
 
 
+@functools.cache
+def _s3_operation_names() -> frozenset[str]:
+    import botocore.session
+
+    return frozenset(botocore.session.get_session().get_service_model("s3").operation_names)
+
+
 def _is_psycopg_unavailable(exc: BaseException) -> bool:
     pool_mod = sys.modules.get("psycopg_pool")
     if pool_mod is not None:
@@ -1183,6 +1191,9 @@ def unavailable_store(exc: BaseException) -> Literal["postgres", "redis", "s3"] 
     botocore_exc = sys.modules.get("botocore.exceptions")
     if botocore_exc is not None:
         if isinstance(exc, botocore_exc.ClientError):
+            op_name = getattr(exc, "operation_name", None)
+            if not op_name or op_name not in _s3_operation_names():
+                return None
             status = _s3_http_status(exc)
             if isinstance(status, int):
                 return "s3" if 500 <= status <= 599 else None
