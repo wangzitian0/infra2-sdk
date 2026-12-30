@@ -151,7 +151,6 @@ services:
       # The text of each answer; for a request with a tool, the arguments of the tool call.
       TESTKIT_LLM_ANSWER: ${TESTKIT_LLM_ANSWER:-ok}
       TESTKIT_LLM_API_KEY: ${TESTKIT_LLM_API_KEY:-testkit-llm-key}
-      TESTKIT_LLM_RECORDINGS: ${TESTKIT_LLM_RECORDINGS:-}
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_LLM_PORT:-28081}", target: 8081}
     healthcheck:

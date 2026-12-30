@@ -37,7 +37,7 @@ EXPECTED_MODULES = (
 )
 EXPECTED_PRIVATE_MODULES = {
     "_core",
-    "_llm_replay",
+    "_llm_standin",
     "_schema_gate",
     "_telemetry_runtime",
     "_testkit_check",
@@ -53,7 +53,7 @@ PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
 
 ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "_core": set(),
-    "_llm_replay": {"_core"},
+    "_llm_standin": {"_core"},
     "_schema_gate": {"_core"},
     "_telemetry_runtime": {"_core"},
     "_testkit_check": {"analytics", "llm", "notify", "storage", "telemetry"},
@@ -65,11 +65,11 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "service": {"_core", "_telemetry_runtime", "analytics", "config", "storage", "telemetry"},
     "storage": {"_core"},
     "auth": {"_core", "http", "storage"},
-    "llm": {"_core", "_llm_replay", "telemetry"},
+    "llm": {"_core", "_llm_standin", "telemetry"},
     "jobs": {"_core", "telemetry"},
     "notify": {"_core"},
     "delivery": {"_core", "_schema_gate"},
-    "testkit": {"_llm_replay"},
+    "testkit": {"_llm_standin"},
 }
 
 EXPECTED_EXTRAS = frozenset(

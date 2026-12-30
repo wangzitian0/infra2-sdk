@@ -28,7 +28,6 @@ import secrets
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -36,7 +35,7 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from infra2_sdk.llm import LlmReplayServer
+from infra2_sdk.llm import LlmStandIn
 from infra2_sdk.service import CheckDetail, HealthResponse
 from infra2_sdk.testkit import standin_env, test_database
 
@@ -564,22 +563,19 @@ def _complete(base_url: str, prompt: str) -> tuple[int, bytes]:
         return error.code, error.read()
 
 
-def check_llm_replay() -> None:
-    """Record one answer of the model stand-in, replay it with no upstream, refuse a new one."""
-    with tempfile.TemporaryDirectory() as recordings:
-        upstream = {"upstream_url": f"{LLM}/v1", "upstream_api_key": "local-test-llm-key"}
-        with LlmReplayServer(recordings, **upstream) as recorder:
-            status, answer = _complete(recorder.base_url, "replay probe")
-            assert (status, recorder.recorded) == (200, 1), (status, answer)
-        with LlmReplayServer(recordings) as replay:
-            assert _complete(replay.base_url, "replay probe") == (200, answer)
-            assert _complete(replay.base_url, "another probe")[0] == 400
-            assert (replay.served, replay.missed, replay.unused()) == (1, 1, [])
-    print("llm replay: record, replay and miss hold")
+def check_llm_standin() -> None:
+    """The model stand-in that the tests of an App script: a rule answers, else it is a miss."""
+    with LlmStandIn(api_key="local-test-llm-key") as stand_in:
+        stand_in.says("scripted probe", "scripted answer")
+        status, answer = _complete(stand_in.base_url, "the scripted probe")
+        assert (status, b"scripted answer" in answer) == (200, True), (status, answer)
+        assert _complete(stand_in.base_url, "another probe")[0] == 400
+        assert stand_in.missed == 1
+    print("llm stand-in: scripted reply and miss hold")
 
 
 def check_model_calls() -> None:
-    """Each call that the model stand-in received, from the App and from the replay check."""
+    """Each call that the model stand-in of the stack received from the App."""
     model = _json_get(f"{LLM}/received")
     asked = [request["body"] for request in model["accepted"]]
     assert not model["refused"] and {bool(b.get("stream")) for b in asked} == {False, True}, model
@@ -643,7 +639,7 @@ def main() -> int:
         up.check_returncode()
         check_app(compose)
         check_journey(compose)
-        check_llm_replay()
+        check_llm_standin()
         check_smoke()
         check_gate()
         check_model_calls()
