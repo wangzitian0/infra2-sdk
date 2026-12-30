@@ -58,6 +58,22 @@ def _build() -> dict[str, Any]:
         Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     )
     Index("ix_users_email_lower", func.lower(users.c.email), unique=True)
+    # Personal API keys (`infra2_sdk.auth`, docs/auth.md, #502).
+    api_keys = Table(
+        "api_keys",
+        metadata,
+        Column("id", Uuid, primary_key=True),
+        Column("user_id", Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+        Column("name", Text, nullable=False),
+        Column("prefix", Text, nullable=False),
+        Column("key_hash", Text, nullable=False),
+        Column("scope", Text, nullable=True),
+        Column("expires_at", DateTime(timezone=True), nullable=True),
+        Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+        Column("revoked_at", DateTime(timezone=True), nullable=True),
+    )
+    Index("ix_api_keys_user_id", api_keys.c.user_id)
+    Index("ix_api_keys_key_hash", api_keys.c.key_hash, unique=True)
     todos = Table(
         "todos",
         metadata,
