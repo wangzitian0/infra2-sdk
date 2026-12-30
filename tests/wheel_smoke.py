@@ -308,8 +308,7 @@ def _check_jobs() -> None:
     asyncio.run(jobs.enqueue("ping", {"ok": "1"}))
     assert seen == [{"ok": "1"}]
     assert jobs.probe().ok is True
-    sched = JobSchedule(kind="sweep", cron="0 * * * *")
-    assert jobs.schedule_deployment_name(sched.kind) == "wheel-smoke-sched-sweep"
+    assert JobSchedule(kind="sweep", cron="0 * * * *").timezone == "UTC"
 
 
 def _check_notify() -> None:

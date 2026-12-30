@@ -30,6 +30,7 @@ from prefect.exceptions import ObjectNotFound
 from prefect.states import Scheduled
 
 from infra2_sdk.jobs import Jobs, JobSchedule
+from infra2_sdk.telemetry import Telemetry
 
 
 def test_from_env_requires_api_url_and_queue_and_never_falls_back(monkeypatch) -> None:
@@ -53,8 +54,6 @@ def test_from_env_requires_api_url_and_queue_and_never_falls_back(monkeypatch) -
     assert jobs.api_url == "http://127.0.0.1:4200/api"
     assert jobs.queue == "orders"
     assert jobs.mode == "prefect"
-    assert jobs.queue_deployment_name == "orders-job"
-    assert jobs.schedule_deployment_name("nightly") == "orders-sched-nightly"
 
 
 def test_in_process_runs_handlers_payloads_unknown_kind_and_timeouts() -> None:
@@ -174,6 +173,35 @@ def test_async_handler_timeout_frees_slot_and_within_limit_completes() -> None:
     )
     assert time.monotonic() - t1 < 0.5
     assert seen == ["a1", "a2", "a3"]
+
+
+def test_timeout_cancels_the_handler_and_logs_carry_kind_and_run_id(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    events: list[str] = []
+    logger = logging.getLogger("test.jobs.limit")
+
+    async def handle_slow(_payload: dict[str, str]) -> None:
+        await asyncio.to_thread(logger.warning, "blocking-work-ran")
+        try:
+            await asyncio.sleep(5.0)
+        finally:
+            events.append("slow-cancelled")
+
+    jobs = Jobs.in_process("limit")
+    slow_id = jobs.enqueue_sync("slow", {})
+    with Telemetry.init("limit-test"):
+        jobs.run({"slow": handle_slow}, timeouts={"slow": 0.1})
+
+    assert events == ["slow-cancelled"]
+    log_lines = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.strip().startswith("{")
+    ]
+    for message in ("blocking-work-ran", "job timed out"):
+        line = next(entry for entry in log_lines if message in entry["message"])
+        assert (line["kind"], line["run_id"]) == ("slow", slow_id)
 
 
 def test_schedule_validation_and_duplicate_or_missing_handler_rejected() -> None:
@@ -815,6 +843,7 @@ def test_live_prefect_concurrent_enqueue_keeps_schedule(tmp_path: Path) -> None:
         queue,
         """
 from infra2_sdk.jobs import Jobs, JobSchedule
+from infra2_sdk.telemetry import Telemetry
 
 async def handle_noop(payload: dict[str, str]) -> None:
     return None
@@ -1261,6 +1290,7 @@ def test_live_temp_prefect_sigkill_restart_recovers_scheduled_kind(tmp_path: Pat
 import asyncio
 from pathlib import Path
 from infra2_sdk.jobs import Jobs, JobSchedule
+from infra2_sdk.telemetry import Telemetry
 
 MARKER_DIR = Path({str(marker_dir)!r})
 
@@ -1382,6 +1412,7 @@ def test_live_temp_prefect_downtime_skips_stale_and_runs_due(tmp_path: Path) -> 
     script = f"""
 from pathlib import Path
 from infra2_sdk.jobs import Jobs, JobSchedule
+from infra2_sdk.telemetry import Telemetry
 
 MARKER_DIR = Path({str(marker_dir)!r})
 
@@ -1483,6 +1514,7 @@ import asyncio
 import time
 from pathlib import Path
 from infra2_sdk.jobs import Jobs, JobSchedule
+from infra2_sdk.telemetry import Telemetry
 
 EVENTS = Path({str(events_file)!r})
 

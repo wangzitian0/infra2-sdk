@@ -11,7 +11,7 @@ missed runs (platform rules reading Prefect state, not SDK code).
 
 | Name | Reads | Gives |
 |---|---|---|
-| `Jobs` | `PREFECT_API_URL`, `JOBS_QUEUE` | `.from_env(environ=None)`; `.in_process(queue, handlers=None, timeouts=None)`; `.queue_deployment_name`; `.schedule_deployment_name(kind)`; `.probe(timeout=5.0)`; `.registered()`; `await .enqueue(kind, payload=None, at=None)`; `.enqueue_sync(kind, payload=None, at=None)`; `.run(handlers, at_start=None, schedules=(), timeouts=None, service_name=None, manifest=None, query_seconds=1.0, limit=None)` |
+| `Jobs` | `PREFECT_API_URL`, `JOBS_QUEUE` | `.from_env(environ=None)`; `.in_process(queue, handlers=None, timeouts=None)`; `.probe(timeout=5.0)`; `.registered()`; `await .enqueue(kind, payload=None, at=None)`; `.enqueue_sync(kind, payload=None, at=None)`; `.run(handlers, at_start=None, schedules=(), timeouts=None, service_name=None, manifest=None, query_seconds=1.0, limit=None)` |
 | `JobSchedule` | — | Cron schedule contract: `kind`, `cron`, `timezone="UTC"`, `max_lateness_seconds=None`, `payload={}` |
 
 ## Two-deployment architecture
@@ -73,11 +73,19 @@ or two environments sharing a Prefect server never consume each other's jobs.
 - Every job handler must be an `async def` coroutine function. Passing a plain (non-`async`)
   function to `Jobs.run()` or `Jobs.in_process(..., handlers=...)` raises `TypeError` at start,
   naming the kind. Put blocking work inside `await asyncio.to_thread(...)` so the event loop stays
-  responsive and timeouts cancel cleanly.
+  responsive.
 - Set `PREFECT_RUNNER_PROCESS_LIMIT` (Prefect default: `5`) or pass `limit=` to `Jobs.run()` to
   control how many jobs execute simultaneously.
-- Pass `timeouts={"<kind>": <seconds>}` to `Jobs.run()` (or `Jobs.in_process()`). A run that
-  exceeds its limit fails (`TimeoutError`, `retries=0`) and immediately frees its runner slot.
+- Pass `timeouts={"<kind>": <seconds>}` to `Jobs.run()` (or `Jobs.in_process()`). At its limit a run
+  is cancelled at its `await`, ends `FAILED` (`TimeoutError`, `retries=0`) and frees its runner
+  slot. The limit does not stop blocking code:
+  - A call in `asyncio.to_thread` runs on. The run ends `FAILED` at its limit, but the job process
+    waits for the thread and **holds its slot until the call returns**, and the writes of the call
+    still happen. Give each blocking call its own timeout (for example PostgreSQL
+    `statement_timeout`).
+  - A blocking call made directly in the handler stalls the event loop, so the limit cannot fire:
+    a run of 8 s with a limit of 2 s ended `COMPLETED` (Prefect 3.9.9).
+  - In the in-process mode, `enqueue_sync()` and `run()` return only when the thread ends.
   Without a timeout, a stuck job holds one of the 5 slots until the worker stops.
 
 ## Telemetry and privacy
