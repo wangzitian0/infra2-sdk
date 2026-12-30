@@ -295,6 +295,7 @@ def _build(
     transports = require_optional("fastapi_users.authentication", extra="auth")
     auth_router = require_optional("fastapi_users.router.auth", extra="auth")
     library_db = require_optional("fastapi_users.db", extra="auth")
+    password_mod = require_optional("fastapi_users.password", extra="auth")
     sql = require_optional("sqlalchemy", extra="auth")
     sql_errors = require_optional("sqlalchemy.exc", extra="auth")
     orm_errors = require_optional("sqlalchemy.orm.exc", extra="auth")
@@ -601,6 +602,21 @@ def _build(
             _event("account_deleted", user.id)
             await super().on_after_delete(user, request)
 
+    class _SafePasswordHelper(password_mod.PasswordHelper):
+        """Reject unusable hashes and >72-byte bcrypt inputs instead of raising ValueError (500)."""
+
+        def verify_and_update(
+            self, plain_password: str, hashed_password: str
+        ) -> tuple[bool, str | None]:
+            if not hashed_password or hashed_password.startswith("!"):
+                return False, None
+            try:
+                return super().verify_and_update(plain_password, hashed_password)
+            except ValueError:
+                return False, None
+
+    safe_password_helper = _SafePasswordHelper()
+
     class Accounts(users.UUIDIDMixin, users.BaseUserManager):
         # `router` sends no reset and no verification token; a process secret keeps them unusable.
         # An App that mounts those routers of the library sets its own secrets in `hooks`.
@@ -615,7 +631,7 @@ def _build(
             worker: bool = False,
             first_only: bool = False,
         ) -> None:
-            super().__init__(user_db)
+            super().__init__(user_db, password_helper=safe_password_helper)
             self.request = request
             self.worker = worker  # True: already on a hashing thread
             self.first_only = first_only
