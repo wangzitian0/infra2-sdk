@@ -86,11 +86,21 @@ def test_openpanel_takes_the_event_of_the_sdk_and_refuses_a_broken_one() -> None
             urllib.request.urlopen(evil_req, timeout=10)
         assert exc.value.code == 404
         assert exc.value.headers.get("Access-Control-Allow-Origin") is None
+        for bad_origin in ("http://example.com:8080", "http://example.com"):
+            bad_req = urllib.request.Request(
+                f"{url}/track", method="OPTIONS", headers={"Origin": bad_origin}
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(bad_req, timeout=10)
+            assert exc.value.code == 404
 
     with receiver(
         "openpanel",
         TESTKIT_OPENPANEL_CLIENT_ID="c1",
-        TESTKIT_CORS_ORIGINS="*,https://sbx.example.test,http://100.64.0.1:*",
+        TESTKIT_CORS_ORIGINS=(
+            "*,http://*:*,http://example.com:8080:*,http://@example.com,"
+            "http://example.com:abc,https://sbx.example.test,http://100.64.0.1:*"
+        ),
     ) as url:
         for allowed_origin in ("https://sbx.example.test", "http://100.64.0.1:3000"):
             req = urllib.request.Request(
@@ -106,6 +116,13 @@ def test_openpanel_takes_the_event_of_the_sdk_and_refuses_a_broken_one() -> None
             urllib.request.urlopen(evil_req, timeout=10)
         assert exc.value.code == 404
         assert exc.value.headers.get("Access-Control-Allow-Origin") is None
+        for bad_origin in ("http://example.com:8080", "http://example.com"):
+            bad_req = urllib.request.Request(
+                f"{url}/track", method="OPTIONS", headers={"Origin": bad_origin}
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(bad_req, timeout=10)
+            assert exc.value.code == 404
 
     with receiver("otlp") as otlp_url:
         req = urllib.request.Request(
@@ -849,6 +866,16 @@ elif args[:2] == ["volume", "inspect"]:
     }}]))
 elif args[:2] == ["network", "ls"]:
     print("net-1")
+elif args[:2] == ["network", "inspect"]:
+    print(json.dumps([{{
+        "Name": "net-1",
+        "Labels": {{
+            "com.docker.compose.project": "infra2-sandbox-demo1",
+            "com.infra2_sdk.sandbox.id": "demo1",
+            "com.infra2_sdk.sandbox.created_at": "100",
+            "com.infra2_sdk.sandbox.expires_at": "200",
+        }},
+    }}]))
 """,
         encoding="utf-8",
     )
@@ -890,6 +917,7 @@ elif args[:2] == ["network", "ls"]:
     assert resolved["TESTKIT_PUBLIC_HOST"] == "100.64.0.9"
     assert resolved["DATABASE_URL"].endswith("@127.0.0.1:45432/testkit")
 
+    state_file.write_text("", encoding="utf-8")
     reaped = subprocess.run(
         [*CLI, "sandbox", "reap", "--now", "200", "--json"],
         capture_output=True,
@@ -902,3 +930,159 @@ elif args[:2] == ["network", "ls"]:
     assert ["rm", "-f", "-v", "cid-1"] in calls
     assert ["network", "rm", "net-1"] in calls
     assert ["volume", "rm", "vol-1"] in calls
+    # Destruction filters require both the compose project and the sandbox id label.
+    for cmd in calls:
+        if cmd[:2] in (["ps", "-aq"], ["network", "ls"], ["volume", "ls"]) and (
+            "infra2-sandbox-demo1" in " ".join(cmd)
+        ):
+            assert "label=com.infra2_sdk.sandbox.id" in cmd
+
+    # Verify TESTKIT_CORS_ORIGINS rejects bare `*`, injects into otlp, and IPv6 hosts bracket.
+    docker_up = fake_bin / "docker"
+    docker_up.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if "config" in args and "--format" in args:
+    otel = 'allowed_origins:\\n  - "http://localhost:*"'
+    print(json.dumps({{
+        "services": {{"otlp": {{"environment": {{"TESTKIT_OTELCOL": otel}}}}}},
+        "volumes": {{"ext-vol": {{"external": True}}, "data-vol": {{}}}},
+        "networks": {{"ext-net": {{"external": True}}, "default": {{}}}},
+    }}))
+elif args[:1] == ["compose"] and "up" in args:
+    files = [args[i + 1] for i, a in enumerate(args) if a == "--file"]
+    override_doc = json.loads(pathlib.Path(files[-1]).read_text(encoding="utf-8"))
+    pathlib.Path({str(tmp_path / "up_env.json")!r}).write_text(
+        json.dumps({{
+            "TESTKIT_CORS_ORIGINS": os.environ.get("TESTKIT_CORS_ORIGINS"),
+            "COMPOSE_PROFILES": os.environ.get("COMPOSE_PROFILES"),
+            "S3_PUBLIC_ENDPOINT": os.environ.get("S3_PUBLIC_ENDPOINT"),
+            "override": override_doc,
+        }}),
+        encoding="utf-8",
+    )
+elif args[:2] == ["ps", "-aq"]:
+    if "label=com.docker.compose.project=infra2-sandbox-cors1" in args:
+        print("cid-c")
+elif args[:1] == ["inspect"]:
+    print(json.dumps([{{
+        "Id": "cid-c",
+        "State": {{"Running": True}},
+        "Config": {{"Labels": {{
+            "com.docker.compose.project": "infra2-sandbox-cors1",
+            "com.docker.compose.service": "s3",
+            "com.infra2_sdk.sandbox.id": "cors1",
+            "com.infra2_sdk.sandbox.public_host": "::1",
+        }}}},
+        "NetworkSettings": {{"Ports": {{"9000/tcp": [{{"HostPort": "49000"}}]}}}},
+    }}]))
+""",
+        encoding="utf-8",
+    )
+    docker_up.chmod(0o755)
+    up_env = env | {
+        "COMPOSE_PROFILES": "mail",
+        "TESTKIT_CORS_ORIGINS": "*,https://ok.example.test",
+    }
+    up_res = subprocess.run(
+        [
+            *CLI,
+            "sandbox",
+            "up",
+            "otlp",
+            "--id",
+            "cors1",
+            "--public-host",
+            "::1",
+            "--cors-origin",
+            "*",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=up_env,
+        check=True,
+    )
+    captured = json.loads((tmp_path / "up_env.json").read_text(encoding="utf-8"))
+    assert "*" not in captured["TESTKIT_CORS_ORIGINS"].split(",")
+    assert "https://ok.example.test" in captured["TESTKIT_CORS_ORIGINS"].split(",")
+    assert "http://[::1]:*" in captured["TESTKIT_CORS_ORIGINS"].split(",")
+    otel_cfg = captured["override"]["services"]["otlp"]["environment"]["TESTKIT_OTELCOL"]
+    assert '  - "https://ok.example.test"' in otel_cfg
+    assert '  - "http://[::1]:*"' in otel_cfg
+    assert '  - "*"' not in otel_cfg
+    assert captured["COMPOSE_PROFILES"] == ""
+    assert captured["S3_PUBLIC_ENDPOINT"].startswith("http://[::1]:")
+    assert set(captured["override"].get("volumes", {})) == {"data-vol"}
+    assert set(captured["override"].get("networks", {})) == {"default"}
+    assert json.loads(up_res.stdout)["S3_PUBLIC_ENDPOINT"] == "http://[::1]:49000"
+    # Also verify non-127.0.0.1 --bind-host emits YAML `ports: !override` replacing default IP.
+    test_compose = tmp_path / "bind.yaml"
+    test_compose.write_text(
+        (Path(__file__).resolve().parents[1] / "src/infra2_sdk/data/testkit.yaml").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
+    docker_up.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if "config" in args and "--format" in args:
+    print(json.dumps({{
+        "services": {{"postgres": {{"ports": [
+            {{"target": 5432, "published": "45432", "protocol": "tcp"}}
+        ]}}}},
+        "volumes": {{"postgres-data": {{}}}},
+        "networks": {{"default": {{}}}},
+    }}))
+elif args[:1] == ["compose"] and "up" in args:
+    files = [args[i + 1] for i, a in enumerate(args) if a == "--file"]
+    override_text = pathlib.Path(files[-1]).read_text(encoding="utf-8")
+    out = pathlib.Path({str(tmp_path / "bind_override.yaml")!r})
+    out.write_text(override_text, encoding="utf-8")
+elif args[:2] == ["ps", "-aq"]:
+    if "label=com.docker.compose.project=infra2-sandbox-bind1" in args:
+        print("cid-b")
+elif args[:1] == ["inspect"]:
+    print(json.dumps([{{
+        "Id": "cid-b",
+        "State": {{"Running": True}},
+        "Config": {{"Labels": {{
+            "com.docker.compose.project": "infra2-sandbox-bind1",
+            "com.docker.compose.service": "postgres",
+            "com.infra2_sdk.sandbox.id": "bind1",
+            "com.infra2_sdk.sandbox.public_host": "100.64.0.5",
+        }}}},
+        "NetworkSettings": {{"Ports": {{"5432/tcp": [{{"HostPort": "45432"}}]}}}},
+    }}]))
+""",
+        encoding="utf-8",
+    )
+    docker_up.chmod(0o755)
+    bind_res = subprocess.run(
+        [
+            *CLI,
+            "sandbox",
+            "up",
+            "-f",
+            str(test_compose),
+            "postgres",
+            "--id",
+            "bind1",
+            "--bind-host",
+            "0.0.0.0",
+            "--public-host",
+            "100.64.0.5",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    ov_text = (tmp_path / "bind_override.yaml").read_text(encoding="utf-8")
+    assert "ports: !override" in ov_text
+    assert '"host_ip": "0.0.0.0"' in ov_text
+    assert json.loads(bind_res.stdout)["TESTKIT_PUBLIC_HOST"] == "100.64.0.5"

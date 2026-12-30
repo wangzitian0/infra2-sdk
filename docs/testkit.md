@@ -279,7 +279,7 @@ python -m infra2_sdk.testkit sandbox reap
 - `sandbox down` and `sandbox reap` remove containers, networks, and volumes by label, so expired
   sandboxes are cleaned up even after their working directory has been deleted.
 - Pass `--bind-host` (or `TESTKIT_BIND_HOST`, default `127.0.0.1`), `--public-host` (or
-  `TESTKIT_PUBLIC_HOST`), and `--cors-origin` (or `TESTKIT_CORS_ORIGINS` / `TESTKIT_CORS_ORIGIN`)
+  `TESTKIT_PUBLIC_HOST`), and `--cors-origin` (or `TESTKIT_CORS_ORIGINS`)
   when a remote browser reaches a sandbox through a private network or reverse proxy. Bare `*`
   origins are ignored; exact origins and `<scheme>://<host>:*` port wildcards are accepted.
 
