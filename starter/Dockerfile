@@ -26,4 +26,4 @@ USER 65532:65532
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "alembic -c /app/alembic.ini upgrade head && exec python /app/app.py"]
+CMD ["sh", "-c", "python -m infra2_sdk.delivery start-schema --manifest /app/runtime-hooks.manifest.json && exec python /app/app.py"]

@@ -92,8 +92,10 @@ names at run time).
 - Since 4.18.0 there is no `--sql-migrations-dir` and no scan of `.sql` text (argparse refuses the
   option, exit 2). The field `schema_check.sql_migrations_dir` of the hooks manifest is still
   accepted, and `check-schema` does not read it; it goes with manifest version 4 (`#409`).
-- Pass `--no-target-supports-start-schema` when the deployed release lacks `start-schema`: any
-  pending migration then blocks automatic Class `A` rollback as Class `C` (default: true).
+- `--target-supports-start-schema` defaults to `false` (fail-closed): when a migration is pending
+  and the deployed release lacks `start-schema`, `check-schema` returns exit `0` with
+  `ROLLBACK_CLASS: C` so automatic Class `A` rollback is refused (safe additive deploys still
+  proceed). Pass `--target-supports-start-schema` only when the older release runs `start-schema`.
 
 ## `start-schema`
 
