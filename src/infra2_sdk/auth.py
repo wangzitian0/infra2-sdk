@@ -18,6 +18,7 @@ import hmac
 import importlib
 import logging
 import math
+import re
 import secrets
 import sys
 import time
@@ -206,13 +207,17 @@ def _is_text(value: str) -> bool:
     return not any("\ud800" <= char <= "\udfff" for char in value)
 
 
+_MISSING_API_KEYS_RE = re.compile(r'(?:"|\.|^|\s)api_keys(?:"|\s|$)')
+_SQLITE_MISSING_API_KEYS_RE = re.compile(r"no such table:\s*(?:main\.)?api_keys(?:\s|$)")
+
+
 def _is_missing_api_keys_table(exc: BaseException) -> bool:
     """True when a database error reports that the ``api_keys`` table does not exist yet."""
     orig = getattr(exc, "orig", None)
     orig_text = str(orig).lower() if orig is not None else str(exc).lower()
-    if getattr(orig, "sqlstate", None) == "42P01" and "api_keys" in orig_text:
+    if getattr(orig, "sqlstate", None) == "42P01" and _MISSING_API_KEYS_RE.search(orig_text):
         return True
-    return "no such table: api_keys" in orig_text
+    return bool(_SQLITE_MISSING_API_KEYS_RE.search(orig_text))
 
 
 def _mark(user: Any) -> str:
@@ -316,7 +321,7 @@ def _build(
     Depends, HTTPException, Request = fastapi.Depends, fastapi.HTTPException, fastapi.Request
     Account, ApiKey = _tables()
     _rate(login_limit)
-    if account_login_limit:
+    if account_login_limit is not None:
         _rate(account_login_limit)
     _rate(register_limit)
 
@@ -697,7 +702,7 @@ def _build(
                 else:  # on a hashing thread, so that few connections are open for this at once
                     email = await off_loop(lambda on_thread: on_thread.user_db.folded(email))
                 attempt = await spend(login_limit, "login", email, client_address(self.request))
-                if account_login_limit:
+                if account_login_limit is not None:
                     account_attempt = await spend(account_login_limit, "login_account", email)
             user = await off_loop(lambda on_thread: on_thread.authenticate(credentials))
             if user is None or not user.is_active:  # a disabled account keeps the count
@@ -706,7 +711,7 @@ def _build(
             if attempt is not None:  # the right password: earlier mistakes count no more
                 try:
                     await limiter("login", login_limit).async_clear(f"login/{attempt}")
-                    if account_attempt is not None and account_login_limit:
+                    if account_attempt is not None and account_login_limit is not None:
                         await limiter("login_account", account_login_limit).async_clear(
                             f"login_account/{account_attempt}"
                         )
@@ -1016,9 +1021,14 @@ def _build(
 
     async def confirmed(request: Request, user: Any, password: str) -> Any:
         """The account, if ``password`` is its password: a session alone does not do what cannot
-        be undone. Counted in its own signed-in bucket so outsider sign-in failures cannot lock
-        out an active session."""
+        be undone. Counted in its own signed-in buckets so outsider sign-in failures cannot lock
+        out an active session while a stolen session rotating IPs still hits an account ceiling."""
         confirm_attempt = await spend(login_limit, "confirm", str(user.id), client_address(request))
+        confirm_account_attempt = (
+            await spend(account_login_limit, "confirm_account", str(user.id))
+            if account_login_limit is not None
+            else None
+        )
         if not (_is_text(user.email) and _is_text(password)):
             _event("confirm_failed", user.id)
             raise HTTPException(400, detail="Wrong password")
@@ -1029,6 +1039,10 @@ def _build(
             raise HTTPException(400, detail="Wrong password")
         try:
             await limiter("confirm", login_limit).async_clear(f"confirm/{confirm_attempt}")
+            if confirm_account_attempt is not None and account_login_limit is not None:
+                await limiter("confirm_account", account_login_limit).async_clear(
+                    f"confirm_account/{confirm_account_attempt}"
+                )
         except Exception as exc:
             if not _is_unavailable(exc):
                 raise
