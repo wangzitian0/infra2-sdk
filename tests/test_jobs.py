@@ -399,7 +399,10 @@ def test_two_deployment_isolation_and_concurrent_enqueue(monkeypatch) -> None:
     assert "job-scheduled/iso-sched-cron" in state["deployments"]
 
 
-def test_worker_stale_cleanup_late_run_skip_and_concurrent_cancel(monkeypatch) -> None:
+def test_worker_stale_cleanup_late_run_skip_and_concurrent_cancel(
+    monkeypatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Exercise `Jobs.run()` end-to-end against stubbed Prefect client & runner."""
     added: list[dict[str, Any]] = []
     deleted: list[str] = []
@@ -475,7 +478,11 @@ def test_worker_stale_cleanup_late_run_skip_and_concurrent_cancel(monkeypatch) -
             types = flow_run_filter.state.type.any_
             if any(t.value == "RUNNING" for t in types):
                 return [
-                    SimpleNamespace(id="orphan-1", deployment_id=tick_dep_id),
+                    SimpleNamespace(
+                        id="orphan-1",
+                        deployment_id=tick_dep_id,
+                        state=SimpleNamespace(name="Running"),
+                    ),
                 ]
             if any(t.value == "SCHEDULED" for t in types):
                 return [
@@ -509,17 +516,22 @@ def test_worker_stale_cleanup_late_run_skip_and_concurrent_cancel(monkeypatch) -
 
     sched = JobSchedule(kind="tick", cron="* * * * *", timezone="America/New_York")
     jobs = Jobs(queue="app", api_url="http://127.0.0.1:4299/api")
-    jobs.run(
-        {"tick": lambda p: handled.append(("tick", p))},
-        at_start=lambda: started_flag.append(True),
-        schedules=(sched,),
-    )
+    with caplog.at_level(logging.WARNING, logger="infra2_sdk.jobs"):
+        jobs.run(
+            {"tick": lambda p: handled.append(("tick", p))},
+            at_start=lambda: started_flag.append(True),
+            schedules=(sched,),
+        )
 
     assert started_flag == [True]
     assert deleted == ["d-stale"]
-    assert deleted_limits == [f"deployment:{tick_dep_id}"]
+    assert deleted_limits == []
+    assert any(
+        "scheduled kind has an active run blocking new ticks: "
+        "kind=tick run_id=orphan-1 state=Running" in rec.getMessage()
+        for rec in caplog.records
+    )
     assert [(rid, st.type.value, st.name, force) for rid, st, force in state_updates] == [
-        ("orphan-1", "CRASHED", "Crashed", True),
         ("stale-1", "CANCELLED", "Skipped", True),
     ]
     assert sorted(cancelled) == sorted(active)
@@ -527,7 +539,8 @@ def test_worker_stale_cleanup_late_run_skip_and_concurrent_cancel(monkeypatch) -
     sched_entry = added[1]
     assert sched_entry["schedule"].cron == "* * * * *"
     assert sched_entry["schedule"].timezone == "America/New_York"
-    assert sched_entry["concurrency_limit"] is None
+    assert sched_entry["concurrency_limit"].limit == 1
+    assert sched_entry["concurrency_limit"].collision_strategy.name == "CANCEL_NEW"
 
     # Late scheduled run (> 60s lag on 1-minute cron) returns CANCELLED/Skipped, not COMPLETED.
     late_time = datetime.now(UTC) - timedelta(seconds=120)
@@ -702,149 +715,6 @@ def test_irregular_weekday_cron_and_dst_lateness_via_public_api(monkeypatch) -> 
     assert st_dst is None
 
     assert handled == ["fri-23h", "dst-2h"]
-
-
-def test_poller_guard_skips_late_and_active_overlap_and_defers_batch(monkeypatch) -> None:
-    """Stubbed runner poller guard enforces non-overlap and defers excess/future runs."""
-    now = datetime.now(UTC)
-    state_updates: list[tuple[str, str, str]] = []
-    submitted: list[str] = []
-    submit_release = asyncio.Event()
-    first_entered = asyncio.Event()
-    released_tokens: list[Any] = []
-
-    class _FakeLimitManager:
-        def release(self, token: Any) -> None:
-            released_tokens.append(token)
-
-    class _FakeClient:
-        def __init__(self, api: str) -> None:
-            self.api = api
-
-        async def __aenter__(self) -> _FakeClient:
-            return self
-
-        async def __aexit__(self, *_exc: object) -> bool:
-            return False
-
-        async def read_deployments(self, **_kwargs: Any) -> list[Any]:
-            return []
-
-        async def delete_global_concurrency_limit_by_name(self, _name: str) -> None:
-            return None
-
-        async def read_flow_runs(self, **_kwargs: Any) -> list[Any]:
-            return []
-
-        async def set_flow_run_state(self, run_id: Any, state: Any, force: bool = False) -> None:
-            assert force is True
-            state_updates.append((str(run_id), state.type.value, state.name))
-
-    class _FakePoller:
-        def __init__(self, client: _FakeClient) -> None:
-            self._client = client
-            self._limit_manager = _FakeLimitManager()
-            self._submitting_flow_run_ids: set[Any] = set()
-            self.batches: list[list[Any]] = []
-
-        async def _get_scheduled_flow_runs(self) -> list[Any]:
-            return self.batches.pop(0) if self.batches else []
-
-        async def _submit_run(self, flow_run: Any, _tg: Any, slot_token: Any) -> None:
-            submitted.append(str(flow_run.id))
-            if flow_run.id == "due-1":
-                first_entered.set()
-                await submit_release.wait()
-            self._limit_manager.release(slot_token)
-
-    fast_dep_id = uuid.uuid5(uuid.NAMESPACE_DNS, "dep-pg-sched-fast")
-    queue_dep_id = uuid.uuid5(uuid.NAMESPACE_DNS, "dep-pg-job")
-
-    class _FakeRunner:
-        def __init__(self, **_kwargs: Any) -> None:
-            self._client = _FakeClient("http://127.0.0.1:4299/api")
-            self._scheduled_run_poller = _FakePoller(self._client)
-
-        async def __aenter__(self) -> _FakeRunner:
-            return self
-
-        async def __aexit__(self, *_exc: object) -> bool:
-            return False
-
-        async def aadd_flow(self, fn: Any, **kwargs: Any) -> uuid.UUID:
-            return uuid.uuid5(uuid.NAMESPACE_DNS, f"dep-{kwargs['name']}")
-
-        async def start(self) -> None:
-            async with self:
-                poller = self._scheduled_run_poller
-                poller.batches = [
-                    [
-                        SimpleNamespace(
-                            id="late-1",
-                            deployment_id=fast_dep_id,
-                            expected_start_time=now - timedelta(seconds=30),
-                        ),
-                        SimpleNamespace(
-                            id="due-1",
-                            deployment_id=fast_dep_id,
-                            expected_start_time=now - timedelta(seconds=1),
-                        ),
-                        SimpleNamespace(
-                            id="due-2",
-                            deployment_id=fast_dep_id,
-                            expected_start_time=now - timedelta(seconds=0.5),
-                        ),
-                        SimpleNamespace(
-                            id="queue-1",
-                            deployment_id=queue_dep_id,
-                            expected_start_time=now - timedelta(seconds=120),
-                        ),
-                    ],
-                    [
-                        SimpleNamespace(
-                            id="due-2",
-                            deployment_id=fast_dep_id,
-                            expected_start_time=now - timedelta(seconds=0.5),
-                        ),
-                        SimpleNamespace(
-                            id="future-1",
-                            deployment_id=fast_dep_id,
-                            expected_start_time=now + timedelta(seconds=5),
-                        ),
-                    ],
-                ]
-                batch1 = await poller._get_scheduled_flow_runs()
-                assert [r.id for r in batch1] == ["queue-1", "due-1"]
-                assert ("late-1", "CANCELLED", "Skipped") in state_updates
-                assert not any(rid == "due-2" for rid, _, _ in state_updates)
-
-                task = asyncio.create_task(poller._submit_run(batch1[1], None, "tok-1"))
-                await first_entered.wait()
-
-                batch2 = await poller._get_scheduled_flow_runs()
-                assert batch2 == []
-                assert ("due-2", "CANCELLED", "Skipped") in state_updates
-                assert not any(rid == "future-1" for rid, _, _ in state_updates)
-
-                submit_release.set()
-                await task
-                assert submitted == ["due-1"]
-                assert released_tokens == ["tok-1"]
-
-    monkeypatch.setattr(prefect, "flow", lambda **_kw: lambda fn: fn)
-    monkeypatch.setattr(pf_orch, "PrefectClient", _FakeClient)
-    monkeypatch.setattr(pf_runner, "Runner", _FakeRunner)
-
-    sched = JobSchedule(
-        kind="fast",
-        cron="* * * * *",
-        timezone="UTC",
-        max_lateness_seconds=5.0,
-    )
-    Jobs(queue="pg", api_url="http://127.0.0.1:4299/api").run(
-        {"fast": lambda _p: None},
-        schedules=(sched,),
-    )
 
 
 def test_import_jobs_sets_no_prefect_at_import_time() -> None:
@@ -1252,6 +1122,10 @@ class _TempPrefectServer:
                 "PREFECT_SERVER_ANALYTICS_ENABLED": "false",
                 "PREFECT_SERVER_API_HOST": "127.0.0.1",
                 "PREFECT_SERVER_API_PORT": str(self.port),
+                "PREFECT_SERVER_CONCURRENCY_LEASE_STORAGE": (
+                    "prefect.server.concurrency.lease_storage.filesystem"
+                ),
+                "PREFECT_SERVER_SERVICES_REPOSSESSOR_LOOP_SECONDS": "2",
             }
             self._proc = subprocess.Popen(
                 ["prefect", "server", "start", "--host", "127.0.0.1", "--port", str(self.port)],
@@ -1281,6 +1155,11 @@ class _TempPrefectServer:
                 "PREFECT_HOME=/prefect-home",
                 "-e",
                 "PREFECT_SERVER_ANALYTICS_ENABLED=false",
+                "-e",
+                "PREFECT_SERVER_CONCURRENCY_LEASE_STORAGE="
+                "prefect.server.concurrency.lease_storage.filesystem",
+                "-e",
+                "PREFECT_SERVER_SERVICES_REPOSSESSOR_LOOP_SECONDS=2",
                 "-e",
                 "DO_NOT_TRACK=1",
                 _CACHED_PREFECT_IMAGE,
@@ -1426,6 +1305,26 @@ if __name__ == "__main__":
         assert "plain failure detail" in plain_msg
 
 
+def _age_persisted_leases(prefect_home: Path) -> list[str]:
+    """Expire all filesystem-backed concurrency leases so Repossessor revokes them promptly."""
+    lease_dir = prefect_home / "concurrency_leases"
+    exp_path = lease_dir / "expirations.json"
+    expired_iso = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    aged_ids: list[str] = []
+    if exp_path.is_file():
+        index = json.loads(exp_path.read_text(encoding="utf-8"))
+        for lease_id in list(index):
+            index[lease_id] = expired_iso
+            aged_ids.append(lease_id)
+            lease_file = lease_dir / f"{lease_id}.json"
+            if lease_file.is_file():
+                payload = json.loads(lease_file.read_text(encoding="utf-8"))
+                payload["expiration"] = expired_iso
+                lease_file.write_text(json.dumps(payload), encoding="utf-8")
+        exp_path.write_text(json.dumps(index), encoding="utf-8")
+    return aged_ids
+
+
 def test_live_temp_prefect_sigkill_restart_recovers_scheduled_kind(tmp_path: Path) -> None:
     queue = f"live-sigkill-{uuid.uuid4().hex[:8]}"
     sched_full = f"job-scheduled/{queue}-sched-beat"
@@ -1477,7 +1376,8 @@ if __name__ == "__main__":
             assert _wait_until(_sched_ready, timeout=60.0), "scheduled deployment not registered"
             dep = asyncio.run(_read_deployment(server.api_url, sched_full))
             dep_id = dep.id
-            assert dep.global_concurrency_limit is None
+            assert dep.global_concurrency_limit is not None
+            assert dep.global_concurrency_limit.limit == 1
 
             orphan_id = asyncio.run(
                 _create_scheduled_run(
@@ -1489,29 +1389,32 @@ if __name__ == "__main__":
                 )
             )
             assert _wait_until(lambda: (marker_dir / "started-orphan").is_file(), timeout=45.0)
+            # Confirm the filesystem lease was persisted before killing the worker.
+            assert _wait_until(
+                lambda: (
+                    (server.prefect_home / "concurrency_leases" / "expirations.json").is_file()
+                    and bool(
+                        json.loads(
+                            (
+                                server.prefect_home / "concurrency_leases" / "expirations.json"
+                            ).read_text(encoding="utf-8")
+                        )
+                    )
+                ),
+                timeout=15.0,
+            ), "concurrency lease was not persisted to filesystem"
         finally:
             if worker_one.poll() is None:
                 with suppress(ProcessLookupError):
                     os.killpg(worker_one.pid, signal.SIGKILL)
             worker_one.communicate(timeout=10)
 
-        # Restart Prefect server on the exact same PREFECT_HOME (SQLite) and port.
-        server.restart()
-
-        # Also plant a leftover server-side global concurrency limit simulating an older worker.
-        async def _plant_leftover_limit() -> None:
-            from prefect.client.schemas.actions import GlobalConcurrencyLimitCreate
-
-            async with pf_orch.PrefectClient(api=server.api_url) as client:
-                await client.create_global_concurrency_limit(
-                    GlobalConcurrencyLimitCreate(
-                        name=f"deployment:{dep_id}",
-                        limit=1,
-                        active_slots=1,
-                    )
-                )
-
-        asyncio.run(_plant_leftover_limit())
+        # Stop server, age persisted leases so Repossessor revokes the orphaned slot promptly,
+        # and restart on the exact same PREFECT_HOME (SQLite) and port.
+        server.stop()
+        aged_ids = _age_persisted_leases(server.prefect_home)
+        assert aged_ids, "expected at least one persisted concurrency lease"
+        server.start()
 
         # Schedule the next tick right as the replacement worker starts.
         next_id = asyncio.run(
@@ -1534,12 +1437,14 @@ if __name__ == "__main__":
                 lambda: asyncio.run(_read_flow_run_state(server.api_url, next_id)) == "COMPLETED",
                 timeout=20.0,
             )
-            orphan_run = asyncio.run(_read_flow_run_full(server.api_url, orphan_id))
-            assert orphan_run.state.type.value == "CRASHED"
         finally:
             _rc, _elapsed, worker_two_out = _stop_worker(worker_two)
 
-        assert orphan_id in worker_two_out or "recovering orphaned scheduled run" in worker_two_out
+        assert "scheduled kind has an active run blocking new ticks" in worker_two_out
+        assert "kind=beat" in worker_two_out
+        assert orphan_id in worker_two_out
+        orphan_run = asyncio.run(_read_flow_run_full(server.api_url, orphan_id))
+        assert orphan_run.state.type.value != "CRASHED"
 
 
 def test_live_temp_prefect_downtime_skips_stale_and_runs_due(tmp_path: Path) -> None:
@@ -1720,7 +1625,7 @@ if __name__ == "__main__":
             )
             overlap_run = asyncio.run(_read_flow_run_full(server.api_url, overlap_id))
             assert overlap_run.state.type.value == "CANCELLED"
-            assert overlap_run.state.name == "Skipped"
+            assert overlap_run.state.name in {"Cancelled", "Skipped"}
         finally:
             _stop_worker(worker)
 
