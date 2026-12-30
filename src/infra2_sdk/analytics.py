@@ -12,15 +12,14 @@ import threading
 import time
 import urllib.request
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from infra2_sdk import _core
 
 _LOGGER = logging.getLogger(__name__)
 _OPENPANEL_PII_KEY_RE = re.compile(
-    r"(?:e[-_]?mail|amount|balance|account[-_]?number|acct|iban|card[-_]?number|"
-    r"ssn|phone|password|passwd|secret|token|api[-_]?key|access[-_]?key|"
+    r"(?:e[-_]?mail|ssn|phone|password|passwd|secret|token|api[-_]?key|access[-_]?key|"
     r"credential|authorization|cookie|database_url|redis_url)",
     re.I,
 )
@@ -93,12 +92,19 @@ def _sanitize_profile_id(profile_id: str | None) -> str | None:
     return cleaned
 
 
+def _fold_key(name: str) -> str:
+    """A property name or a word of ``drop_keys`` as they are compared."""
+    return name.lower().replace("-", "").replace("_", "")
+
+
 def _sanitize_event_properties(
     properties: Mapping[str, Any] | None,
     *,
     environment: str,
+    drop_keys: Collection[str],
     default_source: str = "backend",
 ) -> dict[str, str | int | float | bool]:
+    dropped = [word for word in map(_fold_key, drop_keys) if word]
     safe: dict[str, str | int | float | bool] = {"source": default_source}
     if environment:
         safe["deployment_environment"] = environment
@@ -111,6 +117,7 @@ def _sanitize_event_properties(
             or value is None
             or _OPENPANEL_PII_KEY_RE.search(key)
             or _core.is_sensitive_log_key(key)
+            or any(word in _fold_key(key) for word in dropped)
         ):
             continue
         if isinstance(value, (bool, int)) or (isinstance(value, float) and math.isfinite(value)):
@@ -198,6 +205,7 @@ def track_event(
     name: str,
     properties: Mapping[str, Any] | None = None,
     *,
+    drop_keys: Collection[str] = (),
     profile_id: str | None = None,
     client_id: str | None = None,
     api_url: str | None = None,
@@ -205,7 +213,11 @@ def track_event(
     timeout_seconds: float = 5.0,
     background: bool = True,
 ) -> bool:
-    """Emit one OpenPanel product-analytics event without blocking or leaking PII.
+    """Emit one OpenPanel product-analytics event without blocking or leaking secrets.
+
+    A property named like a secret, an email, a phone or an SSN is never sent. ``drop_keys``
+    are the App's own words for business data: a property whose name contains one, ignoring
+    case, ``-`` and ``_``, is not sent either.
 
     Reads ``OPENPANEL_CLIENT_ID``, ``OPENPANEL_API_URL``, and ``OPENPANEL_ENVIRONMENT``
     (falling back to ``ENVIRONMENT``) when keyword arguments are omitted. Returns
@@ -227,7 +239,9 @@ def track_event(
 
     inner: dict[str, Any] = {
         "name": cleaned_name,
-        "properties": _sanitize_event_properties(properties, environment=resolved_env),
+        "properties": _sanitize_event_properties(
+            properties, environment=resolved_env, drop_keys=drop_keys
+        ),
     }
     if safe_pid := _sanitize_profile_id(profile_id):
         inner["profileId"] = safe_pid

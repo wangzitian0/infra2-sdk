@@ -2,6 +2,15 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Removed
+
+- **Incompatible**: `analytics.track_event` no longer drops a property by itself because its name
+  holds `amount`, `balance`, `account_number`, `acct`, `iban` or `card_number`. An App that has
+  such data passes `drop_keys=("amount", "balance", "account_number", "acct", "iban",
+  "card_number")`, or its own words (#512).
+
 ## [4.19.3] - 2026-12-30
 
 ### Added

@@ -86,6 +86,44 @@ def test_an_event_property_that_is_named_like_a_secret_is_not_sent() -> None:
     assert set(plain_names) <= set(sent)
 
 
+def test_a_business_key_is_dropped_only_when_the_app_names_it() -> None:
+    received: list[dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            received.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    business = ("amount", "total_Amount", "balance", "accountNumber", "iban")
+    secrets = ("password", "token", "email")
+    props = dict.fromkeys((*business, *secrets, "plan"), 7)
+    words = ("amount", "balance", "account_number", "iban", "")  # "" names no key
+    try:
+        for drop_keys in ((), words):
+            assert track_event(
+                "trade_recorded",
+                props,
+                drop_keys=drop_keys,
+                client_id="cid-1",
+                api_url=f"http://127.0.0.1:{server.server_port}/api",
+                background=False,
+            )
+    finally:
+        server.shutdown()
+    sent = [
+        set(body["payload"]["properties"]) - {"source", "deployment_environment"}
+        for body in received
+    ]
+    assert sent == [{*business, "plan"}, {"plan"}]
+
+
 @pytest.mark.parametrize(
     ("environment", "github_actions", "name"),
     [
@@ -257,8 +295,6 @@ def test_track_event_sends_sanitized_payload_and_flush_drains_worker(
                 "password": "pw",
                 "passwd": "pw2",
                 "token": "tok",
-                "amount": 100.5,
-                "account_number": "12345678",
                 "contact": " alice@example.com ",
                 "reference": "1234-5678-9012",
                 "note": f"ok {secret}",
