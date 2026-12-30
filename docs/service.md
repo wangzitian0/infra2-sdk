@@ -73,7 +73,10 @@ where `status` is `healthy` or `degraded`, and `degraded` does not pass.
   `critical=True`. `HealthResponse.model_validate(body).critical_failures()` returns the sorted
   names of failing critical entries across `checks` (`critical=True` and `ok is not True`) and
   non-probe `verdicts` (a list of `HealthVerdict`, where `critical=True` and `ok is not True`).
-  On a critical non-probe verdict, `ok: null` (unknown) is treated as a failure, not a pass. A
+  On a critical non-probe verdict, `ok: null` (unknown) is treated as a failure, not a pass. Any
+  `verdicts` entry with `critical=True` and `ok is not True` (`False` or `None`) marks `/health`
+  and `/api/health` `status` as `"degraded"` with reason `verdict <name>: failed` and causes
+  `delivery poll` to fail; non-critical verdicts (`critical=False`) leave `status` unchanged. A
   per-verdict `critical` flag cannot represent an expected verdict that is missing from the body. The fields are encoded as JSON (FastAPI
   `jsonable_encoder`, so a `datetime` is an ISO string). Give JSON data: mappings, lists,
   strings, numbers, dates, enums, pydantic models or dataclasses. An object of another type

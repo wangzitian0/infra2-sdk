@@ -21,6 +21,7 @@ from infra2_sdk._core import (
     ContractModel,
     compute_backoff_delay,
     default_user_agent,
+    failing_critical_verdicts,
     parse_retry_after,
     redact_url,
     redact_value,
@@ -314,6 +315,8 @@ def _evaluate_surface_health(
             detail = "ok=false"
         elif status_val in _UNHEALTHY_STATUSES:
             detail = f"status={status_val}"
+        elif bad_verdicts := failing_critical_verdicts(payload.get("verdicts")):
+            detail = f"critical verdict(s) failed: {', '.join(bad_verdicts)}"
         elif not (
             payload.get("ok") is True
             or status_val in _HEALTHY_STATUSES

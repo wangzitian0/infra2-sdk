@@ -16,7 +16,7 @@ import ssl
 import sys
 import threading
 import uuid
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -433,6 +433,25 @@ class ProbeResult(ContractModel):
         if not math.isfinite(self.duration_ms) or self.duration_ms < 0:
             raise ValueError("duration_ms must be finite and non-negative")
         return self
+
+
+def failing_critical_verdicts(raw_verdicts: Any) -> tuple[str, ...]:
+    """Return sorted unique names of verdicts with ``critical is True`` and ``ok is not True``."""
+    if isinstance(raw_verdicts, (str, bytes)) or not isinstance(raw_verdicts, Sequence):
+        return ()
+    failed: set[str] = set()
+    for item in raw_verdicts:
+        if isinstance(item, Mapping):
+            name = item.get("name")
+            ok = item.get("ok")
+            critical = item.get("critical")
+        else:
+            name = getattr(item, "name", None)
+            ok = getattr(item, "ok", None)
+            critical = getattr(item, "critical", None)
+        if critical is True and ok is not True and isinstance(name, str) and name.strip():
+            failed.add(name.strip())
+    return tuple(sorted(failed))
 
 
 @functools.cache
