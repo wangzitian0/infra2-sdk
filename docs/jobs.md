@@ -27,13 +27,15 @@ Two separate deployments keep ad-hoc jobs and schedules isolated:
    so concurrent `enqueue()` calls issue a single `create_flow_run_from_deployment` call each
    and never overwrite any scheduled deployment.
 2. **Scheduled deployment (`<queue>-sched-<kind>` under flow `job-scheduled`)**: owned solely by
-   the worker (`run()`). Server-side deployment concurrency limits are intentionally **not** used
-   (`concurrency_limit=None`) because Prefect 3.9.9 global concurrency slots can stay leased for
-   minutes after a `SIGKILL` and server restart. Instead, the worker enforces non-overlap in two
-   layers (parent poller guard plus an in-flow `RUNNING` check), skips any run past the schedule's
-   minimum interval (or explicit `max_lateness_seconds`) as `CANCELLED` with `state.name == "Skipped"`
-   (never `COMPLETED`), clears leftover `deployment:<id>` limits and orphaned/stale runs on startup,
-   and removes stale `<queue>-sched-*` deployments for kinds no longer registered.
+   the worker (`run()`). Each scheduled deployment sets server-side `ConcurrencyLimitConfig(limit=1,
+   collision_strategy=CANCEL_NEW)` so runs do not overlap across workers without private runner
+   hooks. Set `PREFECT_SERVER_CONCURRENCY_LEASE_STORAGE=prefect.server.concurrency.lease_storage.filesystem`
+   on the Prefect server so concurrency slot leases survive server restarts and are revoked by
+   Prefect's repossessor when expired. On startup, the worker warns about any active run
+   (`RUNNING`, `PENDING`, `CANCELLING`) blocking new ticks (without force-crashing a sibling
+   worker's live run), skips stale queued `SCHEDULED`/`LATE` runs past their lateness bound as
+   `CANCELLED` with `state.name == "Skipped"` (never `COMPLETED`), and removes stale
+   `<queue>-sched-*` deployments for kinds no longer registered.
 
 `JOBS_QUEUE` is required and has **no default**; it prefixes every deployment name so two Apps
 or two environments sharing a Prefect server never consume each other's jobs.
@@ -41,17 +43,20 @@ or two environments sharing a Prefect server never consume each other's jobs.
 ## Delivery guarantees and shutdown
 
 - **Interrupted jobs are not re-run automatically.** Prefect does not re-queue a job left behind
-  by a stopped or killed worker (`SIGKILL`). On worker startup, orphaned runs (`RUNNING`,
-  `PENDING`, `CANCELLING`) on the worker's scheduled deployments are transitioned to `CRASHED` and
-  stale queued `SCHEDULED`/`LATE` runs past their lateness bound are transitioned to `CANCELLED`
-  (`Skipped`) before polling starts. Every job must be **idempotent**, the App must record job
-  state in its own database table, and `at_start` must re-enqueue unfinished work on worker startup.
-- **Skipped scheduled runs are never `COMPLETED`.** Late or overlapping scheduled runs end in
-  `CANCELLED` (`state.name == "Skipped"`), so Prefect dashboards and alerting rules distinguish
-  skipped ticks from work that actually ran. For irregular cron expressions (such as weekday
-  schedules `0 9 * * 1-5`), the default lateness bound uses the shortest gap between consecutive
-  ticks across a 14-tick window around the scheduled time (24 h for `0 9 * * 1-5`, never a weekend
-  gap).
+  by a stopped or killed worker (`SIGKILL`). On worker startup, the worker logs a warning for any
+  active run (`RUNNING`, `PENDING`, `CANCELLING`) still blocking a scheduled deployment (without
+  force-crashing it, so a sibling worker's live run is never disturbed) and transitions stale
+  queued `SCHEDULED`/`LATE` runs past their lateness bound to `CANCELLED` (`Skipped`) before
+  polling starts. Run the Prefect server with
+  `PREFECT_SERVER_CONCURRENCY_LEASE_STORAGE=prefect.server.concurrency.lease_storage.filesystem`
+  so slot leases persist across restarts and Prefect's repossessor reclaims orphaned slots once
+  they expire. Every job must be **idempotent**, the App must record job state in its own database
+  table, and `at_start` must re-enqueue unfinished work on worker startup.
+- **Skipped scheduled runs are never `COMPLETED`.** Late scheduled runs end in `CANCELLED`
+  (`state.name == "Skipped"`), so Prefect dashboards and alerting rules distinguish skipped ticks
+  from work that actually ran. For irregular cron expressions (such as weekday schedules
+  `0 9 * * 1-5`), the default lateness bound uses the shortest gap between consecutive ticks across
+  a 14-tick window around the scheduled time (24 h for `0 9 * * 1-5`, never a weekend gap).
 - **Concurrent `SIGTERM` cancellation.** Prefect's default `Runner.cancel_all()` cancels running
   jobs sequentially. `Jobs.run()` overrides `cancel_all()` to cancel all running flow runs
   concurrently, cutting shutdown time for five running jobs from 15.8 s to 4.2 s in the measured
