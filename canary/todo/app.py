@@ -1136,7 +1136,11 @@ def _local_only_cors() -> bool:
         tier = resolve_tier(_settings().environment)
     except ValueError:
         return False
-    return tier in {EnvironmentTier.LOCAL_DEV, EnvironmentTier.LOCAL_TEST}
+    return tier in {
+        EnvironmentTier.LOCAL_DEV,
+        EnvironmentTier.LOCAL_TEST,
+        EnvironmentTier.SANDBOX,
+    }
 
 
 if _local_only_cors():

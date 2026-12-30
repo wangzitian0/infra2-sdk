@@ -12,7 +12,7 @@ keeps generated/handwritten manifests synchronized. No extra is needed.
 | `EnvironmentManifest` | Versioned manifest (`source`, `fields`, `contract_version=3`); `from_dict` / `from_file` reject unknown keys (such as a misspelled key or a legacy `preview_exclude`) and name them |
 | `assert_env(manifest, environ=None, *, tier=None, exclude_envs=())` | Validates the manifest, registers every declared variable for redaction, and enforces `required` + `required_in` (fail-closed if an excluded env is unknown) |
 | `RuntimeEnvKey` | Enum of the 39 canonical variables that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
-| `EnvironmentTier` | `local_dev`, `local_test`, `github_ci`, `preview`, `staging`, `production` |
+| `EnvironmentTier` | `local_dev`, `local_test`, `sandbox`, `github_ci`, `preview`, `staging`, `production` |
 | `resolve_tier(value)` | Canonicalizes a raw `ENVIRONMENT` string: `prod` → `production`, `dev` → `local_dev`, `branch-<slug>` / `branch_<slug>` → `preview` (rejects `canary`, `commit-*`, `tag-v*`, `preview/*`, `pr-*`) |
 
 The 39 shared variables are declared in [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml) across 5 groups:
@@ -27,7 +27,7 @@ The 39 shared variables are declared in [`src/infra2_sdk/data/shared_env.yaml`](
 3. Tier resolution when `tier is None`:
    - Non-blank `ENVIRONMENT` MUST resolve cleanly via `resolve_tier(raw, github_actions=...)`; an unknown string raises `ValueError` immediately.
    - Blank/unset `ENVIRONMENT` fails closed if any field declares `required_in`, and disallows `has_default=True` fallback for `required=True` fields.
-   - Only `local_dev` and `local_test` permit absent `required=True, has_default=True` fields (without `required_in`) to fall back to code defaults.
+   - Only `local_dev`, `local_test`, and `sandbox` permit absent `required=True, has_default=True` fields (without `required_in`) to fall back to code defaults.
 
 ## Redaction of declared values
 

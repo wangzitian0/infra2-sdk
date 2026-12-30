@@ -761,6 +761,11 @@ def test_a_substitute_does_not_start_in_a_deployed_tier(tier: str) -> None:
         LlmStandIn(environ={"ENVIRONMENT": tier})
 
 
+def test_a_substitute_starts_in_sandbox_tier() -> None:
+    with LlmStandIn(environ={"ENVIRONMENT": "sandbox"}) as server:
+        assert server.port > 0
+
+
 def test_close_stops_serve_forever_of_another_thread() -> None:
     server = LlmStandIn()
     thread = threading.Thread(target=server.serve_forever, daemon=True)

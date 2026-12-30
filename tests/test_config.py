@@ -35,6 +35,8 @@ def test_resolve_tier_all_canonical_aliases_and_preview_slots() -> None:
     assert resolve_tier("dev") is EnvironmentTier.LOCAL_DEV
     assert resolve_tier("test") is EnvironmentTier.LOCAL_TEST
     assert resolve_tier("test", github_actions=True) is EnvironmentTier.GITHUB_CI
+    assert resolve_tier("sandbox") is EnvironmentTier.SANDBOX
+    assert resolve_tier("sandbox", github_actions=True) is EnvironmentTier.SANDBOX
     assert resolve_tier("github_ci") is EnvironmentTier.GITHUB_CI
     assert resolve_tier("branch-main") is EnvironmentTier.PREVIEW
     assert resolve_tier("branch-feat-x") is EnvironmentTier.PREVIEW
@@ -667,12 +669,13 @@ def test_assert_env_tier_aware_code_defaults_and_fail_closed() -> None:
         ("DATABASE_URL", True, False),
     }
 
-    # LOCAL_DEV and LOCAL_TEST allow required+has_default to fall back to code default when absent.
+    # LOCAL_DEV, LOCAL_TEST, and SANDBOX allow required+has_default to fall back to code default.
     for local_env in (
         {"ENVIRONMENT": "local_dev", "DATABASE_URL": "postgresql://u:p@h/db"},
         {"ENVIRONMENT": "dev", "DATABASE_URL": "postgresql://u:p@h/db"},
         {"ENVIRONMENT": "local_test", "DATABASE_URL": "postgresql://u:p@h/db"},
         {"ENVIRONMENT": "test", "DATABASE_URL": "postgresql://u:p@h/db"},
+        {"ENVIRONMENT": "sandbox", "DATABASE_URL": "postgresql://u:p@h/db"},
     ):
         assert assert_env(manifest, local_env) is manifest
     assert (
@@ -904,8 +907,8 @@ def test_config_cli_assert_and_include_shared_env(
 
     assert _run_config_cli(monkeypatch, ["assert", str(assert_path), "--tier", "local_dev"]) == 0
 
-    # --deployed clamps unset, invalid, or local ENVIRONMENT tiers to production.
-    for env_val in (None, "dev", "unknown-env"):
+    # --deployed clamps unset, invalid, or local/sandbox ENVIRONMENT tiers to production.
+    for env_val in (None, "dev", "sandbox", "unknown-env"):
         if env_val is None:
             monkeypatch.delenv("ENVIRONMENT", raising=False)
         else:

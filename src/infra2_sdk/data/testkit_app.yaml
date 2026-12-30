@@ -9,12 +9,12 @@ x-sdk: &sdk
 
 # What the check and the App read.
 x-settings: &settings
-  ENVIRONMENT: local_test
+  ENVIRONMENT: ${ENVIRONMENT:-local_test}
   DATABASE_URL: postgresql://testkit:testkit-postgres@postgres:5432/testkit
   REDIS_URL: redis://:testkit-redis@redis:6379/0
   S3_ENDPOINT: http://s3:9000
   # For a presigned URL that the host opens.
-  S3_PUBLIC_ENDPOINT: http://127.0.0.1:${TESTKIT_S3_PORT:-29000}
+  S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://127.0.0.1:${TESTKIT_S3_PORT:-29000}}
   S3_BUCKET: testkit
   S3_ACCESS_KEY: testkit-s3
   S3_SECRET_KEY: testkit-s3-secret
@@ -76,7 +76,7 @@ services:
     pull_policy: build
     environment: *settings
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_APP_PORT:-8000}", target: 8000}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_APP_PORT:-8000}:8000"
     # `up --wait` does not wait for a one-shot that nothing depends on.
     depends_on:
       check: {condition: service_completed_successfully}

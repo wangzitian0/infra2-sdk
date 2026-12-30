@@ -35,7 +35,7 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_POSTGRES_PORT:-25432}", target: 5432}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_POSTGRES_PORT:-25432}:5432"
     healthcheck:
       <<: *check
       # Over TCP: the first start serves the unix socket only, before the real server is up.
@@ -47,7 +47,7 @@ services:
     volumes:
       - redis-data:/data
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_REDIS_PORT:-26379}", target: 6379}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_REDIS_PORT:-26379}:6379"
     healthcheck:
       <<: *check
       test: ["CMD-SHELL", "redis-cli -a testkit-redis --no-auth-warning ping | grep -q PONG"]
@@ -61,7 +61,7 @@ services:
     volumes:
       - s3-data:/data
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_S3_PORT:-29000}", target: 9000}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_S3_PORT:-29000}:9000"
     healthcheck:
       <<: *check
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/health"]
@@ -83,6 +83,7 @@ services:
                   allowed_origins:
                     - "http://127.0.0.1:*"
                     - "http://localhost:*"
+                    - "${TESTKIT_CORS_ORIGIN:-http://localhost:*}"
                   allowed_headers:
                     - "*"
         exporters:
@@ -108,8 +109,8 @@ services:
     volumes:
       - otlp-data:/data
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_OTLP_GRPC_PORT:-24317}", target: 4317}
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_OTLP_PORT:-24318}", target: 4318}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_OTLP_GRPC_PORT:-24317}:4317"
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_OTLP_PORT:-24318}:4318"
 
   # Reads the file of the collector. The collector image has no shell, so the health of this
   # service is also the health of the collector.
@@ -121,7 +122,7 @@ services:
     depends_on:
       - otlp
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_OTLP_SIGNALS_PORT:-24319}", target: 4319}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_OTLP_SIGNALS_PORT:-24319}:4319"
     healthcheck:
       <<: *check
       test:
@@ -137,8 +138,9 @@ services:
     command: ["python", "/testkit.py", "serve", "openpanel", "--host", "0.0.0.0", "--port", "4400"]
     environment:
       TESTKIT_OPENPANEL_CLIENT_ID: ${TESTKIT_OPENPANEL_CLIENT_ID:-testkit-client}
+      TESTKIT_CORS_ORIGINS: ${TESTKIT_CORS_ORIGINS:-}
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_OPENPANEL_PORT:-24400}", target: 4400}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_OPENPANEL_PORT:-24400}:4400"
     healthcheck:
       <<: *check
       test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:4400/received',timeout=2)"]
@@ -152,7 +154,7 @@ services:
       TESTKIT_LLM_ANSWER: ${TESTKIT_LLM_ANSWER:-ok}
       TESTKIT_LLM_API_KEY: ${TESTKIT_LLM_API_KEY:-testkit-llm-key}
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_LLM_PORT:-28081}", target: 8081}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_LLM_PORT:-28081}:8081"
     healthcheck:
       <<: *check
       test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:8081/received',timeout=2)"]
@@ -166,7 +168,7 @@ services:
       PREFECT_SERVER_ANALYTICS_ENABLED: "false"
       PREFECT_SERVER_CONCURRENCY_LEASE_STORAGE: prefect.server.concurrency.lease_storage.filesystem
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_PREFECT_PORT:-24200}", target: 4200}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_PREFECT_PORT:-24200}:4200"
     healthcheck:
       <<: *check
       retries: 120
@@ -177,8 +179,8 @@ services:
     profiles: [mail]
     command: ["python", "/testkit.py", "serve", "mail", "--host", "0.0.0.0", "--port", "1025", "--http-port", "8025"]
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_MAIL_SMTP_PORT:-21025}", target: 1025}
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_MAIL_PORT:-28025}", target: 8025}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_MAIL_SMTP_PORT:-21025}:1025"
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_MAIL_PORT:-28025}:8025"
     healthcheck:
       <<: *check
       test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:8025/received',timeout=2)"]
@@ -188,7 +190,7 @@ services:
     profiles: [oauth]
     command: ["python", "/testkit.py", "serve", "oauth", "--host", "0.0.0.0", "--port", "8085"]
     ports:
-      - {host_ip: 127.0.0.1, published: "${TESTKIT_OAUTH_PORT:-28085}", target: 8085}
+      - "${TESTKIT_BIND_HOST:-127.0.0.1}:${TESTKIT_OAUTH_PORT:-28085}:8085"
     healthcheck:
       <<: *check
       test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:8085/received',timeout=2)"]
