@@ -2,8 +2,8 @@ name: App release tag
 
 # A reusable workflow that an App calls after post-merge CI (or on a schedule/dispatch). It
 # cuts the release tag `vX.Y.Z` of the App on the newest commit of `main` whose own push CI
-# passed (or, with `evidence: ledger`, whose legacy infra2 Preview check passed), and gives the
-# images of that commit the tag in the same run (`scripts/app_release_tag.py`, #423, #462).
+# passed, and gives the images of that commit the tag in the same run
+# (`scripts/app_release_tag.py`, #423, #462).
 #
 # A tag that a workflow pushes with its own token starts no workflow that runs on a tag push,
 # so the images are renamed here and not by the tag-push workflow of the App.
@@ -21,11 +21,6 @@ name: App release tag
 "on":
   workflow_call:
     inputs:
-      app:
-        description: "The unit name in the Preview record, app:<app>@<commit> (legacy evidence: ledger only)"
-        type: string
-        required: false
-        default: ""
       images:
         description: 'JSON list of lowercase GHCR repositories, for example ["ghcr.io/owner/app"]'
         type: string
@@ -34,12 +29,8 @@ name: App release tag
         description: "Prefix of the 7-hex tag that CI gives the image of a main commit, for example sha-"
         type: string
         default: ""
-      evidence:
-        description: "ci (green push runs on main) or ledger (legacy infra2 delivery-ledger)"
-        type: string
-        default: ci
       ci_workflow:
-        description: "Optional CI workflow file or name required on push to main (evidence: ci)"
+        description: "Optional CI workflow file or name required on push to main"
         type: string
         default: ""
       bump:
@@ -109,10 +100,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ github.token }}
-          INPUT_APP: ${{ inputs.app }}
           INPUT_IMAGES: ${{ inputs.images }}
           INPUT_SOURCE_TAG_PREFIX: ${{ inputs.source_tag_prefix }}
-          INPUT_EVIDENCE: ${{ inputs.evidence }}
           INPUT_CI_WORKFLOW: ${{ inputs.ci_workflow }}
           INPUT_BUMP: ${{ inputs.bump }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
@@ -123,8 +112,7 @@ jobs:
             echo "::error::the input images is an empty list" >&2
             exit 1
           fi
-          args=(--evidence "$INPUT_EVIDENCE" --source-prefix "$INPUT_SOURCE_TAG_PREFIX" --bump "$INPUT_BUMP" --checkout "$GITHUB_WORKSPACE")
-          if [ -n "$INPUT_APP" ]; then args+=(--app "$INPUT_APP"); fi
+          args=(--source-prefix "$INPUT_SOURCE_TAG_PREFIX" --bump "$INPUT_BUMP" --checkout "$GITHUB_WORKSPACE")
           if [ -n "$INPUT_CI_WORKFLOW" ]; then args+=(--ci-workflow "$INPUT_CI_WORKFLOW"); fi
           for image in "${images[@]}"; do args+=(--image "$image"); done
           if [ "$INPUT_DRY_RUN" = "true" ]; then args+=(--dry-run); fi

@@ -126,7 +126,7 @@ jobs:
       verdict: ${{ needs.verdict.result }}
       verified: ${{ needs.images.outputs.verified }}
 
-  # With `evidence: ci`, this job checks completed `push` runs of `ci.yml` on `main`. While it runs
+  # This job checks completed `push` runs of `ci.yml` on `main`. While it runs
   # inside `ci.yml`, the current commit's run is still in progress, so it tags the newest earlier
   # green commit. For immediate tagging after each merge, move this job into a separate
   # `workflow_run` workflow (docs/app-release-tag.md).

@@ -9,7 +9,7 @@ keeps generated/handwritten manifests synchronized. No extra is needed.
 
 | Name | What it gives |
 |---|---|
-| `EnvironmentManifest` | Versioned manifest (`source`, `fields`, `contract_version=3`); `from_dict` / `from_file` reject an unknown key (a misspelled key, a legacy `preview_exclude`) and name it; `strict=False` strips it, only to read a manifest that another repository wrote with another SDK version |
+| `EnvironmentManifest` | Versioned manifest (`source`, `fields`, `contract_version=3`); `from_dict` / `from_file` reject unknown keys (such as a misspelled key or a legacy `preview_exclude`) and name them |
 | `assert_env(manifest, environ=None, *, tier=None, exclude_envs=())` | Validates the manifest, registers every declared variable for redaction, and enforces `required` + `required_in` (fail-closed if an excluded env is unknown) |
 | `RuntimeEnvKey` | Enum of the 39 canonical variables that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
 | `EnvironmentTier` | `local_dev`, `local_test`, `github_ci`, `preview`, `staging`, `production` |
@@ -20,7 +20,7 @@ The 39 shared variables are declared in [`src/infra2_sdk/data/shared_env.yaml`](
 
 ## Fail-closed startup validation (`assert_env`)
 
-1. `manifest.validate_offline()` runs first (`RETIRED` names like `APP_ENV`, `IMAGE_TAG`, `SERVICE_NAME`, POSIX identifier checks, `shared_env.yaml` spelling & `sensitive=True` checks).
+1. `manifest.validate_offline()` runs first (POSIX identifier checks, `shared_env.yaml` spelling & `sensitive=True` checks).
 2. Every declared variable is registered with `telemetry.redact()` (see
    [Redaction of declared values](#redaction-of-declared-values)). The registered values only
    grow: a later `assert_env` with another `environ`, or `Telemetry.init`, keeps the earlier ones.

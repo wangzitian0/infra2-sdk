@@ -120,12 +120,11 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
     assert by_env["LLM_API_KEY"].sensitive is True
     assert m1.validate_offline() == []
 
-    # Legacy preview_exclude & unknown keys: rejected by default, stripped when strict=False.
+    # Legacy preview_exclude & unknown keys are always rejected.
     compat_payload = m1.to_dict()
     compat_payload["fields"][0]["preview_exclude"] = True
     with pytest.raises(ValueError, match="Extra inputs are not permitted"):
         EnvironmentManifest.from_dict(compat_payload)
-    assert EnvironmentManifest.from_dict(compat_payload, strict=False) == m1
 
     rejected_payload = m1.to_dict()
     rejected_payload["fields"][0]["unknown_extra_attr"] = False
@@ -588,20 +587,6 @@ def test_from_model_refuses_a_field_with_two_environment_names() -> None:
     assert field.env == "ONLY_TOKEN"
 
 
-def test_offline_validation_rejects_retired_env_names() -> None:
-    for env_name in ("APP_ENV", "IMAGE_TAG", "SERVICE_NAME"):
-        manifest = EnvironmentManifest.from_dict(
-            {
-                "source": "retired-test",
-                "fields": [{"field": "x", "env": env_name, "required": False}],
-            }
-        )
-        errors = manifest.validate_offline()
-        assert any("retired environment variable name" in err for err in errors), (env_name, errors)
-        with pytest.raises(ValueError, match="retired environment variable name"):
-            assert_env(manifest, {})
-
-
 def test_from_model_include_shared_env_excludes_sensitive_and_validates_groups() -> None:
     class _Svc(BaseModel):
         otel_service_name: str = Field(default="svc", alias="OTEL_SERVICE_NAME")
@@ -786,8 +771,7 @@ def test_required_in_and_tolerant_read_strict_author(
         {"BASE_VAR": "ok", "ENVIRONMENT": "prod", "PROD_SECRET": "top-secret-val"},
     )
 
-    # Invariant 1: a read is strict by default (`from_dict`, `from_file`, `assert_env` of a path);
-    # `strict=False` is the read of a manifest that another repository wrote with another SDK.
+    # Every read (`from_dict`, `from_file`, `assert_env` of a path) rejects unknown keys.
     future_payload = manifest.to_dict()
     future_payload["future_attr"] = "x"
     future_payload["fields"][0]["future_attr"] = "x"
@@ -799,8 +783,6 @@ def test_required_in_and_tolerant_read_strict_author(
         EnvironmentManifest.from_file(future_file)
     with pytest.raises(ValueError, match="future_attr"):
         assert_env(future_file, {"BASE_VAR": "ok"}, tier="local_dev")
-    assert EnvironmentManifest.from_dict(future_payload, strict=False) == manifest
-    assert EnvironmentManifest.from_file(future_file, strict=False) == manifest
 
     # Authoring CLI (`config check`) rejects extra fields with exit 1.
     repo_root = Path(__file__).resolve().parents[1]
