@@ -329,23 +329,25 @@ _SQL_STRING_LIT_RE = re.compile(r"('(?:''|[^'])*')")
 _PG_CAST_RE = re.compile(
     r"::\s*(?:"
     r"character\s+varying|double\s+precision|"
-    r"timestamp\s+with(?:out)?\s+time\s+zone|time\s+with(?:out)?\s+time\s+zone|"
-    r"[a-z_][a-z0-9_.]*(?:\s*\[\s*\])*"
-    r")"
+    r"timestamp(?:\s*\([^)]*\))?\s+with(?:out)?\s+time\s+zone|"
+    r"time(?:\s*\([^)]*\))?\s+with(?:out)?\s+time\s+zone|"
+    r"[a-z_][a-z0-9_.]*"
+    r")(?:\s*\([^)]*\))?(?:\s*\[\s*\])*"
 )
+_LIT_TOKEN = r"\x00lit\d+\x00"
+_LIT_TOKEN_RE = re.compile(r"\x00lit(\d+)\x00")
 _ANY_ARRAY_RE = re.compile(
     r"([a-z_][a-z0-9_.]*)\s*=\s*any\s*\(\s*"
-    r"(?:\(\s*array\s*\[((?:'(?:''|[^'])*'|[^\]])+)\]\s*\)"
-    r"|array\s*\[((?:'(?:''|[^'])*'|[^\]])+)\])"
+    r"(?:\(\s*array\s*\[([^\]']+)\]\s*\)|array\s*\[([^\]']+)\])"
     r"\s*\)"
 )
 _WRAPPED_ATOM_RE = re.compile(
-    r"(?<![a-z0-9_])\(\s*(-?\d+(?:\.\d+)?|'(?:''|[^'])*'|[a-z_][a-z0-9_.]*)\s*\)"
+    rf"(?<![a-z0-9_])\(\s*(-?\d+(?:\.\d+)?|{_LIT_TOKEN}|[a-z_][a-z0-9_.]*)\s*\)"
 )
 _WRAPPED_CMP_RE = re.compile(
-    r"(?<![a-z0-9_])\(\s*"
-    r"([a-z_][a-z0-9_.]*\s*(?:>=|<=|<>|!=|=|>|<)\s*(?:'(?:''|[^'])*'|-?\d+(?:\.\d+)?|true|false|null))"
-    r"\s*\)"
+    rf"(?<![a-z0-9_])\(\s*"
+    rf"([a-z_][a-z0-9_.]*\s*(?:>=|<=|<>|!=|=|>|<)\s*(?:{_LIT_TOKEN}|-?\d+(?:\.\d+)?|true|false|null))"
+    rf"\s*\)"
 )
 
 _PG_DIALECT_CACHE: list[Any] = []
@@ -511,15 +513,19 @@ def _strip_outer_parens(expr: str) -> str:
 def _normalize_sql_expr(raw: str, *, table_name: str = "") -> str:
     """Normalize a CHECK or index expression while preserving single-quoted string literals."""
     table_prefix_re = re.compile(rf"\b{re.escape(table_name.lower())}\.") if table_name else None
-    parts = _SQL_STRING_LIT_RE.split(raw.strip())
-    for idx in range(0, len(parts), 2):
-        chunk = parts[idx].lower()
-        chunk = re.sub(r'"([a-z_][a-z0-9_]*)"', r"\1", chunk)
-        chunk = _PG_CAST_RE.sub("", chunk)
-        if table_prefix_re is not None:
-            chunk = table_prefix_re.sub("", chunk)
-        parts[idx] = chunk
-    text = " ".join("".join(parts).split())
+    literals: list[str] = []
+
+    def _stash_literal(match: re.Match[str]) -> str:
+        token = f"\x00lit{len(literals)}\x00"
+        literals.append(match.group(0))
+        return token
+
+    text = _SQL_STRING_LIT_RE.sub(_stash_literal, raw.strip()).lower()
+    text = re.sub(r'"([a-z_][a-z0-9_]*)"', r"\1", text)
+    text = _PG_CAST_RE.sub("", text)
+    if table_prefix_re is not None:
+        text = table_prefix_re.sub("", text)
+    text = " ".join(text.split())
     text = re.sub(r"\Acheck\s+", "", text)
     for _ in range(4):
         prev = text
@@ -531,17 +537,22 @@ def _normalize_sql_expr(raw: str, *, table_name: str = "") -> str:
         )
         if text == prev:
             break
-    return " ".join(text.split())
+    text = " ".join(text.split())
+    return _LIT_TOKEN_RE.sub(lambda m: literals[int(m.group(1))], text)
 
 
-def _is_pg_auto_not_null_check(table_name: str, con_name: str, definition: str) -> bool:
-    """Return True for a PostgreSQL auto-generated ``<table>_<col>_not_null`` CHECK."""
+def _is_pg_auto_not_null_check(
+    table_name: str, con_name: str, definition: str, *, nullable_columns: Collection[str] = ()
+) -> bool:
+    """Return True for a PostgreSQL auto-generated ``<table>_<col>_not_null`` CHECK
+    on a column that is already non-nullable in the older metadata.
+    """
     prefix = f"{table_name}_"
     suffix = "_not_null"
     if not (con_name.startswith(prefix) and con_name.endswith(suffix)):
         return False
     col_name = con_name[len(prefix) : -len(suffix)]
-    if not col_name:
+    if not col_name or col_name.lower() in {c.lower() for c in nullable_columns}:
         return False
     return (
         _normalize_sql_expr(definition, table_name=table_name) == f"{col_name.lower()} is not null"
@@ -621,12 +632,13 @@ def _extract_metadata_compat(
                     if norm:
                         checks.add(norm)
 
+        table_col_ids = {id(col) for col in table.columns}
         for index in getattr(table, "indexes", ()):
             if not getattr(index, "unique", False):
                 continue
             exprs: set[str] = set()
             for expr in getattr(index, "expressions", ()):
-                if hasattr(expr, "name") and expr.name:
+                if id(expr) in table_col_ids and getattr(expr, "name", None):
                     exprs.add(str(expr.name).lower())
                 else:
                     exprs.add(
@@ -1465,7 +1477,9 @@ def check_schema(
                         f"({', '.join(key_exprs)}){where_desc}"
                     )
             for con_name, definition in live_checks.get(table_key, ()):
-                if _is_pg_auto_not_null_check(table_name, con_name, definition):
+                if _is_pg_auto_not_null_check(
+                    table_name, con_name, definition, nullable_columns=compat.nullable_columns
+                ):
                     continue
                 if _normalize_sql_expr(definition, table_name=table_name) not in compat.checks:
                     extra_breaks_code.append(
