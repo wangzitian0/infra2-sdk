@@ -4295,10 +4295,10 @@ def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
                 "from sqlalchemy import (",
                 "    BigInteger, Boolean, CheckConstraint, Column, DateTime,",
                 "    Enum, Index, Integer, MetaData, Numeric, String, Table, Text,",
-                "    UniqueConstraint,",
+                "    UniqueConstraint, func,",
                 ")",
                 "METADATA = MetaData()",
-                "Table(",
+                "ITEMS = Table(",
                 "    'items',",
                 "    METADATA,",
                 "    Column('id', Integer, primary_key=True),",
@@ -4313,12 +4313,17 @@ def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
                 "    Column('slug', String(32), unique=True, nullable=False),",
                 "    Column('email', String(255), unique=True, index=True, nullable=True),",
                 "    Column('status', Enum('Open', 'Closed', name='item_status'), nullable=False),",
+                "    Column('role_tag', String(32), nullable=True),",
                 "    Column('price', Integer, nullable=False),",
                 "    UniqueConstraint('code', 'short_code', name='uq_items_codes'),",
                 "    CheckConstraint('price >= 0', name='ck_items_price'),",
                 "    CheckConstraint(\"status IN ('Open', 'Closed')\", name='ck_items_status'),",
+                "    CheckConstraint(",
+                "        \"role_tag IN ('a  b', '(admin)')\", name='ck_items_role_tag'",
+                "    ),",
                 "    Index('ix_items_active_price', 'price'),",
                 ")",
+                "Index('ix_items_lower_title', func.lower(ITEMS.c.title), unique=True)",
             ]
         ),
         encoding="utf-8",
@@ -4338,6 +4343,7 @@ def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
         ("public", "items", "slug", "character varying(32)", True, False),
         ("public", "items", "email", "character varying(255)", False, False),
         ("public", "items", "status", "public.item_status", True, False),
+        ("public", "items", "role_tag", "character varying(32)", False, False),
         ("public", "items", "price", "int4", True, False),
     ]
     # Constraints declared by the older metadata itself (with auto-generated PG names).
@@ -4360,9 +4366,17 @@ def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
             "CREATE UNIQUE INDEX auto_ix_email_uniq ON public.items USING btree (email)",
             "",
         ),
+        (
+            "public",
+            "items",
+            "auto_ix_lower_title",
+            ("lower((title)::text)",),
+            "CREATE UNIQUE INDEX auto_ix_lower_title ON public.items (lower((title)::text))",
+            "",
+        ),
     ]
     base_checks = [
-        ("public", "items", "items_price_ck", "CHECK ((price >= (0)::numeric))"),
+        ("public", "items", "items_price_ck", "CHECK ((price >= (0)::numeric(10, 2)))"),
         (
             "public",
             "items",
@@ -4370,7 +4384,13 @@ def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
             "CHECK (((status)::text = ANY "
             "(ARRAY[('Open'::character varying)::text, ('Closed'::character varying)::text])))",
         ),
-        # PG auto-generated NOT NULL check constraint must be ignored.
+        (
+            "public",
+            "items",
+            "items_role_tag_ck",
+            "CHECK (((role_tag)::text = ANY (ARRAY['a  b'::text, '(admin)'::text])))",
+        ),
+        # PG auto-generated NOT NULL check constraint on non-nullable column must be ignored.
         ("public", "items", "items_title_not_null", "CHECK ((title IS NOT NULL))"),
     ]
 
@@ -4492,13 +4512,28 @@ def test_start_schema_blocks_write_refusing_drift_and_allows_compatible_changes(
         rc, _, err = run_case(unique_indexes=[*base_unique_indexes, idx_row])
         assert rc == 1 and idx_row[2] in err and "public.items" in err
 
-    # 6. New CHECK constraint added on an older table (including custom *_not_null).
+    # 6. New CHECK constraint added on an older table (including custom *_not_null,
+    # PG-named <table>_<col>_not_null on a NULLABLE column, and altered literal whitespace/parens).
     for chk_row in (
         ("public", "items", "ck_items_title_len", "CHECK ((char_length(title) >= 5))"),
         ("public", "items", "ck_items_note_not_null", "CHECK ((note IS NOT NULL))"),
+        ("public", "items", "items_note_not_null", "CHECK ((note IS NOT NULL))"),
+        (
+            "public",
+            "items",
+            "items_role_tag_ws_ck",
+            "CHECK (((role_tag)::text = ANY (ARRAY['a b'::text, 'admin'::text])))",
+        ),
     ):
         rc, _, err = run_case(checks=[*base_checks, chk_row])
         assert rc == 1 and chk_row[2] in err and "public.items" in err
+
+    # ReDoS regression: unclosed ARRAY[...] literal must fail fast (< 50 ms).
+    redos_expr = "x = any(array[" + "'a'" * 30
+    started = time.perf_counter()
+    rc, _, err = run_case(checks=[*base_checks, ("public", "items", "ck_redos", redos_expr)])
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    assert rc == 1 and "ck_redos" in err and elapsed_ms < 50.0, f"elapsed={elapsed_ms:.1f}ms"
 
     # --- 4 ALLOWED COUNTER-EXAMPLES ---
 
