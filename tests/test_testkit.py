@@ -74,6 +74,25 @@ def test_openpanel_takes_the_event_of_the_sdk_and_refuses_a_broken_one() -> None
         assert paths == ["/track", "/track", "/events", "/track", "/track"]
         assert get(f"{url}/healthcheck") == {"ok": True}
 
+        local = {"Origin": "http://localhost:3000"}
+        opt_req = urllib.request.Request(f"{url}/track", method="OPTIONS", headers=local)
+        with urllib.request.urlopen(opt_req, timeout=10) as resp:
+            assert resp.status == 204
+            assert resp.headers.get("Access-Control-Allow-Origin") == "http://localhost:3000"
+        evil_req = urllib.request.Request(
+            f"{url}/track", method="OPTIONS", headers={"Origin": "https://evil.example"}
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(evil_req, timeout=10)
+        assert exc.value.code == 404
+        assert exc.value.headers.get("Access-Control-Allow-Origin") is None
+
+    with receiver("otlp") as otlp_url:
+        req = urllib.request.Request(f"{otlp_url}/signals", headers={"Origin": "http://localhost:3000"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Access-Control-Allow-Origin") is None
+
 
 class Summary(BaseModel):
     headline: str

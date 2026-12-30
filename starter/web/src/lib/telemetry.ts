@@ -1,15 +1,30 @@
 // Shared, framework-free helpers for browser telemetry and runtime CSP.
 // Uses erasable TypeScript syntax so Node's native test runner can import it directly.
 
+const IPV6_HOSTNAME = /^\[[0-9a-fA-F:.]+\]$/;
+const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+function isValidHostname(hostname: string): boolean {
+  if (!hostname) return false;
+  if (IPV6_HOSTNAME.test(hostname)) return hostname.includes(":");
+  if (hostname.length > 253) return false;
+  const labels = hostname.split(".");
+  if (labels.some((label) => !DNS_LABEL.test(label))) return false;
+  if (labels.length === 4 && labels.every((label) => /^\d+$/.test(label))) {
+    return labels.every((label) => Number(label) <= 255);
+  }
+  return true;
+}
+
 export function normalizeHttpUrl(raw: string | undefined): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) return null;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     if (parsed.username || parsed.password) return null;
-    if (parsed.search || parsed.hash) return null;
+    if (!isValidHostname(parsed.hostname)) return null;
     return parsed.toString().replace(/\/+$/, "");
   } catch {
     return null;

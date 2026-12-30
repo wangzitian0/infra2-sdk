@@ -312,7 +312,7 @@ def _serve(
     client_id = os.environ.get("TESTKIT_OPENPANEL_CLIENT_ID", "testkit-client")
     post = partial(_openpanel, client_id) if kind == "openpanel" else None
 
-    _local_origin = re.compile(r"^http://(127\.0\.0\.1|localhost)(:\d+)?$")
+    _local_origin = re.compile(r"^http://(127\.0\.0\.1|localhost)(:\d+)?\Z")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args: object) -> None:
@@ -324,7 +324,7 @@ def _serve(
 
         def _send(self, status: int, content_type: str, payload: bytes) -> None:
             self.send_response(status)
-            if (origin := self._cors_origin()) is not None:
+            if kind == "openpanel" and (origin := self._cors_origin()) is not None:
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
             self.send_header("Content-Type", content_type)

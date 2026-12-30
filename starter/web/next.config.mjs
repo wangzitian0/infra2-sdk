@@ -11,7 +11,15 @@ const nextConfig = {
   output: "standalone",
   images: { unoptimized: true },
   poweredByHeader: false,
-  headers: async () => [{ source: "/:path*", headers }],
+  headers: async () => [
+    { source: "/:path*", headers },
+    {
+      source: "/api/:path*",
+      headers: [
+        { key: "Content-Security-Policy", value: "default-src 'none'; frame-ancestors 'none'" },
+      ],
+    },
+  ],
 };
 
 export default nextConfig;
