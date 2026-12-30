@@ -49,8 +49,10 @@ Canonical `ENVIRONMENT` values accepted by `resolve_tier`:
 - Local / CI: `local_dev`, `local_test`, `github_ci`
 - Deployed: `preview`, `staging`, `production`
 
-A platform maps its own slot or branch names to `preview` before passing `ENVIRONMENT` to the App;
-the SDK rejects slot-specific aliases such as `branch-x`, `commit-<sha>`, `tag-v*`, or `canary`.
+A platform maps its own slot names to `preview` before passing `ENVIRONMENT` to the App; the SDK
+rejects `commit-<sha>`, `tag-v*`, `canary`, `preview/*`, and `pr-*`, and temporarily accepts
+`branch-<slug>` / `branch_<slug>` as `preview` (normalized to `"preview"` by `environment_name`)
+until platforms stop sending branch slot names.
 
 Browser-only OpenTelemetry variables live in the separate `browser_telemetry` group
 (`NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT`, `NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT`,

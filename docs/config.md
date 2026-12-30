@@ -13,7 +13,7 @@ keeps generated/handwritten manifests synchronized. No extra is needed.
 | `assert_env(manifest, environ=None, *, tier=None, exclude_envs=())` | Validates the manifest, registers every declared variable for redaction, and enforces `required` + `required_in` (fail-closed if an excluded env is unknown) |
 | `RuntimeEnvKey` | Enum of the 39 canonical variables that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
 | `EnvironmentTier` | `local_dev`, `local_test`, `github_ci`, `preview`, `staging`, `production` |
-| `resolve_tier(value)` | Canonicalizes a raw `ENVIRONMENT` string: `prod` → `production`, `dev` → `local_dev`, `canary` / `branch-x` → `preview` |
+| `resolve_tier(value)` | Canonicalizes a raw `ENVIRONMENT` string: `prod` → `production`, `dev` → `local_dev`, `branch-<slug>` / `branch_<slug>` → `preview` (rejects `canary`, `commit-*`, `tag-v*`, `preview/*`, `pr-*`) |
 
 The 39 shared variables are declared in [`src/infra2_sdk/data/shared_env.yaml`](../src/infra2_sdk/data/shared_env.yaml) across 5 groups:
 `runtime_identity` (9), `telemetry` (11), `analytics` (4), `storage` (9), and `llm` (6).
