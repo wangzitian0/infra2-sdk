@@ -466,6 +466,40 @@ def create_llm_agent(
     )
 
 
+def _require_text_output_schema(agent: Any, run_output_type: Any) -> None:
+    from pydantic_ai.exceptions import UserError
+
+    if hasattr(agent, "_prepare_output_schema"):
+        schema = agent._prepare_output_schema(run_output_type)
+    else:
+        from pydantic_ai._output import OutputSchema
+
+        effective = agent.output_type if run_output_type is None else run_output_type
+        schema = OutputSchema.build(effective)
+    if schema.mode != "text":
+        raise UserError("stream_text() can only be used with text responses")
+
+
+def _stream_output_guard() -> Any:
+    from pydantic import ValidationError
+    from pydantic_ai import capabilities as native
+    from pydantic_ai.exceptions import ModelRetry, ToolRetryError, UnexpectedModelBehavior
+
+    class _StreamOutputGuard(native.AbstractCapability):  # type: ignore[misc]
+        async def wrap_output_process(
+            self, _ctx: Any, *, output_context: Any, output: Any, handler: Any
+        ) -> Any:
+            try:
+                return await handler(output)
+            except (ModelRetry, ToolRetryError, ValidationError) as error:
+                raise UnexpectedModelBehavior(
+                    "Output validation failed during streaming, and retries are not supported "
+                    "in `stream_text()`"
+                ) from error
+
+    return _StreamOutputGuard()
+
+
 async def stream_text(
     agent: Any,
     user_prompt: Any,
@@ -478,14 +512,24 @@ async def stream_text(
     """Stream each text delta of an agent across tool calls when it arrives.
 
     Uses ``agent.run_stream_events`` so text emitted before a tool call does not end the
-    stream before the follow-up answer. When ``part_separator`` is non-empty, it is prepended
-    to the first non-empty text of each later text part. One task owns the run, so another
-    task can read or close this iterator, as a web framework does. A failure of the run is
-    raised unchanged.
+    stream before the follow-up answer. Only text output schemas are supported: a structured
+    ``output_type`` raises ``UserError``. If an output validator or ``TextOutput`` processor
+    rejects streamed text, ``UnexpectedModelBehavior`` is raised instead of retrying and
+    appending replacement text. When ``part_separator`` is non-empty, it is prepended to the
+    first non-empty text of each later text part. One task owns the run, so another task can
+    read or close this iterator, as a web framework does. A failure of the run is raised
+    unchanged.
     """
+    _require_text_output_schema(agent, run_kwargs.get("output_type"))
     queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=1)
     if usage_limits is not None:
         run_kwargs["usage_limits"] = usage_limits
+    run_capabilities = run_kwargs.get("capabilities")
+    run_kwargs["capabilities"] = (
+        (*run_capabilities, _stream_output_guard())
+        if run_capabilities is not None
+        else (_stream_output_guard(),)
+    )
 
     async def _produce() -> None:
         try:
