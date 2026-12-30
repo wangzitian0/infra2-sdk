@@ -1267,8 +1267,11 @@ def test_bearer_is_exempt_from_same_origin_while_cookie_stays_protected(stores: 
         evil = {"Origin": "https://evil.example"}
         cross_site = {"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}
 
-        # Bearer login itself works cross-origin (never uses cookies).
-        token = _bearer_login(bearer_client, headers=evil).json()["access_token"]
+        # Non-browser bearer login succeeds without Origin/Sec-Fetch-Site.
+        # Cross-site browser login without Bearer header is refused with 403.
+        assert _bearer_login(bearer_client, headers=evil).status_code == 403
+        assert _bearer_login(bearer_client, headers=cross_site).status_code == 403
+        token = _bearer_login(bearer_client).json()["access_token"]
         for origin_headers in (evil, cross_site):
             bearer = {"Authorization": f"Bearer {token}", **origin_headers}
             assert bearer_client.post("/api/private", headers=bearer).status_code == 200
@@ -2017,3 +2020,228 @@ def test_bcrypt_password_over_72_bytes_returns_400_not_500(stores: Stores) -> No
         stores.rows("UPDATE users SET hashed_password = '!unusable'")
         unusable = _login(client, password="correct-horse-battery-staple")
         assert unusable.status_code == 400
+
+
+def _run_operator(
+    monkeypatch: pytest.MonkeyPatch, auth: Auth, action: str, email: str, password: str = ""
+) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "OPERATED_AUTH_FIX", auth, raising=False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(password + "\n"))
+    monkeypatch.setattr(
+        sys, "argv", ["auth", f"{__name__}:OPERATED_AUTH_FIX", action, "--email", email]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        runpy.run_module("infra2_sdk.auth", run_name="__main__")
+
+
+def test_outsider_wrong_sign_ins_do_not_lock_signed_in_actions(stores: Stores) -> None:
+    """#611: 30 wrong passwords across 3 IPs block new sign-ins, not signed-in confirmations."""
+    _enable_api_keys_table(stores)
+    app, _auth_obj = _api_key_app(
+        stores,
+        login_limit="10/5minutes",
+        account_login_limit="30/5minutes",
+        client_address=lambda r: r.headers.get("x-caller", "victim"),
+    )
+    with _browser(app) as victim, _browser(app) as attacker:
+        victim.headers["x-caller"] = "victim"
+        assert _register(victim).status_code == 201
+        assert _login(victim).status_code == 204
+
+        for ip_idx in range(3):
+            attacker.headers["x-caller"] = f"203.0.113.{ip_idx}"
+            for _ in range(10):
+                assert _login(attacker, password="wrong horse").status_code == 400
+
+        # New sign-ins for this account hit the per-account cap.
+        assert _login(victim).status_code == 429
+
+        # Already signed-in actions use the separate confirm bucket and still succeed.
+        assert _create_key(victim).status_code == 201
+        assert _change(victim, ACCOUNT["password"], "a longer secret").status_code == 204
+        assert _delete(victim, password="a longer secret").status_code == 204
+
+
+def test_cross_site_bearer_login_is_refused_and_uncounted(stores: Stores) -> None:
+    """#611: cross-site POST /bearer/login returns 403 before counting against rate limits."""
+    app = _app(stores, login_limit="2/minute", account_login_limit="2/minute")
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+        for bad_headers in (
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Origin": "https://evil.example"},
+            {"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"},
+        ):
+            resp = _bearer_login(client, password="wrong horse", headers=bad_headers)
+            assert resp.status_code == 403
+
+        # None of the refused cross-site attempts were counted.
+        assert _bearer_login(client, password="wrong horse").status_code == 400
+        assert _bearer_login(client, password="wrong horse").status_code == 400
+        assert _bearer_login(client, password="wrong horse").status_code == 429
+
+    # Valid non-browser login and cross-site Bearer logout still work on a fresh prefix.
+    app2 = _app(stores)
+    with _browser(app2) as client:
+        client.cookies.clear()
+        token = _bearer_login(client).json()["access_token"]
+        assert (
+            client.post(
+                "/api/users/bearer/logout",
+                headers={"Authorization": f"Bearer {token}", "Sec-Fetch-Site": "cross-site"},
+            ).status_code
+            == 204
+        )
+
+
+def test_account_login_limit_none_disables_per_account_cap(stores: Stores) -> None:
+    """#611: passing account_login_limit=None disables the cross-address per-account cap."""
+    app = _app(
+        stores,
+        login_limit="2/minute",
+        account_login_limit=None,
+        client_address=lambda r: r.headers.get("x-caller", ""),
+    )
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+        for ip_idx in range(10):
+            resp = client.post(
+                "/api/users/login",
+                data={"username": ACCOUNT["email"], "password": "wrong horse"},
+                headers={"X-Caller": f"198.51.100.{ip_idx}"},
+            )
+            assert resp.status_code == 400
+        ok = client.post(
+            "/api/users/login",
+            data={"username": ACCOUNT["email"], "password": ACCOUNT["password"]},
+            headers={"X-Caller": "198.51.100.99"},
+        )
+        assert ok.status_code == 204
+
+
+def test_api_keys_enabled_before_migration_allows_logout_all_password_change_and_disable(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#612: api_keys=True without api_keys table still ends sessions and disables accounts."""
+    caplog.set_level(logging.WARNING, logger="infra2_sdk.auth")
+    app, auth = _api_key_app(stores)  # Intentionally do NOT create api_keys table.
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+        assert _login(client).status_code == 204
+
+        assert client.post("/api/users/logout-all").status_code == 204
+        assert client.get("/api/private").status_code == 401
+
+        assert _login(client).status_code == 204
+        assert _change(client, ACCOUNT["password"], "a longer secret").status_code == 204
+        assert _login(client, password="a longer secret").status_code == 204
+
+        _run_operator(monkeypatch, auth, "disable", ACCOUNT["email"])
+        assert client.get("/api/private").status_code == 401
+        assert _login(client, password="a longer secret").status_code == 400
+
+        _run_operator(monkeypatch, auth, "enable", ACCOUNT["email"])
+        assert _login(client, password="a longer secret").status_code == 204
+
+    assert "api_keys table missing" in caplog.text
+
+
+def test_pg_42p01_is_tolerated_only_for_missing_api_keys_table(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#612: PG 42P01 on logout-all is tolerated for api_keys only; other tables still raise."""
+    app, _auth_obj = _api_key_app(stores)
+    real_execute = sqlalchemy.ext.asyncio.AsyncSession.execute
+    relation = 'relation "public.api_keys" does not exist'
+
+    async def fail_update_api_keys(self: Any, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+        if "UPDATE api_keys" in str(stmt):
+            raise sqlalchemy.exc.ProgrammingError(
+                str(stmt), {}, psycopg.errors.UndefinedTable(relation)
+            )
+        return await real_execute(self, stmt, *args, **kwargs)
+
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+        assert _login(client).status_code == 204
+        monkeypatch.setattr(sqlalchemy.ext.asyncio.AsyncSession, "execute", fail_update_api_keys)
+
+        assert client.post("/api/users/logout-all").status_code == 204
+        assert client.get("/api/private").status_code == 401
+
+        assert _login(client).status_code == 204
+        relation = 'relation "public.other_table" does not exist'
+        with pytest.raises(sqlalchemy.exc.ProgrammingError, match="other_table"):
+            client.post("/api/users/logout-all")
+
+
+def test_api_key_created_during_operator_disable_does_not_survive_enable(
+    stores: Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#612: with the race window held open, no key minted during disable works after enable."""
+    import secrets
+
+    _enable_api_keys_table(stores)
+    app, auth = _api_key_app(stores)
+    real_token = secrets.token_urlsafe
+    minted: list[str] = []
+
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+        assert _login(client).status_code == 204
+
+        def disable_during_create(nbytes: int = 32) -> str:
+            token = real_token(nbytes)
+            minted.append(f"i2k_{token}")
+            errors: list[BaseException] = []
+
+            def run_disable() -> None:
+                try:
+                    _run_operator(monkeypatch, auth, "disable", ACCOUNT["email"])
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    errors.append(exc)
+
+            worker = threading.Thread(target=run_disable)
+            worker.start()
+            worker.join(timeout=10)
+            assert not worker.is_alive() and not errors, errors
+            return token
+
+        monkeypatch.setattr(secrets, "token_urlsafe", disable_during_create)
+        assert _create_key(client).status_code == 401
+        monkeypatch.setattr(secrets, "token_urlsafe", real_token)
+
+        _run_operator(monkeypatch, auth, "enable", ACCOUNT["email"])
+        assert stores.rows("SELECT count(*) FROM api_keys") == [(0,)]
+        assert minted
+        assert (
+            client.get(
+                "/api/key-only", headers={"Authorization": f"Bearer {minted[0]}"}
+            ).status_code
+            == 401
+        )
+
+
+def test_api_key_far_expires_at_returns_422_and_stores_no_row(stores: Stores) -> None:
+    """#613: out-of-range expires_at returns 422 before writing any row; normal expiry works."""
+    _enable_api_keys_table(stores)
+    app, _auth_obj = _api_key_app(stores)
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+        assert _login(client).status_code == 204
+
+        for bad_expiry in (
+            "9999-12-31T23:59:59-01:00",
+            "0001-01-01T00:00:00+02:00",
+            "1969-12-31T23:59:59Z",
+        ):
+            resp = _create_key(client, expires_at=bad_expiry)
+            assert resp.status_code == 422, (bad_expiry, resp.text)
+        assert stores.rows("SELECT count(*) FROM api_keys") == [(0,)]
+
+        ok = _create_key(client, expires_at="2099-01-01T00:00:00Z")
+        assert ok.status_code == 201, ok.text
+        listed = client.get("/api/users/api-keys")
+        assert listed.status_code == 200
+        assert len(listed.json()) == 1

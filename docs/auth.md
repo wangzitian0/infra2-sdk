@@ -39,7 +39,7 @@ avatar (the App adds its own column).
 | `cookie_name` | `session` | the session cookie |
 | `registration` | `open` | who may sign up: `open` anyone; `first` only while there is no account; `closed` nobody, and there is no `/register` |
 | `login_limit` | `10/5minutes` | attempts for one email from one client address; one rate |
-| `account_login_limit` | `30/5minutes` | attempts for one email across all client addresses; one rate |
+| `account_login_limit` | `30/5minutes` | attempts for one email across all client addresses; one rate, or `None` to turn the per-account cap off |
 | `register_limit` | `20/hour` | sign-ups from one client address; one rate |
 | `client_address` | the peer of the connection | a function of the request that names the caller |
 | `hooks` | none | a class with methods of the library's `UserManager` |
@@ -148,12 +148,38 @@ logged.
   `same_origin` checks.
 - **Session-only management:** `POST /api-keys`, `GET /api-keys`, and `DELETE /api-keys/{key_id}`
   require a cookie or bearer session. Calling any of them with `Authorization: Bearer i2k_...`
-  returns 403. Creating a key requires the current `password` and counts against `login_limit` and
-  `account_login_limit`.
+  returns 403. Creating a key requires the current `password` (counted in the signed-in user's
+  `confirm` bucket using `login_limit`, independent of `account_login_limit`). Out-of-range
+  `expires_at` values (outside `1970-01-01T00:00:00Z` through `9999-12-31T23:59:59.999999Z` in UTC)
+  are rejected with 422 before any row is stored.
 - **Automatic revocation:** every act that ends all sessions revokes every active key of the
   account: `POST /me/password`, password reset, `POST /logout-all`, operator `disable` and
   `password`, and `DELETE /me` (`ON DELETE CASCADE`). Keys of a disabled user are also refused
-  with 401 independently.
+  with 401 independently. If `api_keys=True` is deployed before the `api_keys` migration has run,
+  `POST /logout-all`, password changes/resets, and operator `disable` log a warning and still end
+  sessions or disable the account (using a savepoint).
+
+```python
+from fastapi import Depends, FastAPI
+from infra2_sdk.auth import Auth
+from infra2_sdk.storage import Postgres
+
+db = Postgres.from_env()
+auth = Auth(
+    postgres=lambda: db,
+    redis_url=lambda: settings().redis_url,
+    key_prefix=lambda: "app:auth:",
+    api_keys=True,
+)
+app = FastAPI()
+app.include_router(auth.router, prefix="/api/users")
+
+
+@app.get("/api/export")
+def export_data(principal=Depends(auth.current_api_key)) -> dict[str, str | None]:
+    # Enforce scope in the App; the SDK treats it as opaque metadata.
+    return {"owner": str(principal.user.id), "key": principal.name, "scope": principal.scope}
+```
 
 ## Limits on attempts
 
@@ -161,12 +187,21 @@ A sliding window in Redis (the [`limits`](https://limits.readthedocs.io/) packag
 replicas. An attempt is counted before the password is read, so guesses sent at once count too.
 The right password of an account that is not disabled clears the count of that email and caller,
 as well as the per-account count.
-The password that a change or a deletion asks for counts as a sign-in. The email is lowered as the
-database does for its lookup, so each spelling that finds an account shares its count. A key holds
-a digest of the email and the address, not the values. `account_login_limit` adds a second, higher
-per-account cap independent of caller address (checked after `login_limit`, so one noisy caller
-cannot spend the account-wide budget past `login_limit` while rotating client addresses still hit
-`account_login_limit`).
+The password that a change, a deletion, or API key creation asks for is counted in a separate
+per-user confirmation bucket (`confirm`, using `login_limit`), so wrong sign-ins from other
+addresses cannot lock an already signed-in user out of `POST /me/password`, `DELETE /me`, or
+`POST /api-keys`. The email is lowered as the database does for its lookup, so each spelling that
+finds an account shares its count. A key holds a digest of the email and the address, not the
+values. `account_login_limit` adds a second, higher per-account cap independent of caller address
+(checked after `login_limit`, so one noisy caller cannot spend the account-wide budget past
+`login_limit` while rotating client addresses still hit `account_login_limit`).
+
+**Residual delay and turning off the per-account cap.** With the default
+`account_login_limit="30/5minutes"`, an outsider sending 30 wrong passwords across 3 or more client
+addresses can still delay **new sign-ins** to that email (`/login` and `/bearer/login`) for the
+rest of the window; already signed-in actions (`POST /me/password`, `DELETE /me`, `POST /api-keys`)
+stay unaffected. To disable the per-account cap and rely only on `login_limit` (per email and
+caller address), pass `account_login_limit=None` to `Auth(...)`.
 
 **Behind a proxy, name the caller.** The peer of the connection is then the proxy, so all callers
 share one address: someone else can use up the attempts for an email, and the sign-up limit counts
@@ -213,9 +248,12 @@ address at the proxy does.
   any other value (such as `cross-site`, `same-site`, or an unknown value) gets 403. Only when
   `Sec-Fetch-Site` is absent does the check fall back to comparing `Origin` against `Host` (a
   foreign `Origin` gets 403; an omitted `Origin` passes). Requests authenticated via
-  `Authorization: Bearer` (and `/bearer/login`, `/bearer/logout`) are exempt from this origin
-  check because they do not rely on ambient cookies; `/register`, `/login` and `/logout` always
-  enforce it. A reverse proxy in front of the App must keep `Sec-Fetch-Site`, `Cookie` and
+  `Authorization: Bearer` are exempt from this origin check because they do not rely on ambient
+  cookies; `/register`, `/login`, and `/logout` always enforce it, and `/bearer/login` and
+  `/bearer/logout` enforce it when no `Authorization: Bearer` header is present (so cross-site
+  browser posts to `/bearer/login` get 403 before any attempt is counted, while non-browser
+  clients omitting `Sec-Fetch-Site` and `Origin` still sign in). A reverse proxy in front of the
+  App must keep `Sec-Fetch-Site`, `Cookie` and
   `Authorization`, and must keep `Origin` and `Host` for clients that omit `Sec-Fetch-Site`.
   `X-Forwarded-Host` is **not** trusted.
 - A deleted or inactive account is refused at once, whatever its sessions.
@@ -229,7 +267,8 @@ address at the proxy does.
   Redis auth or command errors are not 503.
 - The logger `infra2_sdk.auth` writes `auth event=<name> user=<id or ->` with no email and no
   address: `registered`, `registration_refused`, `signed_in`, `sign_in_failed`, `login_limited`,
-  `login_account_limited`, `register_limited`, `password_changed`, `password_reset`,
+  `login_account_limited`, `confirm_failed`, `confirm_limited`, `register_limited`,
+  `password_changed`, `password_reset`,
   `signed_out_everywhere`, `account_deleted`, and the operator's `account_create`,
   `account_password`, `account_disable`, `account_enable`.
 
