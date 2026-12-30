@@ -39,6 +39,7 @@ avatar (the App adds its own column).
 | `cookie_name` | `session` | the session cookie |
 | `registration` | `open` | who may sign up: `open` anyone; `first` only while there is no account; `closed` nobody, and there is no `/register` |
 | `login_limit` | `10/5minutes` | attempts for one email from one client address; one rate |
+| `account_login_limit` | `30/5minutes` | attempts for one email across all client addresses; one rate |
 | `register_limit` | `20/hour` | sign-ups from one client address; one rate |
 | `client_address` | the peer of the connection | a function of the request that names the caller |
 | `hooks` | none | a class with methods of the library's `UserManager` |
@@ -73,14 +74,16 @@ App's job: put `owner_id = user.id` in the `WHERE` of each change.
 | `POST /register` | JSON `email`, `password`, `display_name` | 201 with the account; 400 for a used email or a weak password; 422 for a wrong field; 403 when `registration` is `first` and there is an account |
 | `POST /login` | form `username` (the email), `password` | 204 and the session cookie; 400 for either being wrong |
 | `POST /logout` | — | 204; the session of this cookie is gone |
-| `POST /logout-all` | — | 204; every session of the account is gone |
+| `POST /bearer/login` | form `username` (the email), `password` | 200 JSON `{"access_token", "token_type": "bearer"}` on the same Redis sessions; 400 for either being wrong |
+| `POST /bearer/logout` | `Authorization: Bearer <token>` | 204; the session of this token is gone (never accepts cookies) |
+| `POST /logout-all` | — | 204; every session (cookie and bearer) of the account is gone |
 | `GET /me` | — | the account |
 | `PATCH /me` | JSON `display_name`, nothing else | the account; 422 for any other field |
-| `POST /me/password` | JSON `old_password`, `new_password` | 204 and a new session cookie; every other session is gone; 400 for a wrong old password or a weak new one |
+| `POST /me/password` | JSON `old_password`, `new_password` | 204 and a new session cookie (or 200 with a new bearer token when called with `Bearer`); every other session is gone; 400 for a wrong old password or a weak new one |
 | `DELETE /me` | JSON `password` | 204; the account and its sessions are gone; 400 for a wrong password; 409 while a row of the App names the account |
 
-`/register`, `/login`, `/me/password` and `DELETE /me` answer 429 with `Retry-After` after too
-many attempts.
+`/register`, `/login`, `/bearer/login`, `/me/password` and `DELETE /me` answer 429 with
+`Retry-After` after too many attempts.
 
 A password is 8 to 128 characters and not the email. A `display_name` is 1 to 40 printable
 characters. No route makes a superuser, verifies an address or changes an email, and a new
@@ -113,10 +116,14 @@ stays, after `on_before_delete` has run.
 
 A sliding window in Redis (the [`limits`](https://limits.readthedocs.io/) package), one for all
 replicas. An attempt is counted before the password is read, so guesses sent at once count too.
-The right password of an account that is not disabled clears the count of that email and caller.
+The right password of an account that is not disabled clears the count of that email and caller,
+as well as the per-account count.
 The password that a change or a deletion asks for counts as a sign-in. The email is lowered as the
 database does for its lookup, so each spelling that finds an account shares its count. A key holds
-a digest of the email and the address, not the values.
+a digest of the email and the address, not the values. `account_login_limit` adds a second, higher
+per-account cap independent of caller address (checked after `login_limit`, so one noisy caller
+cannot spend the account-wide budget past `login_limit` while rotating client addresses still hit
+`account_login_limit`).
 
 **Behind a proxy, name the caller.** The peer of the connection is then the proxy, so all callers
 share one address: someone else can use up the attempts for an email, and the sign-up limit counts
@@ -145,21 +152,29 @@ address at the proxy does.
 ## Sessions and safety
 
 - A session is a random token in Redis, `<key_prefix>session:<token>` with the user's id and a
-  mark of the password it was opened with, for `session_seconds`. The cookie is `Secure`,
-  `HttpOnly` and `SameSite=Lax`, so a browser needs HTTPS (or `localhost`).
-- A new password ends every earlier session, however it was set, also one that was being opened
-  at that moment. So does a newer hash of the same password, which the library writes at a sign-in
-  after an upgrade strengthens its hashing. `<key_prefix>sessions:<user id>` lists the sessions of
-  an account, for the end of all of them without a new password.
+  mark of the password it was opened with, for `session_seconds`. The cookie backend sets a
+  `Secure`, `HttpOnly`, `SameSite=Lax` cookie, so a browser needs HTTPS (or `localhost`). The
+  bearer backend issues tokens on the same Redis session store under `/bearer/login` and
+  `/bearer/logout`.
+- When a request carries an `Authorization: Bearer ...` header (case-insensitive scheme), it is
+  authenticated exclusively against the bearer backend: an invalid, empty, duplicate, or revoked
+  bearer token answers 401 and **never** falls back to a session cookie.
+- A new password ends every earlier session (cookie and bearer), however it was set, also one that
+  was being opened at that moment. So does a newer hash of the same password, which the library
+  writes at a sign-in after an upgrade strengthens its hashing. `<key_prefix>sessions:<user id>`
+  lists the sessions of an account, for the end of all of them without a new password.
 - A password is written only over the one that was read: of two changes at once, one is refused.
-- A request that changes data (any method other than `GET`, `HEAD`, `OPTIONS`) on the account
-  routes or a route with `current_user` is checked like Go's `http.CrossOriginProtection`: when
-  `Sec-Fetch-Site` is present (case-insensitive, trimmed), `same-origin` and `none` pass and any
-  other value (such as `cross-site`, `same-site`, or an unknown value) gets 403. Only when
+- A cookie-backed request that changes data (any method other than `GET`, `HEAD`, `OPTIONS`) on
+  the account routes or a route with `current_user` is checked like Go's `http.CrossOriginProtection`:
+  when `Sec-Fetch-Site` is present (case-insensitive, trimmed), `same-origin` and `none` pass and
+  any other value (such as `cross-site`, `same-site`, or an unknown value) gets 403. Only when
   `Sec-Fetch-Site` is absent does the check fall back to comparing `Origin` against `Host` (a
-  foreign `Origin` gets 403; an omitted `Origin` passes). A reverse proxy in front of the App
-  must keep `Sec-Fetch-Site` and `Cookie`, and must keep `Origin` and `Host` for clients that
-  omit `Sec-Fetch-Site`. `X-Forwarded-Host` is **not** trusted.
+  foreign `Origin` gets 403; an omitted `Origin` passes). Requests authenticated via
+  `Authorization: Bearer` (and `/bearer/login`, `/bearer/logout`) are exempt from this origin
+  check because they do not rely on ambient cookies; `/register`, `/login` and `/logout` always
+  enforce it. A reverse proxy in front of the App must keep `Sec-Fetch-Site`, `Cookie` and
+  `Authorization`, and must keep `Origin` and `Host` for clients that omit `Sec-Fetch-Site`.
+  `X-Forwarded-Host` is **not** trusted.
 - A deleted or inactive account is refused at once, whatever its sessions.
 - Signing in again keeps the earlier sessions, so a person can use several browsers.
 - A password hash is slow on purpose. Registration, sign-in and a change of the password hash on
@@ -171,9 +186,9 @@ address at the proxy does.
   Redis auth or command errors are not 503.
 - The logger `infra2_sdk.auth` writes `auth event=<name> user=<id or ->` with no email and no
   address: `registered`, `registration_refused`, `signed_in`, `sign_in_failed`, `login_limited`,
-  `register_limited`, `password_changed`, `password_reset`, `signed_out_everywhere`,
-  `account_deleted`, and the operator's `account_create`, `account_password`, `account_disable`,
-  `account_enable`.
+  `login_account_limited`, `register_limited`, `password_changed`, `password_reset`,
+  `signed_out_everywhere`, `account_deleted`, and the operator's `account_create`,
+  `account_password`, `account_disable`, `account_enable`.
 
 ## Hooks and the other routers of the library
 

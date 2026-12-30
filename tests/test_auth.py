@@ -627,7 +627,14 @@ def test_two_first_accounts_at_once_make_one(stores, isolation) -> None:
 
 
 @pytest.mark.parametrize(
-    "options", [{"registration": "invite"}, {"login_limit": "often"}, {"register_limit": ""}]
+    "options",
+    [
+        {"registration": "invite"},
+        {"login_limit": "often"},
+        {"account_login_limit": "often"},
+        {"account_login_limit": "10/minute;20/day"},
+        {"register_limit": ""},
+    ],
 )
 def test_a_policy_that_means_nothing_is_refused_at_the_start(stores, options) -> None:
     with pytest.raises(ValueError):
@@ -1213,3 +1220,322 @@ def test_two_auth_instances_share_login_rate_limit_on_redis(stores: Stores) -> N
         refused = _login(client_b, password="wrong horse")
         assert refused.status_code == 429
         assert 0 < int(refused.headers["retry-after"]) <= 60
+
+
+def _bearer_login(
+    client: TestClient,
+    email: str = "ada@example.com",
+    password: str = "correct horse",
+    **kwargs: Any,
+) -> Any:
+    return client.post(
+        "/api/users/bearer/login", data={"username": email, "password": password}, **kwargs
+    )
+
+
+def test_bearer_login_authenticates_and_logout_revokes_on_shared_redis(stores: Stores) -> None:
+    with _browser(_app(stores)) as client:
+        assert _register(client).status_code == 201
+        signed_in = _bearer_login(client, email="ADA@example.com")
+        assert signed_in.status_code == 200, signed_in.text
+        assert "set-cookie" not in signed_in.headers
+        payload = signed_in.json()
+        token = payload["access_token"]
+        assert payload["token_type"] == "bearer" and token
+        assert len(stores.keys("session:")) == 1
+
+        headers = {"Authorization": f"bearer {token}"}  # case-insensitive scheme
+        assert client.get("/api/private", headers=headers).json() == {"name": "Ada"}
+        assert client.get("/api/users/me", headers=headers).json()["email"] == "ada@example.com"
+
+        # Cookie logout refuses bearer tokens; bearer logout refuses cookie sessions.
+        assert client.post("/api/users/logout", headers=headers).status_code == 401
+        assert client.post("/api/users/bearer/logout", headers=headers).status_code == 204
+        assert stores.keys("session") == []
+        assert client.get("/api/private", headers=headers).status_code == 401
+
+        _login(client)
+        assert client.post("/api/users/bearer/logout").status_code == 401
+        assert client.get("/api/private").status_code == 200
+
+
+def test_bearer_is_exempt_from_same_origin_while_cookie_stays_protected(stores: Stores) -> None:
+    with _browser(_app(stores)) as cookie_client, _browser(_app(stores)) as bearer_client:
+        assert _register(cookie_client).status_code == 201
+        assert _login(cookie_client).status_code == 204
+
+        evil = {"Origin": "https://evil.example"}
+        cross_site = {"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}
+
+        # Bearer login itself works cross-origin (never uses cookies).
+        token = _bearer_login(bearer_client, headers=evil).json()["access_token"]
+        for origin_headers in (evil, cross_site):
+            bearer = {"Authorization": f"Bearer {token}", **origin_headers}
+            assert bearer_client.post("/api/private", headers=bearer).status_code == 200
+            assert bearer_client.put("/api/private", headers=bearer).status_code == 200
+            assert (
+                bearer_client.patch(
+                    "/api/users/me", json={"display_name": "Ada L"}, headers=bearer
+                ).status_code
+                == 200
+            )
+            assert cookie_client.post("/api/private", headers=origin_headers).status_code == 403
+            assert (
+                cookie_client.patch(
+                    "/api/users/me", json={"display_name": "No"}, headers=origin_headers
+                ).status_code
+                == 403
+            )
+
+        # Bearer logout and delete work cross-origin too.
+        assert (
+            bearer_client.post(
+                "/api/users/bearer/logout",
+                headers={"Authorization": f"Bearer {token}", **evil},
+            ).status_code
+            == 204
+        )
+
+        # Cookie-only endpoints (/login, /register) keep strict same_origin even with Bearer.
+        dummy_bearer = {"Authorization": "Bearer anything", **evil}
+        assert (
+            cookie_client.post(
+                "/api/users/login",
+                data={"username": ACCOUNT["email"], "password": ACCOUNT["password"]},
+                headers=dummy_bearer,
+            ).status_code
+            == 403
+        )
+        assert (
+            cookie_client.post(
+                "/api/users/register", json=ACCOUNT, headers=dummy_bearer
+            ).status_code
+            == 403
+        )
+
+
+def test_invalid_or_revoked_bearer_never_falls_back_to_valid_cookie(stores: Stores) -> None:
+    app = _app(stores)
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+        assert _login(client).status_code == 204
+        assert client.get("/api/private").status_code == 200
+
+        valid_token = _bearer_login(client).json()["access_token"]
+        assert (
+            client.post(
+                "/api/users/bearer/logout", headers={"Authorization": f"Bearer {valid_token}"}
+            ).status_code
+            == 204
+        )
+
+        bad_headers_list: list[Any] = [
+            {"Authorization": "Bearer not-a-real-token"},
+            {"Authorization": "bearer not-a-real-token"},
+            {"Authorization": f"BEARER {valid_token}"},  # revoked
+            {"Authorization": "Bearer "},
+            {"Authorization": "Bearer"},
+            [("Authorization", "Basic dXNlcjpwYXNz"), ("Authorization", f"Bearer {valid_token}")],
+            [("Authorization", f"Bearer {valid_token}"), ("Authorization", "Bearer bad")],
+        ]
+        for bad in bad_headers_list:
+            assert client.get("/api/private", headers=bad).status_code == 401
+            assert client.get("/api/users/me", headers=bad).status_code == 401
+            assert (
+                client.patch(
+                    "/api/users/me", json={"display_name": "Nope"}, headers=bad
+                ).status_code
+                == 401
+            )
+            assert client.post("/api/users/logout-all", headers=bad).status_code == 401
+            assert (
+                client.post(
+                    "/api/users/me/password",
+                    json={"old_password": ACCOUNT["password"], "new_password": "a longer secret"},
+                    headers=bad,
+                ).status_code
+                == 401
+            )
+            assert (
+                client.request(
+                    "DELETE", "/api/users/me", json={"password": ACCOUNT["password"]}, headers=bad
+                ).status_code
+                == 401
+            )
+
+        # Non-Bearer Authorization schemes still use cookie auth and enforce same_origin.
+        basic = {"Authorization": "Basic dXNlcjpwYXNz"}
+        assert client.get("/api/private", headers=basic).status_code == 200
+        assert (
+            client.post(
+                "/api/private", headers=basic | {"Origin": "https://evil.example"}
+            ).status_code
+            == 403
+        )
+
+
+def test_password_change_and_logout_all_revoke_bearer_tokens(stores: Stores) -> None:
+    app = _app(stores)
+    with _browser(app) as browser, _browser(app) as cli:
+        assert _register(browser).status_code == 201
+        assert _login(browser).status_code == 204
+        tok1 = _bearer_login(cli).json()["access_token"]
+        h1 = {"Authorization": f"Bearer {tok1}"}
+        assert cli.get("/api/private", headers=h1).status_code == 200
+
+        # Cookie password change revokes bearer tokens too.
+        assert _change(browser, ACCOUNT["password"], "a longer secret").status_code == 204
+        assert cli.get("/api/private", headers=h1).status_code == 401
+
+        # Bearer password change (even cross-origin) issues a new bearer token, revokes old ones,
+        # and sets no cookie.
+        tok2 = _bearer_login(cli, password="a longer secret").json()["access_token"]
+        h2 = {"Authorization": f"Bearer {tok2}"}
+        changed = cli.post(
+            "/api/users/me/password",
+            json={"old_password": "a longer secret", "new_password": "an even longer secret"},
+            headers=h2 | {"Origin": "https://evil.example"},
+        )
+        assert changed.status_code == 200, changed.text
+        assert "set-cookie" not in changed.headers
+        tok3 = changed.json()["access_token"]
+        h3 = {"Authorization": f"Bearer {tok3}"}
+        assert cli.get("/api/private", headers=h2).status_code == 401
+        assert browser.get("/api/private").status_code == 401
+        assert cli.get("/api/private", headers=h3).status_code == 200
+
+        # logout-all via bearer revokes bearer + cookie sessions without emitting Set-Cookie.
+        assert _login(browser, password="an even longer secret").status_code == 204
+        out = cli.post("/api/users/logout-all", headers=h3 | {"Origin": "https://evil.example"})
+        assert out.status_code == 204
+        assert "set-cookie" not in out.headers
+        assert cli.get("/api/private", headers=h3).status_code == 401
+        assert browser.get("/api/private").status_code == 401
+
+
+def test_bearer_delete_me_works_cross_origin_without_cookie(stores: Stores) -> None:
+    with _browser(_app(stores)) as cli:
+        assert _register(cli).status_code == 201
+        token = _bearer_login(cli).json()["access_token"]
+        deleted = cli.request(
+            "DELETE",
+            "/api/users/me",
+            json={"password": ACCOUNT["password"]},
+            headers={"Authorization": f"Bearer {token}", "Origin": "https://evil.example"},
+        )
+        assert deleted.status_code == 204
+        assert "set-cookie" not in deleted.headers
+        assert (
+            cli.get("/api/private", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+        )
+
+
+def test_per_account_login_limit_survives_rotating_caller_ips(
+    stores: Stores, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="infra2_sdk.auth")
+    app = _app(
+        stores,
+        login_limit="2/minute",
+        account_login_limit="4/minute",
+        client_address=lambda r: r.headers.get("x-forwarded-for", ""),
+    )
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+        # Changing caller IP on every request still exhausts the per-account limit.
+        for ip_idx in range(4):
+            resp = client.post(
+                "/api/users/login",
+                data={"username": ACCOUNT["email"], "password": "wrong horse"},
+                headers={"X-Forwarded-For": f"203.0.113.{ip_idx}"},
+            )
+            assert resp.status_code == 400
+
+        blocked = client.post(
+            "/api/users/login",
+            data={"username": ACCOUNT["email"], "password": ACCOUNT["password"]},
+            headers={"X-Forwarded-For": "203.0.113.99"},
+        )
+        assert blocked.status_code == 429
+        assert 0 < int(blocked.headers["retry-after"]) <= 60
+
+        # Bearer login shares the same per-account limit too.
+        blocked_bearer = _bearer_login(client, headers={"X-Forwarded-For": "203.0.113.100"})
+        assert blocked_bearer.status_code == 429
+
+        # A different account is unaffected.
+        other = client.post(
+            "/api/users/login",
+            data={"username": "bob@example.com", "password": "wrong horse"},
+            headers={"X-Forwarded-For": "203.0.113.101"},
+        )
+        assert other.status_code == 400
+
+    assert "auth event=login_account_limited user=-" in caplog.text
+    assert "ada@example.com" not in caplog.text and "203.0.113." not in caplog.text
+    assert "@" not in " ".join(stores.keys())
+
+
+def test_single_noisy_ip_cannot_exhaust_account_login_limit(stores: Stores) -> None:
+    app = _app(
+        stores,
+        login_limit="2/minute",
+        account_login_limit="4/minute",
+        client_address=lambda r: r.headers.get("x-forwarded-for", ""),
+    )
+    with _browser(app) as client:
+        assert _register(client).status_code == 201
+        noisy = {"X-Forwarded-For": "198.51.100.1"}
+        assert (
+            client.post(
+                "/api/users/login",
+                data={"username": ACCOUNT["email"], "password": "wrong horse"},
+                headers=noisy,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/users/login",
+                data={"username": ACCOUNT["email"], "password": "wrong horse"},
+                headers=noisy,
+            ).status_code
+            == 400
+        )
+        # Further attempts from the same IP stop at login_limit and do not burn account budget.
+        for _ in range(5):
+            assert (
+                client.post(
+                    "/api/users/login",
+                    data={"username": ACCOUNT["email"], "password": "wrong horse"},
+                    headers=noisy,
+                ).status_code
+                == 429
+            )
+        # Legitimate user on a clean IP still signs in and clears both counters.
+        assert (
+            client.post(
+                "/api/users/login",
+                data={"username": ACCOUNT["email"], "password": ACCOUNT["password"]},
+                headers={"X-Forwarded-For": "198.51.100.2"},
+            ).status_code
+            == 204
+        )
+        # After clearing on success, another 4 wrongs from distinct IPs are allowed before 429.
+        for ip_idx in range(4):
+            assert (
+                client.post(
+                    "/api/users/login",
+                    data={"username": ACCOUNT["email"], "password": "wrong horse"},
+                    headers={"X-Forwarded-For": f"198.51.100.{10 + ip_idx}"},
+                ).status_code
+                == 400
+            )
+        assert (
+            client.post(
+                "/api/users/login",
+                data={"username": ACCOUNT["email"], "password": "wrong horse"},
+                headers={"X-Forwarded-For": "198.51.100.20"},
+            ).status_code
+            == 429
+        )

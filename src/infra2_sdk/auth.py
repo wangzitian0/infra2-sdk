@@ -65,17 +65,21 @@ class Auth:
     Each address is a function that is called when a request needs it, so an App can be built
     before its environment is read. An empty address answers 503.
 
-    - ``router``: ``POST /register``, ``POST /login``, ``POST /logout``, ``POST /logout-all``,
-      ``GET /me``, ``PATCH /me`` (``display_name`` only), ``POST /me/password`` and ``DELETE /me``.
-    - ``current_user``: a dependency that gives the signed-in ``AuthUser``. It answers 401 without
-      a session, and 403 to a request that changes data and names another origin.
+    - ``router``: ``POST /register``, ``POST /login``, ``POST /logout``, ``POST /bearer/login``,
+      ``POST /bearer/logout``, ``POST /logout-all``, ``GET /me``, ``PATCH /me`` (``display_name``
+      only), ``POST /me/password`` and ``DELETE /me``.
+    - ``current_user``: a dependency that gives the signed-in ``AuthUser`` from the session
+      cookie or an ``Authorization: Bearer`` token (never falling back to the cookie when a
+      ``Bearer`` header is present). It answers 401 without a session, and 403 to a cookie-backed
+      request that changes data and names another origin; ``Bearer`` requests skip the origin check.
     - ``cookie_name``: the session cookie. It is ``Secure`` and ``HttpOnly``.
     - ``library``: the ``FastAPIUsers`` object, for the routers of the library that ``router``
       does not include, such as the reset of a forgotten password.
 
     ``registration`` is who may sign up: anyone (``open``), only while there is no account
     (``first``), or nobody (``closed``). ``login_limit`` counts attempts for one email from one
-    client address, ``register_limit`` for one client address, in the notation of the ``limits``
+    client address, ``account_login_limit`` counts attempts for one email across all client
+    addresses, ``register_limit`` for one client address, in the notation of the ``limits``
     package. ``client_address`` names the caller; the default is the peer of the connection, which
     behind a proxy is the proxy unless uvicorn is told to trust it. ``hooks`` is a class with
     methods of the library's ``UserManager``, such as ``on_before_delete``.
@@ -92,6 +96,7 @@ class Auth:
         cookie_name: str = "session",
         registration: str = "open",
         login_limit: str = "10/5minutes",
+        account_login_limit: str = "30/5minutes",
         register_limit: str = "20/hour",
         client_address: Callable[[Any], str] | None = None,
         hooks: type | None = None,
@@ -110,6 +115,7 @@ class Auth:
             cookie_name=cookie_name,
             registration=registration,
             login_limit=login_limit,
+            account_login_limit=account_login_limit,
             register_limit=register_limit,
             client_address=client_address or _peer,
             hooks=hooks,
@@ -180,15 +186,18 @@ def _build(
     cookie_name: str,
     registration: str,
     login_limit: str,
+    account_login_limit: str,
     register_limit: str,
     client_address: Callable[[Any], str],
     hooks: type | None,
 ) -> tuple[Any, Callable[..., Any], Any, Callable[..., Any]]:
     fastapi = require_optional("fastapi", extra="auth")
     forms = require_optional("fastapi.security", extra="auth")
+    security_utils = require_optional("fastapi.security.utils", extra="auth")
     users = require_optional("fastapi_users", extra="auth")
     schemas = require_optional("fastapi_users.schemas", extra="auth")
     transports = require_optional("fastapi_users.authentication", extra="auth")
+    auth_router = require_optional("fastapi_users.router.auth", extra="auth")
     library_db = require_optional("fastapi_users.db", extra="auth")
     sql = require_optional("sqlalchemy", extra="auth")
     sql_errors = require_optional("sqlalchemy.exc", extra="auth")
@@ -198,7 +207,16 @@ def _build(
     Depends, HTTPException, Request = fastapi.Depends, fastapi.HTTPException, fastapi.Request
     Account = _account_table()
     _rate(login_limit)
+    _rate(account_login_limit)
     _rate(register_limit)
+
+    def has_bearer(request: Any) -> bool:
+        """True when any ``Authorization`` header uses the ``Bearer`` scheme."""
+        for value in request.headers.getlist("authorization"):
+            scheme, _ = security_utils.get_authorization_scheme_param(value.lstrip())
+            if scheme.lower() == "bearer":
+                return True
+        return False
 
     class Moved(HTTPException):
         """The password changed since it was read: what was read is not the password now."""
@@ -468,6 +486,7 @@ def _build(
                 _event("sign_in_failed")
                 return None
             attempt = None
+            account_attempt = None
             if self.request is not None:
                 email = credentials.username
                 if email.isascii():  # lowered alike by both: no query before the limit
@@ -475,6 +494,7 @@ def _build(
                 else:  # on a hashing thread, so that few connections are open for this at once
                     email = await off_loop(lambda on_thread: on_thread.user_db.folded(email))
                 attempt = await spend(login_limit, "login", email, client_address(self.request))
+                account_attempt = await spend(account_login_limit, "login_account", email)
             user = await off_loop(lambda on_thread: on_thread.authenticate(credentials))
             if user is None or not user.is_active:  # a disabled account keeps the count
                 _event("sign_in_failed", None if user is None else user.id)
@@ -482,6 +502,10 @@ def _build(
             if attempt is not None:  # the right password: earlier mistakes count no more
                 try:
                     await limiter("login", login_limit).async_clear(f"login/{attempt}")
+                    if account_attempt is not None:
+                        await limiter("login_account", account_login_limit).async_clear(
+                            f"login_account/{account_attempt}"
+                        )
                 except Exception as exc:
                     if not _is_unavailable(exc):
                         raise
@@ -549,7 +573,7 @@ def _build(
             self.listed = f"{prefix}sessions:"
 
         async def read_token(self, token: str | None, user_manager: Any) -> Any:
-            if token is None:
+            if not token:
                 return None
             try:
                 held = await self.redis.get(f"{self.key_prefix}{token}")
@@ -617,6 +641,20 @@ def _build(
         async with database()() as session:
             yield Manager(Table(session, Account), request=request)
 
+    class StrictBearerScheme(forms.OAuth2PasswordBearer):
+        """Extracts a single ``Bearer`` token; duplicate headers with Bearer yield ``""`` (401)."""
+
+        async def __call__(self, request: Request) -> str | None:
+            values = request.headers.getlist("authorization")
+            if not values:
+                return None
+            if len(values) != 1:
+                return "" if has_bearer(request) else None
+            scheme, param = security_utils.get_authorization_scheme_param(values[0].lstrip())
+            if scheme.lower() != "bearer":
+                return None
+            return param
+
     backend = transports.AuthenticationBackend(
         name="session",
         transport=transports.CookieTransport(
@@ -624,7 +662,36 @@ def _build(
         ),
         get_strategy=sessions,
     )
-    library = users.FastAPIUsers(manager, [backend])
+    bearer_transport = transports.BearerTransport(tokenUrl="bearer/login")
+    bearer_transport.scheme = StrictBearerScheme(tokenUrl="bearer/login", auto_error=False)
+    bearer_backend = transports.AuthenticationBackend(
+        name="bearer",
+        transport=bearer_transport,
+        get_strategy=sessions,
+    )
+
+    async def choose_backends(request: Request) -> list[Any]:
+        """Never fall back to cookie auth when an ``Authorization: Bearer`` header is sent."""
+        return [bearer_backend] if has_bearer(request) else [backend]
+
+    class ExclusiveAuthenticator(transports.Authenticator):
+        def current_user_token(
+            self, *args: Any, get_enabled_backends: Any = None, **kwargs: Any
+        ) -> Any:
+            return super().current_user_token(
+                *args, get_enabled_backends=get_enabled_backends or choose_backends, **kwargs
+            )
+
+        def current_user(self, *args: Any, get_enabled_backends: Any = None, **kwargs: Any) -> Any:
+            return super().current_user(
+                *args, get_enabled_backends=get_enabled_backends or choose_backends, **kwargs
+            )
+
+    library = users.FastAPIUsers(manager, [bearer_backend, backend])
+    library.authenticator = ExclusiveAuthenticator([bearer_backend, backend], manager)
+    library.current_user = library.authenticator.current_user
+    cookie_authenticator = transports.Authenticator([backend], manager)
+    bearer_authenticator = transports.Authenticator([bearer_backend], manager)
 
     class Read(schemas.BaseUser[uuid.UUID]):
         display_name: str
@@ -665,28 +732,45 @@ def _build(
         if urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower():
             raise HTTPException(403, detail="Cross-origin request")
 
+    def same_origin_or_bearer(request: Request) -> None:
+        """Exempt ``Authorization: Bearer`` requests from the cookie origin check."""
+        if has_bearer(request):
+            return
+        same_origin(request)
+
     signed_in = library.current_user(active=True)
 
     def current_user(request: Request, user: Annotated[Any, Depends(signed_in)]) -> Any:
-        same_origin(request)
+        same_origin_or_bearer(request)
         return AuthUser.model_validate(user, from_attributes=True)
 
-    router = fastapi.APIRouter(tags=["Users"], dependencies=[Depends(same_origin)])
+    router = fastapi.APIRouter(tags=["Users"])
 
     async def count_sign_up(request: Request) -> None:
         await spend(register_limit, "register", client_address(request))
 
+    cookie_router = fastapi.APIRouter(dependencies=[Depends(same_origin)])
     if registration != "closed":
-        router.include_router(
+        cookie_router.include_router(
             library.get_register_router(Read, Create), dependencies=[Depends(count_sign_up)]
         )
-    router.include_router(library.get_auth_router(backend))
+    cookie_router.include_router(
+        auth_router.get_auth_router(backend, manager, cookie_authenticator)
+    )
+    router.include_router(cookie_router)
 
+    # Bearer endpoints never accept ambient cookies, so cross-origin clients may call them directly.
+    router.include_router(
+        auth_router.get_auth_router(bearer_backend, manager, bearer_authenticator),
+        prefix="/bearer",
+    )
+
+    dual_router = fastapi.APIRouter(dependencies=[Depends(same_origin_or_bearer)])
     # The library's routes for the signed-in account. Its routes for other accounts, `/{id}`,
     # are for a superuser, and an App of this module has none: they are not mounted.
     own = library.get_users_router(Read, Update)
     own.routes = [route for route in own.routes if route.path == "/me"]
-    router.include_router(own)
+    dual_router.include_router(own)
 
     Signed = Annotated[Any, Depends(signed_in)]
     Managed = Annotated[Any, Depends(manager)]
@@ -700,7 +784,7 @@ def _build(
             raise HTTPException(400, detail="Wrong password")
         return found
 
-    @router.post("/me/password", status_code=204, response_model=None)
+    @dual_router.post("/me/password", status_code=204, response_model=None)
     async def change_password(
         change: NewPassword, request: Request, user: Signed, accounts: Managed, stored: Stored
     ) -> Any:
@@ -720,22 +804,30 @@ def _build(
         except Moved:  # another change came first
             raise HTTPException(400, detail="Wrong password") from None
         _event("password_changed", user.id)
+        if has_bearer(request):
+            return await bearer_backend.login(stored, changed)
         return await backend.login(stored, changed)  # this browser stays signed in
 
-    @router.post("/logout-all", status_code=204, response_model=None)
-    async def sign_out_everywhere(user: Signed, stored: Stored) -> Any:
+    @dual_router.post("/logout-all", status_code=204, response_model=None)
+    async def sign_out_everywhere(request: Request, user: Signed, stored: Stored) -> Any:
         await stored.end_all(user.id)
         _event("signed_out_everywhere", user.id)
+        if has_bearer(request):
+            return fastapi.Response(status_code=204)
         return await backend.transport.get_logout_response()
 
-    @router.delete("/me", status_code=204, response_model=None)
+    @dual_router.delete("/me", status_code=204, response_model=None)
     async def delete_me(
         proof: Password, request: Request, user: Signed, accounts: Managed, stored: Stored
     ) -> Any:
         await confirmed(accounts, user, proof.password)
         await accounts.delete(user, request)  # the library: on_before_delete, on_after_delete
         await stored.end_all(user.id)
+        if has_bearer(request):
+            return fastapi.Response(status_code=204)
         return await backend.transport.get_logout_response()
+
+    router.include_router(dual_router)
 
     async def manage(action: str, email: str, *, name: str = "", password: str = "") -> uuid.UUID:
         """What the operator does: ``create``, ``password``, ``disable`` or ``enable``."""

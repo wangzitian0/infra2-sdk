@@ -59,6 +59,7 @@ FULL_JOURNEY = [
     "change_password",
     "sign_out_everywhere",
     "sign_in_limit",
+    "bearer_auth",
     "logout",
     "account_delete",
 ]
