@@ -830,6 +830,7 @@ def _start_worker(
     env = {
         **os.environ,
         "DO_NOT_TRACK": "1",
+        "PYTHONUNBUFFERED": "1",
         "PREFECT_API_URL": api_url,
         "JOBS_QUEUE": queue,
         "PREFECT_HOME": str(tmp_path / f"prefect_home_{uuid.uuid4().hex[:6]}"),
@@ -1414,6 +1415,8 @@ class _TempPrefectServer:
             text=True,
             check=False,
         )
+        if res.returncode != 0:
+            return ""
         return (res.stdout or "") + (res.stderr or "")
 
     def read_logs(self) -> str:
@@ -1671,6 +1674,7 @@ async def handle_beat(payload: dict[str, str]) -> None:
     (MARKER_DIR / f"done-{{tag}}").write_text("1", encoding="utf-8")
 
 if __name__ == "__main__":
+    print("worker booted", flush=True)
     Jobs.from_env().run(
         {{"beat": handle_beat}},
         schedules=(
@@ -1762,6 +1766,8 @@ if __name__ == "__main__":
 
         worker_two = _start_worker(tmp_path, server.api_url, queue, worker_script)
         try:
+            if wait_timeout == 0.0:
+                _wait_until(lambda: bool(_read_worker_log(worker_two)), timeout=10.0)
             if not _wait_until(
                 lambda: (marker_dir / "done-after-restart").is_file(),
                 timeout=wait_timeout,
@@ -1807,6 +1813,7 @@ def test_live_temp_prefect_sigkill_forced_zero_wait_prints_full_diagnostics(
     assert "=== server_log_tail ===" in message
     assert "=== worker_log_tail ===" in message
     assert "<empty>" not in message.split("=== server_log_tail ===", 1)[1].split("===", 1)[0]
+    assert "<empty>" not in message.split("=== worker_log_tail ===", 1)[1].split("===", 1)[0]
 
 
 def test_live_temp_prefect_downtime_skips_stale_and_runs_due(tmp_path: Path) -> None:
