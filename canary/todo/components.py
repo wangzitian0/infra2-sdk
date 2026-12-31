@@ -155,12 +155,16 @@ ALL_READ_BACKS: frozenset[str] = frozenset(
 )
 
 
+_MAIL_SCHEMES = ("mailto://", "mailtos://", "smtp://", "smtps://")
+
+
 def _has_mail_channel(notify_urls: str) -> bool:
     for raw_line in notify_urls.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not line or line.startswith("#") or "=" not in line:
             continue
-        if line.startswith("mail=") and line.partition("=")[2].strip():
+        tag, _, target = line.partition("=")
+        if tag.strip().lower() == "mail" and target.strip().lower().startswith(_MAIL_SCHEMES):
             return True
     return False
 

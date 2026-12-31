@@ -62,7 +62,7 @@ def render_openpanel_script(
     script_parts = urlsplit(script)
     browser_api = api
     if api_parts.hostname == "openpanel" and script_parts.netloc != api_parts.netloc:
-        browser_api = f"{script_parts.scheme}://{script_parts.netloc}"
+        browser_api = f"{script_parts.scheme}://{script_parts.netloc}{api_parts.path}"
     props = {"source": "frontend"}
     if environment.strip():
         props["deployment_environment"] = environment.strip()

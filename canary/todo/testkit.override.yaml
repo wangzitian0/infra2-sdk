@@ -16,7 +16,7 @@ services:
     build:
       context: ../..
       dockerfile: canary/todo/Dockerfile
-    # `stack_check.py` runs the replay server of the model on the host (`check_llm_replay`).
+    # Allow reaching host-bound stand-ins or local proxies when needed.
     extra_hosts: ["host.docker.internal:host-gateway"]
     image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
     pull_policy: ${CANARY_PULL_POLICY:-missing}

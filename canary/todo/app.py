@@ -933,7 +933,8 @@ def _todo_health_extra() -> dict[str, Any]:
     of the dependencies is the SDK `status` and `checks`, which the body already holds."""
     cfg = _settings()
     env_values = dict(os.environ)
-    env_values.setdefault("REMINDER_SWEEP_CRON", cfg.reminder_sweep_cron)
+    if not env_values.get("REMINDER_SWEEP_CRON", "").strip():
+        env_values["REMINDER_SWEEP_CRON"] = cfg.reminder_sweep_cron
     verdicts: list[HealthVerdict] = [
         HealthVerdict(
             name="todo_store_contract",
