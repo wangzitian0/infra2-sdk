@@ -2,7 +2,7 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.19.12] - 2026-12-31
 
 ### Added
 - `infra2_sdk.analytics`: add `OPENPANEL_CLIENT_SECRET` (`sensitive: true`, `source: service`) to `RuntimeEnvKey`, `shared_env.yaml`, and `canary/todo/env.manifest.json`, and send `openpanel-client-secret` on server-side `track_event()` calls when configured (#691).

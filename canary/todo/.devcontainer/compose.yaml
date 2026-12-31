@@ -6,7 +6,7 @@ services:
       OAUTH_PUBLIC_ENDPOINT: http://oauth:8085
 
   dev:
-    image: ${TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v4.19.11}
+    image: ${TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v4.19.12}
     command: ["sleep", "infinity"]
     init: true
     # Share app's network namespace so journeys hitting http://127.0.0.1:8000 reach app directly
