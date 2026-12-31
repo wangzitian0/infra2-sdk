@@ -15,15 +15,17 @@ replace the three placeholder names of step 2.
    uv run pytest tests
    ```
 
-4. Run the App with its services. This needs Docker with Compose:
+4. Run the App with its services in a sandbox. This needs Docker with Compose:
 
    ```bash
-   docker compose up --build --wait
-   curl http://127.0.0.1:8000/health
-   curl http://127.0.0.1:8000/api/items
-   docker compose down --volumes
+   uv run python -m infra2_sdk.testkit sandbox up --ref HEAD --json
+   uv run python -m infra2_sdk.testkit sandbox check
+   uv run python -m infra2_sdk.testkit sandbox down
    ```
 
+   Pass `--bind-host 0.0.0.0 --public-host <host>` when a remote browser signs in (the sandbox
+   adds a digest-pinned TLS proxy because session cookies are always `Secure`). Each sandbox
+   removes itself automatically when `--ttl` (default `2h`) expires.
    `compose.yaml` includes the App template of the testkit
    ([docs/testkit.md](https://github.com/wangzitian0/infra2-sdk/blob/main/docs/testkit.md)): it starts the stand-ins, checks them, and builds and
    starts the App with its migrations. Settings of the App go into `compose.override.yaml`.

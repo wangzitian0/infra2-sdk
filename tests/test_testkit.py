@@ -1632,3 +1632,227 @@ def test_testkit_check_prints_redacted_status_and_body_on_http_503() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5.0)
+
+
+def test_sandbox_whole_stack_ref_prepare_tls_and_reaper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "app-repo"
+    repo.mkdir()
+    (repo / "compose.yaml").write_text("name: custom-app\nservices:\n  app:\n    build: .\n")
+    (repo / ".env").write_text("COMPOSE_PROFILES=openpanel,llm\n")
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, env=git_env, check=True)
+    head_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, env=git_env, text=True
+    ).strip()
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    state = tmp_path / "state.json"
+    reaper_log = tmp_path / "reaper.json"
+    docker = fake_bin / "docker"
+    docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if "config" in args and "--format" in args:
+    print(json.dumps({{
+        "services": {{
+            "app": {{"build": {{"context": "."}}, "environment": {{"FORWARDED_ALLOW_IPS": "web"}},
+                    "ports": [{{"target": 8000, "published": "8000", "protocol": "tcp"}}]}},
+            "oauth": {{"ports": [{{"target": 8085, "published": "28085", "protocol": "tcp"}}]}},
+        }},
+        "volumes": {{"pgdata": {{}}}},
+        "networks": {{"default": {{}}}},
+    }}))
+elif args[:1] == ["compose"] and "up" in args:
+    files = [args[i + 1] for i, a in enumerate(args) if a == "--file"]
+    override_text = pathlib.Path(files[-1]).read_text(encoding="utf-8")
+    pathlib.Path({str(state)!r}).write_text(json.dumps({{
+        "args": args,
+        "cwd": os.getcwd(),
+        "prepared": pathlib.Path("prepared.marker").is_file(),
+        "profiles": os.environ.get("COMPOSE_PROFILES"),
+        "cors": os.environ.get("TESTKIT_CORS_ORIGINS"),
+        "app_public_url": os.environ.get("APP_PUBLIC_URL"),
+        "oauth_public_endpoint": os.environ.get("OAUTH_PUBLIC_ENDPOINT"),
+        "git_commit_sha": os.environ.get("GIT_COMMIT_SHA"),
+        "override": override_text,
+    }}))
+elif args[:2] == ["run", "-d"]:
+    pathlib.Path({str(reaper_log)!r}).write_text(json.dumps(args))
+elif args[:2] == ["ps", "-aq"]:
+    if "label=com.docker.compose.project=infra2-sandbox-ref1" in args:
+        print("cid-app\\ncid-tls\\ncid-oauth")
+elif args[:1] == ["inspect"]:
+    print(json.dumps([
+        {{
+            "Id": "cid-app",
+            "State": {{"Running": True}},
+            "Config": {{"Labels": {{
+                "com.docker.compose.project": "infra2-sandbox-ref1",
+                "com.docker.compose.service": "app",
+                "com.infra2_sdk.sandbox.id": "ref1",
+                "com.infra2_sdk.sandbox.public_host": "sandbox.internal",
+                "com.infra2_sdk.sandbox.commit": {head_sha!r},
+            }}}},
+            "NetworkSettings": {{"Ports": {{"8000/tcp": [{{"HostPort": "48000"}}]}}}},
+        }},
+        {{
+            "Id": "cid-tls",
+            "State": {{"Running": True}},
+            "Config": {{"Labels": {{
+                "com.docker.compose.project": "infra2-sandbox-ref1",
+                "com.docker.compose.service": "tls",
+                "com.infra2_sdk.sandbox.id": "ref1",
+                "com.infra2_sdk.sandbox.public_host": "sandbox.internal",
+                "com.infra2_sdk.sandbox.commit": {head_sha!r},
+            }}}},
+            "NetworkSettings": {{"Ports": {{"48443/tcp": [{{"HostPort": "48443"}}]}}}},
+        }},
+        {{
+            "Id": "cid-oauth",
+            "State": {{"Running": True}},
+            "Config": {{"Labels": {{
+                "com.docker.compose.project": "infra2-sandbox-ref1",
+                "com.docker.compose.service": "oauth",
+                "com.infra2_sdk.sandbox.id": "ref1",
+                "com.infra2_sdk.sandbox.public_host": "sandbox.internal",
+                "com.infra2_sdk.sandbox.commit": {head_sha!r},
+            }}}},
+            "NetworkSettings": {{"Ports": {{"8085/tcp": [{{"HostPort": "48085"}}]}}}},
+        }},
+    ]))
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    monkeypatch.chdir(repo)
+    env = {
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "HOST_ONLY_SECRET": "do-not-leak-into-sandbox-env",
+    }
+    monkeypatch.delenv("COMPOSE_PROFILES", raising=False)
+    monkeypatch.delenv("TESTKIT_CORS_ORIGINS", raising=False)
+
+    code, out, err = _run_testkit_cli(
+        monkeypatch,
+        capsys,
+        [
+            "sandbox",
+            "up",
+            "--id",
+            "ref1",
+            "--ref",
+            "HEAD",
+            "--prepare",
+            "touch prepared.marker",
+            "--bind-host",
+            "0.0.0.0",
+            "--public-host",
+            "sandbox.internal",
+            "--ttl",
+            "30m",
+            "--json",
+        ],
+        env=env,
+    )
+    assert code == 0, err
+    assert not (repo / "prepared.marker").exists()
+    captured = json.loads(state.read_text(encoding="utf-8"))
+    assert captured["prepared"] is True
+    assert "--build" in captured["args"]
+    assert captured["profiles"] == "openpanel,llm"
+    assert "https://sandbox.internal:*" in captured["cors"].split(",")
+    assert captured["app_public_url"].startswith("https://sandbox.internal:")
+    assert captured["oauth_public_endpoint"].startswith("http://sandbox.internal:")
+    assert captured["git_commit_sha"] == head_sha
+    assert 'name: "infra2-sandbox-ref1"' in captured["override"]
+    assert "caddy:2.9-alpine@sha256:" in captured["override"]
+    assert "sandbox.internal:host-gateway" in captured["override"]
+    assert '"FORWARDED_ALLOW_IPS": "web,tls"' in captured["override"]
+    assert f'"GIT_COMMIT_SHA": "{head_sha}"' in captured["override"]
+
+    reaper_args = json.loads(reaper_log.read_text(encoding="utf-8"))
+    assert "--restart" in reaper_args and "unless-stopped" in reaper_args
+    assert "/var/run/docker.sock:/var/run/docker.sock" in reaper_args
+    assert any("docker:28-cli@sha256:" in a for a in reaper_args)
+
+    parsed_out = json.loads(out)
+    assert parsed_out["SANDBOX_COMMIT"] == head_sha
+    assert parsed_out["APP_PUBLIC_URL"] == "https://sandbox.internal:48443"
+    assert "HOST_ONLY_SECRET" not in parsed_out
+
+
+def test_sandbox_check_passes_summary_and_forwards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    exec_log = tmp_path / "exec.json"
+    docker = fake_bin / "docker"
+    docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+if args[:2] == ["ps", "-aq"]:
+    print("cid-app")
+elif args[:1] == ["inspect"]:
+    print(json.dumps([{{
+        "Id": "cid-app",
+        "State": {{"Running": True}},
+        "Config": {{"Labels": {{
+            "com.docker.compose.project": "infra2-sandbox-chk1",
+            "com.docker.compose.service": "app",
+            "com.infra2_sdk.sandbox.id": "chk1",
+            "com.infra2_sdk.sandbox.public_host": "127.0.0.1",
+        }}}},
+        "NetworkSettings": {{"Ports": {{
+            "8000/tcp": [{{"HostPort": "48000"}}],
+            "9000/tcp": [{{"HostPort": "49000"}}],
+        }}}},
+    }}, {{
+        "Id": "cid-s3",
+        "State": {{"Running": True}},
+        "Config": {{"Labels": {{
+            "com.docker.compose.project": "infra2-sandbox-chk1",
+            "com.docker.compose.service": "s3",
+            "com.infra2_sdk.sandbox.id": "chk1",
+            "com.infra2_sdk.sandbox.public_host": "127.0.0.1",
+        }}}},
+        "NetworkSettings": {{"Ports": {{"9000/tcp": [{{"HostPort": "49000"}}]}}}},
+    }}]))
+elif args[:1] == ["exec"] and "cat" in args:
+    print("TESTKIT_OPENPANEL_CLIENT_ID=local-test-client")
+elif args[:1] == ["exec"]:
+    pathlib.Path({str(exec_log)!r}).write_text(json.dumps(args))
+    print("PASS component configuration")
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}
+    code, out, err = _run_testkit_cli(
+        monkeypatch, capsys, ["sandbox", "check", "--id", "chk1"], env=env
+    )
+    assert code == 0, err
+    exec_args = json.loads(exec_log.read_text(encoding="utf-8"))
+    runner_src = exec_args[exec_args.index("-c") + 1]
+    assert "--summary" in runner_src
+    payload = json.loads(exec_args[-1])
+    assert "TESTKIT_OPENPANEL_URL" in payload["env"]
+    assert "TESTKIT_OTLP_SIGNALS_URL" in payload["env"]
+    assert any(f["host"] == "s3" and f["listen_port"] == 49000 for f in payload["forwards"])

@@ -210,18 +210,22 @@ Run them with `uv run` (or an active virtual environment), so `python3` is the o
   the image that CI built with the wheel that the release publishes, one time: a second run of
   the tag keeps the image that the registry holds.
 
-- **Image and standalone runs.** `compose.yaml` defaults to `CANARY_TODO_IMAGE=infra2-canary-todo:local`
-  (`CANARY_PULL_POLICY=missing`), `TESTKIT_IMAGE=infra2-testkit:local` (the SDK image of the
-  template, built by `testkit.Dockerfile`), `S3_BUCKET=canary-todo`, `ENVIRONMENT=staging`, and
-  `SERVICE_VERSION=local-standalone`. Pass the two published images of a release to run the same
-  compose file without building:
+- **Image and standalone runs.** Run any commit of Canary Todo (including an unmerged one)
+  through the shared sandbox command:
 
   ```bash
-  CANARY_TODO_IMAGE=ghcr.io/wangzitian0/infra2-canary-todo:vX.Y.Z \
-    TESTKIT_IMAGE=ghcr.io/wangzitian0/infra2-testkit:vX.Y.Z \
-    SERVICE_VERSION=vX.Y.Z INFRA_SERVICE_ID=canary/app \
-    docker compose -f canary/todo/compose.yaml up -d
+  uv run python -m infra2_sdk.testkit sandbox up --ref <commit> \
+    --prepare "rm -rf dist && uv build --wheel --out-dir dist" --json
+  uv run python -m infra2_sdk.testkit sandbox check
+  uv run python -m infra2_sdk.testkit sandbox down
   ```
+
+  Add `--bind-host 0.0.0.0 --public-host <host>` when a remote browser signs in (the sandbox adds
+  a digest-pinned TLS proxy because session cookies are always `Secure`). Each sandbox removes
+  itself automatically when `--ttl` (default `2h`) expires.
+  `compose.yaml` defaults to `CANARY_TODO_IMAGE=infra2-canary-todo:local`
+  (`CANARY_PULL_POLICY=missing`), `TESTKIT_IMAGE=infra2-testkit:local`, `S3_BUCKET=canary-todo`,
+  `ENVIRONMENT=staging`, and `SERVICE_VERSION=local-standalone`.
 
 - **SSO headers.** `/api/auth/me` and `/` recognize both Authentik forward-auth
   (`X-authentik-*`) and Cloudflare Access (`Cf-Access-Authenticated-User-Email`,

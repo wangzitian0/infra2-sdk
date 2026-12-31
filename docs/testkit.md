@@ -305,26 +305,42 @@ In a sandbox with no container runtime, only tests that need no stand-in run:
 
 ## Ephemeral sandboxes
 
-Run multiple isolated stand-in environments on the same machine without port collisions, with
-automatic expiration labels:
+Run the whole App (or specific stand-ins) in an isolated Compose project on a laptop, a second
+machine, or a GitHub runner (`.github/workflows/sandbox.yml`), with collision-free ports and
+automatic expiry:
 
 ```bash
-python -m infra2_sdk.testkit sandbox up postgres redis --id sbx-a --ttl 2h --json
-python -m infra2_sdk.testkit sandbox env --id sbx-a
+python -m infra2_sdk.testkit sandbox up --ref <commit> --ttl 2h --json
+python -m infra2_sdk.testkit sandbox check
+python -m infra2_sdk.testkit sandbox env
 python -m infra2_sdk.testkit sandbox list --json
-python -m infra2_sdk.testkit sandbox down --id sbx-a
-python -m infra2_sdk.testkit sandbox reap
+python -m infra2_sdk.testkit sandbox down
 ```
 
+- When run with no `-f` and no stand-in names in a directory containing `compose.yaml`,
+  `sandbox up` starts the whole App stack with `--build` and reads `COMPOSE_PROFILES` from `.env`.
+  Pass stand-in names (`postgres redis`) or run outside an App folder for stand-ins only.
+- Pass `--ref <commit>` (and optional `--prepare <cmd>`) to archive and build an exact git commit;
+  containers are labeled with `com.infra2_sdk.sandbox.commit` and `sandbox env` prints
+  `SANDBOX_COMMIT=<sha>`.
+- `sandbox up` injects `APP_PUBLIC_URL` and `OAUTH_PUBLIC_ENDPOINT` into the App container. When
+  `--public-host` is not loopback, it also starts a digest-pinned Caddy TLS proxy (`tls internal`,
+  forwarding `Host` and `X-Forwarded-Proto: https`) so `Secure` session cookies work from a remote
+  browser, and adds `https://<host>:*` to `TESTKIT_CORS_ORIGINS`.
+- `sandbox check` runs `/app/check.py` inside the `app` container with `TESTKIT_*_URL` reader
+  variables (forwarding loopback stand-in ports inside the exec session when `--public-host` is
+  loopback). When `/app/check.py` is absent, it probes `/health` and `/api/health`.
 - Each sandbox runs as its own Compose project (`infra2-sandbox-<id>`), allocates collision-free
   host ports, sets `ENVIRONMENT=sandbox`, and stamps containers, networks, and volumes with
   `com.infra2_sdk.sandbox.{id,created_at,expires_at,public_host}` labels (default TTL `2h`).
-- `sandbox down` and `sandbox reap` remove containers, networks, and volumes by label, so expired
-  sandboxes are cleaned up even after their working directory has been deleted.
+- `sandbox up` also starts a detached digest-pinned Docker CLI reaper container
+  (`restart: unless-stopped`) that waits until `expires_at` and automatically removes the project's
+  containers, networks, volumes, and then itself—surviving Docker daemon restarts and requiring no
+  manual cleanup.
 - Pass `--bind-host` (or `TESTKIT_BIND_HOST`, default `127.0.0.1`), `--public-host` (or
-  `TESTKIT_PUBLIC_HOST`), and `--cors-origin` (or `TESTKIT_CORS_ORIGINS`)
-  when a remote browser reaches a sandbox through a private network or reverse proxy. Bare `*`
-  origins are ignored; exact origins and `<scheme>://<host>:*` port wildcards are accepted.
+  `TESTKIT_PUBLIC_HOST`), and `--cors-origin` (or `TESTKIT_CORS_ORIGINS`) when a remote browser
+  reaches a sandbox through a private network or reverse proxy. Bare `*` origins are ignored; exact
+  origins and `<scheme>://<host>:*` port wildcards are accepted.
 
 ## In CI
 
