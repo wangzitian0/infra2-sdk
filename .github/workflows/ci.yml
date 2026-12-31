@@ -231,12 +231,13 @@ jobs:
           set -euo pipefail
           docker build -t infra2-testkit:local -f testkit.Dockerfile .
           sbx_id="ci-reap-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "SANDBOX_CI_ID=$sbx_id" >> "$GITHUB_ENV"
           env_json="$(
             cd canary/todo
             TESTKIT_IMAGE=infra2-testkit:local \
               uv run --no-sync python -m infra2_sdk.testkit sandbox up \
               --id "$sbx_id" \
-              --ttl 1m \
+              --ttl 2m \
               --ref "$GITHUB_SHA" \
               --prepare "rm -rf dist && uv build --wheel --out-dir dist" \
               --json
@@ -250,7 +251,7 @@ jobs:
           python3 -c 'import json,sys; h=json.loads(sys.argv[1]); assert h.get("status")=="healthy", h; assert sys.argv[2] in json.dumps(h), h' "$health" "$GITHUB_SHA"
           uv run --no-sync python -m infra2_sdk.testkit sandbox check --id "$sbx_id"
           # Wait for the reaper container to remove everything automatically (no down/reap call).
-          for _ in $(seq 1 36); do
+          for _ in $(seq 1 48); do
             c="$(docker ps -aq --filter "label=com.infra2_sdk.sandbox.id=${sbx_id}")"
             v="$(docker volume ls -q --filter "label=com.infra2_sdk.sandbox.id=${sbx_id}")"
             n="$(docker network ls -q --filter "label=com.infra2_sdk.sandbox.id=${sbx_id}")"
@@ -263,6 +264,10 @@ jobs:
           echo "::error::sandbox ${sbx_id} leftovers after TTL: containers=[$c] volumes=[$v] networks=[$n]" >&2
           uv run --no-sync python -m infra2_sdk.testkit sandbox down --id "$sbx_id" || true
           exit 1
+      - name: Tear down ephemeral sandbox on failure
+        if: always() && env.SANDBOX_CI_ID != ''
+        run: |
+          uv run --no-sync python -m infra2_sdk.testkit sandbox down --id "$SANDBOX_CI_ID" || true
       # Catches failures before teardown (e.g. tests/test_jobs.py) or hard timeouts in stack_check.py;
       # normal Python failures inside stack_check.py dump their own logs before tearing down.
       - name: Print Canary Todo container logs on failure

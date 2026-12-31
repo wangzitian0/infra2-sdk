@@ -44,7 +44,7 @@ jobs:
           INPUT_TTL: ${{ inputs.ttl }}
         run: |
           set -euo pipefail
-          commit_sha="$(git rev-parse --verify "${INPUT_REF}^{commit}")"
+          commit_sha="$(git rev-parse --verify --end-of-options "${INPUT_REF}^{commit}")"
           echo "SANDBOX_TARGET_COMMIT=$commit_sha"
           sandbox_id="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "sandbox_id=$sandbox_id" >> "$GITHUB_OUTPUT"
