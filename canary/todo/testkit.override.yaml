@@ -39,7 +39,7 @@ services:
       OAUTH_PUBLIC_ENDPOINT: ${OAUTH_PUBLIC_ENDPOINT:-http://127.0.0.1:${TESTKIT_OAUTH_PORT:-28085}}
       OTEL_SERVICE_NAME: platform-todo
       OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${ENVIRONMENT:-staging},infra.service.id=${INFRA_SERVICE_ID:-todo/app},service.version=${SERVICE_VERSION:-local-standalone},infra.iac.ref=0000000000000000000000000000000000000000
-      OTEL_METRIC_EXPORT_INTERVAL: "1000"
+      OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL}
       OPENPANEL_HEALTH_URL: http://openpanel:4400/healthcheck
       OPENPANEL_SCRIPT_URL: http://openpanel:4400/op1.js
       OPENPANEL_ENVIRONMENT: ${ENVIRONMENT:-staging}

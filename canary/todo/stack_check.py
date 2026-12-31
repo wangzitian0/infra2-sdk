@@ -724,7 +724,6 @@ def check_image_alone(runtime: str) -> None:
         "INFRA_SERVICE_ID": os.environ["INFRA_SERVICE_ID"],
         "SERVICE_VERSION": "image-alone",
         "OTEL_SERVICE_NAME": "platform-todo",
-        "OTEL_METRIC_EXPORT_INTERVAL": "1000",
         "DATABASE_URL": "postgresql://testkit:testkit-postgres@postgres:5432/testkit",
         "REDIS_URL": "redis://:testkit-redis@redis:6379/0",
         "S3_ENDPOINT": "http://s3:9000",
