@@ -145,6 +145,8 @@ def _post_with_headers(
             return error.code, {k.lower(): v for k, v in error.headers.items()}, error.read()
         finally:
             error.close()
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise _Unread(type(error).__name__) from None
 
 
 def _action_of(line: str) -> str:
@@ -500,6 +502,8 @@ def _chat_completion(
 
 
 def _spawn_replay(recordings: str, api_key: str, port: int, upstream: str | None) -> Any:
+    import select
+
     cmd = [
         sys.executable,
         "-m",
@@ -517,11 +521,13 @@ def _spawn_replay(recordings: str, api_key: str, port: int, upstream: str | None
     env = dict(os.environ) | {"LLM_API_KEY": api_key, "ENVIRONMENT": "local_test"}
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     assert proc.stdout is not None
-    banner = proc.stdout.readline()
+    ready, _, _ = select.select([proc.stdout], [], [], 10.0)
+    banner = proc.stdout.readline() if ready else ""
     if not banner.startswith("llm "):
-        err = proc.stderr.read() if proc.stderr is not None else ""
-        proc.terminate()
-        proc.wait(timeout=5)
+        err = ""
+        if proc.stderr is not None and select.select([proc.stderr], [], [], 1.0)[0]:
+            err = proc.stderr.read()
+        _stop_proc(proc)
         raise _Unread(f"replay server did not start: {banner.strip() or err.strip()[:300]}")
     return proc
 
@@ -534,6 +540,9 @@ def _stop_proc(proc: Any) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            pipe.close()
 
 
 def _check_llm_replay(out: _Report, environ: Mapping[str, str]) -> None:
@@ -561,8 +570,7 @@ def _check_llm_replay(out: _Report, environ: Mapping[str, str]) -> None:
 
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
-            upstream = llm_base if llm_base.endswith("/v1") else f"{llm_base}/v1"
-            recorder = _spawn_replay(tmpdir, llm_key, port, upstream)
+            recorder = _spawn_replay(tmpdir, llm_key, port, llm_base)
             try:
                 rec_plain = _chat_completion(
                     f"{replay_url}/v1", llm_key, model, prompt, stream=False
@@ -667,7 +675,7 @@ def _check_browser(
     base_url: str,
     environ: Mapping[str, str],
     *,
-    otlp_store_reader: Callable[[str], Reader] | None,
+    otlp_store_reader: Callable[[str, str], Reader] | None,
 ) -> None:
     """Read browser OTLP and OpenPanel settings from `/`, send one span and event with Origin,
     and read both back."""
@@ -744,7 +752,7 @@ def _check_browser(
             {"Origin": origin, "openpanel-client-id": client_id},
             event_payload,
         )
-    except (OSError, ValueError, http.client.HTTPException) as error:
+    except (_Unread, OSError, ValueError, http.client.HTTPException) as error:
         detail = f"browser send failed ({type(error).__name__})"
         out.say(FAIL, "browser", detail)
         out.record_read_back("browser", FAIL, detail)
@@ -760,13 +768,15 @@ def _check_browser(
         out.say(FAIL, "browser", detail)
         out.record_read_back("browser", FAIL, detail)
         return
-    if "access-control-allow-origin" not in ev_headers:
-        detail = "browser OpenPanel POST missing Access-Control-Allow-Origin"
+    ev_acao = ev_headers.get("access-control-allow-origin", "").strip()
+    if ev_acao not in {origin, "*"}:
+        detail = f"browser OpenPanel POST CORS header mismatch ({ev_acao or 'missing'})"
         out.say(FAIL, "browser", detail)
         out.record_read_back("browser", FAIL, detail)
         return
-    if "access-control-allow-origin" not in span_headers:
-        detail = "browser OTLP POST missing Access-Control-Allow-Origin"
+    span_acao = span_headers.get("access-control-allow-origin", "").strip()
+    if span_acao not in {origin, "*"}:
+        detail = f"browser OTLP POST CORS header mismatch ({span_acao or 'missing'})"
         out.say(FAIL, "browser", detail)
         out.record_read_back("browser", FAIL, detail)
         return
@@ -785,7 +795,7 @@ def _check_browser(
 
     readers = {
         "events": _events(op_reader_url, browser_trace_id),
-        "spans": otlp_store_reader(browser_trace_id),
+        "spans": otlp_store_reader(browser_trace_id, otlp_service),
     }
     wanted = {"events": [BROWSER_EVENT], "spans": [ANY_SPAN]}
     tries, pause = SIGNOZ_WAIT if environ.get("CHECK_SIGNOZ_URL", "").strip() else STANDIN_WAIT
@@ -854,7 +864,7 @@ def _read_back(
     blocked: dict[str, str] = {}
     nowhere: dict[str, str] = {}
     store = None
-    otlp_browser_reader: Callable[[str], Reader] | None = None
+    otlp_browser_reader: Callable[[str, str], Reader] | None = None
 
     if url := variable("TESTKIT_OPENPANEL_URL"):
         readers["events"] = _events(url, trace_id)
@@ -881,7 +891,7 @@ def _read_back(
         if standin:
             readers |= _otlp(standin, trace_id, int(since * 1e9))
 
-            def otlp_browser_reader(b_trace: str) -> Reader:
+            def otlp_browser_reader(b_trace: str, _b_service: str) -> Reader:
                 return _otlp(standin, b_trace, int(since * 1e9))["spans"]
         elif signoz:
             if missing := [name for name in of_store if not variable(name)]:
@@ -897,10 +907,13 @@ def _read_back(
 
             readers |= store(service, trace_id)
 
-            def otlp_browser_reader(b_trace: str) -> Reader:
-                return _signoz(variable("CHECK_SIGNOZ_URL"), sent, service, b_trace, since_ms)[
-                    "spans"
-                ]
+            def otlp_browser_reader(b_trace: str, b_service: str) -> Reader:
+                target_service = (
+                    b_service if re.fullmatch(r"[A-Za-z0-9._/-]+", b_service) else service
+                )
+                return _signoz(
+                    variable("CHECK_SIGNOZ_URL"), sent, target_service, b_trace, since_ms
+                )["spans"]
         else:
             unset = "neither TESTKIT_OTLP_SIGNALS_URL nor CHECK_SIGNOZ_URL is set"
             nowhere |= dict.fromkeys(telemetry, f"nowhere to read it ({unset})")
@@ -960,9 +973,9 @@ def _read_back(
             out.record_read_back(rb, NOT_CHECKED, why)
     else:
         service_name = (
-            variable("OTEL_SERVICE_NAME")
+            health_service
+            or variable("OTEL_SERVICE_NAME")
             or variable("CHECK_SERVICE_NAME")
-            or health_service
             or "platform-todo"
         )
         _check_scheduled_job(out, environ, service_name)

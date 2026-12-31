@@ -86,6 +86,7 @@ services:
                     - "http://localhost:*"
                     - "https://localhost:*"
                     - "http://app:*"
+                    - "https://app:*"
                   allowed_headers:
                     - "*"
         exporters:

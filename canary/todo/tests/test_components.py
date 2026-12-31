@@ -104,3 +104,28 @@ def test_account_mails_requires_mail_channel_in_notify_urls() -> None:
     assert missing_component_variables(account_mails, base) == ("NOTIFY_URLS",)
     with_mail = base | {"NOTIFY_URLS": "mail=mailto://mail:1025?from=a@b&to=c@d"}
     assert missing_component_variables(account_mails, with_mail) == ()
+    bad_scheme = base | {"NOTIFY_URLS": "mail=http://not-mail.example"}
+    assert missing_component_variables(account_mails, bad_scheme) == ("NOTIFY_URLS",)
+
+
+def test_every_testkit_standin_has_a_component_entry() -> None:
+    import yaml
+
+    testkit = yaml.safe_load(
+        (TODO_DIR.parents[1] / "src/infra2_sdk/data/testkit.yaml").read_text(encoding="utf-8")
+    )
+    standin_names = set(testkit["services"]) - {"otlp-signals"}
+    all_vars = {var for comp in COMPONENTS for var in comp.variables}
+    required_var_for_service = {
+        "postgres": "DATABASE_URL",
+        "redis": "REDIS_URL",
+        "s3": "S3_ENDPOINT",
+        "otlp": "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "openpanel": "OPENPANEL_API_URL",
+        "llm": "LLM_API_KEY",
+        "prefect": "PREFECT_API_URL",
+        "mail": "NOTIFY_URLS",
+        "oauth": "GOOGLE_OAUTH_CLIENT_ID",
+    }
+    assert set(required_var_for_service) == standin_names
+    assert set(required_var_for_service.values()) <= all_vars
