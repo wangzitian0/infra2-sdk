@@ -44,7 +44,8 @@ The frontend listens on `http://127.0.0.1:3000` (override with `WEB_PORT`).
 From the App root with `.env` populated as in [starter/README.md](https://github.com/wangzitian0/infra2-sdk/blob/main/starter/README.md):
 
 ```bash
-docker compose -f compose.prod.yaml -f web/compose.yaml --profile tls up -d --build --wait
+TLS_UPSTREAM=web:3000 WEB_FORWARDED_ALLOW_IPS=tls \
+  docker compose -f compose.prod.yaml -f web/compose.yaml --profile tls up -d --build --wait
 ```
 
 ## Install, typecheck, test, build
