@@ -2,7 +2,7 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.19.9] - 2026-12-31
 
 ### Added
 
@@ -24,6 +24,25 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
   a streamed answer relayed part by part while it is recorded; `testkit serve llm --recordings`
   and `TESTKIT_LLM_RECORDINGS`, also for `testkit up llm` and `testkit sandbox up`. The class name is `LlmStandIn`, the
   error types are `standin_*`.
+- **`jobs`, `notify`**: `client()` returns the native Prefect client of `Jobs`, or a fresh
+  `apprise.Apprise` with the channels of `Notify`.
+- **`delivery`**: `python -m infra2_sdk.delivery check-tasks <file>` validates the task
+  declaration file of an App.
+- **`auth`**: an entry of `oauth_provider_urls` may be `(internal_url, public_url)`.
+- **`auth`**: `Auth.metadata` holds the account tables, for an App's migration.
+
+### Fixed
+
+- **`service`**: behind a TLS proxy `serve()` reads the scheme and the client again, takes an
+  import string and honours `proxy_headers`; uvicorn handles the headers (#671).
+- **`service`**: the 413 of a mounted sub-app is no longer recorded as an error.
+- **`testkit`**: the health check of the Prefect stand-in asks less often, to ease the SQLite
+  contention behind its 503 (#664; the cause is not proven).
+
+### Incompatible
+
+- **`delivery.redact_value`** takes no `environ`; pass such values in `extra_secrets`.
+- **`delivery.ContractModel`** is gone from that module.
 
 ## [4.19.8] - 2026-12-30
 
