@@ -725,11 +725,18 @@ def test_oauth_404_is_cannot_tell_without_oauth_endpoint_and_fails_with_it(
     try:
         monkeypatch.delenv("TESTKIT_OAUTH_URL", raising=False)
         monkeypatch.delenv("OAUTH_ENDPOINT", raising=False)
+        monkeypatch.delenv("GOOGLE_OAUTH_CLIENT_ID", raising=False)
         monkeypatch.delenv("TESTKIT_MAIL_URL", raising=False)
         report = journey.run(url, skip_steps=["register", "login"])
         oauth_step = next(s for s in report["steps"] if s["name"] == "oauth_login")
         assert oauth_step["ok"] is True and oauth_step.get("cannot_tell")
 
+        monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "real-client-id")
+        report_client = journey.run(url, skip_steps=["register", "login"])
+        oauth_step_client = next(s for s in report_client["steps"] if s["name"] == "oauth_login")
+        assert oauth_step_client["ok"] is False
+
+        monkeypatch.delenv("GOOGLE_OAUTH_CLIENT_ID", raising=False)
         monkeypatch.setenv("TESTKIT_OAUTH_URL", "http://oauth:8085")
         report_with = journey.run(url, skip_steps=["register", "login"])
         oauth_step_with = next(s for s in report_with["steps"] if s["name"] == "oauth_login")

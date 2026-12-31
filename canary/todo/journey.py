@@ -748,6 +748,7 @@ def run(
             if (
                 os.environ.get("TESTKIT_OAUTH_URL", "").strip()
                 or os.environ.get("OAUTH_ENDPOINT", "").strip()
+                or os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
             ):
                 raise _Failed(
                     "HTTP 404: Google sign-in is not configured: it needs GOOGLE_OAUTH_CLIENT_ID, "

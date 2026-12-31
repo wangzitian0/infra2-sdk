@@ -427,10 +427,17 @@ def test_staging_public_link_without_standins_checks_eleven_components_and_passe
     run, signoz, monkeypatch, capsys
 ) -> None:
     run.public_scheduled_enabled = True
-    run.actions -= {"canary_oauth_signed_in", "canary_user_verified", "canary_password_reset"}
+    run.actions -= {
+        "canary_oauth_signed_in",
+        "canary_verify_token_requested",
+        "canary_user_verified",
+        "canary_password_reset_requested",
+        "canary_password_reset",
+    }
     monkeypatch.setenv("ENVIRONMENT", "staging")
     monkeypatch.delenv("TESTKIT_OAUTH_URL", raising=False)
     monkeypatch.delenv("OAUTH_ENDPOINT", raising=False)
+    monkeypatch.delenv("GOOGLE_OAUTH_CLIENT_ID", raising=False)
     monkeypatch.delenv("TESTKIT_MAIL_URL", raising=False)
     monkeypatch.delenv("TESTKIT_OPENPANEL_URL", raising=False)
 
@@ -455,6 +462,16 @@ def test_staging_public_link_without_standins_checks_eleven_components_and_passe
             "metric",
         )
     ]
+
+
+def test_google_oauth_client_id_keeps_social_signin_enabled_in_deployed_tier() -> None:
+    excluded = check._tier_excluded_components(
+        {
+            "ENVIRONMENT": "staging",
+            "GOOGLE_OAUTH_CLIENT_ID": "real-client-id.apps.googleusercontent.com",
+        }
+    )
+    assert "social sign-in" not in excluded
 
 
 def test_spawn_replay_does_not_override_deployed_tier_refusal(tmp_path) -> None:
