@@ -2,7 +2,7 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.19.14] - 2026-12-31
 
 ### Changed
 - `canary/todo/check.py`: in deployed tiers, exclude components that cannot run or have no reader in that tier (`record and replay`, unconfigured `social sign-in` / `account mails` / `notification` / `product event` / `browser trace and event`) instead of emitting `NOT CHECKED` lines so `preview` and public-link `staging` stay green (#675, #485).

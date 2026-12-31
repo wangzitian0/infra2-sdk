@@ -12,7 +12,7 @@
 # another one: a mirror of ghcr.io, an image loaded on a machine with no network, or the image
 # that CI builds from its tree. scripts/bump_version.sh writes the tag.
 x-receiver: &receiver
-  image: ${TESTKIT_IMAGE:-ghcr.io/wangzitian0/infra2-testkit:v4.19.13}
+  image: ${TESTKIT_IMAGE:-ghcr.io/wangzitian0/infra2-testkit:v4.19.14}
   restart: "no"
   # Python as the first process ignores SIGTERM: without this, `down` waits for the kill.
   init: true
