@@ -52,6 +52,7 @@ services:
       TESTKIT_OTLP_SIGNALS_URL: http://otlp-signals:4319
       TESTKIT_MAIL_URL: http://mail:8025
       TESTKIT_OAUTH_URL: http://oauth:8085
+      TESTKIT_OPENPANEL_URL: http://openpanel:4400
       TESTKIT_APP_TEMPLATE: "1"
       COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
       # Each stand-in is a neighbour: a proxy of the Docker client is not for them.

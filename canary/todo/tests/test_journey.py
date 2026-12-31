@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -89,13 +90,15 @@ def _oauth_standin() -> Iterator[str]:
 
 
 @pytest.fixture
-def stack(monkeypatch) -> Iterator[SimpleNamespace]:
+def stack(monkeypatch, request) -> Iterator[SimpleNamespace]:
     with _oauth_standin() as oauth_url:
         monkeypatch.setenv("APP_PUBLIC_URL", "http://127.0.0.1:8000")
         monkeypatch.setenv("AUTH_TOKEN_SECRET", "testkit-canary-oauth-token-secret-32chars")
         monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "canary-google-client")
         monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "canary-google-secret")
         monkeypatch.setenv("OAUTH_ENDPOINT", oauth_url)
+        for name in getattr(request, "param", ()):  # what a platform does not set
+            monkeypatch.delenv(name, raising=False)
         todo_mod = load_todo_module("todo_app_journey")
         state = SimpleNamespace(
             module=todo_mod,
@@ -261,8 +264,10 @@ def test_the_journey_passes_and_the_server_spans_carry_its_trace_id(
     assert code == 0 and report["ok"] is True, report
     assert list(report) == ["trace_id", "started_at", "finished_at", "ok", "steps"]
     assert [step["name"] for step in report["steps"]] == FULL_JOURNEY
+    # With a stand-in provider no step is left unchecked, and the report would say so.
+    assert [step for step in report["steps"] if "not_checked" in step] == []
+    assert _oauth_accounts(stack) == 1  # the whole round trip ran
     assert stack.objects == {} and stack.todos.rows == [] and _accounts(stack) == 0
-    assert _oauth_accounts(stack) == 1
     assert stack.redis.keys("*probe:session:*") == []  # the view session ended
     # Each sign-in session was signed out, or went with its account.
     assert stack.redis.keys("*auth:session:*") == []
@@ -360,6 +365,88 @@ def test_a_header_that_cannot_be_sent_is_refused_without_showing_it(
     with pytest.raises(ValueError, match="JOURNEY_HEADERS") as refused:
         journey.main(["http://127.0.0.1:9", "--read-only"])
     assert "open-sesame" not in str(refused.value) + capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stack", [("GOOGLE_OAUTH_CLIENT_ID",)], indirect=True)
+def test_google_sign_in_that_is_not_configured_is_not_checked(stack, capsys) -> None:
+    with _served(stack.app, []) as url:
+        code, report = _run(capsys, url)
+
+    assert code == 0 and report["ok"] is True, report
+    steps = {step["name"]: step for step in report["steps"]}
+    assert [name for name, step in steps.items() if "not_checked" in step] == ["oauth_login"]
+    oauth = steps["oauth_login"]
+    assert "not configured" in oauth["not_checked"] and "GOOGLE_OAUTH_CLIENT_ID" in oauth["detail"]
+    assert oauth["detail"].startswith("NOT CHECKED: ")
+
+
+@pytest.mark.parametrize("stack", [("OAUTH_ENDPOINT",)], indirect=True)
+def test_with_the_real_google_only_the_authorize_url_is_checked(stack, capsys) -> None:
+    seen: list[tuple[str, str, str]] = []
+    with _served(stack.app, seen) as url:
+        code, report = _run(capsys, url)
+
+    assert code == 0, report
+    oauth = next(step for step in report["steps"] if step["name"] == "oauth_login")
+    assert oauth["ok"] is True and "accounts.google.com" in oauth["not_checked"]
+    assert oauth["detail"].startswith("the App returns an authorize URL; NOT CHECKED: ")
+    assert not any(path.endswith("/callback") for _, path, _ in seen)
+    assert _oauth_accounts(stack) == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "ok"), [(502, b"bad gateway", False), (200, b"{}", False)]
+)
+def test_an_authorize_route_that_gives_no_url_fails(stack, capsys, status, body, ok) -> None:
+    async def broken(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and scope["path"].endswith("/authorize"):
+            await send({"type": "http.response.start", "status": status, "headers": []})
+            await send({"type": "http.response.body", "body": body})
+            return
+        await stack.app(scope, receive, send)
+
+    with _served(broken, []) as url:
+        code, report = _run(capsys, url)
+
+    failed = [step["name"] for step in report["steps"] if not step["ok"]]
+    assert (code, report["ok"] is ok, failed) == (1, True, ["oauth_login"]), report
+
+
+def test_journey_address_gives_the_form_of_each_account(stack, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("JOURNEY_ADDRESS", "delivered+{name}@resend.dev")
+    bodies: list[bytes] = []
+
+    async def reading(scope: Any, receive: Any, send: Any) -> None:
+        async def tee() -> Any:
+            message = await receive()
+            bodies.append(message.get("body", b""))
+            return message
+
+        await stack.app(scope, tee, send)
+
+    with _served(reading, []) as url:
+        code, report = _run(capsys, url)
+
+    assert code == 0, report
+    sent = set()
+    for body in filter(None, bodies):
+        if body.startswith(b"{"):
+            sent.add(json.loads(body).get("email"))
+        else:
+            sent.update(urllib.parse.parse_qs(body.decode("utf-8", "replace")).get("username", []))
+    trace_id = report["trace_id"]
+    names = (f"journey-{trace_id}", f"journey-other-{trace_id}", f"journey-limit-{trace_id}")
+    assert sent - {None} == {f"delivered+{name}@resend.dev" for name in names}
+
+
+@pytest.mark.parametrize(
+    "form",
+    ["demo@example.com", "{name}", "a@{name}.test", "{name}{name}@example.com", "{name}@a@b"],
+)
+def test_an_address_form_without_one_name_is_refused(monkeypatch, form) -> None:
+    monkeypatch.setenv("JOURNEY_ADDRESS", form)
+    with pytest.raises(ValueError, match="JOURNEY_ADDRESS"):
+        journey.main(["http://127.0.0.1:9", "--read-only"])
 
 
 def test_without_s3_the_file_steps_fail_and_the_todo_is_still_deleted(

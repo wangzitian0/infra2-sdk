@@ -21,8 +21,9 @@ Staging, with a real LLM call, before an App moves to the release.
 | `runtime-hooks.manifest.json` | What infra2 reads: `schema_check` names the schema for `delivery check-schema` and for the infra2 schema gate before a deploy; its rows are the three gates, `scheduled_audit` and `sso`, and `"inherit": "sdk"` adds the default checks of the SDK release that infra2 pins |
 | `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The default check `health` of infra2 (`delivery poll`), which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
 | `journey.py` | One user journey against a running slot, under one trace id (below); it is in the image |
+| `check.py` | The one check of a running slot, in every environment: the journey, then what it left (below); it is in the image |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check of CI |
-| `compose.yaml`, `testkit.override.yaml`, `testkit.env` | The App template of [the testkit](../../docs/testkit.md) from the files of this tree, with the settings of the Canary (the override) and `s3-init`, `worker` and `reminders` on top; the client id, key and model answer that the Canary asks of the stand-ins |
+| `compose.yaml`, `testkit.override.yaml`, `testkit.env` | The App template of [the testkit](../../docs/testkit.md) from the files of this tree, with the settings of the Canary (the override) and `s3-init`, `worker` and `reminders` on top. `testkit.env` is what only the Canary knows of its stand-ins; the image holds it for [a platform](../../docs/testkit.md#a-platform-that-has-only-the-image) |
 | `ui.py` | The page at `/` |
 
 For a minimal new FastAPI App template with zero Canary probes or file renames, see [starter/README.md](../../starter/README.md).
@@ -41,7 +42,7 @@ step (`COMPONENT_STEPS`).
 | LLM | ask for the weekly report over the demo | `seed`, `summary` (`--summary`) |
 | Prefect | "remind me in ten seconds"; the page shows the message | `remind`, `reminder` |
 | Mail | receive the reminder email | `remind`, `reminder` |
-| OTLP and OpenPanel | nothing: they watch | `stack_check.py` finds each action of the journey in a product event, a log line and a metric |
+| OTLP and OpenPanel | nothing: they watch | `check.py` finds each action of the journey in a product event, a log line and a metric |
 
 The report names days relative to `as_of`, so the same list gives the same prompt on a later
 day, and a recorded answer of the model replays (`llm`,
@@ -91,12 +92,43 @@ reach the object store: the signed URL is then not opened. Behind an access gate
 
 It takes the steps of the table above. Each run registers two accounts with random passwords,
 `journey-...@example.com`, checks that the second one and a stranger cannot change the first
-one's todo, and deletes both at the end, with their todos and files. `--read-only` sends GETs
+one's todo, and deletes both at the end, with their todos and files. A real mail provider refuses
+`example.com`: `JOURNEY_ADDRESS` gives another form, with `{name}` once before the `@`, such as
+`delivered+{name}@resend.dev` (the name is up to 46 characters). `--read-only` sends GETs
 only and signs in to nothing. `--summary` adds the demo data and the weekly report; behind a login
 wall it fails, as the journey sends no gate login by itself. `--seed` only makes the demo data, for
 the account of `JOURNEY_EMAIL` and `JOURNEY_PASSWORD`, which it keeps. It prints one JSON line,
 `{"trace_id", "started_at", "finished_at", "ok", "steps": [{"name", "ok", "detail"}]}`, and exits 0
-only when each step passed.
+when no step failed.
+
+Google sign-in (`oauth_login`) depends on what the App has. With a stand-in provider it is the
+whole round trip. With the real Google it asks the App for an authorize URL only, as a script
+cannot sign in on that page. Where a step, or a part of it, cannot be checked, the step carries
+`"not_checked": "<why>"` and its detail says `NOT CHECKED`: not configured, or the real Google.
+
+## The check of a slot
+
+```bash
+python check.py <base_url> [--read-only | --summary] [--no-presigned-fetch]
+```
+
+It runs the journey and then reads back what the run left. In the image it is `/app/check.py`; it
+takes the variables of the journey, and these say where to read:
+
+| Variables | What it reads there |
+|---|---|
+| `TESTKIT_OPENPANEL_URL` | the product events of the run; a real OpenPanel has no API for this |
+| `TESTKIT_MAIL_URL` | the reminder mail of the todo of the run |
+| `TESTKIT_OTLP_SIGNALS_URL` | spans, log lines and counter points, from the OTLP stand-in |
+| `CHECK_SIGNOZ_URL`, `CHECK_SIGNOZ_API_KEY`, `CHECK_SERVICE_NAME`, `CHECK_SIGNOZ_HEADERS` | the same three from a SigNoz-compatible query API; the service name is that of the App, and the reminders are `<name>-reminder`; the headers are optional, a JSON object |
+
+It prints one line for each thing that it checks: `PASS`, `FAIL`, `CANNOT TELL` (a read that could
+not be taken) or `NOT CHECKED` (with the reason). Exit 0 pass, 1 fail, 3 cannot tell.
+`python -m infra2_sdk.testkit fragment-env` prints the three `TESTKIT_*_URL` of its stand-ins.
+
+A `--read-only` run takes no action, so it has a span to read and no event, log line, counter point
+or mail: those are `NOT CHECKED`. A counter is cumulative: a point of this run says that the action is counted and that the metrics
+arrive, not that this run counted it. The log lines and the spans carry the trace of the run.
 
 The reminder needs a Prefect server (`PREFECT_API_URL`) and the process `reminders.py`. Without
 them the steps `remind` and `reminder` fail: a component that was not checked is not a pass.
@@ -159,7 +191,7 @@ CI runs plain steps (`.github/workflows/ci.yml`); each runs the same from a chec
 |---|---|
 | The environment manifest | `cd canary/todo && python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo` |
 | The unit tests | `pytest canary/todo/tests -n 4` |
-| The whole App on its stack | `python3 canary/todo/stack_check.py` |
+| The whole App on its stack, then the image alone | `python3 canary/todo/stack_check.py` |
 | The images of a release (jobs `app-images`, `app-images-publish`) | the reusable workflows of [docs/app-images.md](../../docs/app-images.md), with `compose.images.yaml`: `journey.py` against the image built in the job; only a manual run publishes it |
 
 Run them with `uv run` (or an active virtual environment), so `python3` is the one with the SDK.
@@ -173,14 +205,15 @@ Run them with `uv run` (or an active virtual environment), so `python3` is the o
   `podman-compose`):
   the stand-ins of [the testkit](../../docs/testkit.md) (PostgreSQL, Redis, S3, an
   OpenTelemetry Collector, OpenPanel, the model and Prefect), the SDK's check of them
-  (`check`), and the App. It runs the whole journey and finds
-  each of its actions in the stand-ins, and it checks the
+  (`check`), and the App. It runs `check.py`, where nothing may stay unchecked, and it checks the
   migrations (`alembic check`), `delivery check-schema --manifest` (class A, no pending migration), the
   health routes, Todo CRUD, the LLM summary and its SSE stream, the worker, and what the
   stand-ins received: OTLP signals by service name, OpenPanel events and model calls.
   Then it polls the health route for the release of the stack and runs the row `preview_gate` of
-  the hooks manifest. It needs a container runtime and about 70 s with the image built (more with
-  the build).
+  the hooks manifest. Last, on a second stack, it takes the stand-ins and their variables from the
+  image (`testkit fragment`, `fragment-env`), adds PostgreSQL, Redis, S3 and Prefect, and runs
+  `check.py` in the App container. A host port that another stack holds moves with
+  `TESTKIT_<NAME>_PORT`. It needs a container runtime.
 - Image: `Dockerfile` installs the built wheel from `dist/` (`uv build --wheel`), as an App
   installs the SDK, and the `canary` group from `uv.lock`. `.dockerignore` keeps `src/` out of
   the build context. `scripts/check_canary_image_sdk.sh` fails when the image runs another SDK

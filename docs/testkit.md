@@ -113,11 +113,41 @@ stand-ins at one time need; the others are `REDIS`, `S3`, `OTLP`, `OTLP_GRPC`,
 `OTLP_SIGNALS`, `OPENPANEL`, `LLM`, `PREFECT`, `MAIL`, `MAIL_SMTP` and `OAUTH`. `TESTKIT_PREFECT_IMAGE` gives another Prefect
 image, so that the server matches the client of the App.
 
+## A platform that has only the image
+
+A platform that deploys the image of an App, with no checkout and no knowledge of the App, asks the
+image for the stand-ins. The PostgreSQL, Redis, S3 and Prefect of a platform are often its own, so it
+names only the others:
+
+```bash
+docker run --rm IMAGE python -m infra2_sdk.testkit fragment --network NET otlp openpanel llm mail oauth > standins.yaml
+docker run --rm IMAGE python -m infra2_sdk.testkit fragment-env otlp openpanel llm mail oauth > app.env
+docker network create NET   # the network that the App is on
+docker compose -p PROJECT -f standins.yaml up --detach --wait
+```
+
+- **`fragment`** prints a compose file of the named stand-ins as `testkit.yaml` defines them, on the
+  existing network `NET`, with no port of the host. `otlp` brings `otlp-signals`. `TESTKIT_IMAGE`
+  names the image of the receivers, as for `up`.
+- **`fragment-env`** prints `export NAME='value'` lines for the file that the App reads its
+  variables from: the settings of the App template that point at the named stand-ins, under their
+  service names, and `TESTKIT_OTLP_SIGNALS_URL`, `TESTKIT_MAIL_URL`, `TESTKIT_OAUTH_URL` and
+  `TESTKIT_OPENPANEL_URL`, where a check reads what was received. The platform's own variables
+  (`ENVIRONMENT`, `APP_PUBLIC_URL`, `AUTH_TOKEN_SECRET`, the service key) are not among them.
+- **What only the App knows** is one env file that it ships in its image as `/app/testkit.env`
+  (`--env-file` reads another file): the `TESTKIT_*` values that the stand-ins take (the answer of
+  the model, the keys), `TESTKIT_NOTIFY_TAGS` (the channel tags of the App; each gets a channel to
+  the mail stand-in), and variables of the App's own, for example the endpoint of its OAuth
+  provider. A variable that names a stand-in that was not named stays out. A compose file of the
+  App can read the same file (`env_file` of an `include`), as
+  [canary/todo](../canary/todo/compose.yaml) does.
+
 ## Read what was received
 
 | Request | Answer |
 |---|---|
 | `GET http://127.0.0.1:24319/signals` | `{"<service.name>": ["logs", "metrics", "traces"]}`: the signal types that the collector wrote for each service |
+| `GET http://127.0.0.1:24319/records` | the OTLP batches as the collector wrote them, one JSON object on each line: what a check of single spans, log lines or metric points reads |
 | `GET http://127.0.0.1:24400/received` | `{"accepted": [{"path", "body"}], "refused": [{"path", "why"}]}` of OpenPanel |
 | `GET http://127.0.0.1:28081/received` | the same for the model |
 | `GET http://127.0.0.1:28025/received` | `{"accepted": [...], "messages": [...], "refused": [...]}` of the `mail` stand-in (`accepted`: `json://` posts; `messages`: SMTP emails) |

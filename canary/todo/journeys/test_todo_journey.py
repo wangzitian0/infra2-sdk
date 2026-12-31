@@ -27,6 +27,8 @@ def test_a_todo_is_created_summarised_by_the_stubbed_model_and_deleted() -> None
     report = json.loads(done.stdout)
     details = {step["name"]: step["detail"] for step in report["steps"]}
     assert report["ok"] is True and details["summary"] == "Stub summary ok", report
+    # This stack has a stand-in for each part: no step is left unchecked.
+    assert [step["name"] for step in report["steps"] if "not_checked" in step] == [], report
 
 
 def test_oauth_provider_browser_sign_in() -> None:

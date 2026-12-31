@@ -6,6 +6,16 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Added
 
+- **`testkit`**: `python -m infra2_sdk.testkit fragment --network NAME <stand-ins>` and
+  `fragment-env <stand-ins>` give a platform that has only the image of an App the stand-ins of
+  `testkit.yaml` (no host ports) and the variables that point at them (#675). What only the App
+  knows is one env file, `/app/testkit.env`. The reader of the OTLP stand-in also serves
+  `GET /records`, and the check of the App template gets `TESTKIT_OPENPANEL_URL`.
+- **Canary Todo**: `python check.py <base_url>`, in the image, runs the journey and reads back what
+  it left, from the stand-ins or a SigNoz-compatible query API, with one line for each thing: PASS,
+  FAIL, CANNOT TELL or NOT CHECKED; `stack_check.py` calls it (#675). The journey says NOT CHECKED
+  where it cannot take Google sign-in (not configured, or the real Google), and `JOURNEY_ADDRESS`
+  gives the form of its account addresses.
 - **`llm`, `testkit`**: record and replay of model answers is back as it was before #513 removed
   it (#674): `python -m infra2_sdk.llm replay --recordings DIR [--upstream URL] [--rewrite]
   [--ignore-field KEY] [--ignore-pattern REGEX]`; `LlmStandIn(recordings, upstream_url=...,
