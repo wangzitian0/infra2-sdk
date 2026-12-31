@@ -225,6 +225,8 @@ jobs:
         env:
           SKIP_COMPOSE_BUILD: "1"
         run: uv run --no-sync python canary/todo/stack_check.py
+      # Catches failures before teardown (e.g. tests/test_jobs.py) or hard timeouts in stack_check.py;
+      # normal Python failures inside stack_check.py dump their own logs before tearing down.
       - name: Print Canary Todo container logs on failure
         if: failure()
         env:
