@@ -1139,6 +1139,10 @@ set -eu
 PROJECT="$1"
 EXPIRES_AT="$2"
 REAPER_NAME="$3"
+case "$PROJECT" in
+  infra2-sandbox-*) ;;
+  *) exit 2 ;;
+esac
 while :; do
   NOW="$(date +%s)"
   REM="$((EXPIRES_AT - NOW))"
@@ -1168,13 +1172,14 @@ VOLS="$(docker volume ls -q --filter "$PF" --filter "$SF" || true)"
 for vol in $VOLS; do
   docker volume rm "$vol" >/dev/null 2>&1 || true
 done
-docker rm -f -v "$REAPER_NAME" >/dev/null 2>&1 || true
+docker rm -f -v "$REAPER_NAME" >/dev/null 2>&1 || { sleep 60; exit 1; }
 """.strip()
 
 _SANDBOX_CHECK_RUNNER = """
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -1255,9 +1260,16 @@ if os.path.isfile("/app/check.py"):
     raise SystemExit(proc.returncode)
 
 failed = 0
+ssl_ctx = (
+    ssl.create_default_context(cafile=env["SSL_CERT_FILE"])
+    if base_url.startswith("https://") and env.get("SSL_CERT_FILE")
+    else None
+)
 for route, label in (("/health", "health"), ("/api/health", "api_health")):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:8000{route}", timeout=5) as resp:
+        with urllib.request.urlopen(
+            f"{base_url.rstrip('/')}{route}", timeout=5, context=ssl_ctx
+        ) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         if resp.status != 200 or body.get("status") != "healthy":
             print(f"FAIL component {label}: HTTP {resp.status} body={body}")
@@ -1380,6 +1392,7 @@ def _run_sandbox_check(runtime: str, sandbox_id: str) -> int:
     if _is_loopback_host(values.get("TESTKIT_PUBLIC_HOST", "127.0.0.1")):
         forward_targets = (
             ("TESTKIT_APP_PORT", "127.0.0.1", 8000),
+            ("TESTKIT_WEB_PORT", "web", 3000),
             ("TESTKIT_S3_PORT", "s3", 9000),
             ("TESTKIT_OTLP_PORT", "otlp", 4318),
             ("TESTKIT_OTLP_SIGNALS_PORT", "otlp-signals", 4319),
@@ -1407,20 +1420,23 @@ def _run_sandbox_check(runtime: str, sandbox_id: str) -> int:
             "",
         )
         if tls_container:
-            ca_proc = subprocess.run(
-                [
-                    runtime,
-                    "exec",
-                    tls_container,
-                    "cat",
-                    "/data/caddy/pki/authorities/local/root.crt",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if ca_proc.returncode == 0 and "BEGIN CERTIFICATE" in ca_proc.stdout:
-                ca_pem = ca_proc.stdout
+            for _ in range(30):
+                ca_proc = subprocess.run(
+                    [
+                        runtime,
+                        "exec",
+                        tls_container,
+                        "cat",
+                        "/data/caddy/pki/authorities/local/root.crt",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if ca_proc.returncode == 0 and "BEGIN CERTIFICATE" in ca_proc.stdout:
+                    ca_pem = ca_proc.stdout
+                    break
+                time.sleep(0.5)
 
     base_url = values.get("APP_PUBLIC_URL") or "http://127.0.0.1:8000"
     payload = json.dumps(
@@ -1435,7 +1451,7 @@ def _run_sandbox_check(runtime: str, sandbox_id: str) -> int:
 
 def _resolve_git_ref(ref: str, project: str, prepare: str | None) -> tuple[str, Path, Path]:
     sha_proc = subprocess.run(
-        ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
         capture_output=True,
         text=True,
         check=False,
@@ -1560,6 +1576,10 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
     public_host = (
         args.public_host or os.environ.get("TESTKIT_PUBLIC_HOST", "") or default_public_host
     ).strip()
+    if not public_host or any(
+        ch.isspace() or ord(ch) < 32 or ch in "{}$;\"'\\" for ch in public_host
+    ):
+        parser.error(f"invalid --public-host {public_host!r}")
 
     commit_sha = ""
     archive_dir: Path | None = None
@@ -1821,7 +1841,7 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
                 "command": [
                     "sh",
                     "-ec",
-                    'printf \'%s\' "$$SANDBOX_CADDYFILE" > /tmp/Caddyfile && '
+                    "printf '%s' \"$$SANDBOX_CADDYFILE\" > /tmp/Caddyfile && "
                     "exec caddy run --config /tmp/Caddyfile --adapter caddyfile",
                 ],
                 "environment": {"SANDBOX_CADDYFILE": caddyfile},
@@ -1830,7 +1850,9 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
             if not _is_ip_literal(caddy_host) and "app" in override_services:
                 existing_hosts = list((cfg_services.get("app") or {}).get("extra_hosts") or [])
                 mapping = f"{caddy_host}:host-gateway"
-                if mapping not in existing_hosts:
+                if not any(
+                    str(h).startswith((f"{caddy_host}:", f"{caddy_host}=")) for h in existing_hosts
+                ):
                     existing_hosts.append(mapping)
                 override_services["app"]["extra_hosts"] = existing_hosts
             override_services["tls"] = tls_svc
@@ -1924,7 +1946,8 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
             if recordings_path is not None:
                 recordings_path.unlink(missing_ok=True)
 
-        _start_sandbox_reaper(runtime, project, labels, expires_at)
+        reaper_expires_at = int(time.time()) + ttl_seconds
+        _start_sandbox_reaper(runtime, project, labels, reaper_expires_at)
     finally:
         if archive_dir is not None:
             shutil.rmtree(archive_dir, ignore_errors=True)
