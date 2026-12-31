@@ -8,7 +8,9 @@ missing variables, runs every read-back, and ends with one line per component:
     PASS         found and verified
     FAIL         missing variable, failed step, or missing/wrong read-back
     CANNOT TELL  a read that could not be taken (no reader, unreadable store, or real IdP)
-    NOT CHECKED  skipped by the chosen mode (--read-only, without --summary) or deployed tier
+    NOT CHECKED  skipped by the chosen mode (--read-only, or without --summary)
+
+Checks that cannot run or have no reader in a deployed tier are omitted for that tier.
 
 Exit 0 pass, 1 fail, 3 cannot tell. NOT CHECKED does not change the exit code.
 """
@@ -79,7 +81,9 @@ def _tier_excluded_components(environ: Mapping[str, str]) -> frozenset[str]:
     if not environ.get("TESTKIT_MAIL_URL", "").strip():
         excluded |= {"account mails", "notification"}
     if not (
-        environ.get("TESTKIT_OAUTH_URL", "").strip() or environ.get("OAUTH_ENDPOINT", "").strip()
+        environ.get("TESTKIT_OAUTH_URL", "").strip()
+        or environ.get("OAUTH_ENDPOINT", "").strip()
+        or environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
     ):
         excluded.add("social sign-in")
     if not environ.get("TESTKIT_OPENPANEL_URL", "").strip():
@@ -899,7 +903,12 @@ def _read_back(
     if "social sign-in" in excluded:
         excluded_ops.add("canary_oauth_signed_in")
     if "account mails" in excluded:
-        excluded_ops |= {"canary_user_verified", "canary_password_reset"}
+        excluded_ops |= {
+            "canary_verify_token_requested",
+            "canary_user_verified",
+            "canary_password_reset_requested",
+            "canary_password_reset",
+        }
     base_operations = EVERY_OPERATION - excluded_ops
 
     skipped: dict[str, str] = {}
@@ -1076,15 +1085,11 @@ def _read_back(
             _check_browser(out, base_url, environ, otlp_store_reader=otlp_browser_reader)
 
 
-def _component_skipped(
-    comp: Component, *, read_only: bool, summary: bool, deployed_tier: str = ""
-) -> str:
+def _component_skipped(comp: Component, *, read_only: bool, summary: bool) -> str:
     if read_only and comp.mode != "always":
         return "a read-only run takes no action"
     if not summary and comp.mode == "summary":
         return "the check ran without --summary"
-    if deployed_tier and comp.name == "record and replay":
-        return f"record and replay does not run in a deployed tier ({deployed_tier})"
     return ""
 
 
@@ -1097,7 +1102,6 @@ def _summarize_components(
     summary: bool,
     environ: Mapping[str, str] = os.environ,
 ) -> None:
-    deployed_tier = _deployed_tier(environ)
     excluded = _tier_excluded_components(environ)
     steps = {str(step["name"]): step for step in run["steps"]}
     missing_by_comp: dict[str, list[str]] = {}
@@ -1111,9 +1115,7 @@ def _summarize_components(
         if comp.name in excluded:
             continue
         subject = f"component {comp.name}"
-        if skip_why := _component_skipped(
-            comp, read_only=read_only, summary=summary, deployed_tier=deployed_tier
-        ):
+        if skip_why := _component_skipped(comp, read_only=read_only, summary=summary):
             out.say(NOT_CHECKED, subject, skip_why)
             continue
 
