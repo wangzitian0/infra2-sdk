@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   sandbox:
-    uses: wangzitian0/infra2-sdk/.github/workflows/sandbox.yml@v4.19.10
+    uses: wangzitian0/infra2-sdk/.github/workflows/sandbox.yml@v4.19.11
     with:
       ref: ${{ inputs.ref }}
       ttl: ${{ inputs.ttl }}
