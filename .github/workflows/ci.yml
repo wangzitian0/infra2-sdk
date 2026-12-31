@@ -213,7 +213,10 @@ jobs:
           docker compose -f canary/todo/compose.yaml --profile prefect down --volumes
       - name: The environment manifest of the Canary
         working-directory: canary/todo
-        run: uv run --no-sync python -m infra2_sdk.config check canary_settings:CanarySettings --json env.manifest.json --source canary/todo
+        run: >-
+          uv run --no-sync python -m infra2_sdk.config check canary_settings:CanarySettings
+          --json env.manifest.json --source canary/todo
+          --include-shared-env runtime_identity telemetry browser_telemetry analytics storage llm jobs notify auth
       - name: The declared tasks of the Canary
         working-directory: canary/todo
         run: uv run --no-sync python -m infra2_sdk.delivery check-tasks tasks.json

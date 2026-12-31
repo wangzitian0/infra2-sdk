@@ -120,6 +120,7 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
         "empty_ok",
         "group",
         "description",
+        "source",
     }
     assert by_env["APP_PROD_TOKEN"].required_in == (
         EnvironmentTier.STAGING,
@@ -596,7 +597,7 @@ def test_from_model_refuses_a_field_with_two_environment_names() -> None:
     assert field.env == "ONLY_TOKEN"
 
 
-def test_from_model_include_shared_env_excludes_sensitive_and_validates_groups() -> None:
+def test_from_model_include_shared_env_includes_sensitive_with_source() -> None:
     class _Svc(BaseModel):
         otel_service_name: str = Field(default="svc", alias="OTEL_SERVICE_NAME")
         custom_db: str = Field(
@@ -622,37 +623,47 @@ def test_from_model_include_shared_env_excludes_sensitive_and_validates_groups()
 
     # Declared fields stay intact and are not duplicated; colliding field names disambiguate.
     assert by_env["OTEL_SERVICE_NAME"].field == "otel_service_name"
+    assert by_env["OTEL_SERVICE_NAME"].source == "platform"
     assert by_env["DATABASE_URL"].sensitive is True
+    assert by_env["DATABASE_URL"].source == "generated"
     assert by_env["CUSTOM_PORT"].field == "port"
     assert by_env["PORT"].field == "shared_port"
 
-    # Non-sensitive shared keys from requested groups are included with safe defaults.
-    for non_sensitive in (
-        "PORT",
-        "ENVIRONMENT",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "S3_BUCKET",
-        "LLM_PROVIDER",
+    # Non-sensitive shared keys from requested groups are included with safe defaults and source.
+    for non_sensitive, expected_source in (
+        ("PORT", "platform"),
+        ("ENVIRONMENT", "platform"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "platform"),
+        ("S3_BUCKET", "platform"),
+        ("LLM_PROVIDER", "platform"),
     ):
         fld = by_env[non_sensitive]
-        assert (fld.required, fld.has_default, fld.sensitive, fld.empty_ok) == (
+        assert (fld.required, fld.has_default, fld.sensitive, fld.empty_ok, fld.source) == (
             False,
             True,
             False,
             True,
+            expected_source,
         )
         expected_field = "shared_port" if non_sensitive == "PORT" else non_sensitive.lower()
         assert fld.field == expected_field
 
-    # Sensitive shared keys are NEVER injected automatically.
-    for sensitive_key in (
-        "OTEL_EXPORTER_OTLP_HEADERS",
-        "REDIS_URL",
-        "S3_ACCESS_KEY",
-        "S3_SECRET_KEY",
-        "LLM_API_KEY",
+    # Sensitive shared keys are also included with empty_ok=True and their canonical source (#680).
+    for sensitive_key, expected_source in (
+        ("OTEL_EXPORTER_OTLP_HEADERS", "external"),
+        ("REDIS_URL", "generated"),
+        ("S3_ACCESS_KEY", "service"),
+        ("S3_SECRET_KEY", "service"),
+        ("LLM_API_KEY", "external"),
     ):
-        assert sensitive_key not in by_env
+        fld = by_env[sensitive_key]
+        assert (fld.required, fld.has_default, fld.sensitive, fld.empty_ok, fld.source) == (
+            False,
+            True,
+            True,
+            True,
+            expected_source,
+        )
 
 
 def test_assert_env_tier_aware_code_defaults_and_fail_closed() -> None:
@@ -846,7 +857,10 @@ def test_config_cli_assert_and_include_shared_env(
     assert {"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_RESOURCE_ATTRIBUTES", "SERVICE_VERSION"} <= (
         exported_envs
     )
-    assert "OTEL_EXPORTER_OTLP_HEADERS" not in exported_envs
+    exported_by_env = {entry["env"]: entry for entry in exported["fields"]}
+    assert exported_by_env["OTEL_EXPORTER_OTLP_HEADERS"]["sensitive"] is True
+    assert exported_by_env["OTEL_EXPORTER_OTLP_HEADERS"]["empty_ok"] is True
+    assert exported_by_env["OTEL_EXPORTER_OTLP_HEADERS"]["source"] == "external"
     assert (
         _run_config_cli(
             monkeypatch,
@@ -1115,14 +1129,17 @@ def test_assert_env_and_cli_enforce_shared_env_group_completeness(
     assert _run_config_cli(monkeypatch, ["assert", str(canary_manifest)]) == 1
     assert "LLM_PROVIDER" in capsys.readouterr().err
 
-    # Also enforced when llm group is added via --include-shared-env (where LLM_API_KEY is omitted).
+    # Also enforced when llm group is added via --include-shared-env (includes sensitive keys).
     class _MinimalSettings(BaseModel):
         app_name: str = Field(default="svc")
 
     llm_shared_manifest = EnvironmentManifest.from_model(
         _MinimalSettings, source="llm-shared", include_shared_env=("llm",)
     )
-    assert "LLM_API_KEY" not in {f.env for f in llm_shared_manifest.fields}
+    llm_by_env = {f.env: f for f in llm_shared_manifest.fields}
+    assert llm_by_env["LLM_API_KEY"].sensitive is True
+    assert llm_by_env["LLM_API_KEY"].empty_ok is True
+    assert llm_by_env["LLM_API_KEY"].source == "external"
     assert_env(llm_shared_manifest, {})
     with pytest.raises(ValueError, match="LLM_PROVIDER"):
         assert_env(llm_shared_manifest, {"LLM_API_KEY": "sk-partial-key"})
@@ -1250,3 +1267,46 @@ def test_export_include_shared_env_telemetry_excludes_browser_keys(tmp_path: Pat
     env_names = [field["env"] for field in payload["fields"]]
     assert any(name.startswith("OTEL_") for name in env_names), env_names
     assert not any(name.startswith("NEXT_PUBLIC_") for name in env_names), env_names
+
+
+def test_manifest_rejects_unknown_source() -> None:
+    with pytest.raises(ValueError, match="platform.*generated.*service.*external"):
+        EnvironmentManifest.from_dict(
+            {
+                "contract_version": 3,
+                "source": "svc",
+                "fields": [
+                    {
+                        "field": "token",
+                        "env": "API_TOKEN",
+                        "sensitive": True,
+                        "required": True,
+                        "source": "typed",
+                    }
+                ],
+            }
+        )
+
+
+def test_manifest_source_round_trip_and_omits_unset() -> None:
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "contract_version": 3,
+            "source": "svc",
+            "fields": [
+                {"field": "env", "env": "ENVIRONMENT", "source": "platform"},
+                {"field": "db", "env": "DATABASE_URL", "sensitive": True, "source": "generated"},
+                {"field": "op", "env": "OPENPANEL_CLIENT_ID", "source": "service"},
+                {"field": "llm", "env": "LLM_API_KEY", "sensitive": True, "source": "external"},
+                {"field": "plain", "env": "PLAIN_DEFAULT", "has_default": True},
+            ],
+        }
+    )
+    payload = manifest.to_dict()
+    by_env = {f["env"]: f for f in payload["fields"]}
+    assert by_env["ENVIRONMENT"]["source"] == "platform"
+    assert by_env["DATABASE_URL"]["source"] == "generated"
+    assert by_env["OPENPANEL_CLIENT_ID"]["source"] == "service"
+    assert by_env["LLM_API_KEY"]["source"] == "external"
+    assert "source" not in by_env["PLAIN_DEFAULT"]
+    assert EnvironmentManifest.from_dict(payload) == manifest

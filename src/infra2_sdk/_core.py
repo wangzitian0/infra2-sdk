@@ -293,13 +293,17 @@ def shared_env_contract() -> dict[str, Any]:
 
 @functools.cache
 def shared_env_map() -> Mapping[str, Mapping[str, str | bool]]:
-    """Return read-only mapping of canonical ``shared_env.yaml`` keys to group and sensitivity."""
+    """Return read-only mapping of canonical ``shared_env.yaml`` keys to metadata."""
     items: dict[str, Mapping[str, str | bool]] = {}
     for group_name, entries in shared_env_contract()["groups"].items():
         for entry in entries:
-            items[str(entry["name"])] = MappingProxyType(
-                {"group": str(group_name), "sensitive": bool(entry.get("sensitive", False))}
-            )
+            meta: dict[str, str | bool] = {
+                "group": str(group_name),
+                "sensitive": bool(entry.get("sensitive", False)),
+            }
+            if entry.get("source") is not None:
+                meta["source"] = str(entry["source"])
+            items[str(entry["name"])] = MappingProxyType(meta)
     return MappingProxyType(items)
 
 

@@ -46,8 +46,10 @@ def test_the_canary_reads_each_shared_variable_by_its_sdk_name() -> None:
     for field in shared:
         assert CanarySettings.env_name(field) in set(RuntimeEnvKey), field
     for browser_only in (
+        "openpanel_client_id",
         "openpanel_environment",
         "openpanel_script_url",
+        "next_public_otel_exporter_otlp_endpoint",
         "next_public_deployment_environment",
         "next_public_git_sha",
     ):
@@ -68,3 +70,42 @@ def test_the_canary_reads_each_shared_variable_by_its_sdk_name() -> None:
         "k",
     )
     assert CanarySettings.from_environ({"INFRA_SERVICE_ID": "todo/app"}).port == 8000
+
+
+def test_every_template_and_compose_variable_is_declared_with_source() -> None:
+    import json
+
+    import yaml
+
+    repo = TODO_DIR.parents[1]
+    manifest = json.loads((TODO_DIR / "env.manifest.json").read_text(encoding="utf-8"))
+    declared = {f["env"] for f in manifest["fields"]}
+
+    template = yaml.safe_load((repo / "src/infra2_sdk/data/testkit_app.yaml").read_text("utf-8"))
+    compose = yaml.safe_load((TODO_DIR / "compose.yaml").read_text("utf-8"))
+    needed = set(template["x-settings"])
+    for svc in (compose.get("services") or {}).values():
+        for key in svc.get("environment") or {}:
+            if not key.startswith("TESTKIT_") and key != "PREFECT_RUNNER_POLL_FREQUENCY":
+                needed.add(key)
+
+    missing = sorted(needed - declared)
+    assert missing == [], f"undeclared variables in canary/todo/env.manifest.json: {missing}"
+
+    missing_source = [
+        f["env"]
+        for f in manifest["fields"]
+        if (f["sensitive"] or f["required_in"] or not f["has_default"]) and not f.get("source")
+    ]
+    assert missing_source == [], f"fields missing source: {missing_source}"
+
+
+def test_standin_env_names_are_in_canary_manifest() -> None:
+    import json
+
+    from infra2_sdk.testkit import standin_env
+
+    manifest = json.loads((TODO_DIR / "env.manifest.json").read_text(encoding="utf-8"))
+    declared = {f["env"] for f in manifest["fields"]}
+    extra = sorted(set(standin_env()) - declared)
+    assert extra == [], f"standin_env() sets undeclared variable(s): {extra}"

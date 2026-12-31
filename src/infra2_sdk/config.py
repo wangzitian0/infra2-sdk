@@ -10,7 +10,7 @@ import os
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, SecretStr, field_validator, model_validator
 
@@ -33,6 +33,7 @@ from infra2_sdk._core import (
 )
 
 _MANIFEST_CONTRACT_VERSION: Final[int] = 3
+_EnvSource = Literal["platform", "generated", "service", "external"]
 
 
 def _check_shared_env(manifest: EnvironmentManifest) -> list[str]:
@@ -68,6 +69,7 @@ class _EnvironmentField(ContractModel):
     empty_ok: bool = False
     group: str = "Application"
     description: str = ""
+    source: _EnvSource | None = None
 
     @field_validator("required_in", mode="before")
     @classmethod
@@ -139,6 +141,14 @@ class EnvironmentManifest(ContractModel):
                 errors.append(f"{f.env}: sensitive variable should be required or empty_ok")
         return errors
 
+    def to_dict(self, *, reveal_secrets: bool = False) -> dict[str, Any]:
+        """Serialize manifest to JSON dict, omitting ``source`` when unset."""
+        data = super().to_dict(reveal_secrets=reveal_secrets)
+        for item in data.get("fields", ()):
+            if isinstance(item, dict) and item.get("source") is None:
+                item.pop("source", None)
+        return data
+
     def fingerprint(self, environ: Mapping[str, str] | None = None) -> str:
         """Compute deterministic SHA-256 fingerprint across configured manifest values."""
         env = os.environ if environ is None else environ
@@ -181,6 +191,19 @@ class EnvironmentManifest(ContractModel):
         cfg = model.model_config
         prefix = cfg.get("env_prefix", "")
         prefix = prefix if isinstance(prefix, str) else ""
+        shared_meta = shared_env_map()
+        infer_shared_source = (
+            bool(include_shared_env)
+            or any(
+                isinstance(i.json_schema_extra, Mapping)
+                and i.json_schema_extra.get("source") is not None
+                for i in model.model_fields.values()
+            )
+            or any(
+                isinstance(ov, Mapping) and ov.get("source") is not None
+                for ov in (overrides or {}).values()
+            )
+        )
         fields: list[_EnvironmentField] = []
         for name, info in model.model_fields.items():
             raw_alias = info.validation_alias
@@ -209,6 +232,9 @@ class EnvironmentManifest(ContractModel):
                 raw_required_in, str | bytes | Mapping | EnvironmentTier
             ) or not isinstance(raw_required_in, Sequence):
                 raise ValueError(f"{name}: required_in must be a sequence of EnvironmentTier")
+            raw_source = extra.get("source")
+            if infer_shared_source and raw_source is None and canonical in shared_meta:
+                raw_source = shared_meta[canonical].get("source")
             fields.append(
                 _EnvironmentField(
                     field=str(name),
@@ -222,6 +248,7 @@ class EnvironmentManifest(ContractModel):
                     empty_ok=bool(extra.get("empty_ok", False)),
                     group=str(extra.get("group", "Application")),
                     description=str(info.description or ""),
+                    source=raw_source,
                 )
             )
         if overrides:
@@ -238,6 +265,12 @@ class EnvironmentManifest(ContractModel):
                 if "required" in changes and "has_default" not in changes:
                     changes["has_default"] = not bool(changes["required"])
                 merged_field = {**base_data, **changes}
+                if (
+                    infer_shared_source
+                    and merged_field.get("source") is None
+                    and merged_field.get("env") in shared_meta
+                ):
+                    merged_field["source"] = shared_meta[str(merged_field["env"])].get("source")
                 fields[by_name[name]] = _EnvironmentField.model_validate(merged_field)
         if include_shared_env:
             if isinstance(include_shared_env, (str, bytes)):
@@ -250,8 +283,6 @@ class EnvironmentManifest(ContractModel):
             declared_fields = {f.field for f in fields}
             for group_name in requested:
                 for entry in groups_data[group_name]:
-                    if entry.get("sensitive", False):
-                        continue
                     env_name = str(entry["name"])
                     if env_name in declared_envs:
                         continue
@@ -266,9 +297,10 @@ class EnvironmentManifest(ContractModel):
                             env=env_name,
                             required=False,
                             has_default=True,
-                            sensitive=False,
+                            sensitive=bool(entry.get("sensitive", False)),
                             empty_ok=True,
                             group=group_name,
+                            source=entry.get("source"),
                         )
                     )
         return cls(
@@ -277,7 +309,11 @@ class EnvironmentManifest(ContractModel):
         )
 
 
-_CONFIG_NS = {"_EnvironmentField": _EnvironmentField, "EnvironmentTier": EnvironmentTier}
+_CONFIG_NS = {
+    "_EnvironmentField": _EnvironmentField,
+    "_EnvSource": _EnvSource,
+    "EnvironmentTier": EnvironmentTier,
+}
 _EnvironmentField.model_rebuild(_types_namespace=_CONFIG_NS)
 EnvironmentManifest.model_rebuild(_types_namespace=_CONFIG_NS)
 
@@ -471,7 +507,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
             nargs="+",
             default=[],
             metavar="GROUP",
-            help="include non-sensitive shared_env.yaml group(s)",
+            help="include shared_env.yaml group(s) (sensitive entries as empty_ok)",
         )
 
     assert_sp = sub.add_parser("assert")

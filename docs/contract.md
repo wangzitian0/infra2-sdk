@@ -20,6 +20,17 @@ Each variable entry declares:
 - `sensitive`: whether the value must be stored as a secret and redacted from logs/errors.
 - `required_in`: list of `ENVIRONMENT` tiers where the variable must be set and non-empty.
 - `empty_ok`: whether an explicitly empty string is permitted where optional.
+- `source`: who provides the value (`platform`, `generated`, `service`, or `external`). Required
+  for every field that is `sensitive`, has `required_in`, or has no default. Plain code defaults
+  set by no deployment omit `source`.
+  - `platform`: derived from deployment topology (endpoints, environment tier, service identity).
+  - `generated`: created once per environment and persisted (database/cache URLs, signing secrets).
+  - `service`: created through a shared service API (analytics client IDs, object store keys).
+  - `external`: supplied once by a person (model API keys, mail credentials, OAuth client pairs).
+
+Passing `--include-shared-env <GROUP>...` to `config export` / `config check` includes both
+non-sensitive and sensitive entries from `shared_env.yaml` (sensitive entries with `empty_ok: true`
+and their declared `source`).
 
 Before starting the App process, the platform (or container entrypoint) verifies required variables:
 

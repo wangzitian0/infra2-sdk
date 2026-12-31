@@ -5,6 +5,7 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 ## Unreleased
 
 ### Added
+- `infra2_sdk.config`: optional `source` attribute (`platform` | `generated` | `service` | `external`) on `_EnvironmentField` and `shared_env.yaml`; `--include-shared-env` now includes sensitive shared variables as `empty_ok: true` with their `source`, and `canary/todo/env.manifest.json` declares all shared groups with `source` (#680).
 - `infra2_sdk.testkit sandbox`: whole-stack default when `compose.yaml` is present, `--ref`/`--prepare`/`SANDBOX_COMMIT`, container `APP_PUBLIC_URL`/`OAUTH_PUBLIC_ENDPOINT` injection, non-loopback digest-pinned Caddy TLS proxy (`tls internal`, `host-gateway` for hostname `--public-host`), `sandbox check` (runs `/app/check.py --summary` with loopback stand-in forwarders and Caddy CA trust, or `/health` + `/api/health` when absent), and digest-pinned `docker:28-cli` auto-expiry reaper container (#676).
 - `.github/workflows/sandbox.yml`: `workflow_dispatch` / `workflow_call` workflow running `sandbox up --ref`, `/health` commit check, `sandbox check`, and `sandbox down` (#676).
 - `starter/compose.prod.yaml`: plain-server deploy Compose file with real PostgreSQL and Redis volumes, no default passwords, optional digest-pinned Caddy TLS front (`--profile tls`), and `web/compose.yaml` overlay support (#677).

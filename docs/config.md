@@ -9,7 +9,7 @@ keeps generated/handwritten manifests synchronized. No extra is needed.
 
 | Name | What it gives |
 |---|---|
-| `EnvironmentManifest` | Versioned manifest (`source`, `fields`, `contract_version=3`); `from_dict` / `from_file` reject unknown keys (such as a misspelled key or a legacy `preview_exclude`) and name them |
+| `EnvironmentManifest` | Versioned manifest (`source`, `fields`, `contract_version=3`); each field accepts an optional `source` (`platform`, `generated`, `service`, `external`) describing who supplies it; `from_dict` / `from_file` reject unknown keys (such as a misspelled key or a legacy `preview_exclude`) and unknown `source` values |
 | `assert_env(manifest, environ=None, *, tier=None, exclude_envs=())` | Validates the manifest, registers every declared variable for redaction, and enforces `required` + `required_in` (fail-closed if an excluded env is unknown) |
 | `RuntimeEnvKey` | Enum of the canonical variables that the SDK reads (`DATABASE_URL`, `LLM_API_KEY`, ...) |
 | `EnvironmentTier` | `local_dev`, `local_test`, `sandbox`, `github_ci`, `preview`, `staging`, `production` |
