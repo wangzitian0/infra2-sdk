@@ -180,6 +180,19 @@ echo "::group::uv lock"
 (cd "$app" && uv lock)
 echo "::endgroup::"
 
+if [ -f "$repo/src/infra2_sdk/data/shared_env.yaml" ] \
+  && git -C "$repo" cat-file -e "${tmp_ref}:src/infra2_sdk/data/shared_env.yaml" 2>/dev/null \
+  && ! git -C "$repo" diff --quiet "${tmp_ref}" -- src/infra2_sdk/data/shared_env.yaml; then
+  echo "::group::re-export env.manifest.json with ${tag} (unreleased shared_env.yaml delta)"
+  (
+    cd "$app"
+    uv sync --frozen --group dev
+    uv run --no-sync python -m infra2_sdk.config export settings:Settings --json env.manifest.json \
+      --include-shared-env runtime_identity telemetry browser_telemetry analytics storage llm jobs notify auth
+  )
+  echo "::endgroup::"
+fi
+
 echo "::group::run jobs.checks steps from starter/ci.yml against ${tag}"
 pg_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 redis_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
