@@ -30,7 +30,7 @@ _OPENPANEL_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 _QUEUE_MAXSIZE = 1024
 _FAILURE_WARN_INTERVAL_SECONDS = 300.0
 _COND = threading.Condition()
-_QUEUE: deque[tuple[str, str, dict[str, Any], float]] = deque()
+_QUEUE: deque[tuple[str, str, dict[str, Any], float, str]] = deque()
 _IN_FLIGHT = 0
 _WORKER_STARTED = False
 _ATEXIT_REGISTERED = False
@@ -152,17 +152,21 @@ def _post_openpanel_event(
     client_id: str,
     payload: dict[str, Any],
     timeout_seconds: float,
+    client_secret: str = "",
 ) -> bool:
     try:
         data = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "openpanel-client-id": client_id,
+            "User-Agent": _core.default_user_agent(),
+        }
+        if client_secret:
+            headers["openpanel-client-secret"] = client_secret
         req = urllib.request.Request(
             endpoint,
             data=data,
-            headers={
-                "Content-Type": "application/json",
-                "openpanel-client-id": client_id,
-                "User-Agent": _core.default_user_agent(),
-            },
+            headers=headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310
@@ -230,6 +234,7 @@ def track_event(
     *,
     profile_id: str | None = None,
     client_id: str | None = None,
+    client_secret: str | None = None,
     api_url: str | None = None,
     environment: str | None = None,
     sensitive_keys: Collection[str] = (),
@@ -238,17 +243,23 @@ def track_event(
 ) -> bool:
     """Emit one OpenPanel product-analytics event without blocking or leaking secrets/emails.
 
-    Reads ``OPENPANEL_CLIENT_ID``, ``OPENPANEL_API_URL``, and ``OPENPANEL_ENVIRONMENT``
-    (falling back to ``ENVIRONMENT``) when keyword arguments are omitted. Pass
-    ``sensitive_keys`` to drop additional application-specific property names
-    (case-insensitive substring match, regex-escaped). Returns ``False`` as a no-op when
-    unconfigured or when ``api_url`` is not ``http``/``https``.
+    Reads ``OPENPANEL_CLIENT_ID``, ``OPENPANEL_CLIENT_SECRET``, ``OPENPANEL_API_URL``, and
+    ``OPENPANEL_ENVIRONMENT`` (falling back to ``ENVIRONMENT``) when keyword arguments are omitted.
+    Sends ``openpanel-client-secret`` only when non-empty. Pass ``sensitive_keys`` to drop
+    additional application-specific property names (case-insensitive substring match,
+    regex-escaped). Returns ``False`` as a no-op when unconfigured or when ``api_url`` is not
+    ``http``/``https``.
     """
     cleaned_name = str(name or "").strip()
     target = _resolve_openpanel_target(client_id, api_url, caller="track_event")
     if not cleaned_name or target is None:
         return False
     resolved_client_id, resolved_api_url = target
+    resolved_client_secret = (
+        client_secret
+        if client_secret is not None
+        else os.environ.get(_core.RuntimeEnvKey.OPENPANEL_CLIENT_SECRET.value, "")
+    ).strip()
 
     try:
         validated_timeout = _core.validate_positive_float(timeout_seconds, label="timeout_seconds")
@@ -278,11 +289,15 @@ def track_event(
                 _LOGGER.debug(
                     "OpenPanel analytics queue full (%d); dropped oldest event", _QUEUE_MAXSIZE
                 )
-            _QUEUE.append((endpoint, resolved_client_id, body, validated_timeout))
+            _QUEUE.append(
+                (endpoint, resolved_client_id, body, validated_timeout, resolved_client_secret)
+            )
             _ensure_worker_locked()
             _COND.notify()
         return True
-    return _post_openpanel_event(endpoint, resolved_client_id, body, validated_timeout)
+    return _post_openpanel_event(
+        endpoint, resolved_client_id, body, validated_timeout, resolved_client_secret
+    )
 
 
 def __dir__() -> list[str]:

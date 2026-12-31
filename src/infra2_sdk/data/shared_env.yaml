@@ -73,6 +73,12 @@ groups:
       source: service
       requires:
         - OPENPANEL_API_URL
+    - name: OPENPANEL_CLIENT_SECRET
+      sensitive: true
+      source: service
+      requires:
+        - OPENPANEL_CLIENT_ID
+        - OPENPANEL_API_URL
     - name: OPENPANEL_API_URL
       sensitive: false
       source: platform

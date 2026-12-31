@@ -6,10 +6,12 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Added
 - `starter/sandbox.yml`: workflow template calling `.github/workflows/sandbox.yml@v4.19.10` (#676).
+- `infra2_sdk.analytics`: add `OPENPANEL_CLIENT_SECRET` (`sensitive: true`, `source: service`) to `RuntimeEnvKey`, `shared_env.yaml`, and `canary/todo/env.manifest.json`, and send `openpanel-client-secret` on server-side `track_event()` calls when configured (#691).
 
 ### Changed
 - `infra2_sdk.config`: `EnvironmentManifest.validate_offline()` now rejects fields missing `source` when `sensitive`, `required_in`, or without a default, and `from_model()` always populates `source` from `shared_env.yaml` when unset (#680).
 - `starter/settings.py`, `starter/env.manifest.json`, `starter/ci.yml`: trim `starter/settings.py` to App-specific fields and overrides (`WEBHOOK_SECRET` with `source: external`), load `env.manifest.json` in `starter/app.py`, and export/check all shared groups with `source` (#680).
+- `canary/todo/ui.py`: derive browser OpenPanel `apiUrl` from any external `OPENPANEL_SCRIPT_URL` origin instead of only when `OPENPANEL_API_URL` uses hostname `openpanel`, keeping internal URLs and client secrets out of HTML (#691).
 
 ## [4.19.10] - 2026-12-31
 
