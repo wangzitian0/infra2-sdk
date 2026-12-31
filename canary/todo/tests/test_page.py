@@ -8,7 +8,36 @@ import shutil
 import subprocess
 
 import pytest
-from ui import HTML_TEMPLATE, render_browser_otel_script
+from ui import (
+    HTML_TEMPLATE,
+    browser_telemetry_env,
+    render_browser_otel_script,
+    render_openpanel_script,
+)
+
+
+def test_openpanel_script_uses_public_script_origin_and_omits_client_secret() -> None:
+    secret_val = "sec_never_in_browser"
+    env = browser_telemetry_env(
+        {
+            "OPENPANEL_CLIENT_ID": "11111111-1111-4111-8111-111111111111",
+            "OPENPANEL_CLIENT_SECRET": secret_val,
+            "OPENPANEL_SCRIPT_URL": "https://events.example.com/op1.js",
+            "OPENPANEL_ENVIRONMENT": "staging",
+        }
+    )
+    assert "OPENPANEL_CLIENT_SECRET" not in env
+    tag = render_openpanel_script(
+        client_id=env["OPENPANEL_CLIENT_ID"],
+        api_url="http://analytics.in.example.com:3000",
+        script_url=env["OPENPANEL_SCRIPT_URL"],
+        environment=env["OPENPANEL_ENVIRONMENT"],
+        service="canary-staging",
+    )
+    assert secret_val not in tag
+    assert "analytics.in.example.com" not in tag
+    assert '"apiUrl": "https://events.example.com"' in tag
+    assert 'src="https://events.example.com/op1.js"' in tag
 
 
 def test_the_page_load_script_parses() -> None:

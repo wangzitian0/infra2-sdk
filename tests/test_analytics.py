@@ -573,3 +573,50 @@ def test_delivery_failure_logs_rate_limited_warning_without_event_data(
     assert "HTTP 429" in status_msg
     for marker in forbidden:
         assert marker not in status_msg
+
+
+def test_track_event_sends_client_secret_header_only_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{server.server_port}/api"
+    try:
+        monkeypatch.setenv("OPENPANEL_CLIENT_ID", "cid-1")
+        monkeypatch.setenv("OPENPANEL_API_URL", base_url)
+        monkeypatch.delenv("OPENPANEL_CLIENT_SECRET", raising=False)
+        assert track_event("without_secret", background=False) is True
+        assert "openpanel-client-secret" not in seen_headers[-1]
+
+        secret = "sec_test_header_value"
+        monkeypatch.setenv("OPENPANEL_CLIENT_SECRET", secret)
+        assert track_event("with_secret", background=False) is True
+        assert seen_headers[-1]["openpanel-client-secret"] == secret
+
+        # Background worker path also forwards client_secret.
+        sent = len(seen_headers)
+        assert track_event("with_secret_bg", background=True) is True
+        deadline = time.monotonic() + 5.0
+        while len(seen_headers) == sent and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(seen_headers) == sent + 1
+        assert seen_headers[-1]["openpanel-client-secret"] == secret
+
+        # Explicit empty string overrides env var and omits header.
+        assert track_event("override_empty", client_secret="", background=False) is True
+        assert "openpanel-client-secret" not in seen_headers[-1]
+    finally:
+        server.shutdown()
