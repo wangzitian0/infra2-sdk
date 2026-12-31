@@ -1392,7 +1392,7 @@ def _run_sandbox_check(runtime: str, sandbox_id: str) -> int:
     if _is_loopback_host(values.get("TESTKIT_PUBLIC_HOST", "127.0.0.1")):
         forward_targets = (
             ("TESTKIT_APP_PORT", "127.0.0.1", 8000),
-            ("TESTKIT_WEB_PORT", "web", 3000),
+            ("WEB_PORT", "web", 3000),
             ("TESTKIT_S3_PORT", "s3", 9000),
             ("TESTKIT_OTLP_PORT", "otlp", 4318),
             ("TESTKIT_OTLP_SIGNALS_PORT", "otlp-signals", 4319),
