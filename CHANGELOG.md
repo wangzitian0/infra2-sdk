@@ -2,7 +2,7 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.19.10] - 2026-12-31
 
 ### Added
 - `infra2_sdk.config`: optional `source` attribute (`platform` | `generated` | `service` | `external`) on `_EnvironmentField` and `shared_env.yaml`; `--include-shared-env` now includes sensitive shared variables as `empty_ok: true` with their `source`, and `canary/todo/env.manifest.json` declares all shared groups with `source` (#680).
