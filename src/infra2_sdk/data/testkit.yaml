@@ -167,6 +167,7 @@ services:
     environment:
       PREFECT_SERVER_ANALYTICS_ENABLED: "false"
       PREFECT_SERVER_CONCURRENCY_LEASE_STORAGE: prefect.server.concurrency.lease_storage.filesystem
+      PREFECT_SERVER_LOG_RETRYABLE_ERRORS: "true"
     ports:
       - {host_ip: 127.0.0.1, published: "${TESTKIT_PREFECT_PORT:-24200}", target: 4200}
     healthcheck:

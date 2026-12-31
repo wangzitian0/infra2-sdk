@@ -823,8 +823,10 @@ def _start_worker(
     queue: str,
     body: str,
 ) -> subprocess.Popen[str]:
-    script = tmp_path / f"worker_{uuid.uuid4().hex[:8]}.py"
+    run_tag = uuid.uuid4().hex[:8]
+    script = tmp_path / f"worker_{run_tag}.py"
     script.write_text(body, encoding="utf-8")
+    log_path = tmp_path / f"worker_{run_tag}.log"
     env = {
         **os.environ,
         "DO_NOT_TRACK": "1",
@@ -832,14 +834,30 @@ def _start_worker(
         "JOBS_QUEUE": queue,
         "PREFECT_HOME": str(tmp_path / f"prefect_home_{uuid.uuid4().hex[:6]}"),
     }
-    return subprocess.Popen(
-        [sys.executable, str(script)],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
+    with log_path.open("w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            [sys.executable, str(script)],
+            env=env,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+    proc._infra2_log_path = log_path  # type: ignore[attr-defined]
+    return proc
+
+
+def _read_worker_log(proc: subprocess.Popen[str]) -> str:
+    log_path: Path | None = getattr(proc, "_infra2_log_path", None)
+    if log_path is None or not log_path.is_file():
+        return ""
+    return log_path.read_text(encoding="utf-8", errors="replace")
+
+
+def _tail(text: str, lines: int = 120) -> str:
+    if not text:
+        return "<empty>"
+    return "\n".join(text.splitlines()[-lines:])
 
 
 def _stop_worker(proc: subprocess.Popen[str], *, timeout: float = 30.0) -> tuple[int, float, str]:
@@ -847,12 +865,12 @@ def _stop_worker(proc: subprocess.Popen[str], *, timeout: float = 30.0) -> tuple
     if proc.poll() is None:
         proc.send_signal(signal.SIGTERM)
     try:
-        out, _ = proc.communicate(timeout=timeout)
+        rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
-        out, _ = proc.communicate(timeout=10)
-        return -9, time.monotonic() - t0, out or ""
-    return proc.returncode, time.monotonic() - t0, out or ""
+        proc.wait(timeout=10)
+        return -9, time.monotonic() - t0, _read_worker_log(proc)
+    return rc, time.monotonic() - t0, _read_worker_log(proc)
 
 
 async def _read_flow_run_state(api_url: str, run_id: str) -> str:
@@ -954,6 +972,9 @@ if __name__ == "__main__":
         assert len(dep_after.schedules) == 1
         assert dep_after.schedules[0].active is True
         assert dep_after.schedules[0].schedule.cron == "*/5 * * * *"
+    except BaseException:
+        print(f"=== worker_log_tail ===\n{_tail(_read_worker_log(proc))}", file=sys.stderr)
+        raise
     finally:
         _stop_worker(proc)
 
@@ -1245,6 +1266,7 @@ class _TempPrefectServer:
         self.prefect_home = tmp_path / "server_prefect_home"
         self.prefect_home.mkdir(parents=True, exist_ok=True)
         self.prefect_home.chmod(0o777)
+        self.log_path = tmp_path / "prefect_server.log"
         self.port = _free_local_port()
         self.api_url = f"http://127.0.0.1:{self.port}/api"
         self.backend, self._image = self._detect_backend()
@@ -1301,14 +1323,16 @@ class _TempPrefectServer:
                     "prefect.server.concurrency.lease_storage.filesystem"
                 ),
                 "PREFECT_SERVER_SERVICES_REPOSSESSOR_LOOP_SECONDS": "2",
+                "PREFECT_SERVER_LOG_RETRYABLE_ERRORS": "true",
             }
-            self._proc = subprocess.Popen(
-                ["prefect", "server", "start", "--host", "127.0.0.1", "--port", str(self.port)],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                self._proc = subprocess.Popen(
+                    ["prefect", "server", "start", "--host", "127.0.0.1", "--port", str(self.port)],
+                    env=env,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
         elif self.backend in {"podman", "docker"}:
             env_flags = [
                 "-e",
@@ -1320,6 +1344,8 @@ class _TempPrefectServer:
                 "prefect.server.concurrency.lease_storage.filesystem",
                 "-e",
                 "PREFECT_SERVER_SERVICES_REPOSSESSOR_LOOP_SECONDS=2",
+                "-e",
+                "PREFECT_SERVER_LOG_RETRYABLE_ERRORS=true",
                 "-e",
                 "DO_NOT_TRACK=1",
             ]
@@ -1369,7 +1395,35 @@ class _TempPrefectServer:
             pytest.skip("neither prefect server CLI nor cached podman/docker Prefect image found")
 
         if not _wait_health(self.api_url, timeout=90.0):
-            raise RuntimeError(f"temp Prefect server failed healthcheck at {self.api_url}")
+            raise RuntimeError(
+                f"temp Prefect server failed healthcheck at {self.api_url}\n"
+                f"=== server_log_tail ===\n{_tail(self.read_logs())}"
+            )
+
+    def _container_cmd(self) -> list[str]:
+        if self.backend == "podman":
+            return ["podman", "--cgroup-manager=cgroupfs"]
+        return ["docker"]
+
+    def _container_logs(self) -> str:
+        if self.backend not in {"podman", "docker"} or not self._container:
+            return ""
+        res = subprocess.run(
+            [*self._container_cmd(), "logs", self._container],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return (res.stdout or "") + (res.stderr or "")
+
+    def read_logs(self) -> str:
+        stored = (
+            self.log_path.read_text(encoding="utf-8", errors="replace")
+            if self.log_path.is_file()
+            else ""
+        )
+        live = self._container_logs()
+        return f"{stored}\n{live}".strip() if live else stored
 
     def stop(self) -> None:
         if self.backend == "cli" and self._proc is not None:
@@ -1381,15 +1435,13 @@ class _TempPrefectServer:
                     self._proc.kill()
                     self._proc.wait(timeout=5)
             self._proc = None
-        elif self.backend == "podman":
+        elif self.backend in {"podman", "docker"}:
+            logs = self._container_logs()
+            if logs:
+                with self.log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"\n--- container stop ({self._container}) ---\n{logs}\n")
             subprocess.run(
-                ["podman", "--cgroup-manager=cgroupfs", "rm", "-f", self._container],
-                capture_output=True,
-                check=False,
-            )
-        elif self.backend == "docker":
-            subprocess.run(
-                ["docker", "rm", "-f", self._container],
+                [*self._container_cmd(), "rm", "-f", self._container],
                 capture_output=True,
                 check=False,
             )
@@ -1542,7 +1594,62 @@ def _age_persisted_leases(prefect_home: Path) -> list[str]:
     return aged_ids
 
 
-def test_live_temp_prefect_sigkill_restart_recovers_scheduled_kind(tmp_path: Path) -> None:
+def _format_sigkill_diagnostics(
+    server: _TempPrefectServer,
+    worker_proc: subprocess.Popen[str],
+    orphan_id: str,
+    next_id: str,
+) -> str:
+    state_lines: list[str] = []
+    for label, run_id in (("orphan_id", orphan_id), ("next_id", next_id)):
+        if not run_id:
+            state_lines.append(f"{label}: <unset>")
+            continue
+        try:
+            run = asyncio.run(_read_flow_run_full(server.api_url, run_id))
+            state = run.state
+            state_lines.append(
+                f"{label}={run_id} type={state.type.value if state and state.type else None} "
+                f"name={state.name if state else None!r} "
+                f"message={state.message if state else None!r} "
+                f"scheduled_start_time={getattr(run, 'expected_start_time', None)} "
+                f"start_time={getattr(run, 'start_time', None)}"
+            )
+            logs = asyncio.run(_read_flow_run_logs(server.api_url, run_id))
+            if logs:
+                state_lines.append(f"{label}_logs={logs[-10:]!r}")
+        except Exception as exc:  # noqa: BLE001
+            state_lines.append(f"{label}={run_id} <error: {type(exc).__name__}: {exc}>")
+
+    lease_dir = server.prefect_home / "concurrency_leases"
+    exp_path = lease_dir / "expirations.json"
+    lease_lines: list[str] = []
+    if exp_path.is_file():
+        lease_lines.append(f"expirations.json: {exp_path.read_text(encoding='utf-8').strip()}")
+        for lease_file in sorted(lease_dir.glob("*.json")):
+            if lease_file.name == "expirations.json":
+                continue
+            lease_lines.append(
+                f"{lease_file.name}: {lease_file.read_text(encoding='utf-8').strip()}"
+            )
+    else:
+        lease_lines.append("expirations.json: <missing>")
+
+    return "\n".join(
+        [
+            "=== run_states ===",
+            *state_lines,
+            "=== concurrency_leases ===",
+            *lease_lines,
+            "=== server_log_tail ===",
+            _tail(server.read_logs(), 120),
+            "=== worker_log_tail ===",
+            _tail(_read_worker_log(worker_proc), 120),
+        ]
+    )
+
+
+def _run_sigkill_restart_recovery(tmp_path: Path, *, wait_timeout: float = 35.0) -> None:
     queue = f"live-sigkill-{uuid.uuid4().hex[:8]}"
     sched_full = f"job-scheduled/{queue}-sched-beat"
     marker_dir = tmp_path / "markers"
@@ -1591,7 +1698,10 @@ if __name__ == "__main__":
                 except Exception:  # noqa: BLE001
                     return False
 
-            assert _wait_until(_sched_ready, timeout=60.0), "scheduled deployment not registered"
+            assert _wait_until(_sched_ready, timeout=60.0), (
+                "scheduled deployment not registered\n"
+                + _format_sigkill_diagnostics(server, worker_one, orphan_id, "")
+            )
             dep = asyncio.run(_read_deployment(server.api_url, sched_full))
             dep_id = dep.id
             assert dep.global_concurrency_limit is not None
@@ -1606,7 +1716,10 @@ if __name__ == "__main__":
                     scheduled_at=datetime.now(UTC) - timedelta(seconds=1),
                 )
             )
-            assert _wait_until(lambda: (marker_dir / "started-orphan").is_file(), timeout=45.0)
+            assert _wait_until(lambda: (marker_dir / "started-orphan").is_file(), timeout=45.0), (
+                "orphan run did not start\n"
+                + _format_sigkill_diagnostics(server, worker_one, orphan_id, "")
+            )
             # Confirm the filesystem lease was persisted before killing the worker.
             assert _wait_until(
                 lambda: (
@@ -1620,12 +1733,14 @@ if __name__ == "__main__":
                     )
                 ),
                 timeout=15.0,
-            ), "concurrency lease was not persisted to filesystem"
+            ), "concurrency lease was not persisted to filesystem\n" + _format_sigkill_diagnostics(
+                server, worker_one, orphan_id, ""
+            )
         finally:
             if worker_one.poll() is None:
                 with suppress(ProcessLookupError):
                     os.killpg(worker_one.pid, signal.SIGKILL)
-            worker_one.communicate(timeout=10)
+            worker_one.wait(timeout=10)
 
         # Stop server, age persisted leases so Repossessor revokes the orphaned slot promptly,
         # and restart on the exact same PREFECT_HOME (SQLite) and port.
@@ -1647,14 +1762,22 @@ if __name__ == "__main__":
 
         worker_two = _start_worker(tmp_path, server.api_url, queue, worker_script)
         try:
-            assert _wait_until(
+            if not _wait_until(
                 lambda: (marker_dir / "done-after-restart").is_file(),
-                timeout=35.0,
-            ), "scheduled kind stayed wedged after SIGKILL + server restart"
-            assert _wait_until(
+                timeout=wait_timeout,
+            ):
+                raise AssertionError(
+                    "scheduled kind stayed wedged after SIGKILL + server restart\n"
+                    + _format_sigkill_diagnostics(server, worker_two, orphan_id, next_id)
+                )
+            if not _wait_until(
                 lambda: asyncio.run(_read_flow_run_state(server.api_url, next_id)) == "COMPLETED",
                 timeout=20.0,
-            )
+            ):
+                raise AssertionError(
+                    "scheduled kind stayed wedged waiting for COMPLETED state\n"
+                    + _format_sigkill_diagnostics(server, worker_two, orphan_id, next_id)
+                )
         finally:
             _rc, _elapsed, worker_two_out = _stop_worker(worker_two)
 
@@ -1663,6 +1786,27 @@ if __name__ == "__main__":
         assert orphan_id in worker_two_out
         orphan_run = asyncio.run(_read_flow_run_full(server.api_url, orphan_id))
         assert orphan_run.state.type.value != "CRASHED"
+
+
+def test_live_temp_prefect_sigkill_restart_recovers_scheduled_kind(tmp_path: Path) -> None:
+    _run_sigkill_restart_recovery(tmp_path, wait_timeout=35.0)
+
+
+def test_live_temp_prefect_sigkill_forced_zero_wait_prints_full_diagnostics(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(AssertionError) as exc_info:
+        _run_sigkill_restart_recovery(tmp_path, wait_timeout=0.0)
+    message = str(exc_info.value)
+    assert "scheduled kind stayed wedged after SIGKILL + server restart" in message
+    assert "=== run_states ===" in message
+    assert "orphan_id=" in message and "type=" in message
+    assert "next_id=" in message
+    assert "=== concurrency_leases ===" in message
+    assert "expirations.json:" in message and "<missing>" not in message
+    assert "=== server_log_tail ===" in message
+    assert "=== worker_log_tail ===" in message
+    assert "<empty>" not in message.split("=== server_log_tail ===", 1)[1].split("===", 1)[0]
 
 
 def test_live_temp_prefect_downtime_skips_stale_and_runs_due(tmp_path: Path) -> None:
