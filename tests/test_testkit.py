@@ -1350,6 +1350,89 @@ elif args[:1] == ["inspect"]:
     assert json.loads(out)["TESTKIT_PUBLIC_HOST"] == "100.64.0.5"
 
 
+def test_sandbox_up_mounts_llm_recordings_as_up_does(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`sandbox up` mounts TESTKIT_LLM_RECORDINGS: ``llm`` never gets a path of the host."""
+    capture = tmp_path / "files.json"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    docker = fake_bin / "docker"
+    docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if "config" in args and "--format" in args:
+    # As Compose: a mount of the App wins, else the value of the shell, with "$" doubled.
+    shell = os.environ.get("TESTKIT_LLM_RECORDINGS", "").replace("$", "$$")
+    llm = {{"environment": {{"TESTKIT_LLM_RECORDINGS": os.environ.get("APP_MOUNT") or shell}}}}
+    print(json.dumps({{"services": {{"llm": llm}}}}))
+elif args[:1] == ["compose"] and "up" in args:
+    files = [args[i + 1] for i, a in enumerate(args) if a == "--file"]
+    pathlib.Path({str(capture)!r}).write_text(
+        json.dumps([[f, pathlib.Path(f).read_text(encoding="utf-8")] for f in files])
+    )
+elif args[:2] == ["ps", "-aq"]:
+    print("cid-r")
+elif args[:1] == ["inspect"]:
+    labels = {{
+        "com.docker.compose.project": "infra2-sandbox-rec1",
+        "com.docker.compose.service": "llm",
+        "com.infra2_sdk.sandbox.id": "rec1",
+    }}
+    print(json.dumps([{{"Id": "cid-r", "State": {{"Running": True}},
+                       "Config": {{"Labels": labels}}, "NetworkSettings": {{"Ports": {{}}}}}}]))
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    path = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
+    app = tmp_path / "app.yaml"
+    app.write_text("include: []\n", encoding="utf-8")
+
+    def up(recordings: str, *argv: str, app_mount: str = "") -> tuple[int, str, list[Any]]:
+        """The exit code, stderr, and the ``llm`` service of each file that the CLI added."""
+        capture.unlink(missing_ok=True)
+        code, _, err = _run_testkit_cli(
+            monkeypatch,
+            capsys,
+            ["sandbox", "up", *argv, "--id", "rec1"],
+            env={"PATH": path, "TESTKIT_LLM_RECORDINGS": recordings, "APP_MOUNT": app_mount},
+        )
+        added = []
+        if capture.exists():
+            # The first file is the App's, the last the labels of the sandbox.
+            for name, text in json.loads(capture.read_text(encoding="utf-8"))[1:-1]:
+                assert not Path(name).exists(), f"temp override leaked: {name}"
+                added.append(yaml.safe_load(text)["services"]["llm"])
+        return code, err, added
+
+    rec = tmp_path / 'rec "$dir"'
+    rec.mkdir()
+    mounted = {
+        "environment": {"TESTKIT_LLM_RECORDINGS": "/recordings"},
+        "volumes": [
+            {
+                "type": "bind",
+                "source": str(rec.resolve()).replace("$", "$$"),
+                "target": "/recordings",
+                "read_only": True,
+            }
+        ],
+    }
+    for argv in (["llm"], ["-f", str(app), "--profile", "llm"]):
+        code, err, added = up(str(rec), *argv)
+        assert (code, added) == (0, [mounted]), (argv, err)
+    # An App that mounts the directory itself keeps its mount; an unset variable adds nothing.
+    assert up(str(rec), "-f", str(app), app_mount="/recordings")[::2] == (0, [])
+    assert up("", "llm")[::2] == (0, [])
+    code, err, _ = up(str(tmp_path / "absent"), "llm")
+    assert code == 2 and "TESTKIT_LLM_RECORDINGS directory does not exist" in err
+    assert not capture.exists()
+
+
 def test_prefect_healthcheck_fails_when_variable_write_returns_503() -> None:
     """Prefect healthcheck must fail when /api/health is 200 but variable write returns 503."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

@@ -789,6 +789,38 @@ def _compose_file() -> Path:
     return Path(__file__).resolve().parent / "data" / "testkit.yaml"
 
 
+def _llm_recordings_override() -> Path | None:
+    """A compose file that mounts TESTKIT_LLM_RECORDINGS into ``llm``; ``None`` when it is unset.
+
+    The caller removes the file. A directory that does not exist ends the command with exit 2.
+    """
+    raw = os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser().resolve()
+    if not path.is_dir():
+        print(f"TESTKIT_LLM_RECORDINGS directory does not exist: {path}", file=sys.stderr)
+        raise SystemExit(2)
+    # `data/testkit.yaml` is published as an OCI artifact and cannot hold host bind
+    # mounts; pass a temporary override file with JSON-quoted source path instead.
+    source = json.dumps(str(path).replace("$", "$$"))
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".yaml", delete=False, encoding="utf-8"
+    ) as tmp:
+        tmp.write(
+            "services:\n"
+            "  llm:\n"
+            "    environment:\n"
+            "      TESTKIT_LLM_RECORDINGS: /recordings\n"
+            "    volumes:\n"
+            "      - type: bind\n"
+            f"        source: {source}\n"
+            "        target: /recordings\n"
+            "        read_only: true\n"
+        )
+    return Path(tmp.name)
+
+
 def _compose(*args: str, extra_files: Sequence[Path] = ()) -> int:
     # One project for each directory: `down` in one repository keeps the stand-ins of another.
     here = Path.cwd().resolve()
@@ -1266,7 +1298,16 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
         override["networks"] = nets
 
     override_path = ""
+    recordings_path: Path | None = None
     try:
+        # Mount when Compose would hand ``llm`` a path of this host, also with `-f` files. It
+        # prints "$" as "$$".
+        llm = (config_data.get("services") or {}).get("llm") or {}
+        passed = str((llm.get("environment") or {}).get("TESTKIT_LLM_RECORDINGS") or "")
+        recordings = os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip()
+        if recordings and passed.replace("$$", "$").strip() == recordings:
+            recordings_path = _llm_recordings_override()
+        recordings_args = ["--file", str(recordings_path)] if recordings_path else []
         if port_overrides:
             # Emit YAML with `!override` on `ports` so Compose replaces the default 127.0.0.1
             # bindings instead of appending duplicate port mappings. Every scalar uses json.dumps.
@@ -1299,6 +1340,7 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
             "--project-name",
             project,
             *file_args,
+            *recordings_args,
             "--file",
             override_path,
             *profile_args,
@@ -1314,6 +1356,8 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
     finally:
         if override_path:
             Path(override_path).unlink(missing_ok=True)
+        if recordings_path is not None:
+            recordings_path.unlink(missing_ok=True)
 
     values = _read_sandbox_env(runtime, sandbox_id)
     if values is None:
@@ -1424,35 +1468,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
         services: list[str] = []
         for name in args.names:
             services += ["otlp", "otlp-signals"] if name == "otlp" else [name]
-        override_path: Path | None = None
-        raw_rec = os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip()
+        override_path = _llm_recordings_override() if "llm" in args.names else None
         try:
-            if raw_rec and "llm" in args.names:
-                rec_path = Path(raw_rec).expanduser().resolve()
-                if not rec_path.is_dir():
-                    print(
-                        f"TESTKIT_LLM_RECORDINGS directory does not exist: {rec_path}",
-                        file=sys.stderr,
-                    )
-                    return 2
-                # `data/testkit.yaml` is published as an OCI artifact and cannot hold host bind
-                # mounts; pass a temporary override file with JSON-quoted source path instead.
-                source = json.dumps(str(rec_path).replace("$", "$$"))
-                with tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".yaml", delete=False, encoding="utf-8"
-                ) as tmp:
-                    override_path = Path(tmp.name)
-                    tmp.write(
-                        "services:\n"
-                        "  llm:\n"
-                        "    environment:\n"
-                        "      TESTKIT_LLM_RECORDINGS: /recordings\n"
-                        "    volumes:\n"
-                        "      - type: bind\n"
-                        f"        source: {source}\n"
-                        "        target: /recordings\n"
-                        "        read_only: true\n"
-                    )
             # New containers: the receivers start empty and the collector truncates its file, so
             # no check passes on what an earlier run sent. PostgreSQL, Redis and S3 keep their data.
             extra_files = (override_path,) if override_path is not None else ()

@@ -144,8 +144,8 @@ temporary Compose override (removed after `compose up` exits), keeping the publi
 `testkit.yaml` artifact free of host bind mounts, and fails with exit code 2 without invoking
 Compose if the directory does not exist. `serve llm` also fails with exit code 2 when
 `TESTKIT_LLM_RECORDINGS` does not point to an existing directory. The image runs as user 65532,
-so it must be able to read the files. `sandbox up` adds no mount: with the variable set, its
-`llm` container stops with `no recordings directory`. For scripted prompt replies, hold/release gates, and
+so it must be able to read the files. `sandbox up` mounts the directory the same way, also with
+`-f` files that hand `llm` the variable as it is. For scripted prompt replies, hold/release gates, and
 request/image inspection over HTTP, see the `/control/*` and `/requests` endpoints in
 [`docs/llm.md`](llm.md).
 
