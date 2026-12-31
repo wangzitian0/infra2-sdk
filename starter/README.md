@@ -62,10 +62,12 @@ replace the three placeholder names of step 2.
    docker compose -f compose.prod.yaml -f web/compose.yaml --profile tls up -d --build --wait
    ```
 
-   With `--profile tls` and `web/compose.yaml`, set `WEB_FORWARDED_ALLOW_IPS=tls` in the shell or
-   `.env` so `web` preserves the client address forwarded by `tls`. For local/private hostnames
-   (`.internal`, `.local`, `.test`, or private IPv4 addresses), Caddy serves an internal TLS
-   certificate automatically.
+   With `--profile tls` and `web/compose.yaml`, set `TLS_UPSTREAM=web:3000` and
+   `WEB_FORWARDED_ALLOW_IPS=tls` in the shell or `.env` so Caddy routes to `web` without a startup
+   race and `web` preserves the client address forwarded by `tls`. For local/private hostnames
+   (`.internal`, `.local`, `.test`, or private IPv4/IPv6 addresses), Caddy serves an internal TLS
+   certificate automatically. Use unencoded URL-safe passwords (and the default Redis user) in
+   `DATABASE_URL` and `REDIS_URL`.
 
 6. Push `main` so CI verifies the App and publishes `<image>:<sha7>`. Until a release tag exists,
    the `release-tag` job skips cleanly instead of failing `main`. Cut the first release by

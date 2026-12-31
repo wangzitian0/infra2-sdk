@@ -1482,6 +1482,41 @@ jobs:
     assert verdict_ready[sha][1] == "pass"
 
 
+def test_stdlib_workflow_job_parser_ignores_nested_keys_and_keeps_commented_headers() -> None:
+    wf_yaml = """name: CI
+on: [push]
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+      - id: s1
+        name: Run checks
+        run: echo ok
+  verdict: # trailing comment must not drop job
+    name: Final Verdict # comment
+    needs: [checks]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+  test-release-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest tests/test_app_release_tag.py
+  release-tag:
+    uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@v4.19.9
+"""
+    parsed = art._parse_workflow_jobs_stdlib(wf_yaml, "ci.yml")
+    assert set(parsed) == {"checks", "verdict", "test-release-tag", "release-tag"}
+    assert parsed["checks"]["name"] == ""
+    assert parsed["checks"]["uses"] == ""
+    assert parsed["verdict"]["name"] == "Final Verdict"
+    assert not art._is_declared_self_tagger("test-release-tag", parsed["test-release-tag"])
+    assert art._is_declared_self_tagger("release-tag", parsed["release-tag"])
+
+
 # --- the reusable workflow ---------------------------------------------------------------------
 
 

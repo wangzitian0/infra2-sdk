@@ -573,6 +573,7 @@ def _parse_workflow_jobs_stdlib(text: str, source: str) -> dict[str, dict[str, s
     in_jobs = False
     jobs_indent = -1
     job_indent = -1
+    attr_indent = -1
     current_job: str | None = None
     for raw_line in text.splitlines():
         stripped = raw_line.strip()
@@ -580,7 +581,7 @@ def _parse_workflow_jobs_stdlib(text: str, source: str) -> dict[str, dict[str, s
             continue
         indent = len(raw_line) - len(raw_line.lstrip(" "))
         if not in_jobs:
-            if indent == 0 and stripped == "jobs:":
+            if indent == 0 and re.sub(r"\s+#.*$", "", stripped) == "jobs:":
                 in_jobs = True
                 jobs_indent = indent
             continue
@@ -588,14 +589,20 @@ def _parse_workflow_jobs_stdlib(text: str, source: str) -> dict[str, dict[str, s
             break
         if job_indent == -1:
             job_indent = indent
-        if indent == job_indent and stripped.endswith(":"):
-            current_job = stripped[:-1].strip().strip("'\"")
+        no_comment = re.sub(r"\s+#.*$", "", stripped)
+        if indent == job_indent and no_comment.endswith(":") and not no_comment.startswith("- "):
+            current_job = no_comment[:-1].strip().strip("'\"")
+            attr_indent = -1
             if current_job:
                 jobs[current_job] = {"name": "", "uses": ""}
-        elif current_job and indent > job_indent:
+        elif current_job and indent > job_indent and not stripped.startswith("- "):
+            if attr_indent == -1:
+                attr_indent = indent
+            if indent != attr_indent:
+                continue
             for field in ("name", "uses"):
                 if stripped.startswith(f"{field}:"):
-                    val = stripped.split(":", 1)[1].strip()
+                    val = re.sub(r"\s+#.*$", "", stripped.split(":", 1)[1].strip())
                     if val and not val.startswith("|") and not val.startswith(">"):
                         jobs[current_job][field] = val.strip("'\"")
     if not in_jobs:
@@ -654,12 +661,11 @@ def _is_declared_self_tagger(job_id: str, spec: Mapping[str, str]) -> bool:
     uses_path = (spec.get("uses") or "").split("@", 1)[0].strip()
     if uses_path.endswith(_RELEASE_TAG_WORKFLOW_SUFFIXES):
         return True
-    name_low = (spec.get("name") or job_id).lower()
+    name_low = (spec.get("name") or "").strip().lower()
     return (
-        "release-tag" in job_id.lower()
-        or "app-release-tag" in job_id.lower()
-        or "release-tag" in name_low
-        or "app-release-tag" in name_low
+        job_id.lower() in {"release-tag", "app-release-tag"}
+        or name_low == "tag (newest commit with passing ci)"
+        or name_low.endswith(" / tag (newest commit with passing ci)")
     )
 
 

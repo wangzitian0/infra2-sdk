@@ -5,7 +5,7 @@
 services:
   app:
     environment:
-      FORWARDED_ALLOW_IPS: "${APP_FORWARDED_ALLOW_IPS:-web}"
+      FORWARDED_ALLOW_IPS: "${APP_FORWARDED_ALLOW_IPS:-${FORWARDED_ALLOW_IPS:-web}}"
   web:
     build:
       context: ./web

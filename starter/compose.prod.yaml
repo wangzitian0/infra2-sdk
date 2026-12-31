@@ -1,8 +1,8 @@
 # Plain-server deployment for a single Docker host (no platform required).
-# Every required value comes from the shell or `.env` (no default passwords, no testkit include).
-# All variable names are declared in `env.manifest.json`.
+# Every required App value comes from the shell or `.env` (no default passwords, no testkit
+# include) and is declared in `env.manifest.json`. `APP_IMAGE` and `TLS_UPSTREAM` are optional
+# Compose image/routing overrides.
 #
-#   cp .env.example .env   # or write the variables listed in README.md
 #   docker compose -f compose.prod.yaml up -d --build --wait
 #   docker compose -f compose.prod.yaml --profile tls up -d --build --wait
 #   docker compose -f compose.prod.yaml -f web/compose.yaml --profile tls up -d --build --wait
@@ -16,18 +16,23 @@ services:
       - sh
       - -ec
       - |
+        case "$$DATABASE_URL" in
+          *://*) ;;
+          *) echo "DATABASE_URL must include a scheme (postgresql://...)" >&2; exit 1 ;;
+        esac
         rest="$${DATABASE_URL#*://}"
-        auth="$${rest%%@*}"
+        auth="$${rest%@*}"
+        hostpath="$${rest##*@}"
         [ "$$auth" != "$$rest" ] || { echo "DATABASE_URL must include user:password@" >&2; exit 1; }
         POSTGRES_USER="$${auth%%:*}"
         POSTGRES_PASSWORD="$${auth#*:}"
         [ -n "$$POSTGRES_USER" ] && [ -n "$$POSTGRES_PASSWORD" ] && [ "$$POSTGRES_PASSWORD" != "$$auth" ] || {
           echo "DATABASE_URL must include a non-empty user and password" >&2; exit 1;
         }
-        hostpath="$${rest#*@}"
         dbpart="$${hostpath#*/}"
         [ "$$dbpart" != "$$hostpath" ] || { echo "DATABASE_URL must include a database name" >&2; exit 1; }
-        POSTGRES_DB="$${dbpart%%\?*}"
+        dbpart="$${dbpart%%\?*}"
+        POSTGRES_DB="$${dbpart%%\#*}"
         [ -n "$$POSTGRES_DB" ] || { echo "DATABASE_URL must include a database name" >&2; exit 1; }
         export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB
         exec docker-entrypoint.sh postgres
@@ -38,11 +43,12 @@ services:
         - CMD-SHELL
         - >-
           rest="$${DATABASE_URL#*://}";
-          auth="$${rest%%@*}";
+          auth="$${rest%@*}";
           u="$${auth%%:*}";
-          hp="$${rest#*@}";
+          hp="$${rest##*@}";
           db="$${hp#*/}";
           db="$${db%%\?*}";
+          db="$${db%%\#*}";
           pg_isready -h 127.0.0.1 -U "$$u" -d "$$db"
       interval: 5s
       timeout: 5s
@@ -57,14 +63,20 @@ services:
       - sh
       - -ec
       - |
+        case "$$REDIS_URL" in
+          *://*) ;;
+          *) echo "REDIS_URL must include a scheme (redis://...)" >&2; exit 1 ;;
+        esac
         rest="$${REDIS_URL#*://}"
-        auth="$${rest%%@*}"
+        auth="$${rest%@*}"
         [ "$$auth" != "$$rest" ] || { echo "REDIS_URL must include :password@" >&2; exit 1; }
         REDIS_PASSWORD="$${auth#*:}"
         [ -n "$$REDIS_PASSWORD" ] && [ "$$REDIS_PASSWORD" != "$$auth" ] || {
           echo "REDIS_URL must include a non-empty password" >&2; exit 1;
         }
-        exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"
+        umask 077
+        printf 'appendonly yes\nrequirepass "%s"\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        exec docker-entrypoint.sh redis-server /tmp/redis.conf
     volumes:
       - redis_data:/data
     healthcheck:
@@ -72,7 +84,7 @@ services:
         - CMD-SHELL
         - >-
           rest="$${REDIS_URL#*://}";
-          auth="$${rest%%@*}";
+          auth="$${rest%@*}";
           REDISCLI_AUTH="$${auth#*:}" redis-cli ping | grep -qx PONG
       interval: 5s
       timeout: 5s
@@ -117,6 +129,7 @@ services:
     restart: unless-stopped
     environment:
       APP_PUBLIC_URL: ${APP_PUBLIC_URL:?APP_PUBLIC_URL is required}
+      TLS_UPSTREAM: ${TLS_UPSTREAM:-app:8000}
     ports:
       - "80:80"
       - "443:443"
@@ -126,20 +139,20 @@ services:
       - |
         rest="$${APP_PUBLIC_URL#*://}"
         hostport="$${rest%%/*}"
-        host="$${hostport%%:*}"
+        case "$$hostport" in
+          \[*\]:*) host="$${hostport%%]:*}]" ;;
+          \[*\]) host="$$hostport" ;;
+          *) host="$${hostport%%:*}" ;;
+        esac
         [ -n "$$host" ] || { echo "APP_PUBLIC_URL must include a hostname" >&2; exit 1; }
-        upstream="app:8000"
-        if getent hosts web >/dev/null 2>&1; then
-          upstream="web:3000"
-        fi
         tls_line=""
         case "$$host" in
-          localhost|*.internal|*.local|*.test|127.*|10.*|192.168.*|172.16.*|172.17.*|172.18.*|172.19.*|172.2?.*|172.30.*|172.31.*)
+          localhost|\[::1\]|*.internal|*.local|*.test|127.*|10.*|192.168.*|172.16.*|172.17.*|172.18.*|172.19.*|172.2?.*|172.30.*|172.31.*)
             tls_line="  tls internal"
             ;;
         esac
         printf 'https://%s:443 {\n%s\n  reverse_proxy %s {\n    header_up Host {http.request.hostport}\n    header_up X-Forwarded-Proto https\n  }\n}\n' \
-          "$$host" "$$tls_line" "$$upstream" > /tmp/Caddyfile
+          "$$host" "$$tls_line" "$$TLS_UPSTREAM" > /tmp/Caddyfile
         exec caddy run --config /tmp/Caddyfile --adapter caddyfile
     volumes:
       - caddy_data:/data
