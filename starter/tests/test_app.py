@@ -1,8 +1,7 @@
-"""Starter App contract tests (#392)."""
+"""Starter App contract tests (#392, #677)."""
 
 from __future__ import annotations
 
-import asyncio
 import os
 import socket
 import sys
@@ -39,6 +38,8 @@ def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
     closed: list[str] = []
 
     class _Postgres:
+        url = ""
+
         @classmethod
         def from_env(cls) -> _Postgres:
             return cls()
@@ -58,58 +59,77 @@ def test_health_routes_and_items_route(monkeypatch: pytest.MonkeyPatch) -> None:
         def async_session(self) -> _Session:
             return _Session()
 
+        def async_session_factory(self, *, unpooled: bool = False) -> type[_Session]:
+            del unpooled
+            return _Session
+
+    class _Redis:
+        @classmethod
+        def from_env(cls) -> _Redis:
+            return cls()
+
+        def probe(self) -> ProbeResult:
+            return ProbeResult(name="redis", ok=True, detail="ok")
+
+        def close(self) -> None:
+            closed.append("redis")
+
     starter_app.get_db.cache_clear()
+    starter_app.get_redis.cache_clear()
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:26379/0")
     monkeypatch.setattr(starter_app, "Postgres", _Postgres)
+    monkeypatch.setattr(starter_app, "Redis", _Redis)
     try:
         with TestClient(starter_app.app) as client:
             for route in ("/health", "/api/health"):
                 resp = client.get(route)
                 assert resp.status_code == 200, route
-                assert resp.json()["status"] == "healthy"
+                body = resp.json()
+                assert body["status"] == "healthy"
+                assert set(body["checks"]) == {"postgres", "redis"}
             items = client.get("/api/items")
             assert items.status_code == 200
             assert items.json() == [{"id": 1, "title": "hello"}]
             rejected = client.post("/api/items", json={"title": "second"})
-            assert rejected.status_code == 405
-        assert closed == ["engines", "pools"]
+            assert rejected.status_code == 401
+        assert closed == ["engines", "pools", "redis"]
     finally:
         starter_app.get_db.cache_clear()
+        starter_app.get_redis.cache_clear()
 
 
-def _standin_port() -> int:
-    return int(os.environ.get("TESTKIT_POSTGRES_PORT", "").strip() or "25432")
+def _standin_port(var: str, default: str) -> int:
+    return int(os.environ.get(var, "").strip() or default)
 
 
-def _standin_reachable() -> bool:
-    if os.environ.get("DATABASE_URL", "").strip():
-        return True
+def _port_open(port: int) -> bool:
     try:
-        with socket.create_connection(("127.0.0.1", _standin_port()), timeout=0.5):
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
             return True
     except OSError:
         return False
 
 
+def _standins_reachable() -> bool:
+    pg_ok = bool(os.environ.get("DATABASE_URL", "").strip()) or _port_open(
+        _standin_port("TESTKIT_POSTGRES_PORT", "25432")
+    )
+    redis_ok = bool(os.environ.get("REDIS_URL", "").strip()) or _port_open(
+        _standin_port("TESTKIT_REDIS_PORT", "26379")
+    )
+    return pg_ok and redis_ok
+
+
 def test_migrate_write_and_read_on_standin(monkeypatch: pytest.MonkeyPatch) -> None:
-    if not _standin_reachable():
-        pytest.skip(f"no DATABASE_URL and 127.0.0.1:{_standin_port()} stand-in not listening")
+    if not _standins_reachable():
+        pytest.skip("no DATABASE_URL/REDIS_URL and testkit stand-ins are not listening")
     from infra2_sdk.storage import Postgres
     from infra2_sdk.testkit import test_database
-    from sqlalchemy import insert
 
-    from schema import ITEMS
-
-    async def _write_item(title: str) -> dict[str, object]:
-        try:
-            async with starter_app.get_db().async_session() as session, session.begin():
-                result = await session.execute(
-                    insert(ITEMS).values(title=title).returning(ITEMS.c.id, ITEMS.c.title)
-                )
-                row = result.one()
-            return {"id": row[0], "title": row[1]}
-        finally:
-            await Postgres.aclose_engines()
-
+    redis_url = (
+        os.environ.get("REDIS_URL", "").strip()
+        or f"redis://:testkit-redis@127.0.0.1:{_standin_port('TESTKIT_REDIS_PORT', '26379')}/0"
+    )
     migrate_cmd = [
         sys.executable,
         "-m",
@@ -121,16 +141,40 @@ def test_migrate_write_and_read_on_standin(monkeypatch: pytest.MonkeyPatch) -> N
     ]
     with test_database(migrate=migrate_cmd) as db_url:
         monkeypatch.setenv("DATABASE_URL", db_url)
+        monkeypatch.setenv("REDIS_URL", redis_url)
         starter_app.get_db.cache_clear()
+        starter_app.get_redis.cache_clear()
         try:
-            with TestClient(starter_app.app) as client:
+            with TestClient(starter_app.app, base_url="https://testserver") as client:
                 empty = client.get("/api/items")
                 assert empty.status_code == 200
                 assert empty.json() == []
-                rejected = client.post("/api/items", json={"title": "from-route"})
-                assert rejected.status_code == 405
-                body = asyncio.run(_write_item("from-session"))
-                assert body["title"] == "from-session"
+                anon_write = client.post("/api/items", json={"title": "anon"})
+                assert anon_write.status_code == 401
+                assert client.get("/api/auth/me").status_code == 401
+
+                registered = client.post(
+                    "/api/auth/register",
+                    json={
+                        "email": "starter-test@example.com",
+                        "password": "StrongPassword123!",
+                        "display_name": "Starter",
+                    },
+                )
+                assert registered.status_code == 201, registered.text
+                logged_in = client.post(
+                    "/api/auth/login",
+                    data={"username": "starter-test@example.com", "password": "StrongPassword123!"},
+                )
+                assert 200 <= logged_in.status_code < 300, logged_in.text
+                me = client.get("/api/auth/me")
+                assert me.status_code == 200
+                assert me.json()["email"] == "starter-test@example.com"
+
+                created = client.post("/api/items", json={"title": "from-auth"})
+                assert created.status_code == 201, created.text
+                body = created.json()
+                assert body["title"] == "from-auth"
                 assert isinstance(body["id"], int)
                 listed = client.get("/api/items")
                 assert listed.status_code == 200
@@ -140,19 +184,47 @@ def test_migrate_write_and_read_on_standin(monkeypatch: pytest.MonkeyPatch) -> N
             assert pool.closed is True
         finally:
             starter_app.get_db.cache_clear()
+            starter_app.get_redis.cache_clear()
             Postgres.close_pools()
 
 
 def test_startup_environment_enforces_required_and_required_in() -> None:
     db_url = "postgresql://starter:pw@db:5432/starter"
+    redis_url = "redis://:pw@redis:6379/0"
+    manifest_names = {f.env for f in starter_app.MANIFEST.fields}
+    assert {
+        "ENVIRONMENT",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "WEBHOOK_SECRET",
+        "AUTH_TOKEN_SECRET",
+        "APP_PUBLIC_URL",
+        "NOTIFY_URLS",
+    } <= manifest_names
+
     with pytest.raises(ValueError, match="DATABASE_URL"):
-        starter_app.validate_startup_environment({"ENVIRONMENT": "local_dev"})
-
-    starter_app.validate_startup_environment({"ENVIRONMENT": "local_dev", "DATABASE_URL": db_url})
-
-    for tier in ("staging", "production"):
-        with pytest.raises(ValueError, match="WEBHOOK_SECRET"):
-            starter_app.validate_startup_environment({"ENVIRONMENT": tier, "DATABASE_URL": db_url})
         starter_app.validate_startup_environment(
-            {"ENVIRONMENT": tier, "DATABASE_URL": db_url, "WEBHOOK_SECRET": "signed-secret"}
+            {"ENVIRONMENT": "local_dev", "REDIS_URL": redis_url}
         )
+    with pytest.raises(ValueError, match="REDIS_URL"):
+        starter_app.validate_startup_environment(
+            {"ENVIRONMENT": "local_dev", "DATABASE_URL": db_url}
+        )
+
+    starter_app.validate_startup_environment(
+        {"ENVIRONMENT": "local_dev", "DATABASE_URL": db_url, "REDIS_URL": redis_url}
+    )
+
+    deployed_env = {
+        "DATABASE_URL": db_url,
+        "REDIS_URL": redis_url,
+        "WEBHOOK_SECRET": "signed-secret",
+        "AUTH_TOKEN_SECRET": "auth-token-secret-at-least-32-chars-long",
+        "APP_PUBLIC_URL": "https://app.example.com",
+    }
+    for tier in ("staging", "production"):
+        for missing_key in ("WEBHOOK_SECRET", "AUTH_TOKEN_SECRET", "APP_PUBLIC_URL"):
+            partial = {k: v for k, v in deployed_env.items() if k != missing_key}
+            with pytest.raises(ValueError, match=missing_key):
+                starter_app.validate_startup_environment({"ENVIRONMENT": tier, **partial})
+        starter_app.validate_startup_environment({"ENVIRONMENT": tier, **deployed_env})

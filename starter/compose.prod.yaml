@@ -1,0 +1,155 @@
+# Plain-server deployment for a single Docker host (no platform required).
+# Every required value comes from the shell or `.env` (no default passwords, no testkit include).
+# All variable names are declared in `env.manifest.json`.
+#
+#   cp .env.example .env   # or write the variables listed in README.md
+#   docker compose -f compose.prod.yaml up -d --build --wait
+#   docker compose -f compose.prod.yaml --profile tls up -d --build --wait
+#   docker compose -f compose.prod.yaml -f web/compose.yaml --profile tls up -d --build --wait
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+    command:
+      - sh
+      - -ec
+      - |
+        rest="$${DATABASE_URL#*://}"
+        auth="$${rest%%@*}"
+        [ "$$auth" != "$$rest" ] || { echo "DATABASE_URL must include user:password@" >&2; exit 1; }
+        POSTGRES_USER="$${auth%%:*}"
+        POSTGRES_PASSWORD="$${auth#*:}"
+        [ -n "$$POSTGRES_USER" ] && [ -n "$$POSTGRES_PASSWORD" ] && [ "$$POSTGRES_PASSWORD" != "$$auth" ] || {
+          echo "DATABASE_URL must include a non-empty user and password" >&2; exit 1;
+        }
+        hostpath="$${rest#*@}"
+        dbpart="$${hostpath#*/}"
+        [ "$$dbpart" != "$$hostpath" ] || { echo "DATABASE_URL must include a database name" >&2; exit 1; }
+        POSTGRES_DB="$${dbpart%%\?*}"
+        [ -n "$$POSTGRES_DB" ] || { echo "DATABASE_URL must include a database name" >&2; exit 1; }
+        export POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB
+        exec docker-entrypoint.sh postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          rest="$${DATABASE_URL#*://}";
+          auth="$${rest%%@*}";
+          u="$${auth%%:*}";
+          hp="$${rest#*@}";
+          db="$${hp#*/}";
+          db="$${db%%\?*}";
+          pg_isready -h 127.0.0.1 -U "$$u" -d "$$db"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_URL: ${REDIS_URL:?REDIS_URL is required}
+    command:
+      - sh
+      - -ec
+      - |
+        rest="$${REDIS_URL#*://}"
+        auth="$${rest%%@*}"
+        [ "$$auth" != "$$rest" ] || { echo "REDIS_URL must include :password@" >&2; exit 1; }
+        REDIS_PASSWORD="$${auth#*:}"
+        [ -n "$$REDIS_PASSWORD" ] && [ "$$REDIS_PASSWORD" != "$$auth" ] || {
+          echo "REDIS_URL must include a non-empty password" >&2; exit 1;
+        }
+        exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          rest="$${REDIS_URL#*://}";
+          auth="$${rest%%@*}";
+          REDISCLI_AUTH="$${auth#*:}" redis-cli ping | grep -qx PONG
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  app:
+    image: ${APP_IMAGE:-starter-app:local}
+    build:
+      context: .
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT is required}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL is required}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET is required}
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:?AUTH_TOKEN_SECRET is required}
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:?APP_PUBLIC_URL is required}
+      NOTIFY_URLS: ${NOTIFY_URLS:-}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-tls,web}
+    ports:
+      - "127.0.0.1:${PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "__import__('sys').exit([1,0][__import__('json').load(__import__('urllib.request').request.urlopen('http://127.0.0.1:8000/health',timeout=2)).get('status')=='healthy'])",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  tls:
+    profiles: ["tls"]
+    image: docker.io/library/caddy:2.9-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0
+    restart: unless-stopped
+    environment:
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:?APP_PUBLIC_URL is required}
+    ports:
+      - "80:80"
+      - "443:443"
+    command:
+      - sh
+      - -ec
+      - |
+        rest="$${APP_PUBLIC_URL#*://}"
+        hostport="$${rest%%/*}"
+        host="$${hostport%%:*}"
+        [ -n "$$host" ] || { echo "APP_PUBLIC_URL must include a hostname" >&2; exit 1; }
+        upstream="app:8000"
+        if getent hosts web >/dev/null 2>&1; then
+          upstream="web:3000"
+        fi
+        tls_line=""
+        case "$$host" in
+          localhost|*.internal|*.local|*.test|127.*|10.*|192.168.*|172.16.*|172.17.*|172.18.*|172.19.*|172.2?.*|172.30.*|172.31.*)
+            tls_line="  tls internal"
+            ;;
+        esac
+        printf 'https://%s:443 {\n%s\n  reverse_proxy %s {\n    header_up Host {http.request.hostport}\n    header_up X-Forwarded-Proto https\n  }\n}\n' \
+          "$$host" "$$tls_line" "$$upstream" > /tmp/Caddyfile
+        exec caddy run --config /tmp/Caddyfile --adapter caddyfile
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:
+  caddy_data:
+  caddy_config:

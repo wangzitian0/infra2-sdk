@@ -16,7 +16,10 @@ in the checkout of the App. It adds no Python name to the SDK.
    least one `success`). When the tagger runs inside the caller's `ci.yml` (`GITHUB_RUN_ID`), it
    inspects that run's paginated sibling jobs so a green merged commit is tagged immediately once
    all check jobs complete (excluding the in-progress tagger job itself and the completed
-   `write the image build cache` job). Other in-progress runs are skipped until completed.
+   `write the image build cache` job). It also reads the workflow YAML at `<sha>:<path>` from
+   the checkout and keeps the verdict pending until every declared non-self job is listed in
+   `/actions/runs/{run_id}/jobs`, so a job still waiting on `needs` cannot be missed. Other
+   in-progress runs are skipped until completed.
 3. Picks the newest commit that has no tag and whose own verdict is `pass`. A record of a later
    commit never covers an earlier one. No such commit: it exits 0 and writes nothing.
 4. If an image already carries the next version, a stopped run left it: the run finishes the
