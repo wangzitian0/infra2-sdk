@@ -2,6 +2,11 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Fixed
+- `canary/todo/check.py`: stop overriding `ENVIRONMENT=local_test` when spawning `infra2_sdk.llm replay`, and report `NOT CHECKED` for `record and replay` in deployed tiers (`preview`, `staging`, `production`, `prod`, `branch-*`) without starting a replay subprocess (#688).
+
 ## [4.19.12] - 2026-12-31
 
 ### Added

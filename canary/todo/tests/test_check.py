@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import threading
 from collections.abc import Callable, Iterator
@@ -16,6 +17,8 @@ import pytest
 from components import COMPONENTS
 from operations import EVERY_OPERATION, OPERATION_METRIC, REMINDER_DELIVERED
 
+_ORIG_CHECK_LLM_REPLAY = check._check_llm_replay
+
 TRACE = "ab" * 16
 STARTED = "2026-10-01T12:00:00.000Z"
 STARTED_MS = 1_790_856_000_000
@@ -23,6 +26,7 @@ SERVICE = "shop-todo"
 KEY = "a-secret-api-key"
 GATE = "a-secret-gate-token"
 VARIABLES = (
+    "ENVIRONMENT",
     "TESTKIT_OPENPANEL_URL",
     "TESTKIT_MAIL_URL",
     "TESTKIT_OTLP_SIGNALS_URL",
@@ -377,6 +381,44 @@ def test_real_llm_replay_subprocess_passes_and_refuses_miss(run, monkeypatch, ca
     text = capsys.readouterr().out
     assert "secret-replay-key" not in text
     assert "PASS llm_replay:" in text
+
+
+@pytest.mark.parametrize("tier", ["preview", "staging", "production", "prod", "branch-feat-1"])
+def test_deployed_tier_skips_record_and_replay_without_spawning_process(
+    run, standins, monkeypatch, capsys, tier
+) -> None:
+    monkeypatch.setattr(check, "_check_llm_replay", _ORIG_CHECK_LLM_REPLAY)
+
+    def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("must not spawn replay process in deployed tier")
+
+    monkeypatch.setattr(check, "_spawn_replay", _forbid)
+    monkeypatch.setattr(check.subprocess, "Popen", _forbid)
+    monkeypatch.setenv("ENVIRONMENT", tier)
+
+    code, lines = checked(run, capsys)
+
+    assert code == 0, lines
+    why = f"record and replay does not run in a deployed tier ({tier})"
+    assert f"NOT CHECKED llm_replay: {why}" in lines
+    assert f"NOT CHECKED component record and replay: {why}" in lines
+    assert [line for line in lines if " component " in line] == [
+        f"NOT CHECKED component {c.name}: {why}"
+        if c.name == "record and replay"
+        else f"PASS component {c.name}"
+        for c in COMPONENTS
+    ]
+
+
+def test_spawn_replay_does_not_override_deployed_tier_refusal(tmp_path) -> None:
+    with pytest.raises(check._Unread, match="deployed tier"):
+        check._spawn_replay(
+            str(tmp_path),
+            "secret-replay-key",
+            check._free_port(),
+            None,
+            environ={**os.environ, "ENVIRONMENT": "preview"},
+        )
 
 
 @pytest.mark.parametrize(

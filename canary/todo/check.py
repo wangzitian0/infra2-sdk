@@ -8,7 +8,7 @@ missing variables, runs every read-back, and ends with one line per component:
     PASS         found and verified
     FAIL         missing variable, failed step, or missing/wrong read-back
     CANNOT TELL  a read that could not be taken (no reader, unreadable store, or real IdP)
-    NOT CHECKED  skipped only by the chosen mode (--read-only, or without --summary)
+    NOT CHECKED  skipped by the chosen mode (--read-only, without --summary) or deployed tier
 
 Exit 0 pass, 1 fail, 3 cannot tell. NOT CHECKED does not change the exit code.
 """
@@ -57,6 +57,20 @@ SIGNOZ_ROWS = 1000
 TIMEOUT_SECONDS = 20.0
 SCHEDULED_WAIT_SECONDS = 35.0
 SCHEDULED_DEPLOYMENT_SUFFIX = "-sched-reminder-sweep"
+_DEPLOYED_TIER_VALUES = frozenset({"preview", "staging", "prod", "production"})
+_BRANCH_SLOT_RE = re.compile(r"\Abranch[-_](?:[a-z0-9][a-z0-9._-]*)\Z")
+
+
+def _deployed_tier(environ: Mapping[str, str]) -> str:
+    raw = (environ.get("ENVIRONMENT") or "").strip()
+    if not raw:
+        return ""
+    cleaned = raw.lower()
+    normalized = cleaned.replace("-", "_")
+    if normalized in _DEPLOYED_TIER_VALUES or _BRANCH_SLOT_RE.match(cleaned) is not None:
+        return raw
+    return ""
+
 
 Reader = Callable[[], set[str]]
 
@@ -501,7 +515,13 @@ def _chat_completion(
     return status, raw.decode("utf-8", "replace")
 
 
-def _spawn_replay(recordings: str, api_key: str, port: int, upstream: str | None) -> Any:
+def _spawn_replay(
+    recordings: str,
+    api_key: str,
+    port: int,
+    upstream: str | None,
+    environ: Mapping[str, str] | None = None,
+) -> Any:
     import select
 
     cmd = [
@@ -518,7 +538,8 @@ def _spawn_replay(recordings: str, api_key: str, port: int, upstream: str | None
     ]
     if upstream:
         cmd += ["--upstream", upstream]
-    env = dict(os.environ) | {"LLM_API_KEY": api_key, "ENVIRONMENT": "local_test"}
+    base_env = os.environ if environ is None else environ
+    env = dict(base_env) | {"LLM_API_KEY": api_key}
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     assert proc.stdout is not None
     ready, _, _ = select.select([proc.stdout], [], [], 10.0)
@@ -547,6 +568,11 @@ def _stop_proc(proc: Any) -> None:
 
 def _check_llm_replay(out: _Report, environ: Mapping[str, str]) -> None:
     """Record 1 non-stream and 1 stream call via `infra2_sdk.llm replay`, then replay offline."""
+    if tier := _deployed_tier(environ):
+        why = f"record and replay does not run in a deployed tier ({tier})"
+        out.say(NOT_CHECKED, "llm_replay", why)
+        out.record_read_back("llm_replay", NOT_CHECKED, why)
+        return
     llm_base = (
         environ.get("LLM_BASE_URL", "").strip() or environ.get("TESTKIT_LLM_URL", "").strip()
     ).rstrip("/")
@@ -570,7 +596,7 @@ def _check_llm_replay(out: _Report, environ: Mapping[str, str]) -> None:
 
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
-            recorder = _spawn_replay(tmpdir, llm_key, port, llm_base)
+            recorder = _spawn_replay(tmpdir, llm_key, port, llm_base, environ=environ)
             try:
                 rec_plain = _chat_completion(
                     f"{replay_url}/v1", llm_key, model, prompt, stream=False
@@ -605,7 +631,7 @@ def _check_llm_replay(out: _Report, environ: Mapping[str, str]) -> None:
                     out.record_read_back("llm_replay", FAIL, detail)
                     return
 
-            replayer = _spawn_replay(tmpdir, llm_key, port, None)
+            replayer = _spawn_replay(tmpdir, llm_key, port, None, environ=environ)
             try:
                 rep_plain = _chat_completion(
                     f"{replay_url}/v1", llm_key, model, prompt, stream=False
@@ -987,11 +1013,15 @@ def _read_back(
         _check_browser(out, base_url, environ, otlp_store_reader=otlp_browser_reader)
 
 
-def _component_skipped(comp: Component, *, read_only: bool, summary: bool) -> str:
+def _component_skipped(
+    comp: Component, *, read_only: bool, summary: bool, deployed_tier: str = ""
+) -> str:
     if read_only and comp.mode != "always":
         return "a read-only run takes no action"
     if not summary and comp.mode == "summary":
         return "the check ran without --summary"
+    if deployed_tier and comp.name == "record and replay":
+        return f"record and replay does not run in a deployed tier ({deployed_tier})"
     return ""
 
 
@@ -1002,7 +1032,9 @@ def _summarize_components(
     *,
     read_only: bool,
     summary: bool,
+    environ: Mapping[str, str] = os.environ,
 ) -> None:
+    deployed_tier = _deployed_tier(environ)
     steps = {str(step["name"]): step for step in run["steps"]}
     missing_by_comp: dict[str, list[str]] = {}
     for verdict in health.get("verdicts") or ():
@@ -1013,7 +1045,9 @@ def _summarize_components(
 
     for comp in COMPONENTS:
         subject = f"component {comp.name}"
-        if skip_why := _component_skipped(comp, read_only=read_only, summary=summary):
+        if skip_why := _component_skipped(
+            comp, read_only=read_only, summary=summary, deployed_tier=deployed_tier
+        ):
             out.say(NOT_CHECKED, subject, skip_why)
             continue
 
@@ -1100,7 +1134,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary=args.summary,
         health_service=str(health.get("service") or ""),
     )
-    _summarize_components(out, run, health, read_only=args.read_only, summary=args.summary)
+    _summarize_components(
+        out, run, health, read_only=args.read_only, summary=args.summary, environ=os.environ
+    )
     return out.code()
 
 
