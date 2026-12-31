@@ -613,6 +613,7 @@ def _serve(
     host: str,
     port: int,
     signals_file: Path,
+    recordings: Path | None,
     http_port: int = 8025,
 ) -> None:
     if kind == "mail":
@@ -624,9 +625,16 @@ def _serve(
     if kind == "llm":
         from infra2_sdk import _llm_standin
 
-        answer = os.environ.get("TESTKIT_LLM_ANSWER", "ok")
+        rec_dir = recordings or (os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip() or None)
+        answer = None if rec_dir is not None else os.environ.get("TESTKIT_LLM_ANSWER", "ok")
         api_key = os.environ.get("TESTKIT_LLM_API_KEY", "testkit-llm-key")
-        server = _llm_standin.LlmStandIn(answer=answer, api_key=api_key, host=host, port=port)
+        server = _llm_standin.LlmStandIn(
+            rec_dir,
+            answer=answer,
+            api_key=api_key,
+            host=host,
+            port=port,
+        )
         print(f"testkit llm on port {server.port}", flush=True)
         try:
             server.serve_forever()
@@ -781,12 +789,14 @@ def _compose_file() -> Path:
     return Path(__file__).resolve().parent / "data" / "testkit.yaml"
 
 
-def _compose(*args: str) -> int:
+def _compose(*args: str, extra_files: Sequence[Path] = ()) -> int:
     # One project for each directory: `down` in one repository keeps the stand-ins of another.
     here = Path.cwd().resolve()
     directory = re.sub(r"[^a-z0-9_-]", "-", here.name.lower())
     name = f"infra2-testkit-{directory}-{hashlib.sha256(bytes(here)).hexdigest()[:8]}"
     project = ["--project-name", name, "--file", str(_compose_file())]
+    for extra in extra_files:
+        project += ["--file", str(extra)]
     return subprocess.run([_runtime(), "compose", *project, *args], check=False).returncode
 
 
@@ -1338,6 +1348,12 @@ def _main(argv: Sequence[str] | None = None) -> int:
         help="HTTP receiver port for mail (0 takes a free port)",
     )
     serve.add_argument("--signals-file", type=Path, default=Path("/data/signals.jsonl"))
+    serve.add_argument(
+        "--recordings",
+        type=Path,
+        default=None,
+        help="recordings directory for llm (falls back to TESTKIT_LLM_RECORDINGS)",
+    )
 
     sandbox = commands.add_parser(
         "sandbox", help="manage ephemeral isolated stand-in sandboxes with TTL labels"
@@ -1385,7 +1401,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "serve":
         try:
-            _serve(args.kind, args.host, args.port, args.signals_file, http_port=args.http_port)
+            _serve(
+                args.kind,
+                args.host,
+                args.port,
+                args.signals_file,
+                args.recordings,
+                http_port=args.http_port,
+            )
         except ValueError as exc:
             parser.error(str(exc))
     elif args.command == "compose-file":
@@ -1401,9 +1424,44 @@ def _main(argv: Sequence[str] | None = None) -> int:
         services: list[str] = []
         for name in args.names:
             services += ["otlp", "otlp-signals"] if name == "otlp" else [name]
-        # New containers: the receivers start empty and the collector truncates its file, so
-        # no check passes on what an earlier run sent. PostgreSQL, Redis and S3 keep their data.
-        return _compose("up", "--detach", "--wait", "--force-recreate", *services)
+        override_path: Path | None = None
+        raw_rec = os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip()
+        try:
+            if raw_rec and "llm" in args.names:
+                rec_path = Path(raw_rec).expanduser().resolve()
+                if not rec_path.is_dir():
+                    print(
+                        f"TESTKIT_LLM_RECORDINGS directory does not exist: {rec_path}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                # `data/testkit.yaml` is published as an OCI artifact and cannot hold host bind
+                # mounts; pass a temporary override file with JSON-quoted source path instead.
+                source = json.dumps(str(rec_path).replace("$", "$$"))
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".yaml", delete=False, encoding="utf-8"
+                ) as tmp:
+                    override_path = Path(tmp.name)
+                    tmp.write(
+                        "services:\n"
+                        "  llm:\n"
+                        "    environment:\n"
+                        "      TESTKIT_LLM_RECORDINGS: /recordings\n"
+                        "    volumes:\n"
+                        "      - type: bind\n"
+                        f"        source: {source}\n"
+                        "        target: /recordings\n"
+                        "        read_only: true\n"
+                    )
+            # New containers: the receivers start empty and the collector truncates its file, so
+            # no check passes on what an earlier run sent. PostgreSQL, Redis and S3 keep their data.
+            extra_files = (override_path,) if override_path is not None else ()
+            return _compose(
+                "up", "--detach", "--wait", "--force-recreate", *services, extra_files=extra_files
+            )
+        finally:
+            if override_path is not None:
+                override_path.unlink(missing_ok=True)
     return 0
 
 

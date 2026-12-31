@@ -716,7 +716,12 @@ def check_llm_replay(compose: list[str]) -> None:
                 _weekly_report("replay-recorded", today, stream=stream) for stream in (False, True)
             ]
             assert all(code == 200 and said for code, said in recorded), recorded
-            assert _json_get(f"{server}/stats") == {"served": 0, "recorded": 2, "missed": 0}
+            assert _json_get(f"{server}/stats") == {
+                "served": 0,
+                "recorded": 2,
+                "missed": 0,
+                "unused": [],
+            }
         stored = [file.read_text("utf-8").lower() for file in Path(recordings).iterdir()]
         assert len(stored) == 2, stored
         for secret in (LLM_KEY, "authorization", "bearer"):
@@ -729,7 +734,12 @@ def check_llm_replay(compose: list[str]) -> None:
             assert replayed == recorded, (replayed, recorded)
             # Fewer tasks in the report is another prompt: no recording, so an error.
             assert _weekly_report("replay-later", earlier, stream=False, limit=1) == (502, "")
-            assert _json_get(f"{server}/stats") == {"served": 2, "recorded": 0, "missed": 1}
+            assert _json_get(f"{server}/stats") == {
+                "served": 2,
+                "recorded": 0,
+                "missed": 1,
+                "unused": [],
+            }
     print("stack: llm replay ok; recorded through the App, replayed with no model, a miss refused")
 
 

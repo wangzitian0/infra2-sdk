@@ -52,8 +52,8 @@ and starts the App. `openpanel`, `llm`, `prefect`, `mail` and `oauth` are on dem
 
 `docker compose down --volumes` removes all of it with its data.
 
-**Not here:** deploy compose files (infra2), and the App itself or its workers, which are
-images of the App.
+**Not here:** recorded model answers (`llm.LlmStandIn`), deploy compose files (infra2), and
+the App itself or its workers, which are images of the App.
 
 [starter/](../starter/README.md) is such an App. [canary/todo](../canary/todo/compose.yaml)
 includes the two files of the template from this repository, and adds its own services.
@@ -86,6 +86,8 @@ command, so a machine with no network uses the compose file, not the template.
 
 No stand-in definition in `testkit.yaml` mounts a file of the host, so the Docker daemon need not
 see the files of the client, as with a development container that uses the daemon of its host.
+When `TESTKIT_LLM_RECORDINGS` is set for `python -m infra2_sdk.testkit up llm`, the CLI adds a
+temporary Compose override that bind-mounts that directory read-only at `/recordings` (see below).
 
 ## The stand-ins
 
@@ -99,7 +101,7 @@ Each password is public: use them for tests only.
 | `s3` | [Versity S3 Gateway](https://github.com/versity/versitygw) on a directory | `S3_ENDPOINT=http://127.0.0.1:29000`, `S3_ACCESS_KEY=testkit-s3`, `S3_SECRET_KEY=testkit-s3-secret`; make the bucket with `S3.ensure_bucket()`; a bucket cannot be named `health` |
 | `otlp` | OpenTelemetry Collector that writes to a file, and a reader of that file | `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:24318` (gRPC: 24317) |
 | `openpanel` | a receiver of `/track` | `OPENPANEL_API_URL=http://127.0.0.1:24400`, `OPENPANEL_CLIENT_ID=testkit-client` |
-| `llm` | `chat/completions` stand-in backed by `llm.LlmStandIn` (fixed answer or scripted replies) | `LLM_BASE_URL=http://127.0.0.1:28081/v1`, `LLM_API_KEY=testkit-llm-key` |
+| `llm` | `chat/completions` stand-in backed by `llm.LlmStandIn` (fixed answer, recordings, or scripted replies) | `LLM_BASE_URL=http://127.0.0.1:28081/v1`, `LLM_API_KEY=testkit-llm-key` |
 | `prefect` | Prefect server on SQLite | `PREFECT_API_URL=http://127.0.0.1:24200/api`; the worker is the image of the App |
 | `mail` | SMTP sink and `json://` webhook receiver | `NOTIFY_URLS` with `mailto://127.0.0.1:21025?from=...` and `json://127.0.0.1:28025/received` |
 | `oauth` | Google and GitHub OAuth2 stand-in (`authorize`, `token`, profile/emails, `/control/identity`) | `oauth_provider_urls={"google": "http://127.0.0.1:28085/google", "github": "http://127.0.0.1:28085/github"}` |
@@ -134,7 +136,16 @@ makes them new (`up --force-recreate`): a check must not pass on an earlier run'
 
 `TESTKIT_LLM_ANSWER` is the text of each model answer, `ok` when it is not set. For a request
 with a tool, the text is the arguments of a call of the first tool, so an App with a structured
-output sets it to the JSON of that output. For scripted prompt replies, hold/release gates, and
+output sets it to the JSON of that output. Set `TESTKIT_LLM_RECORDINGS` (or pass `--recordings`
+to `serve llm`) to serve recorded answers instead; a request with no matching recording returns
+HTTP 400 and never falls back to `TESTKIT_LLM_ANSWER`. `python -m infra2_sdk.testkit up llm`
+bind-mounts `TESTKIT_LLM_RECORDINGS` read-only into the container at `/recordings` through a
+temporary Compose override (removed after `compose up` exits), keeping the published
+`testkit.yaml` artifact free of host bind mounts, and fails with exit code 2 without invoking
+Compose if the directory does not exist. `serve llm` also fails with exit code 2 when
+`TESTKIT_LLM_RECORDINGS` does not point to an existing directory. The image runs as user 65532,
+so it must be able to read the files. `sandbox up` adds no mount: with the variable set, its
+`llm` container stops with `no recordings directory`. For scripted prompt replies, hold/release gates, and
 request/image inspection over HTTP, see the `/control/*` and `/requests` endpoints in
 [`docs/llm.md`](llm.md).
 

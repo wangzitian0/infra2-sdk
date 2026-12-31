@@ -6,12 +6,14 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ### Added
 
-- **`llm`**: record and replay of model answers is back (#674; removed by #513):
-  `python -m infra2_sdk.llm replay --recordings DIR [--upstream URL]`, `LlmStandIn(recordings=...,
-  upstream_url=..., upstream_api_key=...)` with `served` and `recorded`, both also in `GET /stats`.
-  Not back: `--ignore-field`, `--ignore-pattern`, `--rewrite`, `unused()`, the nearest-recording
-  hint of a miss, the part-by-part relay while recording, and `serve llm --recordings` /
-  `TESTKIT_LLM_RECORDINGS`.
+- **`llm`, `testkit`**: record and replay of model answers is back as it was before #513 removed
+  it (#674): `python -m infra2_sdk.llm replay --recordings DIR [--upstream URL] [--rewrite]
+  [--ignore-field KEY] [--ignore-pattern REGEX]`; `LlmStandIn(recordings, upstream_url=...,
+  upstream_api_key=..., rewrite=..., ignore_fields=..., ignore_patterns=...)` with `served`,
+  `recorded` and `unused()`, all also in `GET /stats`; a miss that names the closest recording;
+  a streamed answer relayed part by part while it is recorded; `testkit serve llm --recordings`
+  and `TESTKIT_LLM_RECORDINGS`, also for `testkit up llm`. The class name is `LlmStandIn`, the
+  error types are `standin_*`.
 
 ## [4.19.8] - 2026-12-30
 

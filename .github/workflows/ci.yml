@@ -303,6 +303,14 @@ jobs:
               uv run --no-sync pytest tests/test_storage.py -k "live_s3_standin" -x
           )
           venv/bin/python -m infra2_sdk.testkit down
+          # The image of this job replays a recording: a model for where no platform exists.
+          # A skip would exit 0, so the step asks for the pass.
+          (
+            cd "$GITHUB_WORKSPACE"
+            uv run --no-sync pytest tests/test_testkit.py -k "live_llm_image" -x |
+              tee "$RUNNER_TEMP/llm-image.log"
+            grep -q "1 passed" "$RUNNER_TEMP/llm-image.log"
+          )
           mkdir app
           cd app
           cat > compose.yaml <<'YAML'

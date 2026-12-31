@@ -587,26 +587,35 @@ async def stream_text(
 
 def _main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m infra2_sdk.llm")
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command")
     replay = commands.add_parser(
         "replay", help="serve recorded model answers; record the missing ones with --upstream"
     )
     replay.add_argument("--recordings", required=True, help="directory of the recordings")
+    replay.add_argument("--host", default="127.0.0.1")
+    replay.add_argument("--port", type=int, default=8081)
     replay.add_argument(
         "--upstream", help="provider base URL to record from; the key is read from LLM_API_KEY"
     )
-    replay.add_argument("--host", default="127.0.0.1")
-    replay.add_argument("--port", type=int, default=8081)
+    replay.add_argument("--rewrite", action="store_true", help="record existing ones again")
+    replay.add_argument("--ignore-field", action="append", default=[], metavar="KEY")
+    replay.add_argument("--ignore-pattern", action="append", default=[], metavar="REGEX")
     args = parser.parse_args(argv)
+    if args.command != "replay":
+        parser.print_help()
+        return 2
     try:
         server = LlmStandIn(
             recordings=args.recordings,
             upstream_url=args.upstream,
             upstream_api_key=os.environ.get("LLM_API_KEY"),
+            rewrite=args.rewrite,
+            ignore_fields=args.ignore_field,
+            ignore_patterns=args.ignore_pattern,
             host=args.host,
             port=args.port,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, re.error) as exc:
         parser.error(str(exc))
     mode = "record" if args.upstream else "replay"
     print(f"llm {mode} on {server.base_url}", flush=True)
