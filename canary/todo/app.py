@@ -713,7 +713,7 @@ def _check_openpanel(cfg: CanarySettings, browser_env: Mapping[str, str]) -> dic
     """Send one synchronous OpenPanel event and pass only when the server accepts it."""
     started = time.perf_counter()
     api_url = cfg.openpanel_api_url.strip()
-    client_id = (cfg.openpanel_client_id or browser_env["OPENPANEL_CLIENT_ID"]).strip()
+    client_id = browser_env["OPENPANEL_CLIENT_ID"].strip()
     if not api_url and not client_id:
         return _unconfigured(started, "OPENPANEL_API_URL and OPENPANEL_CLIENT_ID are not set")
     if not api_url:
@@ -907,15 +907,10 @@ def run_all_checks() -> dict[str, Any]:
         "informational": list(INFORMATIONAL_CHECKS),
         "checks": final_checks,
         "capabilities": {
-            "openpanel_configured": bool(
-                cfg.openpanel_client_id or browser_env["OPENPANEL_CLIENT_ID"]
-            ),
+            "openpanel_configured": bool(browser_env["OPENPANEL_CLIENT_ID"]),
             "openpanel_api_url_set": bool(cfg.openpanel_api_url),
             "openpanel_script_url_set": bool(browser_env["OPENPANEL_SCRIPT_URL"]),
-            "browser_otel_configured": bool(
-                cfg.next_public_otel_exporter_otlp_endpoint
-                or browser_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"]
-            ),
+            "browser_otel_configured": bool(browser_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"]),
             "browser_deployment_environment": (
                 browser_env["NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT"] or None
             ),
@@ -2037,7 +2032,7 @@ def fastapi_auth_me(request: Request) -> Response:
 def _openpanel_init_script(cfg: CanarySettings) -> str:
     browser_env = browser_telemetry_env()
     return render_openpanel_script(
-        client_id=cfg.openpanel_client_id or browser_env["OPENPANEL_CLIENT_ID"],
+        client_id=browser_env["OPENPANEL_CLIENT_ID"],
         api_url=cfg.openpanel_api_url,
         script_url=browser_env["OPENPANEL_SCRIPT_URL"],
         environment=browser_env["OPENPANEL_ENVIRONMENT"] or cfg.environment.strip(),
@@ -2048,10 +2043,7 @@ def _openpanel_init_script(cfg: CanarySettings) -> str:
 def _browser_otel_init_script(cfg: CanarySettings, resolved_sha: str) -> str:
     browser_env = browser_telemetry_env()
     return render_browser_otel_script(
-        endpoint=(
-            cfg.next_public_otel_exporter_otlp_endpoint
-            or browser_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"]
-        ),
+        endpoint=browser_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"],
         service=cfg.canary_service_name,
         environment=browser_env["NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT"] or cfg.environment.strip(),
         git_sha=browser_env["NEXT_PUBLIC_GIT_SHA"] or resolved_sha,
