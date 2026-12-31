@@ -1,0 +1,24 @@
+# Copy this file to .github/workflows/sandbox.yml in the new App repository.
+name: Sandbox
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit SHA, branch, or tag to run in a sandbox"
+        type: string
+        required: true
+      ttl:
+        description: "Sandbox TTL (e.g. 30m, 1h)"
+        type: string
+        default: "30m"
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    uses: wangzitian0/infra2-sdk/.github/workflows/sandbox.yml@v4.19.10
+    with:
+      ref: ${{ inputs.ref }}
+      ttl: ${{ inputs.ttl }}

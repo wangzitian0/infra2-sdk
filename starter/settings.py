@@ -1,4 +1,4 @@
-"""Starter App environment contract (#392, #677)."""
+"""Starter App environment contract (#392, #677, #680)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ from pydantic import BaseModel, Field
 
 
 class Settings(BaseModel):
-    """Variables declared here are checked at startup and exported to `env.manifest.json`."""
+    """App-specific variables and required-in overrides; shared variables come from
+    `--include-shared-env` (see `ci.yml` and `env.manifest.json`)."""
 
     environment: str = Field(
         default="local_dev",
@@ -28,6 +29,7 @@ class Settings(BaseModel):
             "sensitive": True,
             "empty_ok": True,
             "required_in": ["staging", "production"],
+            "source": "external",
         },
     )
     auth_token_secret: str = Field(
@@ -46,17 +48,4 @@ class Settings(BaseModel):
             "empty_ok": True,
             "required_in": ["staging", "production"],
         },
-    )
-    notify_urls: str = Field(
-        default="",
-        description="Optional notification channel URLs (newline or comma separated)",
-        json_schema_extra={"sensitive": True, "empty_ok": True},
-    )
-    port: str = Field(
-        default="8000",
-        description="Host TCP port published by compose.prod.yaml",
-    )
-    forwarded_allow_ips: str = Field(
-        default="",
-        description="Comma-separated reverse-proxy IPs or hostnames trusted for X-Forwarded-For",
     )

@@ -7,6 +7,7 @@ import functools
 import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI
@@ -16,9 +17,7 @@ from infra2_sdk.service import ProbeResult, init_service, serve
 from infra2_sdk.storage import Postgres, Redis
 from pydantic import BaseModel, Field
 
-from settings import Settings
-
-MANIFEST = EnvironmentManifest.from_model(Settings)
+MANIFEST = EnvironmentManifest.from_file(Path(__file__).with_name("env.manifest.json"))
 
 
 @functools.cache

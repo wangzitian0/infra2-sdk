@@ -88,24 +88,28 @@ def test_single_direction_derivation_from_one_environ_across_all_modules(monkeyp
                     "env": RuntimeEnvKey.DATABASE_URL.value,
                     "sensitive": True,
                     "required": True,
+                    "source": "generated",
                 },
                 {
                     "field": "redis_url",
                     "env": RuntimeEnvKey.REDIS_URL.value,
                     "sensitive": True,
                     "required": True,
+                    "source": "generated",
                 },
                 {
                     "field": "s3_secret",
                     "env": RuntimeEnvKey.S3_SECRET_KEY.value,
                     "sensitive": True,
                     "required": True,
+                    "source": "service",
                 },
                 {
                     "field": "llm_api_key",
                     "env": RuntimeEnvKey.LLM_API_KEY.value,
                     "sensitive": True,
                     "required": True,
+                    "source": "external",
                 },
             ],
         }
