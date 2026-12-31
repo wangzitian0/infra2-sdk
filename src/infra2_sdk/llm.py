@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import functools
 import hashlib
@@ -584,6 +585,40 @@ async def stream_text(
             await producer
 
 
+def _main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m infra2_sdk.llm")
+    commands = parser.add_subparsers(dest="command", required=True)
+    replay = commands.add_parser(
+        "replay", help="serve recorded model answers; record the missing ones with --upstream"
+    )
+    replay.add_argument("--recordings", required=True, help="directory of the recordings")
+    replay.add_argument(
+        "--upstream", help="provider base URL to record from; the key is read from LLM_API_KEY"
+    )
+    replay.add_argument("--host", default="127.0.0.1")
+    replay.add_argument("--port", type=int, default=8081)
+    args = parser.parse_args(argv)
+    try:
+        server = LlmStandIn(
+            recordings=args.recordings,
+            upstream_url=args.upstream,
+            upstream_api_key=os.environ.get("LLM_API_KEY"),
+            host=args.host,
+            port=args.port,
+        )
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    mode = "record" if args.upstream else "replay"
+    print(f"llm {mode} on {server.base_url}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.close()
+    return 0
+
+
 def __dir__() -> list[str]:
     return sorted(__all__)
 
@@ -595,3 +630,7 @@ __all__ = (
     "create_llm_agent",
     "stream_text",
 )
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

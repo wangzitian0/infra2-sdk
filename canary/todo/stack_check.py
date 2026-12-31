@@ -15,6 +15,7 @@ CI runs it, from the repository root: `python3 canary/todo/stack_check.py`.
    the LLM summary and its SSE stream, `journey.py --read-only` in the image, the worker,
    `alembic check`, `delivery check-schema`, and what the stand-ins received: OTLP signals by
    service name, OpenPanel events, model calls.
+   The weekly report is recorded once through the App and replayed with the model stopped.
 3. Check it as after a deploy: poll its health route for the release of the stack, then run the
    row `preview_gate` of the hooks manifest.
 The stack is removed at the end, also after a failure.
@@ -28,11 +29,14 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from infra2_sdk.llm import LlmStandIn
@@ -40,6 +44,7 @@ from infra2_sdk.service import CheckDetail, HealthResponse
 from infra2_sdk.testkit import standin_env, test_database
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from demo_data import demo_tasks  # noqa: E402
 from journey import _app_opener  # noqa: E402
 from operations import EVERY_OPERATION, OPERATION_METRIC  # noqa: E402
 
@@ -51,6 +56,9 @@ OPENPANEL = _DEFAULTS["OPENPANEL_API_URL"]
 PREFECT = _DEFAULTS["PREFECT_API_URL"].rstrip("/")
 OTLP_SIGNALS = "http://127.0.0.1:24319"
 MAIL = "http://127.0.0.1:28025"
+# The key of the model stand-in (`testkit.env`), and the port of the replay server on the host.
+LLM_KEY = "local-test-llm-key"
+REPLAY_PORT = 28090
 SCHEDULED_DEPLOYMENT = "job-scheduled/platform-todo-sched-reminder-sweep"
 # The App and the SDK image of the template.
 IMAGES = ("infra2-canary-todo:local", "infra2-testkit:local")
@@ -621,7 +629,7 @@ def _complete(base_url: str, prompt: str) -> tuple[int, bytes]:
     request = urllib.request.Request(
         f"{base_url}/chat/completions",
         data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer local-test-llm-key"},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {LLM_KEY}"},
         method="POST",
     )
     try:
@@ -633,7 +641,7 @@ def _complete(base_url: str, prompt: str) -> tuple[int, bytes]:
 
 def check_llm_standin() -> None:
     """The model stand-in that the tests of an App script: a rule answers, else it is a miss."""
-    with LlmStandIn(api_key="local-test-llm-key") as stand_in:
+    with LlmStandIn(api_key=LLM_KEY) as stand_in:
         stand_in.says("scripted probe", "scripted answer")
         status, answer = _complete(stand_in.base_url, "the scripted probe")
         assert (status, b"scripted answer" in answer) == (200, True), (status, answer)
@@ -650,6 +658,79 @@ def check_model_calls() -> None:
     # The decoding of the App reaches the provider: `TODO_SUMMARY_DECODING.max_tokens`.
     assert all(b.get("max_tokens") == 512 for b in asked), asked
     print(f"stack: {len(asked)} model calls ok")
+
+
+@contextmanager
+def _replay_server(recordings: str, *upstream: str) -> Iterator[str]:
+    """The command of `docs/llm.md` on the host, where the App can call it; yields its address."""
+    command = [sys.executable, "-m", "infra2_sdk.llm", "replay", "--recordings", recordings]
+    command += [*upstream, "--host", "0.0.0.0", "--port", str(REPLAY_PORT)]
+    env = os.environ | {"LLM_API_KEY": LLM_KEY}
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as server:
+        try:
+            assert server.stdout is not None
+            banner = server.stdout.readline()
+            assert banner.startswith("llm "), f"the replay command did not start: {banner!r}"
+            yield f"http://127.0.0.1:{REPLAY_PORT}"
+        finally:
+            server.terminate()
+
+
+def _weekly_report(project: str, day: date, *, stream: bool, limit: int = 50) -> tuple[int, str]:
+    """One report through the App: the HTTP status, and what the model said (`""` with none)."""
+    request = {"project": project, "as_of": day.isoformat(), "limit": limit, "stream": stream}
+    code, body = _call("POST", "/api/todos/summary", request)
+    if code != 200:
+        assert "summary" not in body and "event:" not in str(body), body
+        return code, ""
+    if not stream:
+        assert body["status"] == "pass", body  # type: ignore[index]
+        return code, json.dumps(body["summary"], sort_keys=True)  # type: ignore[index]
+    frames = [frame.split("\n") for frame in str(body).split("\n\n") if frame]
+    assert frames[-1][0] == "event: done", body
+    deltas = [data for event, data in frames if event == "event: delta"]
+    return code, "".join(json.loads(data.removeprefix("data: "))["text"] for data in deltas)
+
+
+def check_llm_replay(compose: list[str]) -> None:
+    """The weekly report through the App: recorded once with the model stand-in as the provider,
+    then replayed with the provider stopped, over the same list as made on another day."""
+    today = datetime.now(UTC).date()
+    earlier = today - timedelta(days=40)
+    for project, day in (("replay-recorded", today), ("replay-later", earlier)):
+        for task in demo_tasks(day):
+            code, made = _call("POST", "/api/todos", task | {"project": project})
+            assert code == 201, (code, made)
+    # From here the App asks the replay server, not the stand-in. The restart also empties its
+    # rate limit: the five reports below are all that one account gets in a minute.
+    address = f"http://host.docker.internal:{REPLAY_PORT}/v1"
+    subprocess.run(
+        [*compose, "up", "--detach", "--no-build", "--no-deps", "--wait", "app"],
+        env=os.environ | {"CANARY_LLM_BASE_URL": address},
+        check=True,
+        timeout=180,
+    )
+    with tempfile.TemporaryDirectory() as recordings:
+        with _replay_server(recordings, "--upstream", f"{LLM}/v1") as server:
+            recorded = [
+                _weekly_report("replay-recorded", today, stream=stream) for stream in (False, True)
+            ]
+            assert all(code == 200 and said for code, said in recorded), recorded
+            assert _json_get(f"{server}/stats") == {"served": 0, "recorded": 2, "missed": 0}
+        stored = [file.read_text("utf-8").lower() for file in Path(recordings).iterdir()]
+        assert len(stored) == 2, stored
+        for secret in (LLM_KEY, "authorization", "bearer"):
+            assert not any(secret in text for text in stored), secret
+        subprocess.run([*compose, "stop", "llm"], check=True, timeout=60)  # no provider
+        with _replay_server(recordings) as server:
+            replayed = [
+                _weekly_report("replay-later", earlier, stream=stream) for stream in (False, True)
+            ]
+            assert replayed == recorded, (replayed, recorded)
+            # Fewer tasks in the report is another prompt: no recording, so an error.
+            assert _weekly_report("replay-later", earlier, stream=False, limit=1) == (502, "")
+            assert _json_get(f"{server}/stats") == {"served": 2, "recorded": 0, "missed": 1}
+    print("stack: llm replay ok; recorded through the App, replayed with no model, a miss refused")
 
 
 def check_smoke() -> None:
@@ -732,6 +813,7 @@ def main() -> int:
         check_smoke()
         check_gate()
         check_model_calls()
+        check_llm_replay(compose)  # last: it points the App away from the stand-in and stops it
     finally:
         subprocess.run(
             [*compose, "down", "--volumes"], capture_output=True, check=False, timeout=300

@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import http.client
 import json
+import os
 import pickle
+import re
+import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -763,6 +768,226 @@ def _post(base_url: str, body: dict[str, Any]) -> tuple[int, str]:
             return response.status, response.read().decode()
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode()
+
+
+_PROVIDER_KEY = "sk-upstream-secret"
+
+
+@pytest.fixture
+def provider() -> Iterator[LlmStandIn]:
+    """A provider of a model that takes only its own key."""
+    server = LlmStandIn(answer="recorded words", api_key=_PROVIDER_KEY)
+    with server, models.override_allow_model_requests(True):
+        yield server
+
+
+def _recorder(directory: Path, upstream_url: str) -> LlmStandIn:
+    return LlmStandIn(
+        recordings=directory, upstream_url=upstream_url, upstream_api_key=_PROVIDER_KEY
+    )
+
+
+def _ask(base_url: str, prompt: str, *, stream: bool = False) -> str:
+    """One run of a real agent: its own HTTP client, request shaping and response parsing."""
+    settings = LlmSettings(
+        provider="openai-compatible", api_key="sk-local", base_url=base_url, small_model="model-s"
+    )
+    agent = create_llm_agent("tests.replay", settings=settings)
+
+    async def _streamed() -> str:
+        return "".join([delta async for delta in stream_text(agent, prompt)])
+
+    return asyncio.run(_streamed()) if stream else agent.run_sync(prompt).output
+
+
+def test_a_recorded_answer_replays_without_the_provider(
+    provider: LlmStandIn, tmp_path: Path
+) -> None:
+    # The key can reach a body, for example in a prompt that quotes an error.
+    prompt = f"read this statement, the key is {_PROVIDER_KEY}"
+    with _recorder(tmp_path, provider.base_url) as recorder:
+        for stream in (False, True):
+            assert _ask(recorder.base_url, prompt, stream=stream) == "recorded words"
+        assert (recorder.recorded, recorder.served, recorder.missed) == (2, 0, 0)
+    provider.close()
+    stored = [file.read_text("utf-8") for file in tmp_path.iterdir()]
+    assert len(stored) == 2 and all("the key is [REDACTED]" in text for text in stored)
+    for secret in (_PROVIDER_KEY, "sk-local", "Authorization", "authorization", "Bearer"):
+        assert not any(secret in text for text in stored), secret
+
+    with LlmStandIn(recordings=tmp_path) as replay:
+        for stream in (False, True):
+            assert _ask(replay.base_url, prompt, stream=stream) == "recorded words"
+        assert (replay.served, replay.recorded, replay.missed) == (2, 0, 0)
+    assert len(provider.requests) == 2
+
+
+def test_a_request_with_no_recording_is_an_error_not_a_made_up_answer(
+    provider: LlmStandIn, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with _recorder(tmp_path, provider.base_url) as recorder:
+        _ask(recorder.base_url, "read this statement")
+    with LlmStandIn(recordings=tmp_path, answer="made up") as replay:
+        with pytest.raises(ModelHTTPError) as raised:
+            _ask(replay.base_url, "read that statement")
+        assert raised.value.status_code == 400
+        assert (replay.served, replay.missed) == (0, 1)
+    assert "no recording" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("status", "content_type", "payload", "announced", "got"),
+    [
+        (503, "application/json", b'{"error": {}}', None, 503),
+        (200, "application/json", b'{"choices": [{"mess', None, 502),
+        (200, "application/json", b"{}", "999", 502),
+        (200, "text/event-stream", b'data: {"choices": []}\n\n', None, 502),
+        # The end mark as words of the answer is not the end mark.
+        (200, "text/event-stream", b'data: {"text": "data: [DONE]"}\n\n', None, 502),
+    ],
+    ids=["provider-error", "cut-json", "short-body", "cut-stream", "mark-in-text"],
+)
+def test_a_failed_or_cut_answer_of_the_provider_is_not_recorded(
+    status: int,
+    content_type: str,
+    payload: bytes,
+    announced: str | None,
+    got: int,
+    tmp_path: Path,
+) -> None:
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            if announced:
+                self.send_header("Content-Length", announced)
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    try:
+        with _recorder(tmp_path, f"http://127.0.0.1:{upstream.server_port}/v1") as recorder:
+            assert _post(recorder.base_url, body)[0] == got
+            assert (recorder.recorded, recorder.missed) == (0, 1)
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+    # A provider that is gone fails the same way.
+    with _recorder(tmp_path, f"http://127.0.0.1:{upstream.server_port}/v1") as recorder:
+        assert _post(recorder.base_url, body)[0] == 502
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "<<<<<<< ours",
+        "[]",
+        "{}",
+        '{"response": {"status": "ok", "content_type": "a/b", "body": ""}}',
+        '{"response": {"status": 200, "content_type": "a/b", "body": {}}}',
+    ],
+)
+def test_a_damaged_recording_is_a_counted_failure(
+    damage: str, provider: LlmStandIn, tmp_path: Path
+) -> None:
+    with _recorder(tmp_path, provider.base_url) as recorder:
+        _ask(recorder.base_url, "read this statement")
+    next(tmp_path.iterdir()).write_text(damage, "utf-8")
+    with LlmStandIn(recordings=tmp_path) as replay:
+        with pytest.raises(ModelAPIError):
+            _ask(replay.base_url, "read this statement")
+        assert (replay.served, replay.missed) == (0, 1)
+
+
+def test_the_path_is_matched_and_cannot_send_the_key_to_another_host(
+    provider: LlmStandIn, tmp_path: Path
+) -> None:
+    body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    # A provider URL with no path: what follows it could name the host.
+    with _recorder(tmp_path, provider.base_url.removesuffix("/v1")) as recorder:
+        connection = http.client.HTTPConnection("127.0.0.1", recorder.port, timeout=5)
+        try:
+            connection.request("POST", "@other.invalid/chat/completions", body=body)
+            assert connection.getresponse().status == 404
+        finally:
+            connection.close()
+    assert provider.requests == []
+    # A query is part of the match and is not stored: it can hold a key.
+    with _recorder(tmp_path, provider.base_url) as recorder:
+        connection = http.client.HTTPConnection("127.0.0.1", recorder.port, timeout=5)
+        try:
+            headers = {"Authorization": f"Bearer {_PROVIDER_KEY}"}
+            connection.request("POST", "/v1/chat/completions?key=app-secret", body, headers)
+            assert connection.getresponse().status == 200
+        finally:
+            connection.close()
+        assert recorder.recorded == 1
+    [recording] = list(tmp_path.iterdir())
+    assert "app-secret" not in recording.read_text("utf-8")
+    with LlmStandIn(recordings=tmp_path) as replay:
+        assert _post(replay.base_url, json.loads(body))[0] == 400
+
+
+def test_a_recording_setup_that_cannot_work_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no recordings directory"):
+        LlmStandIn(recordings=tmp_path / "absent", environ={})
+    with pytest.raises(ValueError, match="needs a recordings directory"):
+        LlmStandIn(upstream_url="http://127.0.0.1:1/v1", environ={})
+    with pytest.raises(ValueError, match="upstream_url"):
+        LlmStandIn(recordings=tmp_path, upstream_url="not-a-url", environ={})
+
+
+def test_the_two_replay_commands_of_the_document_record_then_replay(
+    provider: LlmStandIn, tmp_path: Path
+) -> None:
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "llm.md").read_text(encoding="utf-8")
+    record, replay = [
+        shlex.split(line)
+        for block in re.findall(r"```bash\n(.*?)```", doc, flags=re.S)
+        for line in block.splitlines()
+        if line.startswith("python -m infra2_sdk.llm replay ")
+    ]
+    env = {**os.environ, "LLM_API_KEY": _PROVIDER_KEY, "ENVIRONMENT": ""}
+
+    def _argv(command: list[str]) -> list[str]:
+        # The document's command, with this test's interpreter, directory, provider and port.
+        argv = [sys.executable, *command[1:], "--port", "0"]
+        argv[argv.index("--recordings") + 1] = str(tmp_path / "recordings")
+        if "--upstream" in argv:
+            argv[argv.index("--upstream") + 1] = provider.base_url
+        return argv
+
+    def _run(command: list[str]) -> str:
+        with subprocess.Popen(_argv(command), stdout=subprocess.PIPE, text=True, env=env) as served:
+            try:
+                assert served.stdout is not None
+                banner = served.stdout.readline().strip()
+                assert " on http://127.0.0.1:" in banner, banner
+                return _ask(banner.rsplit(" ", 1)[1], "read this statement")
+            finally:
+                served.terminate()
+
+    assert "--upstream" in record and "--upstream" not in replay
+    assert _run(record) == "recorded words"
+    provider.close()
+    assert _run(replay) == "recorded words"
+    for tier in ("preview", "staging", "production"):
+        refused = subprocess.run(
+            _argv(replay),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**env, "ENVIRONMENT": tier},
+        )
+        assert refused.returncode == 2, (tier, refused.stdout)
+        assert "does not run in a deployed tier" in refused.stderr
 
 
 @pytest.mark.parametrize("tier", ["preview", "staging", "production"])

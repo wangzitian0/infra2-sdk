@@ -1,4 +1,4 @@
-"""A local stand-in for an OpenAI-compatible provider with two modes.
+"""A local stand-in for an OpenAI-compatible provider with three modes.
 
 The App runs unchanged: its ``LLM_BASE_URL`` points here, so its own HTTP client, request
 shaping and response parsing are exercised.
@@ -6,7 +6,10 @@ shaping and response parsing are exercised.
 Modes:
 1. **Fixed answer** (``answer=...``): answers every valid request with the given text (or, when
    the request offers tools, as the arguments of the first tool call).
-2. **Scripted replies** (``says(...)``, ``on_request(...)``, ``clear_replies()``, ``hold(...)`` /
+2. **Recordings directory** (``recordings=...``): replays recorded answers, and records the
+   missing ones when ``upstream_url`` is given. A request with no recording is an HTTP 400
+   error, never a made-up answer.
+3. **Scripted replies** (``says(...)``, ``on_request(...)``, ``clear_replies()``, ``hold(...)`` /
    ``release()``, ``received`` / ``requests``, ``reset()``): tests set prompt-substring replies
    (with optional ``once=True``), register a dynamic request handler, inject mid-stream SSE errors
    via ``LlmStandIn.StreamBreak``, hold/release requests, and inspect received requests
@@ -21,14 +24,19 @@ from __future__ import annotations
 import base64
 import binascii
 import copy
+import hashlib
+import http.client
 import json
 import os
 import sys
 import threading
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 _API_PREFIX = "/v1"
@@ -39,6 +47,8 @@ _REQUESTS_PATH = "/requests"
 _CONTROL_PREFIX = "/control/"
 _CHECK = "testkit-check"
 _DEFAULT_HOLD_TIMEOUT_SECONDS = 60.0
+_UPSTREAM_TIMEOUT_SECONDS = 300.0
+_MIN_SECRET = 8
 
 
 class _Refused(Exception):
@@ -220,9 +230,13 @@ def _validate_chat_request(
 class LlmStandIn:
     """Serve fake OpenAI-compatible model answers on ``base_url``.
 
-    Supports two modes:
+    Supports three modes:
     - **Fixed answer** (``answer=...``): answers every valid request with the given text (or as
       the arguments of the first tool call when ``tools`` are present).
+    - **Recordings directory** (``recordings=...``): replays recorded answers, one JSON file
+      each, named by a digest of the request path and body, so a changed prompt is a miss. With
+      ``upstream_url`` a missing answer is asked there with ``upstream_api_key`` and recorded;
+      request headers are never stored.
     - **Scripted replies** (``says(...)``, ``on_request(...)``, ``clear_replies()``,
       ``hold(...)`` / ``release()``, ``received`` / ``requests``, ``reset()``): tests match
       substrings of the prompt (optionally ``once=True``), register a dynamic request handler,
@@ -230,9 +244,9 @@ class LlmStandIn:
       requests, and inspect received requests including image/picture parts. The same controls
       are available over HTTP under ``/control/*``.
 
-    Each request that gets an error status (no rule matched, a refused request, a failed
-    handler) counts in ``missed``. An App can catch that error and degrade, so a test that uses
-    the stand-in asserts ``missed == 0`` (or reads ``GET /stats``).
+    Each request that gets an error status (no rule matched, no recording, a refused request, a
+    failed handler or upstream) counts in ``missed``. An App can catch that error and degrade, so
+    a test that uses the stand-in asserts ``missed == 0`` (or reads ``GET /stats``).
     """
 
     @dataclass(frozen=True)
@@ -255,6 +269,9 @@ class LlmStandIn:
         self,
         *,
         answer: str | None = None,
+        recordings: str | os.PathLike[str] | None = None,
+        upstream_url: str | None = None,
+        upstream_api_key: str | None = None,
         api_key: str | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -270,9 +287,22 @@ class LlmStandIn:
                 raise ValueError(
                     f"a model substitute does not run in a deployed tier ({tier_name})"
                 )
+        if upstream_url is not None:
+            from infra2_sdk._core import validate_http_url
+
+            validate_http_url(upstream_url, label="upstream_url", allow_fragment=False)
+            if recordings is None:
+                raise ValueError("upstream_url needs a recordings directory")
+        elif recordings is not None and not os.path.isdir(recordings):
+            raise ValueError(f"no recordings directory: {recordings}")
+        self._recordings = None if recordings is None else Path(recordings)
+        self._upstream = None if upstream_url is None else upstream_url.rstrip("/")
+        self._upstream_key = (upstream_api_key or "").strip()
         self._answer = answer
         self._api_key = api_key
         self._lock = threading.Lock()
+        self._served = 0
+        self._recorded = 0
         self._missed = 0
         self._replies: list[
             tuple[
@@ -306,6 +336,16 @@ class LlmStandIn:
     def port(self) -> int:
         """The TCP port this server listens on."""
         return int(self._server.server_address[1])
+
+    @property
+    def served(self) -> int:
+        """The answers that came from a recording."""
+        return self._served
+
+    @property
+    def recorded(self) -> int:
+        """The answers that the upstream gave and that are recorded now."""
+        return self._recorded
 
     @property
     def missed(self) -> int:
@@ -385,7 +425,7 @@ class LlmStandIn:
         """Register a dynamic handler called with ``(prompt, pictures, body)``.
 
         ``pictures`` holds decoded bytes of each ``image_url`` data URL in the last message.
-        Return ``None`` to fall through to scripted ``says()`` rules or ``answer``.
+        Return ``None`` to fall through to scripted ``says()`` rules, recordings, or ``answer``.
         Return a string or JSON value for an assistant text reply, ``LlmStandIn.Reply(...)``
         for tool calls or an HTTP error response, or ``LlmStandIn.StreamBreak(...)`` for a
         mid-stream SSE error without ``[DONE]``. Pass ``None`` to clear the handler.
@@ -426,6 +466,8 @@ class LlmStandIn:
             self._accepted.clear()
             self._refused.clear()
             self._checks.clear()
+            self._served = 0
+            self._recorded = 0
             self._missed = 0
             self._hold_remaining = 0
             old_event = self._hold_event
@@ -542,8 +584,8 @@ class LlmStandIn:
             self._record_refused(path, str(error))
             print(f"llm stand-in: refused POST {path}: {error}", file=sys.stderr, flush=True)
             status, content_type, body = _error(error.status, "standin_refused", str(error))
-        except (TypeError, ValueError) as error:
-            # A scripted reply that cannot be sent: say it, and count it.
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+            # A scripted reply that cannot be sent, a damaged recording: say it, and count it.
             message = f"{type(error).__name__}: {error}"
             print(f"llm stand-in failed: {message}", file=sys.stderr, flush=True)
             status, content_type, body = _error(500, "standin_bad_reply", message)
@@ -586,6 +628,8 @@ class LlmStandIn:
                 body, text_reply, tool_calls=tool_calls, wrap_tool=False
             )
             return 200, content_type, answer
+        if self._recordings is not None:
+            return self._replay(path, raw, body)
         if self._answer is not None:
             content_type, answer = _completion(body, self._answer)
             return 200, content_type, answer
@@ -594,6 +638,72 @@ class LlmStandIn:
             "Add a rule with says(), or give answer."
         )
         return _error(400, "standin_miss", message)
+
+    def _replay(self, path: str, raw: bytes, body: Mapping[str, Any]) -> tuple[int, str, bytes]:
+        """The recorded answer of this request; with an upstream, ask and record a missing one."""
+        assert self._recordings is not None
+        path = path.removeprefix(_API_PREFIX)
+        # A path with no "/" would join the upstream URL as a part of its host name.
+        if not path.startswith("/"):
+            raise _Refused(404, "the path does not start with /")
+        asked = json.dumps(
+            {"path": path, "body": body}, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        name = f"{hashlib.sha256(asked.encode('utf-8')).hexdigest()[:32]}.json"
+        file = self._recordings / name
+        if file.is_file():
+            stored = json.loads(file.read_text(encoding="utf-8"))["response"]
+            answer = stored["body"].encode("utf-8")
+            status, content_type = int(stored["status"]), str(stored["content_type"])
+            with self._lock:
+                self._served += 1
+            return status, content_type, answer
+        if self._upstream is None:
+            message = (
+                f"no recording {name} for POST {_without_query(path)} in {self._recordings}. "
+                "Record it with `LLM_API_KEY=... python -m infra2_sdk.llm replay "
+                f"--recordings {self._recordings} --upstream <provider base URL>`."
+            )
+            print(f"llm stand-in: {message}", file=sys.stderr, flush=True)
+            return _error(400, "standin_miss", message)
+        headers = {"Content-Type": "application/json"}
+        if self._upstream_key:
+            headers["Authorization"] = f"Bearer {self._upstream_key}"
+        request = urllib.request.Request(f"{self._upstream}{path}", data=raw, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=_UPSTREAM_TIMEOUT_SECONDS) as response:
+                status = response.status
+                content_type = response.headers.get("Content-Type", "application/json")
+                answer = response.read()
+        except urllib.error.HTTPError as error:
+            # Passed through, never recorded: a recording is an answer, not a failure.
+            content_type = error.headers.get("Content-Type", "application/json")
+            return error.code, content_type, error.read()
+        except (http.client.HTTPException, OSError) as error:
+            return _upstream_failed(f"the upstream did not answer: {error}")
+        text = answer.decode("utf-8", errors="replace")
+        # A connection that closes early leaves a part of an answer with status 200.
+        if not _is_whole(content_type, text):
+            return _upstream_failed("the upstream answer ended early")
+        entry = json.dumps(
+            {
+                "path": _without_query(path),
+                "request": body,
+                "response": {"status": status, "content_type": content_type, "body": text},
+            },
+            indent=1,
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        if len(self._upstream_key) >= _MIN_SECRET:
+            entry = entry.replace(self._upstream_key, "[REDACTED]")
+        self._recordings.mkdir(parents=True, exist_ok=True)
+        temporary = file.with_name(f".{name}.{threading.get_ident()}")
+        temporary.write_text(entry + "\n", encoding="utf-8")
+        os.replace(temporary, file)
+        with self._lock:
+            self._recorded += 1
+        return status, content_type, answer
 
     def _handle_control(self, action: str, raw: bytes) -> tuple[int, str, bytes]:
         try:
@@ -649,6 +759,23 @@ def _without_query(path: str) -> str:
     return path.split("?", 1)[0]
 
 
+def _is_whole(content_type: str, text: str) -> bool:
+    """A JSON answer parses; an event stream holds its end mark on a ``data:`` line."""
+    if content_type.startswith("text/event-stream"):
+        lines = text.splitlines()
+        return any(line.startswith("data:") and line[5:].strip() == "[DONE]" for line in lines)
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _upstream_failed(message: str) -> tuple[int, str, bytes]:
+    print(f"llm stand-in: {message}", file=sys.stderr, flush=True)
+    return _error(502, "standin_upstream", message)
+
+
 def _json_ok(payload: object) -> tuple[int, str, bytes]:
     return 200, "application/json", json.dumps(payload).encode("utf-8")
 
@@ -677,7 +804,8 @@ def _handler(owner: LlmStandIn) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             if self.path == _STATS_PATH:
-                self._send(*_json_ok({"missed": owner.missed}))
+                stats = {"served": owner.served, "recorded": owner.recorded, "missed": owner.missed}
+                self._send(*_json_ok(stats))
             elif self.path == _RECEIVED_PATH:
                 self._send(*_json_ok(owner.received))
             elif self.path == _CHECKS_PATH:

@@ -2,6 +2,17 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Added
+
+- **`llm`**: record and replay of model answers is back (#674; removed by #513):
+  `python -m infra2_sdk.llm replay --recordings DIR [--upstream URL]`, `LlmStandIn(recordings=...,
+  upstream_url=..., upstream_api_key=...)` with `served` and `recorded`, both also in `GET /stats`.
+  Not back: `--ignore-field`, `--ignore-pattern`, `--rewrite`, `unused()`, the nearest-recording
+  hint of a miss, the part-by-part relay while recording, and `serve llm --recordings` /
+  `TESTKIT_LLM_RECORDINGS`.
+
 ## [4.19.8] - 2026-12-30
 
 ### Added
