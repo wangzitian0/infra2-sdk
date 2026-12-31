@@ -76,6 +76,7 @@ services:
         }
         umask 077
         printf 'appendonly yes\nrequirepass "%s"\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        chown redis:redis /tmp/redis.conf
         exec docker-entrypoint.sh redis-server /tmp/redis.conf
     volumes:
       - redis_data:/data
