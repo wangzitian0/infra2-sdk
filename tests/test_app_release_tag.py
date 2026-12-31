@@ -1397,6 +1397,91 @@ def test_ci_evidence_does_not_skip_caller_ci_workflow_when_ci_workflow_empty(
     assert verdict_of[app["c2"]][1] == "fail"
 
 
+def test_ci_evidence_waits_for_declared_job_still_waiting_on_needs(app, monkeypatch) -> None:
+    """664-12: a caller run must not be tagged while a declared job has no API entry yet."""
+    wf_yaml = """name: CI
+on: [push]
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps: [{run: "echo ok"}]
+  images:
+    needs: checks
+    uses: org/repo/.github/workflows/app-images-verify.yml@v4.19.9
+  verdict:
+    name: Final Verdict
+    needs: [checks, images]
+    runs-on: ubuntu-latest
+    steps: [{run: "echo ok"}]
+  release-tag:
+    needs: [checks, verdict]
+    uses: wangzitian0/infra2-sdk/.github/workflows/app-release-tag.yml@v4.19.9
+"""
+    sha = commit_workflow(app["path"], wf_yaml, name="ci.yml")
+    git(app["path"], "update-ref", "refs/remotes/origin/main", sha)
+
+    runs_by_sha = {
+        sha: {
+            "workflow_runs": [
+                _ci_run(
+                    sha,
+                    workflow_id=1,
+                    run_id=400,
+                    path=".github/workflows/ci.yml",
+                    status="in_progress",
+                    conclusion=None,
+                )
+            ]
+        }
+    }
+    # `verdict` ("Final Verdict") has not been listed by GitHub Actions yet.
+    jobs_missing_verdict = [
+        {"name": "checks", "status": "completed", "conclusion": "success"},
+        {"name": "images / journeys", "status": "completed", "conclusion": "success"},
+        {
+            "name": "release-tag / tag (newest commit with passing CI)",
+            "status": "in_progress",
+            "conclusion": None,
+        },
+    ]
+    _mock_runs_and_jobs_api(monkeypatch, runs_by_sha, {400: {"jobs": jobs_missing_verdict}})
+    verdict_waiting = art.read_ci_verdicts_from_api(
+        "o/app",
+        "main",
+        "tok",
+        [sha],
+        ci_workflow="ci.yml",
+        self_workflow=".github/workflows/ci.yml",
+        current_run_id=400,
+        checkout=app["path"],
+    )
+    assert sha not in verdict_waiting
+
+    # Once every declared job (including custom name + matrix + reusable prefix) is listed:
+    jobs_all_present = [
+        {"name": "checks (3.12)", "status": "completed", "conclusion": "success"},
+        {"name": "images / journeys", "status": "completed", "conclusion": "success"},
+        {"name": "Final Verdict", "status": "completed", "conclusion": "success"},
+        {
+            "name": "release-tag / tag (newest commit with passing CI)",
+            "status": "in_progress",
+            "conclusion": None,
+        },
+    ]
+    _mock_runs_and_jobs_api(monkeypatch, runs_by_sha, {400: {"jobs": jobs_all_present}})
+    verdict_ready = art.read_ci_verdicts_from_api(
+        "o/app",
+        "main",
+        "tok",
+        [sha],
+        ci_workflow="ci.yml",
+        self_workflow=".github/workflows/ci.yml",
+        current_run_id=400,
+        checkout=app["path"],
+    )
+    assert verdict_ready[sha][1] == "pass"
+
+
 # --- the reusable workflow ---------------------------------------------------------------------
 
 

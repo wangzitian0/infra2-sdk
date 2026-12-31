@@ -41,6 +41,15 @@ jobs:
           --health-interval=2s
           --health-timeout=3s
           --health-retries=30
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 26379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=2s
+          --health-timeout=3s
+          --health-retries=30
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -53,6 +62,7 @@ jobs:
       - run: uv run --no-sync python -m infra2_sdk.delivery check-tasks tasks.json
       - env:
           DATABASE_URL: postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit
+          REDIS_URL: redis://127.0.0.1:26379/0
         run: uv run --no-sync pytest tests -q -p no:cacheprovider
       - id: detect-web
         run: |

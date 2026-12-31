@@ -25,7 +25,7 @@ replace the three placeholder names of step 2.
    ```
 
    `compose.yaml` includes the App template of the testkit
-   ([docs/testkit.md](../docs/testkit.md)): it starts the stand-ins, checks them, and builds and
+   ([docs/testkit.md](https://github.com/wangzitian0/infra2-sdk/blob/main/docs/testkit.md)): it starts the stand-ins, checks them, and builds and
    starts the App with its migrations. Settings of the App go into `compose.override.yaml`.
    Like Docker Compose itself, `compose.override.yaml` is auto-loaded only when the base file uses
    a default Compose filename (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, or
@@ -35,7 +35,39 @@ replace the three placeholder names of step 2.
    which presets the stand-in environment variables), use `.devcontainer/` with
    `devcontainer up --workspace-folder .` (runs `uv sync` and `alembic upgrade head`) and
    `devcontainer exec --workspace-folder . uv run pytest`.
-5. Push `main` so CI verifies the App and publishes `<image>:<sha7>`. Until a release tag exists,
+
+5. Deploy on a plain server with Docker and Compose (no platform required):
+
+   Create `.env` with the variables declared in `env.manifest.json` (use URL-safe passwords in
+   `DATABASE_URL` and `REDIS_URL`; no default passwords exist in `compose.prod.yaml`):
+
+   ```bash
+   cat > .env <<'EOF'
+   ENVIRONMENT=production
+   DATABASE_URL=postgresql://starter:<url-safe-password>@postgres:5432/starter
+   REDIS_URL=redis://:<url-safe-password>@redis:6379/0
+   WEBHOOK_SECRET=<random-secret>
+   AUTH_TOKEN_SECRET=<random-secret-at-least-32-chars>  # e.g. openssl rand -hex 32
+   APP_PUBLIC_URL=https://app.example.com
+   EOF
+   ```
+
+   Start PostgreSQL, Redis, and the App (and optionally the digest-pinned Caddy TLS front or
+   `web/compose.yaml` overlay; session cookies are always `Secure`, so sign-in off localhost
+   requires `--profile tls`):
+
+   ```bash
+   docker compose -f compose.prod.yaml up -d --build --wait
+   docker compose -f compose.prod.yaml --profile tls up -d --build --wait
+   docker compose -f compose.prod.yaml -f web/compose.yaml --profile tls up -d --build --wait
+   ```
+
+   With `--profile tls` and `web/compose.yaml`, set `WEB_FORWARDED_ALLOW_IPS=tls` in the shell or
+   `.env` so `web` preserves the client address forwarded by `tls`. For local/private hostnames
+   (`.internal`, `.local`, `.test`, or private IPv4 addresses), Caddy serves an internal TLS
+   certificate automatically.
+
+6. Push `main` so CI verifies the App and publishes `<image>:<sha7>`. Until a release tag exists,
    the `release-tag` job skips cleanly instead of failing `main`. Cut the first release by
    promoting the verified `<image>:<sha7>` image and pushing `v0.1.0`:
 
@@ -47,8 +79,10 @@ replace the three placeholder names of step 2.
    After `v0.1.0` exists, `release-tag` automatically tags and promotes patch releases from green
    `main` commits (with no extra image build). To cut a `minor` or `major` release, run the `CI`
    workflow via `workflow_dispatch` on `main` with `bump` set to `minor` or `major`.
-   For platform deployment wiring, see [docs/contract.md](../docs/contract.md).
+   For platform deployment wiring, see [docs/contract.md](https://github.com/wangzitian0/infra2-sdk/blob/main/docs/contract.md).
 
-For a complete platform-probe reference App rather than a clean Starter, see [canary/todo/README.md](../canary/todo/README.md).
-For the optional minimal Next.js frontend (no Node or Redis needed if you delete `web/`), see
-[web/README.md](web/README.md) and [docs/frontend.md](../docs/frontend.md).
+For a complete platform-probe reference App rather than a clean Starter, see
+[canary/todo/README.md](https://github.com/wangzitian0/infra2-sdk/blob/main/canary/todo/README.md).
+For the optional minimal Next.js frontend (no Node needed if you delete `web/`; the backend mounts
+`infra2_sdk.auth` on Redis), see [web/README.md](web/README.md) and
+[docs/frontend.md](https://github.com/wangzitian0/infra2-sdk/blob/main/docs/frontend.md).

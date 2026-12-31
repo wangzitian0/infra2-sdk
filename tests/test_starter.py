@@ -83,6 +83,9 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
     pg = checks["services"]["postgres"]
     assert pg["image"] == "postgres:16-alpine"
     assert "25432:5432" in pg["ports"]
+    redis = checks["services"]["redis"]
+    assert redis["image"] == "redis:7-alpine"
+    assert "26379:6379" in redis["ports"]
     runs = {str(step.get("run", "")): step for step in checks["steps"]}
     for wanted in (
         "infra2_sdk.config check settings:Settings --json env.manifest.json",
@@ -95,6 +98,7 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
         unit["env"]["DATABASE_URL"]
         == "postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit"
     )
+    assert unit["env"]["REDIS_URL"] == "redis://127.0.0.1:26379/0"
 
     assert checks["outputs"]["web"] == "${{ steps.detect-web.outputs.web }}"
     web_steps = [s for s in checks["steps"] if "hashFiles('web/package.json')" in str(s.get("if"))]
@@ -268,11 +272,11 @@ def test_starter_without_web_stays_minimal_and_passes_app_tests(tmp_path: Path) 
     )
     assert not (app_copy / "web").exists()
 
-    for name in ("compose.yaml", "pyproject.toml", "Dockerfile"):
+    for name in ("compose.yaml", "compose.prod.yaml", "pyproject.toml", "Dockerfile"):
         text = (app_copy / name).read_text(encoding="utf-8").lower()
         assert "node" not in text, f"unexpected node reference in starter/{name}"
-        assert "redis" not in text, f"unexpected redis reference in starter/{name}"
-        assert "web/" not in text, f"unexpected web/ reference in starter/{name}"
+        if name != "compose.prod.yaml":
+            assert "web/" not in text, f"unexpected web/ reference in starter/{name}"
 
     res = subprocess.run(
         [sys.executable, "-m", "pytest", "tests/test_app.py", "-x", "-p", "no:cacheprovider"],
@@ -305,7 +309,10 @@ def test_starter_web_openapi_generation_and_drift_check(tmp_path: Path) -> None:
     spec = json.loads(out_json.read_text(encoding="utf-8"))
     assert "/api/items" in spec["paths"]
     assert "get" in spec["paths"]["/api/items"]
-    assert "post" not in spec["paths"]["/api/items"]
+    assert "post" in spec["paths"]["/api/items"]
+    assert "/api/auth/register" in spec["paths"]
+    assert "/api/auth/login" in spec["paths"]
+    assert "/api/auth/me" in spec["paths"]
 
     openapi_ts = web / "node_modules" / ".bin" / "openapi-typescript"
     if not openapi_ts.is_file():

@@ -85,7 +85,7 @@ pyproject = app / "pyproject.toml"
 text = pyproject.read_text(encoding="utf-8")
 pattern = r'"infra2-sdk\[([^\]]*)\] @ [^"]+"'
 assert len(re.findall(pattern, text)) == 1, "starter/pyproject.toml: one infra2-sdk URL dependency"
-text = re.sub(pattern, r'"infra2-sdk[\1,auth]"', text)
+text = re.sub(pattern, r'"infra2-sdk[\1]"', text)
 pyproject.write_text(
     text + f'\n[tool.uv.sources]\ninfra2-sdk = {{ path = "vendor/{wheel}" }}\n',
     encoding="utf-8",
@@ -136,119 +136,27 @@ if [ "$tc_rc" -eq 0 ]; then
 fi
 echo "typecheck counter-example: failed as expected (exit $tc_rc)"
 
-# Mount infra2_sdk.auth at /api/auth and add the users table migration in the temp copy only.
-python3 - "$app" <<'PY'
-from pathlib import Path
-import sys
+# Counter-example: adding a route without regenerating schema.ts must fail drift check.
+cp "$app/app.py" "$work/app.py.orig"
+cat >>"$app/app.py" <<'PY'
 
-app = Path(sys.argv[1])
-app_py = app / "app.py"
-source = app_py.read_text(encoding="utf-8")
-anchor = "\ndef main() -> None:\n"
-assert source.count(anchor) == 1, "starter/app.py: one def main() anchor"
-auth_block = """
-import os  # noqa: E402
-from typing import Annotated  # noqa: E402
-
-from fastapi import Depends  # noqa: E402
-from infra2_sdk.auth import Auth, AuthUser  # noqa: E402
-from pydantic import BaseModel, Field  # noqa: E402
-
-auth = Auth(
-    postgres=get_db,
-    redis_url=lambda: os.environ.get("REDIS_URL", ""),
-    key_prefix=lambda: "starter-web:auth:",
-)
-app.include_router(auth.router, prefix="/api/auth")
-
-
-class ItemCreate(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
-
-
-@app.post("/api/items", status_code=201)
-async def create_item(
-    payload: ItemCreate,
-    _user: Annotated[AuthUser, Depends(auth.current_user)],
-) -> dict[str, object]:
-    from sqlalchemy import insert
-
-    from schema import ITEMS
-
-    async with get_db().async_session() as session, session.begin():
-        result = await session.execute(
-            insert(ITEMS).values(title=payload.title).returning(ITEMS.c.id, ITEMS.c.title)
-        )
-        row = result.one()
-    return {"id": row[0], "title": row[1]}
-"""
-# Insert before `def main()` / `if __name__ == "__main__":` so `python app.py` mounts /api/auth.
-app_py.write_text(source.replace(anchor, auth_block + anchor), encoding="utf-8")
-
-schema_py = app / "schema.py"
-schema_src = schema_py.read_text(encoding="utf-8")
-schema_py.write_text(
-    schema_src
-    + """
-from infra2_sdk.auth import Auth  # noqa: E402
-
-for _auth_table in Auth.metadata.sorted_tables:
-    _auth_table.to_metadata(METADATA)
-""",
-    encoding="utf-8",
-)
-
-migration = app / "migrations" / "versions" / "0002_users.py"
-migration.write_text(
-    '''"""Add auth tables from Auth.metadata.
-
-Revision ID: 0002_users
-Revises: 0001_items
-"""
-
-from __future__ import annotations
-
-from alembic import op
-from infra2_sdk.auth import Auth
-
-revision = "0002_users"
-down_revision = "0001_items"
-branch_labels = None
-depends_on = None
-
-
-def upgrade() -> None:
-    Auth.metadata.create_all(bind=op.get_bind())
-
-
-def downgrade() -> None:
-    Auth.metadata.drop_all(bind=op.get_bind())
-''',
-    encoding="utf-8",
-)
+@app.get("/api/drift-probe")
+async def drift_probe() -> dict[str, bool]:
+    return {"ok": True}
 PY
-
-# Counter-example: routes changed (/api/auth/* added) without regenerating schema.ts must fail.
 drift_rc=0
 OPENAPI_PYTHON="$app/.venv/bin/python" OPENAPI_APP_DIR="$app" \
   sh "$app/web/scripts/check_types.sh" --check >"$work/drift.out" 2>&1 || drift_rc=$?
+cp "$work/app.py.orig" "$app/app.py"
 if [ "$drift_rc" -eq 0 ]; then
   cat "$work/drift.out"
-  fail "OpenAPI drift check passed despite unregenerated /api/auth/* routes"
+  fail "OpenAPI drift check passed despite unregenerated /api/drift-probe route"
 fi
 grep -q "out of date" "$work/drift.out" || {
   cat "$work/drift.out"
   fail "OpenAPI drift check failed without expected out-of-date message"
 }
 echo "OpenAPI drift counter-example: failed as expected (exit $drift_rc)"
-
-(
-  cd "$app/web"
-  OPENAPI_PYTHON="$app/.venv/bin/python" OPENAPI_APP_DIR="$app" npm run types
-  OPENAPI_PYTHON="$app/.venv/bin/python" OPENAPI_APP_DIR="$app" npm run types:check
-  npm run typecheck
-  npm run lint
-)
 echo "::endgroup::"
 
 echo "::group::build SDK image and start starter + web stack"

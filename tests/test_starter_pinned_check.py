@@ -140,6 +140,9 @@ def test_failing_app_images_in_tagged_release_fails(tmp_path: Path) -> None:
     fake_uv = bin_dir / "uv"
     fake_uv.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     fake_uv.chmod(fake_uv.stat().st_mode | stat.S_IXUSR)
+    fake_npm = bin_dir / "npm"
+    fake_npm.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_npm.chmod(fake_npm.stat().st_mode | stat.S_IXUSR)
 
     proc = _run_check(
         repo,
@@ -160,3 +163,43 @@ def test_ls_remote_error_fails_closed(tmp_path: Path) -> None:
     assert proc.returncode != 0
     assert "git ls-remote failed" in proc.stderr
     assert "release PR" not in proc.stdout
+
+
+def test_checks_step_unsupported_by_pinned_release_fails(tmp_path: Path) -> None:
+    repo, remote = _make_repo(tmp_path)
+    tag = _pinned_tag()
+    _publish_tag(tmp_path, remote, tag, app_images_py="raise SystemExit(0)\n")
+
+    ci_path = repo / "starter" / "ci.yml"
+    ci_path.write_text(
+        ci_path.read_text(encoding="utf-8").replace(
+            "      - run: uv run --no-sync python -m infra2_sdk.delivery check-tasks tasks.json\n",
+            "      - run: uv run --no-sync python -m infra2_sdk.nonexistent_subcommand\n",
+        ),
+        encoding="utf-8",
+    )
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_uv = bin_dir / "uv"
+    fake_uv.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = "lock" ]; then exit 0; fi\n'
+        'if [[ "$*" == *"nonexistent_subcommand"* ]]; then\n'
+        '  echo "No module named infra2_sdk.nonexistent_subcommand" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(fake_uv.stat().st_mode | stat.S_IXUSR)
+
+    proc = _run_check(
+        repo,
+        remote,
+        extra_env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+    )
+
+    assert proc.returncode != 0
+    assert "checks step" in proc.stderr
+    assert "failed" in proc.stderr

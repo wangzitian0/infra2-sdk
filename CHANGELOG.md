@@ -4,6 +4,19 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 
 ## Unreleased
 
+### Added
+- `starter/compose.prod.yaml`: plain-server deploy Compose file with real PostgreSQL and Redis volumes, no default passwords, optional digest-pinned Caddy TLS front (`--profile tls`), and `web/compose.yaml` overlay support (#677).
+- `starter/app.py`, `starter/schema.py`, `starter/migrations/versions/0002_users.py`: mount `infra2_sdk.auth` at `/api/auth`, add authenticated `POST /api/items`, and include `redis` in health checks (#677).
+
+### Fixed
+- `scripts/app_release_tag.py`: when evaluating an in-progress caller CI run via sibling jobs, keep the verdict pending until every declared non-self job from the workflow YAML at `<sha>` appears in `/actions/runs/{run_id}/jobs`, preventing premature tagging while a `needs`-gated job is still queued (#677, 664-12).
+- `starter/settings.py`, `starter/env.manifest.json`: declare `ENVIRONMENT`, `REDIS_URL`, `AUTH_TOKEN_SECRET`, `APP_PUBLIC_URL`, `NOTIFY_URLS`, `PORT`, and `FORWARDED_ALLOW_IPS` so a copy boots from manifest variables alone (#677).
+- `scripts/starter_pinned_check.sh`: keep `starter/web/`, execute every `run:` step of `jobs.checks` from `starter/ci.yml`, and run `app_images.py plan` with `compose.yaml:web/compose.yaml` against the pinned release (#677).
+
+### Changed
+- `scripts/starter_web_check.sh`: remove the temporary auth/migration patching block now that `starter/` ships accounts and `POST /api/items`, keeping one OpenAPI drift counter-example (#677).
+- `starter/README.md`, `starter/web/README.md`: document plain-server deployment commands, remove outdated "no Redis" claims, and convert cross-repo links to absolute GitHub URLs (#677).
+
 ### Changed
 
 - **Canary Todo**: `canary/todo/components.py` is the single list of 17 components (steps,

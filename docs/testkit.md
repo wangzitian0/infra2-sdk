@@ -52,8 +52,9 @@ and starts the App. `openpanel`, `llm`, `prefect`, `mail` and `oauth` are on dem
 
 `docker compose down --volumes` removes all of it with its data.
 
-**Not here:** recorded model answers (`llm.LlmStandIn`), deploy compose files (infra2), and
-the App itself or its workers, which are images of the App.
+**Not here:** recorded model answers (`llm.LlmStandIn`), platform deploy compose files (the
+starter ships a plain-server `starter/compose.prod.yaml` outside the testkit), and the App
+itself or its workers, which are images of the App.
 
 [starter/](../starter/README.md) is such an App. [canary/todo](../canary/todo/compose.yaml)
 includes the two files of the template from this repository, and adds its own services.

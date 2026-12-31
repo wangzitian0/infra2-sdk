@@ -544,7 +544,132 @@ def _is_cache_job(job: Mapping[str, Any]) -> bool:
     return name_low == _CACHE_JOB_NAME or name_low.endswith(f" / {_CACHE_JOB_NAME}")
 
 
-def _effective_current_run_conclusion(repo: str, token: str, run_id: int) -> str | None:
+def _parse_workflow_jobs_from_yaml(text: str, source: str) -> dict[str, dict[str, str]]:
+    """Return `{job_id: {"name": ..., "uses": ...}}` from a GitHub Actions workflow YAML."""
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return _parse_workflow_jobs_stdlib(text, source)
+    try:
+        doc = yaml.safe_load(text)
+    except Exception as exc:
+        raise EvidenceError(f"cannot parse workflow {source}: {exc}") from exc
+    if not isinstance(doc, Mapping) or not isinstance(doc.get("jobs"), Mapping):
+        raise EvidenceError(f"workflow {source} has no 'jobs' mapping")
+    jobs: dict[str, dict[str, str]] = {}
+    for job_id, spec in doc["jobs"].items():
+        if not isinstance(job_id, str) or not isinstance(spec, Mapping):
+            continue
+        jobs[job_id] = {
+            "name": str(spec.get("name") or "") if isinstance(spec.get("name"), str) else "",
+            "uses": str(spec.get("uses") or "") if isinstance(spec.get("uses"), str) else "",
+        }
+    return jobs
+
+
+def _parse_workflow_jobs_stdlib(text: str, source: str) -> dict[str, dict[str, str]]:
+    """Minimal indentation fallback parser for workflow `jobs:` when PyYAML is absent."""
+    jobs: dict[str, dict[str, str]] = {}
+    in_jobs = False
+    jobs_indent = -1
+    job_indent = -1
+    current_job: str | None = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if not in_jobs:
+            if indent == 0 and stripped == "jobs:":
+                in_jobs = True
+                jobs_indent = indent
+            continue
+        if indent <= jobs_indent:
+            break
+        if job_indent == -1:
+            job_indent = indent
+        if indent == job_indent and stripped.endswith(":"):
+            current_job = stripped[:-1].strip().strip("'\"")
+            if current_job:
+                jobs[current_job] = {"name": "", "uses": ""}
+        elif current_job and indent > job_indent:
+            for field in ("name", "uses"):
+                if stripped.startswith(f"{field}:"):
+                    val = stripped.split(":", 1)[1].strip()
+                    if val and not val.startswith("|") and not val.startswith(">"):
+                        jobs[current_job][field] = val.strip("'\"")
+    if not in_jobs:
+        raise EvidenceError(f"workflow {source} has no 'jobs' mapping")
+    return jobs
+
+
+def _read_declared_workflow_jobs(
+    checkout: Path | None, sha: str, workflow_path: str
+) -> dict[str, dict[str, str]] | None:
+    """Read declared job IDs from `<sha>:<workflow_path>` in `checkout` when available."""
+    if checkout is None or not workflow_path:
+        return None
+    norm = workflow_path.split("@", 1)[0].strip()
+    if not norm.startswith(".github/workflows/"):
+        return None
+    exists = subprocess.run(
+        ["git", "-C", str(checkout), "cat-file", "-e", f"{sha}:{norm}"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if exists.returncode != 0:
+        return None
+    shown = _git(checkout, "show", f"{sha}:{norm}")
+    return _parse_workflow_jobs_from_yaml(shown, f"{sha}:{norm}")
+
+
+def _job_entry_matches_label(entry_name_low: str, label_low: str) -> bool:
+    return (
+        entry_name_low == label_low
+        or entry_name_low.startswith(f"{label_low} (")
+        or entry_name_low.startswith(f"{label_low} / ")
+    )
+
+
+def _declared_job_present(
+    job_id: str,
+    spec: Mapping[str, str],
+    all_job_names_low: Sequence[str],
+) -> bool:
+    raw_name = (spec.get("name") or "").strip()
+    if raw_name:
+        if "${{" in raw_name:
+            prefix = raw_name.split("${{", 1)[0].strip().lower()
+            if not prefix:
+                return True
+            return any(name.startswith(prefix) for name in all_job_names_low)
+        target = raw_name.lower()
+        return any(_job_entry_matches_label(name, target) for name in all_job_names_low)
+    return any(_job_entry_matches_label(name, job_id.lower()) for name in all_job_names_low)
+
+
+def _is_declared_self_tagger(job_id: str, spec: Mapping[str, str]) -> bool:
+    uses_path = (spec.get("uses") or "").split("@", 1)[0].strip()
+    if uses_path.endswith(_RELEASE_TAG_WORKFLOW_SUFFIXES):
+        return True
+    name_low = (spec.get("name") or job_id).lower()
+    return (
+        "release-tag" in job_id.lower()
+        or "app-release-tag" in job_id.lower()
+        or "release-tag" in name_low
+        or "app-release-tag" in name_low
+    )
+
+
+def _effective_current_run_conclusion(
+    repo: str,
+    token: str,
+    run_id: int,
+    *,
+    declared_jobs: Mapping[str, Mapping[str, str]] | None = None,
+) -> str | None:
     jobs_url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs"
     all_jobs: list[Mapping[str, Any]] = []
     for page in range(1, 11):
@@ -560,6 +685,13 @@ def _effective_current_run_conclusion(repo: str, token: str, run_id: int) -> str
             f"ambiguous release-tag jobs in workflow run {run_id}: "
             f"{[job.get('name') for job in self_jobs]}"
         )
+    if declared_jobs is not None:
+        all_names_low = [str(job.get("name") or "").lower() for job in all_jobs]
+        for job_id, spec in declared_jobs.items():
+            if _is_declared_self_tagger(job_id, spec):
+                continue
+            if not _declared_job_present(job_id, spec, all_names_low):
+                return None
     self_ids = {id(job) for job in self_jobs}
     check_jobs = [job for job in all_jobs if id(job) not in self_ids and not _is_cache_job(job)]
     if not check_jobs:
@@ -583,6 +715,7 @@ def read_ci_verdicts_from_api(
     ci_workflow: str = "",
     self_workflow: str = "",
     current_run_id: int | None = None,
+    checkout: Path | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Evaluate post-merge push CI workflow verdicts for candidate commits on `branch`."""
     if not commits:
@@ -647,7 +780,12 @@ def read_ci_verdicts_from_api(
             if run_item.get("status") == "completed":
                 conclusions.append(run_item.get("conclusion"))
             elif current_run_id is not None and int(run_item.get("id") or 0) == current_run_id:
-                eff = _effective_current_run_conclusion(repo, token, current_run_id)
+                declared = _read_declared_workflow_jobs(
+                    checkout, sha, str(run_item.get("path") or "")
+                )
+                eff = _effective_current_run_conclusion(
+                    repo, token, current_run_id, declared_jobs=declared
+                )
                 if eff is None:
                     pending = True
                     break
@@ -807,6 +945,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ci_workflow=args.ci_workflow,
                 self_workflow=self_wf,
                 current_run_id=current_run_id,
+                checkout=args.checkout,
             ),
             digest_of=_registry_digest(Path(__file__).with_name("registry_tag_digest.sh")),
             retag=_registry_retag,
