@@ -71,20 +71,6 @@ class CanarySettings(BaseModel):
         empty_ok=True,
         group="analytics",
     )
-    openpanel_client_id: str = _shared(
-        RuntimeEnvKey.OPENPANEL_CLIENT_ID,
-        "",
-        "OpenPanel client ID for product analytics events.",
-        empty_ok=True,
-        group="analytics",
-    )
-    next_public_otel_exporter_otlp_endpoint: str = _shared(
-        RuntimeEnvKey.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT,
-        "",
-        "Browser-facing OTLP HTTP endpoint rendered on the page.",
-        empty_ok=True,
-        group="browser_telemetry",
-    )
     notify_urls: str = _shared(
         RuntimeEnvKey.NOTIFY_URLS,
         "",

@@ -83,6 +83,7 @@ def _check_core() -> None:
                     "env": "API_SECRET",
                     "sensitive": True,
                     "required": True,
+                    "source": "external",
                 },
             ],
         }

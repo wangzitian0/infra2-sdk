@@ -4,81 +4,116 @@ groups:
   runtime_identity:
     - name: PORT
       sensitive: false
+      source: platform
     - name: ENVIRONMENT
       sensitive: false
+      source: platform
     - name: SERVICE_VERSION
       sensitive: false
+      source: platform
     - name: GIT_COMMIT_SHA
       sensitive: false
+      source: platform
     - name: IMAGE_DIGEST
       sensitive: false
+      source: platform
     - name: CONFIGURATION_SHA256
       sensitive: false
+      source: platform
     - name: RELEASE_ID
       sensitive: false
+      source: platform
     - name: INFRA_SERVICE_ID
       sensitive: false
+      source: platform
     - name: GITHUB_ACTIONS
       sensitive: false
+      source: platform
     - name: FORWARDED_ALLOW_IPS
       sensitive: false
+      source: platform
   telemetry:
     - name: OTEL_SERVICE_NAME
       sensitive: false
+      source: platform
     - name: OTEL_EXPORTER_OTLP_ENDPOINT
       sensitive: false
+      source: platform
     - name: OTEL_EXPORTER_OTLP_HEADERS
       sensitive: true
+      source: external
     - name: OTEL_RESOURCE_ATTRIBUTES
       sensitive: false
+      source: platform
     - name: OTEL_SDK_DISABLED
       sensitive: false
+      source: platform
     - name: OTEL_TRACES_SAMPLER
       sensitive: false
+      source: platform
     - name: OTEL_TRACES_SAMPLER_ARG
       sensitive: false
+      source: platform
     - name: OTEL_METRIC_EXPORT_INTERVAL
       sensitive: false
+      source: platform
   browser_telemetry:
     - name: NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT
       sensitive: false
+      source: platform
     - name: NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT
       sensitive: false
+      source: platform
     - name: NEXT_PUBLIC_GIT_SHA
       sensitive: false
+      source: platform
   analytics:
     - name: OPENPANEL_CLIENT_ID
       sensitive: false
+      source: service
       requires:
         - OPENPANEL_API_URL
     - name: OPENPANEL_API_URL
       sensitive: false
+      source: platform
     - name: OPENPANEL_ENVIRONMENT
       sensitive: false
+      source: platform
     - name: OPENPANEL_SCRIPT_URL
       sensitive: false
+      source: platform
   storage:
     - name: DATABASE_URL
       sensitive: true
+      source: generated
     - name: REDIS_URL
       sensitive: true
+      source: generated
     - name: S3_ENDPOINT
       sensitive: false
+      source: platform
     - name: S3_BUCKET
       sensitive: false
+      source: platform
     - name: S3_ACCESS_KEY
       sensitive: true
+      source: service
     - name: S3_SECRET_KEY
       sensitive: true
+      source: service
     - name: S3_REGION
       sensitive: false
+      source: platform
     - name: S3_PUBLIC_ENDPOINT
       sensitive: false
+      source: platform
     - name: S3_USE_PATH_STYLE
       sensitive: false
+      source: platform
   llm:
     - name: LLM_PROVIDER
       sensitive: false
+      source: platform
       requires:
         - LLM_API_KEY
       requires_when:
@@ -86,61 +121,75 @@ groups:
           - LLM_BASE_URL
     - name: LLM_BASE_URL
       sensitive: false
+      source: platform
       requires:
         - LLM_PROVIDER
         - LLM_API_KEY
     - name: LLM_API_KEY
       sensitive: true
+      source: external
       requires:
         - LLM_PROVIDER
     - name: LLM_LARGE_MODEL
       sensitive: false
+      source: platform
       requires:
         - LLM_PROVIDER
         - LLM_API_KEY
     - name: LLM_SMALL_MODEL
       sensitive: false
+      source: platform
       requires:
         - LLM_PROVIDER
         - LLM_API_KEY
     - name: LLM_MULTIMODAL_MODEL
       sensitive: false
+      source: platform
       requires:
         - LLM_PROVIDER
         - LLM_API_KEY
   jobs:
     - name: PREFECT_API_URL
       sensitive: false
+      source: platform
     - name: JOBS_QUEUE
       sensitive: false
+      source: platform
   notify:
     - name: NOTIFY_URLS
       sensitive: true
+      source: external
   auth:
     - name: APP_PUBLIC_URL
       sensitive: false
+      source: platform
     - name: AUTH_TOKEN_SECRET
       sensitive: true
+      source: generated
     - name: GOOGLE_OAUTH_CLIENT_ID
       sensitive: false
+      source: external
       requires:
         - GOOGLE_OAUTH_CLIENT_SECRET
         - APP_PUBLIC_URL
         - AUTH_TOKEN_SECRET
     - name: GOOGLE_OAUTH_CLIENT_SECRET
       sensitive: true
+      source: external
       requires:
         - GOOGLE_OAUTH_CLIENT_ID
         - APP_PUBLIC_URL
         - AUTH_TOKEN_SECRET
     - name: GITHUB_OAUTH_CLIENT_ID
       sensitive: false
+      source: external
       requires:
         - GITHUB_OAUTH_CLIENT_SECRET
         - APP_PUBLIC_URL
         - AUTH_TOKEN_SECRET
     - name: GITHUB_OAUTH_CLIENT_SECRET
       sensitive: true
+      source: external
       requires:
         - GITHUB_OAUTH_CLIENT_ID
         - APP_PUBLIC_URL
