@@ -3,6 +3,15 @@ services:
     image: ${TESTKIT_DEVENV_IMAGE:-ghcr.io/wangzitian0/infra2-devenv:v4.19.13}
     command: ["sleep", "infinity"]
     init: true
+    environment:
+      JOBS_QUEUE: ${JOBS_QUEUE:-starter-app}
+      NOTIFY_URLS: |
+        mail=mailto://mail:1025?from=testkit@example.test&to=check@example.test
+        webhook=json://mail:8025/received
+      TESTKIT_OTLP_SIGNALS_URL: http://otlp-signals:4319
+      TESTKIT_OPENPANEL_URL: http://openpanel:4400
+      TESTKIT_MAIL_URL: http://mail:8025
+      TESTKIT_OAUTH_URL: http://oauth:8085
     volumes:
       # Relative to the first file in dockerComposeFile (starter/compose.yaml).
       - .:/workspace:cached

@@ -10,6 +10,9 @@ Versions follow the [README Versions](README.md#versions) rule. Release steps ar
 - `canary/todo/journey.py`: treat HTTP 404 on `oauth_login` / `verify_email` / `reset_password` as `CANNOT TELL` when no stand-in URL is set, and add `skip_steps` (#675, #485).
 - `canary/todo/components.py`, `canary/todo/canary_settings.py`, `canary/todo/reminders.py`: drop unused `LLM_LARGE_MODEL` from `model call` and default `REMINDER_SWEEP_CRON` to `* * * * *` (#675, #485).
 
+### Fixed
+- `docs/{telemetry,http,jobs,testkit}.md`, `starter/README.md`, `starter/.devcontainer/`, `devenv.Dockerfile`: clarify `telemetry.force_flush` instance method, `redis.asyncio.Redis` for Redis rate limiting, `Jobs.enqueue` flow-run ID return value, internal stand-in ports, and optional profile startup; forward port `8000` and preset `JOBS_QUEUE`, `NOTIFY_URLS`, and `TESTKIT_*_URL` reader endpoints (#697, #562).
+
 ## [4.19.13] - 2026-12-31
 
 ### Fixed

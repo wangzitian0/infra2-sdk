@@ -35,8 +35,11 @@ replace the three placeholder names of step 2.
    `override_file` explicitly to apply a run-only override.
    To develop inside one container beside the stand-ins (using `ghcr.io/wangzitian0/infra2-devenv`,
    which presets the stand-in environment variables), use `.devcontainer/` with
-   `devcontainer up --workspace-folder .` (runs `uv sync` and `alembic upgrade head`) and
-   `devcontainer exec --workspace-folder . uv run pytest`.
+   `devcontainer up --workspace-folder .` (runs `uv sync`, `alembic upgrade head`, and forwards
+   port `8000` to the host) and `devcontainer exec --workspace-folder . uv run pytest`. Set
+   `COMPOSE_PROFILES=openpanel,llm,prefect,mail,oauth` in `.env` **before** the first
+   `devcontainer up` when you need the optional stand-ins; if `dev` is already up, start them with
+   `docker compose -f compose.yaml -f .devcontainer/compose.yaml --profile openpanel --profile llm --profile prefect --profile mail --profile oauth up -d --wait openpanel llm prefect mail oauth`.
 
 5. Deploy on a plain server with Docker and Compose (no platform required):
 

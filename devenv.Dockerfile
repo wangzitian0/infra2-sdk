@@ -68,6 +68,10 @@ ENV ENVIRONMENT=local_test \
     LLM_LARGE_MODEL=testkit \
     LLM_SMALL_MODEL=testkit \
     PREFECT_API_URL=http://prefect:4200/api \
+    TESTKIT_OTLP_SIGNALS_URL=http://otlp-signals:4319 \
+    TESTKIT_OPENPANEL_URL=http://openpanel:4400 \
+    TESTKIT_MAIL_URL=http://mail:8025 \
+    TESTKIT_OAUTH_URL=http://oauth:8085 \
     NO_PROXY="*"
 
 RUN uv --version \

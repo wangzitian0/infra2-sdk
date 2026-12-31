@@ -23,7 +23,11 @@ It builds `.`, so the folder holds the App and its `Dockerfile`; then it starts 
 default stand-ins (`postgres`, `redis`, `s3`, `otlp`), runs one check of each running stand-in,
 and starts the App. `openpanel`, `llm`, `prefect`, `mail` and `oauth` are on demand by Compose profile: set
 `COMPOSE_PROFILES=openpanel,llm,prefect,mail,oauth` (or the subset you need) in `.env` next to
-`compose.yaml` or in your shell. No Python or SDK is needed on the machine. It is tested on Linux in CI with Docker Compose 2.38 and 5.8.
+`compose.yaml` or in your shell. With `.devcontainer/` (`"runServices": ["dev"]`, optional services
+marked `required: false`), set `COMPOSE_PROFILES` in `.env` **before** the first `devcontainer up`;
+if `dev` is already running, start the optional stand-ins explicitly with
+`docker compose -f compose.yaml -f .devcontainer/compose.yaml --profile openpanel --profile llm --profile prefect --profile mail --profile oauth up -d --wait openpanel llm prefect mail oauth`.
+No Python or SDK is needed on the machine. It is tested on Linux in CI with Docker Compose 2.38 and 5.8.
 
 - **The App** listens on port 8000 and answers `GET /health` with 200 and a JSON object whose
   `status` is `"healthy"` (as `service.init_service` does when every check passes; `init_service`
@@ -107,7 +111,10 @@ Each password is public: use them for tests only.
 | `mail` | SMTP sink and `json://` webhook receiver | `NOTIFY_URLS` with `mailto://127.0.0.1:21025?from=...` and `json://127.0.0.1:28025/received` |
 | `oauth` | Google and GitHub OAuth2 stand-in (`authorize`, `token`, profile/emails, `/control/identity`) | `oauth_provider_urls={"google": "http://127.0.0.1:28085/google", "github": "http://127.0.0.1:28085/github"}` |
 
-Under a service name the port is the standard one (`postgres:5432`, `otlp:4318`). On the host
+Under a service name inside the Compose network, each stand-in uses its container port:
+`postgres:5432`, `redis:6379`, `s3:9000`, `otlp:4318` (gRPC: `4317`), `otlp-signals:4319`,
+`openpanel:4400`, `llm:8081`, `prefect:4200`, `mail:1025` (SMTP) / `mail:8025` (HTTP), and
+`oauth:8085`. On the host
 it is not, so a PostgreSQL or a Redis of the machine does not stop a stand-in. A port moves with
 `TESTKIT_<NAME>_PORT`, for example `TESTKIT_POSTGRES_PORT=55432`, as two directories that run
 stand-ins at one time need; the others are `REDIS`, `S3`, `OTLP`, `OTLP_GRPC`,
