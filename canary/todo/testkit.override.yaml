@@ -16,6 +16,8 @@ services:
     build:
       context: ../..
       dockerfile: canary/todo/Dockerfile
+    # `stack_check.py` runs the replay server of the model on the host (`check_llm_replay`).
+    extra_hosts: ["host.docker.internal:host-gateway"]
     image: ${CANARY_TODO_IMAGE:-infra2-canary-todo:local}
     pull_policy: ${CANARY_PULL_POLICY:-missing}
     depends_on:
@@ -45,4 +47,5 @@ services:
       NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT: ${ENVIRONMENT:-staging}
       NEXT_PUBLIC_GIT_SHA: ${SERVICE_VERSION:-local-standalone}
       LLM_PROVIDER: zai
+      LLM_BASE_URL: ${CANARY_LLM_BASE_URL:-http://llm:8081/v1}
       LLM_SMALL_MODEL: glm-4.5-air

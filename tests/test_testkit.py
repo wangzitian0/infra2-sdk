@@ -530,6 +530,245 @@ def test_llm_standin_top_level_imports_are_stdlib_only() -> None:
                 assert name in sys.stdlib_module_names, f"{rel}:{node.lineno}: imports {name}"
 
 
+def test_testkit_llm_recordings_mode(tmp_path: Path) -> None:
+    """serve llm replays recordings, and a miss is an error."""
+    recorded_body = {"model": "m", "messages": [{"role": "user", "content": "hello"}]}
+    # Seed a recording using the public LlmStandIn via an inline upstream.
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers["Content-Length"]))
+            payload = json.dumps(
+                {
+                    "id": "rec-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "m",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "from-recording"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    from infra2_sdk.llm import LlmStandIn
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    try:
+        with LlmStandIn(
+            tmp_path, upstream_url=f"http://127.0.0.1:{upstream.server_port}/v1"
+        ) as rec:
+            assert (
+                post(f"{rec.base_url}/chat/completions", json.dumps(recorded_body).encode(), {})
+                == 200
+            )
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+
+    def _post_json(
+        url: str, payload: object, headers: dict[str, str] | None = None
+    ) -> tuple[int, Any]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", **(headers or {})},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.load(resp)
+        except urllib.error.HTTPError as err:
+            return err.code, json.load(err)
+
+    # Recordings mode: hit succeeds, miss returns HTTP 400 (never TESTKIT_LLM_ANSWER).
+    with receiver(
+        "llm",
+        "--recordings",
+        str(tmp_path),
+        TESTKIT_LLM_ANSWER="must-not-appear",
+        TESTKIT_LLM_API_KEY="k",
+    ) as url:
+        headers = {"Authorization": "Bearer k"}
+        status, hit = _post_json(f"{url}/v1/chat/completions", recorded_body, headers)
+        assert status == 200
+        assert hit["choices"][0]["message"]["content"] == "from-recording"
+        miss_body = {"model": "m", "messages": [{"role": "user", "content": "unrecorded"}]}
+        status, miss = _post_json(f"{url}/v1/chat/completions", miss_body, headers)
+        assert status == 400
+        assert "must-not-appear" not in json.dumps(miss)
+
+
+def test_up_llm_mounts_recordings_via_temp_override_and_cleans_up(tmp_path: Path) -> None:
+    """`up llm` passes TESTKIT_LLM_RECORDINGS as a read-only bind mount via a temp override."""
+    capture = tmp_path / "override.yaml"
+    called = tmp_path / "called"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" > "{called}"\n'
+        "files=0\n"
+        "prev=\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$prev" = "--file" ]; then\n'
+        "    files=$((files + 1))\n"
+        '    if [ "$files" -eq 2 ]; then cp "$arg" '
+        f'"{capture}"; fi\n'
+        "  fi\n"
+        '  prev="$arg"\n'
+        "done\n"
+        'echo "$@"\n',
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    base_env = {k: v for k, v in os.environ.items() if k != "TESTKIT_LLM_RECORDINGS"}
+    env = base_env | {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    compose_file = subprocess.check_output([*CLI, "compose-file"], text=True, env=env).strip()
+    compose_data = yaml.safe_load(Path(compose_file).read_text(encoding="utf-8"))
+    assert compose_data["services"]["llm"]["environment"]["TESTKIT_LLM_RECORDINGS"] == (
+        "${TESTKIT_LLM_RECORDINGS:-}"
+    )
+
+    # 1. Without TESTKIT_LLM_RECORDINGS: no override --file.
+    no_rec = subprocess.run(
+        [*CLI, "up", "llm"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+        cwd=tmp_path,
+        timeout=60,
+    ).stdout.strip()
+    assert no_rec.count(" --file ") == 1
+    assert f" --file {compose_file} " in no_rec
+    assert not capture.exists()
+
+    # 2. With existing dir (including space and quote): temp override mounts read-only & is deleted.
+    rec_dir = tmp_path / 'rec "dir"'
+    rec_dir.mkdir()
+    with_rec = subprocess.run(
+        [*CLI, "up", "llm"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env | {"TESTKIT_LLM_RECORDINGS": str(rec_dir)},
+        cwd=tmp_path,
+        timeout=60,
+    ).stdout.strip()
+    tokens = with_rec.split()
+    file_args = [tokens[i + 1] for i, tok in enumerate(tokens) if tok == "--file"]
+    assert len(file_args) == 2
+    assert file_args[0] == compose_file
+    override_path = Path(file_args[1])
+    assert not override_path.exists(), f"temp override leaked: {override_path}"
+    override = yaml.safe_load(capture.read_text(encoding="utf-8"))
+    llm_svc = override["services"]["llm"]
+    assert llm_svc["environment"]["TESTKIT_LLM_RECORDINGS"] == "/recordings"
+    assert llm_svc["volumes"] == [
+        {
+            "type": "bind",
+            "source": str(rec_dir.resolve()),
+            "target": "/recordings",
+            "read_only": True,
+        }
+    ]
+
+    # 3. With nonexistent dir (or non-dir file): exit 2 without invoking compose.
+    called.unlink()
+    missing = tmp_path / "does-not-exist"
+    bad_dir = subprocess.run(
+        [*CLI, "up", "llm"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env | {"TESTKIT_LLM_RECORDINGS": str(missing)},
+        cwd=tmp_path,
+        timeout=60,
+    )
+    assert bad_dir.returncode == 2
+    assert "TESTKIT_LLM_RECORDINGS" in bad_dir.stderr
+    assert str(missing.resolve()) in bad_dir.stderr
+    assert not called.exists()
+
+    bad_file_path = tmp_path / "not-a-dir.json"
+    bad_file_path.write_text("{}", encoding="utf-8")
+    bad_file = subprocess.run(
+        [*CLI, "up", "llm"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env | {"TESTKIT_LLM_RECORDINGS": str(bad_file_path)},
+        cwd=tmp_path,
+        timeout=60,
+    )
+    assert bad_file.returncode == 2
+    assert "TESTKIT_LLM_RECORDINGS" in bad_file.stderr
+    assert not called.exists()
+
+    # 4. serve llm also fails loudly when TESTKIT_LLM_RECORDINGS does not exist.
+    bad_serve = subprocess.run(
+        [*CLI, "serve", "llm", "--port", "0"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env | {"TESTKIT_LLM_RECORDINGS": str(missing)},
+        timeout=60,
+    )
+    assert bad_serve.returncode == 2
+    assert "no recordings directory" in bad_serve.stderr
+
+
+@pytest.mark.skipif(not os.environ.get("TESTKIT_IMAGE"), reason="needs a built testkit image")
+def test_live_llm_image_replays_a_recording(tmp_path: Path) -> None:
+    """The image of TESTKIT_IMAGE serves a recording that `up llm` mounts, with no provider."""
+    from infra2_sdk.llm import LlmStandIn
+
+    def ask(url: str, prompt: str) -> tuple[int, str]:
+        request = urllib.request.Request(
+            f"{url}/chat/completions",
+            data=json.dumps(
+                {"model": "m", "messages": [{"role": "user", "content": prompt}]}
+            ).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer testkit-llm-key"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, response.read().decode()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read().decode()
+
+    recordings = tmp_path / "recordings"
+    with (
+        LlmStandIn(answer="from-recording") as provider,
+        LlmStandIn(recordings, upstream_url=provider.base_url) as recorder,
+    ):
+        assert ask(recorder.base_url, "recorded")[0] == 200
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    env = os.environ | {"TESTKIT_LLM_RECORDINGS": str(recordings), "TESTKIT_LLM_PORT": str(port)}
+    try:
+        subprocess.run([*CLI, "up", "llm"], env=env, cwd=tmp_path, check=True, timeout=180)
+        status, said = ask(f"http://127.0.0.1:{port}/v1", "recorded")
+        assert status == 200 and "from-recording" in said, said
+        assert ask(f"http://127.0.0.1:{port}/v1", "not recorded")[0] == 400
+    finally:
+        subprocess.run([*CLI, "down"], env=env, cwd=tmp_path, check=True, timeout=120)
+
+
 def test_testkit_llm_control_endpoints() -> None:
     """serve llm answers the fixed text and takes rules over HTTP /control/* endpoints."""
     import base64
@@ -1109,6 +1348,89 @@ elif args[:1] == ["inspect"]:
     assert '"host_ip": "0.0.0.0"' in ov_text
     assert '"published": "45433", "target": 5432, "protocol": "udp"' in ov_text
     assert json.loads(out)["TESTKIT_PUBLIC_HOST"] == "100.64.0.5"
+
+
+def test_sandbox_up_mounts_llm_recordings_as_up_does(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`sandbox up` mounts TESTKIT_LLM_RECORDINGS: ``llm`` never gets a path of the host."""
+    capture = tmp_path / "files.json"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    docker = fake_bin / "docker"
+    docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if "config" in args and "--format" in args:
+    # As Compose: a mount of the App wins, else the value of the shell, with "$" doubled.
+    shell = os.environ.get("TESTKIT_LLM_RECORDINGS", "").replace("$", "$$")
+    llm = {{"environment": {{"TESTKIT_LLM_RECORDINGS": os.environ.get("APP_MOUNT") or shell}}}}
+    print(json.dumps({{"services": {{"llm": llm}}}}))
+elif args[:1] == ["compose"] and "up" in args:
+    files = [args[i + 1] for i, a in enumerate(args) if a == "--file"]
+    pathlib.Path({str(capture)!r}).write_text(
+        json.dumps([[f, pathlib.Path(f).read_text(encoding="utf-8")] for f in files])
+    )
+elif args[:2] == ["ps", "-aq"]:
+    print("cid-r")
+elif args[:1] == ["inspect"]:
+    labels = {{
+        "com.docker.compose.project": "infra2-sandbox-rec1",
+        "com.docker.compose.service": "llm",
+        "com.infra2_sdk.sandbox.id": "rec1",
+    }}
+    print(json.dumps([{{"Id": "cid-r", "State": {{"Running": True}},
+                       "Config": {{"Labels": labels}}, "NetworkSettings": {{"Ports": {{}}}}}}]))
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    path = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
+    app = tmp_path / "app.yaml"
+    app.write_text("include: []\n", encoding="utf-8")
+
+    def up(recordings: str, *argv: str, app_mount: str = "") -> tuple[int, str, list[Any]]:
+        """The exit code, stderr, and the ``llm`` service of each file that the CLI added."""
+        capture.unlink(missing_ok=True)
+        code, _, err = _run_testkit_cli(
+            monkeypatch,
+            capsys,
+            ["sandbox", "up", *argv, "--id", "rec1"],
+            env={"PATH": path, "TESTKIT_LLM_RECORDINGS": recordings, "APP_MOUNT": app_mount},
+        )
+        added = []
+        if capture.exists():
+            # The first file is the App's, the last the labels of the sandbox.
+            for name, text in json.loads(capture.read_text(encoding="utf-8"))[1:-1]:
+                assert not Path(name).exists(), f"temp override leaked: {name}"
+                added.append(yaml.safe_load(text)["services"]["llm"])
+        return code, err, added
+
+    rec = tmp_path / 'rec "$dir"'
+    rec.mkdir()
+    mounted = {
+        "environment": {"TESTKIT_LLM_RECORDINGS": "/recordings"},
+        "volumes": [
+            {
+                "type": "bind",
+                "source": str(rec.resolve()).replace("$", "$$"),
+                "target": "/recordings",
+                "read_only": True,
+            }
+        ],
+    }
+    for argv in (["llm"], ["-f", str(app), "--profile", "llm"]):
+        code, err, added = up(str(rec), *argv)
+        assert (code, added) == (0, [mounted]), (argv, err)
+    # An App that mounts the directory itself keeps its mount; an unset variable adds nothing.
+    assert up(str(rec), "-f", str(app), app_mount="/recordings")[::2] == (0, [])
+    assert up("", "llm")[::2] == (0, [])
+    code, err, _ = up(str(tmp_path / "absent"), "llm")
+    assert code == 2 and "TESTKIT_LLM_RECORDINGS directory does not exist" in err
+    assert not capture.exists()
 
 
 def test_prefect_healthcheck_fails_when_variable_write_returns_503() -> None:

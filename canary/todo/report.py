@@ -1,7 +1,7 @@
 """The weekly review: what was done in the last seven days, what is overdue, what is due next.
 
 Each line names a day relative to `as_of` and no id, so the same list gives the same prompt on any
-day.
+day. A recorded model answer of it replays (`llm.LlmStandIn` takes a changed prompt as a miss).
 """
 
 from __future__ import annotations
