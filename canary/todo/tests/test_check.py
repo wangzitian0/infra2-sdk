@@ -96,6 +96,7 @@ class Run:
                 "end_time": "2026-10-01T12:00:05Z",
             }
         ]
+        self.public_scheduled_enabled = False
         self.base_url = "http://app.invalid"
 
     def report(self, _url: str, **_options: Any) -> dict[str, Any]:
@@ -242,6 +243,20 @@ def served(run: Run) -> Iterator[str]:
                 return
             if self.path == "/":
                 self.answer(run.page, content_type="text/html")
+                return
+            if self.path == "/api/canary/scheduled":
+                if not run.public_scheduled_enabled:
+                    self.answer(
+                        lambda: {"ok": False, "detail": "PREFECT_API_URL is not set"},
+                    )
+                    return
+                self.answer(
+                    lambda: {
+                        "ok": True,
+                        "deployment": f"job-scheduled/{SERVICE}-sched-reminder-sweep",
+                        "runs": run.scheduled_runs,
+                    }
+                )
                 return
             pages = {
                 "/api/health": run.health,
@@ -395,18 +410,50 @@ def test_deployed_tier_skips_record_and_replay_without_spawning_process(
     monkeypatch.setattr(check, "_spawn_replay", _forbid)
     monkeypatch.setattr(check.subprocess, "Popen", _forbid)
     monkeypatch.setenv("ENVIRONMENT", tier)
+    monkeypatch.setenv("TESTKIT_OAUTH_URL", f"{standins}/oauth")
 
     code, lines = checked(run, capsys)
 
     assert code == 0, lines
-    why = f"record and replay does not run in a deployed tier ({tier})"
-    assert f"NOT CHECKED llm_replay: {why}" in lines
-    assert f"NOT CHECKED component record and replay: {why}" in lines
+    assert of(lines, "NOT CHECKED") == [], lines
+    assert not any("llm_replay" in line for line in lines), lines
+    assert not any("component record and replay" in line for line in lines), lines
     assert [line for line in lines if " component " in line] == [
-        f"NOT CHECKED component {c.name}: {why}"
-        if c.name == "record and replay"
-        else f"PASS component {c.name}"
-        for c in COMPONENTS
+        f"PASS component {c.name}" for c in COMPONENTS if c.name != "record and replay"
+    ]
+
+
+def test_staging_public_link_without_standins_checks_eleven_components_and_passes(
+    run, signoz, monkeypatch, capsys
+) -> None:
+    run.public_scheduled_enabled = True
+    run.actions -= {"canary_oauth_signed_in", "canary_user_verified", "canary_password_reset"}
+    monkeypatch.setenv("ENVIRONMENT", "staging")
+    monkeypatch.delenv("TESTKIT_OAUTH_URL", raising=False)
+    monkeypatch.delenv("OAUTH_ENDPOINT", raising=False)
+    monkeypatch.delenv("TESTKIT_MAIL_URL", raising=False)
+    monkeypatch.delenv("TESTKIT_OPENPANEL_URL", raising=False)
+
+    code, lines = checked(run, capsys, "--summary", "--no-presigned-fetch")
+
+    assert code == 0, lines
+    assert of(lines, "NOT CHECKED") == [], lines
+    assert of(lines, "CANNOT TELL") == [], lines
+    assert [line for line in lines if " component " in line] == [
+        f"PASS component {name}"
+        for name in (
+            "configuration",
+            "PostgreSQL",
+            "Redis",
+            "S3",
+            "accounts",
+            "model call",
+            "job on demand",
+            "scheduled job",
+            "log",
+            "trace",
+            "metric",
+        )
     ]
 
 

@@ -730,6 +730,63 @@ def test_the_health_routes_are_the_sdk_routes_with_one_check_for_each_gating_dep
         assert body["sdk_version"] == infra2_sdk.__version__, "the gate reads it"
 
 
+def test_canary_scheduled_endpoint_reports_runs_without_secrets(monkeypatch) -> None:
+    todo_mod = load_todo_module("todo_app_scheduled_route")
+    app = todo_mod.fastapi_app
+    monkeypatch.delenv("PREFECT_API_URL", raising=False)
+    client = TestClient(app)
+    missing = client.get("/api/canary/scheduled")
+    assert missing.status_code == 503
+    assert missing.json()["ok"] is False
+
+    monkeypatch.setenv("PREFECT_API_URL", "http://prefect.invalid/api")
+
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> Any:
+            return self._payload
+
+    class _FakeClient:
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+        async def get(self, url: str) -> _FakeResp:
+            assert "/deployments/name/job-scheduled/" in url
+            return _FakeResp({"id": "dep-42"})
+
+        async def post(self, url: str, json: dict[str, Any]) -> _FakeResp:  # noqa: A002
+            assert url.endswith("/flow_runs/filter")
+            assert json["deployments"]["id"]["any_"] == ["dep-42"]
+            return _FakeResp(
+                [
+                    {
+                        "id": "run-1",
+                        "auto_scheduled": True,
+                        "end_time": "2026-12-31T19:00:00Z",
+                        "parameters": {"secret": "must-not-appear"},
+                    }
+                ]
+            )
+
+    monkeypatch.setattr(todo_mod, "create_async_http_client", lambda **_k: _FakeClient())
+    ok = client.get("/api/canary/scheduled")
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["ok"] is True
+    assert body["runs"] == [
+        {"id": "run-1", "auto_scheduled": True, "end_time": "2026-12-31T19:00:00Z"}
+    ]
+    assert "must-not-appear" not in ok.text
+
+
 @pytest.mark.parametrize("outcome", ["fail", "unconfigured"])
 @pytest.mark.parametrize("dep", ["postgres", "redis", "s3"])
 def test_a_gating_dependency_that_does_not_pass_turns_its_probe_red(

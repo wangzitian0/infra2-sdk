@@ -2,6 +2,14 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Changed
+- `canary/todo/check.py`: in deployed tiers, exclude components that cannot run or have no reader in that tier (`record and replay`, unconfigured `social sign-in` / `account mails` / `notification` / `product event` / `browser trace and event`) instead of emitting `NOT CHECKED` lines so `preview` and public-link `staging` stay green (#675, #485).
+- `canary/todo/app.py`, `canary/todo/check.py`: add read-only `GET /api/canary/scheduled` so public-link acceptance checks scheduled reminder-sweep runs without direct Prefect API access (#675, #485).
+- `canary/todo/journey.py`: treat HTTP 404 on `oauth_login` / `verify_email` / `reset_password` as `CANNOT TELL` when no stand-in URL is set, and add `skip_steps` (#675, #485).
+- `canary/todo/components.py`, `canary/todo/canary_settings.py`, `canary/todo/reminders.py`: drop unused `LLM_LARGE_MODEL` from `model call` and default `REMINDER_SWEEP_CRON` to `* * * * *` (#675, #485).
+
 ## [4.19.13] - 2026-12-31
 
 ### Fixed

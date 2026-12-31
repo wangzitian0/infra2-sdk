@@ -48,12 +48,14 @@ from infra2_sdk.auth import Auth, AuthUser
 from infra2_sdk.config import (
     EnvironmentManifest,
     EnvironmentTier,
+    RuntimeEnvKey,
     assert_env,
     resolve_tier,
 )
 from infra2_sdk.http import (
     KeyedRateLimiter,
     RateLimitWindow,
+    create_async_http_client,
 )
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.service import (
@@ -1177,6 +1179,60 @@ def _shared_status_run() -> dict[str, Any]:
 def fastapi_api_canary_status() -> Response:
     result = _shared_status_run()
     return JSONResponse(status_code=200 if result.get("ok") else 503, content=result)
+
+
+@fastapi_app.get(
+    "/api/canary/scheduled",
+    tags=["Observability"],
+)
+@fastapi_app.head("/api/canary/scheduled", include_in_schema=False)
+async def fastapi_api_canary_scheduled() -> Response:
+    """Read-only summary of recent completed reminder-sweep runs (no secrets)."""
+    cfg = _settings()
+    prefect_url = cfg.prefect_api_url.strip().rstrip("/")
+    if not prefect_url:
+        return JSONResponse(
+            status_code=503, content={"ok": False, "detail": "PREFECT_API_URL is not set"}
+        )
+    queue = os.environ.get(RuntimeEnvKey.JOBS_QUEUE.value, "").strip() or cfg.canary_service_name
+    deployment_name = f"job-scheduled/{queue}-sched-reminder-sweep"
+    try:
+        async with create_async_http_client(timeout=5.0) as client:
+            dep_resp = await client.get(f"{prefect_url}/deployments/name/{deployment_name}")
+            dep_resp.raise_for_status()
+            deployment_id = dep_resp.json().get("id")
+            if not deployment_id:
+                return JSONResponse(
+                    status_code=503, content={"ok": False, "detail": "deployment missing id"}
+                )
+            runs_resp = await client.post(
+                f"{prefect_url}/flow_runs/filter",
+                json={
+                    "deployments": {"id": {"any_": [deployment_id]}},
+                    "flow_runs": {"state": {"type": {"any_": ["COMPLETED"]}}},
+                    "sort": "END_TIME_DESC",
+                    "limit": 50,
+                },
+            )
+            runs_resp.raise_for_status()
+            raw_runs = runs_resp.json()
+    except Exception as exc:  # noqa: BLE001 - return safe read-only diagnostic without secrets
+        return JSONResponse(
+            status_code=503, content={"ok": False, "detail": redact(type(exc).__name__)}
+        )
+    runs = [
+        {
+            "id": str(item.get("id") or ""),
+            "auto_scheduled": bool(item.get("auto_scheduled")),
+            "end_time": str(item.get("end_time") or ""),
+        }
+        for item in (raw_runs if isinstance(raw_runs, list) else ())
+        if isinstance(item, Mapping)
+    ]
+    return JSONResponse(
+        status_code=200,
+        content={"ok": True, "deployment": deployment_name, "runs": runs},
+    )
 
 
 @fastapi_app.get(

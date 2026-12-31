@@ -84,7 +84,7 @@ COMPONENTS: tuple[Component, ...] = (
         name="model call",
         steps=("summary",),
         read_backs=(),
-        variables=("LLM_PROVIDER", "LLM_API_KEY", "LLM_SMALL_MODEL", "LLM_LARGE_MODEL"),
+        variables=("LLM_PROVIDER", "LLM_API_KEY", "LLM_SMALL_MODEL"),
         mode="summary",
     ),
     Component(
