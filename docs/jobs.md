@@ -11,7 +11,7 @@ missed runs (platform rules reading Prefect state, not SDK code).
 
 | Name | Reads | Gives |
 |---|---|---|
-| `Jobs` | `PREFECT_API_URL`, `JOBS_QUEUE` | `.from_env(environ=None)`; `.in_process(queue, handlers=None, timeouts=None)`; `.client(**kwargs)`; `.probe(timeout=5.0)`; `.registered()`; `await .enqueue(kind, payload=None, at=None)`; `.enqueue_sync(kind, payload=None, at=None)`; `.run(handlers, at_start=None, schedules=(), timeouts=None, service_name=None, manifest=None, query_seconds=1.0, limit=None)` |
+| `Jobs` | `PREFECT_API_URL`, `JOBS_QUEUE` | `.from_env(environ=None)`; `.in_process(queue, handlers=None, timeouts=None)`; `.client(**kwargs)`; `.probe(timeout=5.0)`; `.registered()`; `await .enqueue(kind, payload=None, at=None) -> str` (returns the flow-run ID); `.enqueue_sync(kind, payload=None, at=None) -> str` (returns the flow-run ID); `.run(handlers, at_start=None, schedules=(), timeouts=None, service_name=None, manifest=None, query_seconds=1.0, limit=None)` |
 | `JobSchedule` | — | Cron schedule contract: `kind`, `cron`, `timezone="UTC"`, `max_lateness_seconds=None`, `payload={}` |
 
 ## Two-deployment architecture

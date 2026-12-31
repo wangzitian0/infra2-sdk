@@ -5,5 +5,6 @@
   "runServices": ["dev"],
   "workspaceFolder": "/workspace",
   "remoteUser": "dev",
+  "forwardPorts": [8000],
   "postCreateCommand": "uv sync && uv run alembic upgrade head"
 }

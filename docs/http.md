@@ -58,8 +58,9 @@ The arguments and their defaults: `timeout=10.0`, `connect_timeout=None`, `max_c
     key arrives at capacity, and imports no optional dependency (`limits` is not required).
     Use `hit(key, *, cost=1) -> (allowed, retry_after_seconds)`, `allow(key, *, cost=1) -> bool`,
     or `clear(key)`. `async_hit` and `async_clear` also work in memory mode.
-  - **Redis mode** (`redis_client` given): pass `limit` (single `limits` expression such as
-    `"10/5minutes"`) or whole-second `max_requests` and `window_seconds`, plus optional
+  - **Redis mode** (`redis_client` given): pass an async `redis.asyncio.Redis` client (such as
+    `storage.Redis.from_env().async_client()`), plus `limit` (single `limits` expression such as
+    `"10/5minutes"`) or whole-second `max_requests` and `window_seconds`, and optional
     `key_prefix="limit"`. It lazily imports `limits` (`infra2-sdk[auth]`) and shares budgets
     across processes via `redis_client.connection_pool`. Use `await async_hit(key, *, cost=1)`
     and `await async_clear(key)`.

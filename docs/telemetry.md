@@ -10,8 +10,8 @@ JSON logs and exports no OTLP data.
 
 | Name | What it gives |
 |---|---|
-| `Telemetry.init(name, *, manifest=None, log_level=INFO, on_sigterm=None)` | Starts redaction, JSON logs, and OTLP export; `.enabled` is True when exporting |
-| `Telemetry.force_flush(timeout_millis=5000)` | Sends buffered OTLP data; False when not sent within the timeout |
+| `Telemetry.init(name, *, manifest=None, log_level=INFO, on_sigterm=None)` | Starts redaction, JSON logs, and OTLP export; returns a `Telemetry` instance (`.enabled` is True when exporting) |
+| `telemetry.force_flush(timeout_millis=5000)` | Instance method on the object returned by `Telemetry.init(...)`: sends buffered OTLP data; False when not sent within the timeout (FastAPI apps using `service.init_service(...)` flush automatically on lifespan shutdown) |
 | `bind_log_context(**fields)` | Context manager binding structured fields onto JSON logs and OTLP logs in scope |
 | `current_request_id()` | Active request ID bound to the current execution context, or None |
 | `redact(value, *, extra_secrets=())` | Text of a value or exception with credentials, tokens, emails, and the values of declared variables replaced (`[REDACTED:<NAME>]`) |
