@@ -45,7 +45,7 @@ COPY canary/todo/app.py canary/todo/ui.py canary/todo/canary_settings.py \
 COPY canary/todo/operations.py canary/todo/report.py canary/todo/demo_data.py \
      canary/todo/reminders.py canary/todo/feed.py /app/
 # The check of a running App, and what only the App knows of its stand-ins (docs/testkit.md).
-COPY canary/todo/check.py canary/todo/testkit.env /app/
+COPY canary/todo/components.py canary/todo/check.py canary/todo/testkit.env /app/
 COPY canary/todo/migrations /app/migrations
 
 ARG GIT_COMMIT_SHA=unknown

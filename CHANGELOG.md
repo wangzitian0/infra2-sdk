@@ -2,6 +2,19 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Changed
+
+- **Canary Todo**: `canary/todo/components.py` is the single list of 17 components (steps,
+  read-backs, and variables) read by `journey.py`, `check.py`, and `/api/health` verdicts (#675).
+  `check.py` verifies account mails, scheduled jobs, LLM record/replay, and browser traces/events,
+  prints 17 component summary lines, and exits 3 (`CANNOT TELL`) when a reader is absent.
+  `/api/canary/status` drops the dead `signoz` and `authentik` entries and checks `openpanel` by
+  sending one synchronous event via `track_event(..., background=False)`.
+- **`testkit`**: CORS defaults on the OTLP and OpenPanel stand-ins allow `http://app:*` and
+  `https://127.0.0.1:*` / `https://localhost:*` origins (#675).
+
 ## [4.19.9] - 2026-12-31
 
 ### Added

@@ -60,27 +60,6 @@ except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from demo_data import PROJECT, TASKS, demo_tasks
 
-# The steps that exercise each stand-in of the testkit. The two observers, `otlp` and
-# `openpanel`, watch every step; `check.py` asks them.
-COMPONENT_STEPS = {
-    "postgres": (
-        "register",
-        "create",
-        "list",
-        "mine",
-        "move",
-        "update",
-        "delete_todo",
-        "todo_gone",
-        "api_key_auth",
-    ),
-    "redis": ("login", "session_start", "session_view", "session_end", "bearer_auth", "logout"),
-    "s3": ("avatar_upload", "avatar_download", "avatar_link", "avatar_delete", "avatar_gone"),
-    "llm": ("summary",),
-    "prefect": ("remind", "reminder"),
-    "mail": ("remind", "reminder"),
-    "oauth": ("oauth_login",),
-}
 # The smallest PNG: one pixel.
 PICTURE = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAC"
@@ -106,6 +85,14 @@ class _Failed(Exception):
 class _NotChecked(Exception):
     """This run cannot check a step, or a part of it. The message says why; ``done`` says what of
     the step it did check."""
+
+    def __init__(self, why: str, done: str = "") -> None:
+        super().__init__(why)
+        self.done = done
+
+
+class _CannotTell(Exception):
+    """A step that ran its request but cannot read the external result (no reader/real IdP)."""
 
     def __init__(self, why: str, done: str = "") -> None:
         super().__init__(why)
@@ -308,6 +295,100 @@ def run(
         account(email)
         _check(call("GET", "/api/users/me")["id"] == made["user"], "another user is signed in")
         return "signed in"
+
+    def _read_mail_token(recipient: str, path_marker: str, *, after_count: int = 0) -> str:
+        mail_url = os.environ.get("TESTKIT_MAIL_URL", "").strip().rstrip("/")
+        if not mail_url:
+            raise _CannotTell(
+                "TESTKIT_MAIL_URL is not set: cannot read mail token from mailbox",
+                done="requested account mail",
+            )
+        pattern = re.compile(rf"{re.escape(path_marker)}\?token=([A-Za-z0-9._~%+-]+)")
+        deadline = time.monotonic() + 15.0
+        target = recipient.lower()
+        while True:
+            try:
+                req = urllib.request.Request(
+                    f"{mail_url}/received", headers={"User-Agent": USER_AGENT}
+                )
+                with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                messages = payload.get("messages") or []
+                for message in reversed(messages[after_count:]):
+                    to_list = [str(addr).lower() for addr in (message.get("to") or [])]
+                    if to_list and target not in to_list:
+                        continue
+                    text = str(message.get("body") or "")
+                    match = pattern.search(text)
+                    if match:
+                        return urllib.parse.unquote(match.group(1))
+            except Exception as exc:  # noqa: BLE001
+                if time.monotonic() >= deadline:
+                    raise _CannotTell(
+                        f"could not read mail stand-in ({type(exc).__name__})",
+                        done="requested account mail",
+                    ) from None
+            if time.monotonic() >= deadline:
+                raise _Failed(f"no {path_marker} mail received for {recipient}")
+            time.sleep(0.25)
+
+    def _mail_count() -> int:
+        mail_url = os.environ.get("TESTKIT_MAIL_URL", "").strip().rstrip("/")
+        if not mail_url:
+            return 0
+        try:
+            req = urllib.request.Request(f"{mail_url}/received", headers={"User-Agent": USER_AGENT})
+            with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as resp:
+                return len(json.loads(resp.read().decode("utf-8")).get("messages") or [])
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def verify_email() -> str:
+        need("user")
+        before = _mail_count()
+        got, body = send(
+            "POST",
+            f"{base}/api/users/request-verify-token",
+            data=json.dumps({"email": email}).encode(),
+            content_type="application/json",
+        )
+        _check(
+            got != 404,
+            "HTTP 404: account mail routes not mounted "
+            "(needs APP_PUBLIC_URL, AUTH_TOKEN_SECRET, NOTIFY_URLS mail=)",
+        )
+        _check(got == 202, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
+        token = _read_mail_token(email, "/verify-email", after_count=before)
+        verified = call("POST", "/api/users/verify", status=200, json_body={"token": token})
+        _check(verified.get("is_verified") is True, f"unexpected /verify reply: {verified}")
+        return "email verified"
+
+    def reset_password() -> str:
+        need("user")
+        before = _mail_count()
+        got, body = send(
+            "POST",
+            f"{base}/api/users/forgot-password",
+            data=json.dumps({"email": email}).encode(),
+            content_type="application/json",
+        )
+        _check(
+            got != 404,
+            "HTTP 404: account mail routes not mounted "
+            "(needs APP_PUBLIC_URL, AUTH_TOKEN_SECRET, NOTIFY_URLS mail=)",
+        )
+        _check(got == 202, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
+        token = _read_mail_token(email, "/reset-password", after_count=before)
+        reset_pw = secrets.token_urlsafe(18)
+        call(
+            "POST",
+            "/api/users/reset-password",
+            status=200,
+            json_body={"token": token, "password": reset_pw},
+        )
+        password_of[email] = reset_pw
+        account(email)
+        return "password reset and signed in"
 
     def health() -> str:
         body = call("GET", "/api/health")
@@ -658,15 +739,15 @@ def run(
         path = "/api/users/oauth/google/authorize"
         got, body = send("GET", base + path, opener=oauth_opener)
         if got == 404:  # the App mounts the route only with all of the settings
-            raise _NotChecked(
-                "Google sign-in is not configured: it needs GOOGLE_OAUTH_CLIENT_ID, "
+            raise _Failed(
+                "HTTP 404: Google sign-in is not configured: it needs GOOGLE_OAUTH_CLIENT_ID, "
                 "GOOGLE_OAUTH_CLIENT_SECRET, APP_PUBLIC_URL and AUTH_TOKEN_SECRET"
             )
         _check(got == 200, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
         authorization_url = json.loads(body).get("authorization_url", "")
         _check(bool(authorization_url), "no authorization_url returned")
         if urllib.parse.urlsplit(authorization_url).hostname == GOOGLE_HOST:
-            raise _NotChecked(
+            raise _CannotTell(
                 f"the round trip: a script cannot sign in on the page of {GOOGLE_HOST}",
                 done="the App returns an authorize URL",
             )
@@ -732,6 +813,10 @@ def run(
             checked = f"{exc.done}; " if exc.done else ""
             detail, ok = f"{checked}NOT CHECKED: {exc}", True
             unchecked = {"not_checked": str(exc)}
+        except _CannotTell as exc:
+            checked = f"{exc.done}; " if exc.done else ""
+            detail, ok = f"{checked}CANNOT TELL: {exc}", True
+            unchecked = {"cannot_tell": str(exc)}
         except _Failed as exc:
             detail, ok = str(exc), False
         except Exception as exc:  # noqa: BLE001 - a failed step, and the journey goes on
@@ -748,6 +833,8 @@ def run(
     else:
         step("register", register_account)
         step("login", login)
+        step("verify_email", verify_email)
+        step("reset_password", reset_password)
         step("session_start", session_start)
         step("session_view", session_view)
         step("create", create_todo)

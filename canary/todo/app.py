@@ -54,7 +54,6 @@ from infra2_sdk.config import (
 from infra2_sdk.http import (
     KeyedRateLimiter,
     RateLimitWindow,
-    create_async_http_client,
 )
 from infra2_sdk.llm import DecodingSpec, LlmSettings, create_llm_agent, stream_text
 from infra2_sdk.service import (
@@ -82,6 +81,7 @@ try:
     import feed
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME, CANARY_CAPABILITY_LABELS
     from canary_settings import CanarySettings
+    from components import COMPONENTS, missing_component_variables
     from operations import OPERATION_LOG, OPERATION_METRIC, OPERATIONS, REMINDER_FLOW
     from report import build_prompt
     from ui import (
@@ -97,6 +97,7 @@ except ImportError:
     import feed
     from canary_schema import CANARY_CAPABILITY_ENUM_NAME, CANARY_CAPABILITY_LABELS
     from canary_settings import CanarySettings
+    from components import COMPONENTS, missing_component_variables
     from operations import OPERATION_LOG, OPERATION_METRIC, OPERATIONS, REMINDER_FLOW
     from report import build_prompt
     from ui import (
@@ -114,7 +115,7 @@ CHECK_DEADLINE_SECONDS = 8.0
 PASS, FAIL, UNCONFIGURED = "pass", "fail", "unconfigured"
 GATING_CHECKS = ("postgres", "redis", "s3")
 CRITICAL_CHECKS = ("postgres",)
-INFORMATIONAL_CHECKS = ("signoz", "openpanel", "authentik")
+INFORMATIONAL_CHECKS = ("openpanel",)
 TODO_SUMMARY_CALL_SITE = "todo.summary"
 TODO_SUMMARY_DECODING = DecodingSpec(
     decoding_version="todo.summary.v2",
@@ -708,27 +709,28 @@ def _gating_probe(name: str) -> Callable[[], ProbeResult]:
     return probe
 
 
-async def _check_http(label: str, url: str, *, client: Any | None = None) -> dict[str, Any]:
+def _check_openpanel(cfg: CanarySettings, browser_env: Mapping[str, str]) -> dict[str, Any]:
+    """Send one synchronous OpenPanel event and pass only when the server accepts it."""
     started = time.perf_counter()
-    if not url:
-        return _unconfigured(started, f"{label} is not configured")
-
-    async def _get(http_client: Any) -> dict[str, Any]:
-        try:
-            resp = await http_client.get(url)
-        except Exception as exc:  # noqa: BLE001
-            return _outcome(FAIL, redact(exc), latency_ms=_elapsed_ms(started))
-        ok = 200 <= resp.status_code < 400
-        return _outcome(
-            PASS if ok else FAIL, f"HTTP {resp.status_code}", latency_ms=_elapsed_ms(started)
-        )
-
-    if client is not None:
-        return await _get(client)
-    async with create_async_http_client(
-        timeout=3.0, max_attempts=2, backoff_base=0.05
-    ) as local_client:
-        return await _get(local_client)
+    api_url = cfg.openpanel_api_url.strip()
+    client_id = (cfg.openpanel_client_id or browser_env["OPENPANEL_CLIENT_ID"]).strip()
+    if not api_url and not client_id:
+        return _unconfigured(started, "OPENPANEL_API_URL and OPENPANEL_CLIENT_ID are not set")
+    if not api_url:
+        return _outcome(FAIL, "OPENPANEL_API_URL is missing", latency_ms=_elapsed_ms(started))
+    if not client_id:
+        return _outcome(FAIL, "OPENPANEL_CLIENT_ID is missing", latency_ms=_elapsed_ms(started))
+    accepted = track_event(
+        "canary_openpanel_status_check",
+        {"service": cfg.canary_service_name},
+        client_id=client_id,
+        api_url=api_url,
+        timeout_seconds=3.0,
+        background=False,
+    )
+    if accepted:
+        return _outcome(PASS, "event accepted", latency_ms=_elapsed_ms(started))
+    return _outcome(FAIL, "event was not accepted", latency_ms=_elapsed_ms(started))
 
 
 def _record_probe_telemetry(
@@ -861,43 +863,14 @@ def run_all_checks() -> dict[str, Any]:
         loop_cpu0 = time.thread_time()
         lag_task = asyncio.create_task(_sample_loop_lag(stop))
         try:
-            async with create_async_http_client(
-                timeout=3.0, max_attempts=2, backoff_base=0.05
-            ) as http_client:
-                specs: tuple[tuple[str, Callable[[], Any], bool], ...] = (
-                    *(
-                        (name, lambda name=name: _GATING_RUNNERS[name](cfg), False)
-                        for name in GATING_CHECKS
-                    ),
-                    (
-                        "signoz",
-                        lambda: _check_http(
-                            "SIGNOZ_OTEL_COLLECTOR",
-                            cfg.signoz_otel_collector,
-                            client=http_client,
-                        ),
-                        True,
-                    ),
-                    (
-                        "openpanel",
-                        lambda: _check_http(
-                            "OPENPANEL_API_URL",
-                            cfg.openpanel_health_url or cfg.openpanel_api_url,
-                            client=http_client,
-                        ),
-                        True,
-                    ),
-                    (
-                        "authentik",
-                        lambda: _check_http(
-                            "AUTHENTIK_ENDPOINT",
-                            cfg.authentik_endpoint,
-                            client=http_client,
-                        ),
-                        True,
-                    ),
-                )
-                pairs = await asyncio.gather(*(_run_one(n, fn, is_async=a) for n, fn, a in specs))
+            specs: tuple[tuple[str, Callable[[], Any], bool], ...] = (
+                *(
+                    (name, lambda name=name: _GATING_RUNNERS[name](cfg), False)
+                    for name in GATING_CHECKS
+                ),
+                ("openpanel", lambda: _check_openpanel(cfg, browser_env), False),
+            )
+            pairs = await asyncio.gather(*(_run_one(n, fn, is_async=a) for n, fn, a in specs))
         finally:
             stop.set()
             max_loop_lag_ms = await lag_task
@@ -934,10 +907,15 @@ def run_all_checks() -> dict[str, Any]:
         "informational": list(INFORMATIONAL_CHECKS),
         "checks": final_checks,
         "capabilities": {
-            "openpanel_configured": bool(browser_env["OPENPANEL_CLIENT_ID"]),
+            "openpanel_configured": bool(
+                cfg.openpanel_client_id or browser_env["OPENPANEL_CLIENT_ID"]
+            ),
             "openpanel_api_url_set": bool(cfg.openpanel_api_url),
             "openpanel_script_url_set": bool(browser_env["OPENPANEL_SCRIPT_URL"]),
-            "browser_otel_configured": bool(browser_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"]),
+            "browser_otel_configured": bool(
+                cfg.next_public_otel_exporter_otlp_endpoint
+                or browser_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"]
+            ),
             "browser_deployment_environment": (
                 browser_env["NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT"] or None
             ),
@@ -954,6 +932,29 @@ def _todo_health_extra() -> dict[str, Any]:
     """The facts of the slot that `/health` and `/api/health` add to the SDK body. The verdict
     of the dependencies is the SDK `status` and `checks`, which the body already holds."""
     cfg = _settings()
+    env_values = dict(os.environ)
+    env_values.setdefault("REMINDER_SWEEP_CRON", cfg.reminder_sweep_cron)
+    verdicts: list[HealthVerdict] = [
+        HealthVerdict(
+            name="todo_store_contract",
+            ok=True,
+            critical=True,
+        ),
+    ]
+    for component in COMPONENTS:
+        missing = missing_component_variables(component, env_values)
+        verdicts.append(
+            HealthVerdict(
+                name=component.name,
+                ok=True if not missing else None,
+                critical=False,
+                configured=not missing,
+                missing=list(missing),
+                detail=(
+                    "configured" if not missing else f"not configured: missing {', '.join(missing)}"
+                ),
+            )
+        )
     return {
         "request_id": current_request_id(),
         "infra_service_id": cfg.infra_service_id,
@@ -962,18 +963,7 @@ def _todo_health_extra() -> dict[str, Any]:
         "configuration_sha256": cfg.configuration_sha256 or "unknown",
         "sdk_version": _SDK_VERSION,
         "uptime_seconds": round(time.time() - SERVER_START_TIME, 1),
-        "verdicts": [
-            HealthVerdict(
-                name="todo_store_contract",
-                ok=True,
-                critical=True,
-            ),
-            HealthVerdict(
-                name="llm_configured",
-                ok=True if cfg.llm_api_key else None,
-                critical=False,
-            ),
-        ],
+        "verdicts": verdicts,
     }
 
 
@@ -2046,7 +2036,7 @@ def fastapi_auth_me(request: Request) -> Response:
 def _openpanel_init_script(cfg: CanarySettings) -> str:
     browser_env = browser_telemetry_env()
     return render_openpanel_script(
-        client_id=browser_env["OPENPANEL_CLIENT_ID"],
+        client_id=cfg.openpanel_client_id or browser_env["OPENPANEL_CLIENT_ID"],
         api_url=cfg.openpanel_api_url,
         script_url=browser_env["OPENPANEL_SCRIPT_URL"],
         environment=browser_env["OPENPANEL_ENVIRONMENT"] or cfg.environment.strip(),
@@ -2057,7 +2047,10 @@ def _openpanel_init_script(cfg: CanarySettings) -> str:
 def _browser_otel_init_script(cfg: CanarySettings, resolved_sha: str) -> str:
     browser_env = browser_telemetry_env()
     return render_browser_otel_script(
-        endpoint=browser_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"],
+        endpoint=(
+            cfg.next_public_otel_exporter_otlp_endpoint
+            or browser_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"]
+        ),
         service=cfg.canary_service_name,
         environment=browser_env["NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT"] or cfg.environment.strip(),
         git_sha=browser_env["NEXT_PUBLIC_GIT_SHA"] or resolved_sha,

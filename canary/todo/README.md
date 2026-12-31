@@ -20,8 +20,9 @@ Staging, with a real LLM call, before an App moves to the release.
 | `canary_schema.py`, `migrations/`, `alembic.ini` | The schema as SQLAlchemy metadata, the one source for Alembic and `delivery check-schema` |
 | `runtime-hooks.manifest.json` | What infra2 reads: `schema_check` names the schema for `delivery check-schema` and for the infra2 schema gate before a deploy; its rows are the three gates, `scheduled_audit` and `sso`, and `"inherit": "sdk"` adds the default checks of the SDK release that infra2 pins |
 | `gate.py` | The gate of a running slot, read once: `/api/health` with `status: healthy`, the service key (`--service`, required), and the release (`version` and the installed `sdk_version`). The default check `health` of infra2 (`delivery poll`), which runs before it, does the waiting. The row `sso` (`delivery surface --expect-status`) reads the login wall of the LLM route and tries again until its deadline |
+| `components.py` | One list of the 17 components (`COMPONENTS`): journey steps, read-backs, and required variables; read by `journey.py`, `check.py`, and `app.py` |
 | `journey.py` | One user journey against a running slot, under one trace id (below); it is in the image |
-| `check.py` | The one check of a running slot, in every environment: the journey, then what it left (below); it is in the image |
+| `check.py` | The one check of a running slot, in every environment: the journey, `/api/health` missing-variable checks, every read-back, and 17 component summary lines; it is in the image |
 | `stack_check.py` | The App on its own stack (`compose.yaml`): the integration check of CI |
 | `compose.yaml`, `testkit.override.yaml`, `testkit.env` | The App template of [the testkit](../../docs/testkit.md) from the files of this tree, with the settings of the Canary (the override) and `s3-init`, `worker` and `reminders` on top. `testkit.env` is what only the Canary knows of its stand-ins; the image holds it for [a platform](../../docs/testkit.md#a-platform-that-has-only-the-image) |
 | `ui.py` | The page at `/` |
@@ -30,24 +31,14 @@ For a minimal new FastAPI App template with zero Canary probes or file renames, 
 
 ## What it covers
 
-Each component that the SDK supports does something that a user of a to-do list would ask for,
-and `journey.py` takes each of these steps. A test fails when a stand-in of the testkit has no
-step (`COMPONENT_STEPS`).
-
-| Component | What the user does | Steps of the journey |
-|---|---|---|
-| PostgreSQL | register; add, list, move to another day, complete, delete a task; see only their own | `register`, `create`, `list`, `mine`, `move`, `update`, `delete_todo`, `todo_gone` |
-| Redis | sign in and out; change the password; sign out everywhere; be refused after too many wrong passwords; keep the chosen view; read everyone's list from the feed | `login`, `session_start`, `session_view`, `session_end`, `change_password`, `sign_out_everywhere`, `sign_in_limit`, `logout` |
-| S3 | upload an avatar, download it through the App, open its signed URL, compare, delete | `avatar_upload`, `avatar_download`, `avatar_link`, `avatar_delete`, `avatar_gone` |
-| LLM | ask for the weekly report over the demo | `seed`, `summary` (`--summary`) |
-| Prefect | "remind me in ten seconds"; the page shows the message | `remind`, `reminder` |
-| Mail | receive the reminder email | `remind`, `reminder` |
-| OTLP and OpenPanel | nothing: they watch | `check.py` finds each action of the journey in a product event, a log line and a metric |
+`canary/todo/components.py` is the single list of the 17 components (steps, read-backs, and
+required variables). `tests/test_components.py` pins that list and verifies every variable is
+declared in `env.manifest.json`.
 
 The report names days relative to `as_of`, so the same list gives the same prompt on a later
 day, and a recorded answer of the model replays (`llm`,
-[Record and replay](../../docs/llm.md#record-and-replay)). `stack_check.py` records the report once
-through the App and replays it with the model stopped.
+[Record and replay](../../docs/llm.md#record-and-replay)). `check.py` records the report once
+through `infra2_sdk.llm replay` and replays it with no upstream.
 
 Each action of `operations.py` counts `canary.todo.operations{operation,outcome}` and logs
 `todo operation <name> outcome=<outcome>`, where the outcome is `ok`, `rejected` (the request was
@@ -101,10 +92,9 @@ the account of `JOURNEY_EMAIL` and `JOURNEY_PASSWORD`, which it keeps. It prints
 `{"trace_id", "started_at", "finished_at", "ok", "steps": [{"name", "ok", "detail"}]}`, and exits 0
 when no step failed.
 
-Google sign-in (`oauth_login`) depends on what the App has. With a stand-in provider it is the
-whole round trip. With the real Google it asks the App for an authorize URL only, as a script
-cannot sign in on that page. Where a step, or a part of it, cannot be checked, the step carries
-`"not_checked": "<why>"` and its detail says `NOT CHECKED`: not configured, or the real Google.
+Google sign-in (`oauth_login`) fails on HTTP 404 (missing OAuth settings). With a stand-in
+provider it runs the whole round trip. With the real Google it asks the App for an authorize URL
+only and reports `CANNOT TELL` (exit 3 in `check.py`), as a script cannot sign in on that page.
 
 ## The check of a slot
 
@@ -112,19 +102,18 @@ cannot sign in on that page. Where a step, or a part of it, cannot be checked, t
 python check.py <base_url> [--read-only | --summary] [--no-presigned-fetch]
 ```
 
-It runs the journey and then reads back what the run left. In the image it is `/app/check.py`; it
-takes the variables of the journey, and these say where to read:
+It drives the 17 components from `components.py`, runs the journey, reads `/api/health` for missing
+variables, executes every read-back (signals, account mails, scheduled job, LLM record/replay,
+and browser trace/event), and prints one summary line per component: `PASS`, `FAIL`, `CANNOT TELL`
+(no reader, unreadable store, or real IdP), or `NOT CHECKED` (mode skip only: `--read-only`, or
+without `--summary`). Exit 0 pass, 1 fail, 3 cannot tell.
+`python -m infra2_sdk.testkit fragment-env` prints the stand-in URLs and settings.
 
-| Variables | What it reads there |
-|---|---|
-| `TESTKIT_OPENPANEL_URL` | the product events of the run; a real OpenPanel has no API for this |
-| `TESTKIT_MAIL_URL` | the reminder mail of the todo of the run |
-| `TESTKIT_OTLP_SIGNALS_URL` | spans, log lines and counter points, from the OTLP stand-in |
-| `CHECK_SIGNOZ_URL`, `CHECK_SIGNOZ_API_KEY`, `CHECK_SERVICE_NAME`, `CHECK_SIGNOZ_HEADERS` | the same three from a SigNoz-compatible query API; the service name is that of the App, and the reminders are `<name>-reminder`; the headers are optional, a JSON object |
-
-It prints one line for each thing that it checks: `PASS`, `FAIL`, `CANNOT TELL` (a read that could
-not be taken) or `NOT CHECKED` (with the reason). Exit 0 pass, 1 fail, 3 cannot tell.
-`python -m infra2_sdk.testkit fragment-env` prints the three `TESTKIT_*_URL` of its stand-ins.
+Reader variables: `TESTKIT_OPENPANEL_URL`, `TESTKIT_MAIL_URL`, `TESTKIT_OTLP_SIGNALS_URL` (or
+`CHECK_SIGNOZ_URL`, `CHECK_SIGNOZ_API_KEY`, `CHECK_SERVICE_NAME`, optional `CHECK_SIGNOZ_HEADERS`),
+`PREFECT_API_URL` (or `TESTKIT_PREFECT_URL`), and `LLM_BASE_URL`/`LLM_API_KEY` (or
+`TESTKIT_LLM_URL`/`TESTKIT_LLM_API_KEY`). Optional negative-control variables:
+`CHECK_SCHEDULED_SINCE` and `CHECK_SCHEDULED_WAIT_SECONDS`.
 
 A `--read-only` run takes no action, so it has a span to read and no event, log line, counter point
 or mail: those are `NOT CHECKED`. A counter is cumulative: a point of this run says that the action is counted and that the metrics

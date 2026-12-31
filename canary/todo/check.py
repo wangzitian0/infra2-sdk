@@ -2,24 +2,13 @@
 
     python check.py <base_url> [--read-only | --summary] [--no-presigned-fetch]
 
-It runs the journey (`journey.py`, with its variables) and then reads back what the run left. Where
-to read comes only from these variables; `python -m infra2_sdk.testkit fragment-env` prints the
-first three for the stand-ins that it names:
+It reads the 17 components from `components.py`, runs `journey.py`, checks `/api/health` for
+missing variables, runs every read-back, and ends with one line per component:
 
-    TESTKIT_OPENPANEL_URL     the product analytics stand-in: the events of the run
-    TESTKIT_MAIL_URL          the mail stand-in: the reminder mail
-    TESTKIT_OTLP_SIGNALS_URL  the reader of the OTLP stand-in: spans, log lines and metrics
-    CHECK_SIGNOZ_URL          or a SigNoz-compatible query API: spans, log lines and metrics
-    CHECK_SIGNOZ_API_KEY      its API key
-    CHECK_SIGNOZ_HEADERS      more request headers for it, a JSON object, as an access gate wants
-    CHECK_SERVICE_NAME        the service name of the App there; the reminders are `<name>-reminder`
-
-It prints one line for each thing that it checks:
-
-    PASS         found
-    FAIL         a step of the journey failed, or what it should leave is not there
-    CANNOT TELL  a read that could not be taken: this is not a pass
-    NOT CHECKED  and why: there is no place to read it, or the run does not do it
+    PASS         found and verified
+    FAIL         missing variable, failed step, or missing/wrong read-back
+    CANNOT TELL  a read that could not be taken (no reader, unreadable store, or real IdP)
+    NOT CHECKED  skipped only by the chosen mode (--read-only, or without --summary)
 
 Exit 0 pass, 1 fail, 3 cannot tell. NOT CHECKED does not change the exit code.
 """
@@ -32,43 +21,48 @@ import json
 import os
 import re
 import secrets
+import socket
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 try:
     import journey
+    from components import COMPONENTS, Component
     from operations import EVERY_OPERATION, OPERATION_METRIC, REMINDER_DELIVERED
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import journey
+    from components import COMPONENTS, Component
     from operations import EVERY_OPERATION, OPERATION_METRIC, REMINDER_DELIVERED
 
 PASS, FAIL, CANNOT_TELL, NOT_CHECKED = "PASS", "FAIL", "CANNOT TELL", "NOT CHECKED"
-# What a run can leave, in the order of the report.
-SIGNALS = ("events", "logs", "metrics", "spans", "mail")
 ANY_LINE, ANY_SPAN, REMINDER_MAIL = "a line of the run", "a span of the run", "the reminder"
+VERIFY_MAIL, RESET_MAIL = "verify-email", "reset-password"
 REMINDER_SPAN = "canary.reminder.deliver"
 REMINDER_SUFFIX = "-reminder"
-# What a run leaves arrives late: the App and the collector send in batches, and a counter is sent
-# once a period. Tries and seconds between them.
+BROWSER_EVENT = "canary_browser_check"
+BROWSER_SPAN = "browser.page_load"
 STANDIN_WAIT = (30, 1.0)
 SIGNOZ_WAIT = (30, 5.0)
-# Lines of the actions of one run that one query reads.
 SIGNOZ_ROWS = 1000
 TIMEOUT_SECONDS = 20.0
+SCHEDULED_WAIT_SECONDS = 35.0
+SCHEDULED_DEPLOYMENT_SUFFIX = "-sched-reminder-sweep"
 
 Reader = Callable[[], set[str]]
 
 
 class _Unread(Exception):
-    """A read that could not be taken. The message holds no secret; ``found`` is what it did see."""
+    """A read that could not be taken. The message holds no secret; ``found`` is what it saw."""
 
     def __init__(self, why: str, found: set[str] | None = None) -> None:
         super().__init__(why)
@@ -84,15 +78,24 @@ class _Wrong(Exception):
 
 
 class _Report:
-    """The lines of one check, and its exit code."""
+    """The lines of one check, per-item verdicts, and its exit code."""
 
     def __init__(self) -> None:
         self.verdicts: set[str] = set()
+        self.read_back_results: dict[str, tuple[str, str]] = {}
 
     def say(self, verdict: str, subject: str, detail: str = "") -> None:
         self.verdicts.add(verdict)
         ending = f": {' '.join(detail.split())}" if detail else ""
         print(f"{verdict} {subject}{ending}", flush=True)
+
+    def record_read_back(self, name: str, verdict: str, detail: str = "") -> None:
+        cur = self.read_back_results.get(name)
+        rank = {PASS: 0, NOT_CHECKED: 0, CANNOT_TELL: 1, FAIL: 2}
+        if cur is None or rank[verdict] > rank[cur[0]]:
+            self.read_back_results[name] = (verdict, detail)
+        elif cur[0] == verdict and detail and detail not in cur[1]:
+            self.read_back_results[name] = (verdict, f"{cur[1]}; {detail}" if cur[1] else detail)
 
     def code(self) -> int:
         return 1 if FAIL in self.verdicts else 3 if CANNOT_TELL in self.verdicts else 0
@@ -114,6 +117,34 @@ def _fetch(url: str, headers: Mapping[str, str] | None = None, body: object = No
     # http.client names a header value that it refuses in its message, and these hold secrets.
     except (OSError, ValueError, http.client.HTTPException) as error:
         raise _Unread(type(error).__name__) from None
+
+
+def _post_with_headers(
+    url: str,
+    headers: Mapping[str, str],
+    body: object,
+    *,
+    timeout: float = TIMEOUT_SECONDS,
+) -> tuple[int, dict[str, str], bytes]:
+    """POST JSON without following redirects; returns (status, lower-cased headers, body)."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "canary-todo-check/1.0",
+            **headers,
+        },
+        method="POST",
+    )
+    try:
+        with journey._OPENER.open(req, timeout=timeout) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, {k.lower(): v for k, v in error.headers.items()}, error.read()
+        finally:
+            error.close()
 
 
 def _action_of(line: str) -> str:
@@ -144,6 +175,29 @@ def _mail(url: str, todo_id: str) -> Reader:
         received = json.loads(_fetch(f"{url}/received"))
         sent = any(subject.search(message["subject"]) for message in received["messages"])
         found = {REMINDER_MAIL} if sent else set()
+        if refused := received["refused"]:
+            why = f"the stand-in refused {len(refused)}: {refused[0].get('why')}"
+            raise _Wrong(why, found)
+        return found
+
+    return read
+
+
+def _account_mails(url: str, trace_id: str) -> Reader:
+    """The verification and password-reset mails sent to this run's account."""
+
+    def read() -> set[str]:
+        received = json.loads(_fetch(f"{url}/received"))
+        found: set[str] = set()
+        for message in received["messages"]:
+            recipients = " ".join(str(addr) for addr in (message.get("to") or []))
+            if trace_id not in recipients:
+                continue
+            body = str(message.get("body") or "")
+            if "/verify-email?token=" in body:
+                found.add(VERIFY_MAIL)
+            if "/reset-password?token=" in body:
+                found.add(RESET_MAIL)
         if refused := received["refused"]:
             why = f"the stand-in refused {len(refused)}: {refused[0].get('why')}"
             raise _Wrong(why, found)
@@ -219,7 +273,6 @@ def _signoz(
         return answer["data"]["data"]["results"][0]
 
     def rows(signal: str, expression: str, limit: int = 1) -> list[dict]:
-        # The trace id picks the run; a minute of margin, as the clocks may differ.
         return query(signal, expression, since_ms - 60_000, limit=limit)["rows"] or []
 
     def logs() -> set[str]:
@@ -245,7 +298,6 @@ def _signoz(
         found = set()
         for aggregation in result["aggregations"] or []:
             for series in aggregation["series"] or []:
-                # The store widens the window to whole steps: an earlier point does not count.
                 if any(point["timestamp"] >= since_ms for point in series["values"]):
                     found |= {
                         label["value"]
@@ -274,8 +326,7 @@ def _take(read: Reader) -> set[str]:
 def _wait(
     readers: Mapping[str, Reader], wanted: Mapping[str, Sequence[str]], tries: int, pause: float
 ) -> tuple[dict[str, set[str]], dict[str, str], dict[str, str]]:
-    """Read until all that is wanted is there, at most ``tries`` times: what was found, why a read
-    could not be taken at the last try, and what a read showed to be wrong."""
+    """Read until all that is wanted is there, at most ``tries`` times."""
     found: dict[str, set[str]] = {signal: set() for signal in readers}
     unread: dict[str, str] = {}
     wrong: dict[str, str] = {}
@@ -306,13 +357,11 @@ def _controls(
     trace_id: str,
     signals: Sequence[str],
 ) -> dict[str, str]:
-    """Why a signal of the query API proves nothing: a store that ignores a filter also answers
-    for a run, or a service, that does not exist."""
+    """Why a signal of the query API proves nothing."""
     nobody = f"check-nobody-{secrets.token_hex(4)}"
     others = [store(service, secrets.token_hex(16)), store(nobody, trace_id)]
     why: dict[str, str] = {}
     for signal in signals:
-        # A counter has no trace: only another service is a control for it.
         for readers in others[1:] if signal == "metrics" else others:
             try:
                 if _take(readers[signal]) - {""}:
@@ -334,43 +383,479 @@ def _headers(environ: Mapping[str, str]) -> dict[str, str]:
     return value
 
 
+def _fetch_health(base_url: str) -> dict[str, Any]:
+    """Fetch `/api/health` to read component variable verdicts and telemetry service name."""
+    headers = journey._gate_headers()
+    raw = _fetch(f"{base_url.rstrip('/')}/api/health", headers=headers)
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise _Unread("health body is not a JSON object")
+    return parsed
+
+
+def _parse_iso_ts(raw: str) -> datetime | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _check_scheduled_job(out: _Report, environ: Mapping[str, str], service: str) -> None:
+    """Confirm the scheduled reminder-sweep deployment has a COMPLETED auto-scheduled run."""
+    prefect_url = (
+        environ.get("PREFECT_API_URL", "").strip() or environ.get("TESTKIT_PREFECT_URL", "").strip()
+    ).rstrip("/")
+    if not prefect_url:
+        detail = "PREFECT_API_URL is not set"
+        out.say(CANNOT_TELL, "scheduled_job", detail)
+        out.record_read_back("scheduled_job", CANNOT_TELL, detail)
+        return
+
+    deployment_name = f"job-scheduled/{service}{SCHEDULED_DEPLOYMENT_SUFFIX}"
+    since = _parse_iso_ts(environ.get("CHECK_SCHEDULED_SINCE", ""))
+    wait_raw = environ.get("CHECK_SCHEDULED_WAIT_SECONDS", "").strip()
+    try:
+        timeout = float(wait_raw) if wait_raw else SCHEDULED_WAIT_SECONDS
+    except ValueError:
+        timeout = SCHEDULED_WAIT_SECONDS
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    last_error = ""
+    seen_runs = 0
+    while True:
+        try:
+            deployment = json.loads(_fetch(f"{prefect_url}/deployments/name/{deployment_name}"))
+            deployment_id = deployment.get("id")
+            if not deployment_id:
+                raise _Unread("deployment missing id")
+            runs = json.loads(
+                _fetch(
+                    f"{prefect_url}/flow_runs/filter",
+                    headers={"Content-Type": "application/json"},
+                    body={
+                        "deployments": {"id": {"any_": [deployment_id]}},
+                        "flow_runs": {"state": {"type": {"any_": ["COMPLETED"]}}},
+                        "sort": "END_TIME_DESC",
+                        "limit": 50,
+                    },
+                )
+            )
+            seen_runs = len(runs) if isinstance(runs, list) else 0
+            for run_item in runs if isinstance(runs, list) else ():
+                if not run_item.get("auto_scheduled"):
+                    continue
+                if since is not None:
+                    end_raw = str(run_item.get("end_time") or "")
+                    end_ts = _parse_iso_ts(end_raw)
+                    if end_ts is None or end_ts < since:
+                        continue
+                detail = f"deployment={deployment_name} run={run_item.get('id')}"
+                out.say(PASS, "scheduled_job", detail)
+                out.record_read_back("scheduled_job", PASS, detail)
+                return
+            last_error = ""
+        except _Unread as error:
+            last_error = str(error)
+        except (ValueError, KeyError, TypeError) as error:
+            last_error = f"an answer of an unknown shape ({type(error).__name__})"
+
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+
+    if last_error:
+        out.say(CANNOT_TELL, "scheduled_job", last_error)
+        out.record_read_back("scheduled_job", CANNOT_TELL, last_error)
+    else:
+        detail = f"no completed auto_scheduled run for {deployment_name} (checked {seen_runs})"
+        out.say(FAIL, "scheduled_job", detail)
+        out.record_read_back("scheduled_job", FAIL, detail)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _chat_completion(
+    base_url: str, api_key: str, model: str, prompt: str, *, stream: bool
+) -> tuple[int, str]:
+    body = {
+        "model": model,
+        "max_tokens": 512,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": stream,
+    }
+    status, _headers, raw = _post_with_headers(
+        f"{base_url.rstrip('/')}/chat/completions",
+        {"Authorization": f"Bearer {api_key}"},
+        body,
+    )
+    return status, raw.decode("utf-8", "replace")
+
+
+def _spawn_replay(recordings: str, api_key: str, port: int, upstream: str | None) -> Any:
+    cmd = [
+        sys.executable,
+        "-m",
+        "infra2_sdk.llm",
+        "replay",
+        "--recordings",
+        recordings,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+    ]
+    if upstream:
+        cmd += ["--upstream", upstream]
+    env = dict(os.environ) | {"LLM_API_KEY": api_key, "ENVIRONMENT": "local_test"}
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert proc.stdout is not None
+    banner = proc.stdout.readline()
+    if not banner.startswith("llm "):
+        err = proc.stderr.read() if proc.stderr is not None else ""
+        proc.terminate()
+        proc.wait(timeout=5)
+        raise _Unread(f"replay server did not start: {banner.strip() or err.strip()[:300]}")
+    return proc
+
+
+def _stop_proc(proc: Any) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def _check_llm_replay(out: _Report, environ: Mapping[str, str]) -> None:
+    """Record 1 non-stream and 1 stream call via `infra2_sdk.llm replay`, then replay offline."""
+    llm_base = (
+        environ.get("LLM_BASE_URL", "").strip() or environ.get("TESTKIT_LLM_URL", "").strip()
+    ).rstrip("/")
+    llm_key = (
+        environ.get("LLM_API_KEY", "").strip() or environ.get("TESTKIT_LLM_API_KEY", "").strip()
+    )
+    if not llm_base or not llm_key:
+        missing = [
+            name for name, val in (("LLM_BASE_URL", llm_base), ("LLM_API_KEY", llm_key)) if not val
+        ]
+        detail = f"{', '.join(missing)} not set"
+        out.say(CANNOT_TELL, "llm_replay", detail)
+        out.record_read_back("llm_replay", CANNOT_TELL, detail)
+        return
+
+    model = environ.get("LLM_SMALL_MODEL", "").strip() or "glm-4.5-air"
+    prompt = f"check-replay-{secrets.token_hex(6)}"
+    miss_prompt = f"check-replay-miss-{secrets.token_hex(6)}"
+    port = _free_port()
+    replay_url = f"http://127.0.0.1:{port}"
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            upstream = llm_base if llm_base.endswith("/v1") else f"{llm_base}/v1"
+            recorder = _spawn_replay(tmpdir, llm_key, port, upstream)
+            try:
+                rec_plain = _chat_completion(
+                    f"{replay_url}/v1", llm_key, model, prompt, stream=False
+                )
+                rec_stream = _chat_completion(
+                    f"{replay_url}/v1", llm_key, model, prompt, stream=True
+                )
+                stats = json.loads(_fetch(f"{replay_url}/stats"))
+            finally:
+                _stop_proc(recorder)
+
+            if rec_plain[0] != 200 or rec_stream[0] != 200:
+                detail = f"record failed: non-stream={rec_plain[0]} stream={rec_stream[0]}"
+                out.say(FAIL, "llm_replay", detail)
+                out.record_read_back("llm_replay", FAIL, detail)
+                return
+            if stats != {"served": 0, "recorded": 2, "missed": 0, "unused": []}:
+                detail = f"unexpected record stats: {stats}"
+                out.say(FAIL, "llm_replay", detail)
+                out.record_read_back("llm_replay", FAIL, detail)
+                return
+            stored = [p.read_text("utf-8").lower() for p in Path(tmpdir).iterdir() if p.is_file()]
+            if len(stored) != 2:
+                detail = f"expected 2 recording files, found {len(stored)}"
+                out.say(FAIL, "llm_replay", detail)
+                out.record_read_back("llm_replay", FAIL, detail)
+                return
+            for forbidden in (llm_key.lower(), "authorization", "bearer"):
+                if any(forbidden in text for text in stored):
+                    detail = f"recording leaked {forbidden}"
+                    out.say(FAIL, "llm_replay", detail)
+                    out.record_read_back("llm_replay", FAIL, detail)
+                    return
+
+            replayer = _spawn_replay(tmpdir, llm_key, port, None)
+            try:
+                rep_plain = _chat_completion(
+                    f"{replay_url}/v1", llm_key, model, prompt, stream=False
+                )
+                rep_stream = _chat_completion(
+                    f"{replay_url}/v1", llm_key, model, prompt, stream=True
+                )
+                miss = _chat_completion(
+                    f"{replay_url}/v1", llm_key, model, miss_prompt, stream=False
+                )
+                rep_stats = json.loads(_fetch(f"{replay_url}/stats"))
+            finally:
+                _stop_proc(replayer)
+
+            if (rep_plain, rep_stream) != (rec_plain, rec_stream):
+                detail = "offline replay answer differed from recording"
+                out.say(FAIL, "llm_replay", detail)
+                out.record_read_back("llm_replay", FAIL, detail)
+                return
+            if miss[0] == 200 or rep_stats != {
+                "served": 2,
+                "recorded": 0,
+                "missed": 1,
+                "unused": [],
+            }:
+                detail = f"unexpected replay/miss result: miss={miss[0]} stats={rep_stats}"
+                out.say(FAIL, "llm_replay", detail)
+                out.record_read_back("llm_replay", FAIL, detail)
+                return
+    except _Unread as error:
+        out.say(CANNOT_TELL, "llm_replay", str(error))
+        out.record_read_back("llm_replay", CANNOT_TELL, str(error))
+        return
+    except (OSError, ValueError, KeyError) as error:
+        out.say(CANNOT_TELL, "llm_replay", type(error).__name__)
+        out.record_read_back("llm_replay", CANNOT_TELL, type(error).__name__)
+        return
+
+    detail = "recorded 2 (stream+non-stream), replayed offline, 1 miss refused"
+    out.say(PASS, "llm_replay", detail)
+    out.record_read_back("llm_replay", PASS, detail)
+
+
+def _extract_browser_config(html_text: str) -> tuple[str, str, str, str]:
+    """Extract (openpanel_client_id, openpanel_api_url, otlp_traces_url, otlp_service_name)."""
+    op_match = re.search(r"window\.op\('init',(\{.*?\})\);", html_text)
+    op_client, op_api = "", ""
+    if op_match:
+        op_cfg = json.loads(op_match.group(1))
+        op_client = str(op_cfg.get("clientId") or "").strip()
+        op_api = str(op_cfg.get("apiUrl") or "").strip().rstrip("/")
+
+    otlp_match = re.search(r"fetch\('([^']+/v1/traces)'", html_text)
+    if not otlp_match:
+        otlp_match = re.search(r'"([^"]+/v1/traces)"', html_text)
+    otlp_url = otlp_match.group(1).strip() if otlp_match else ""
+
+    svc_match = re.search(
+        r'"key":\s*"service\.name",\s*"value":\s*\{"stringValue":\s*"([^"]+)"\}', html_text
+    )
+    otlp_service = svc_match.group(1).strip() if svc_match else "platform-todo"
+    return op_client, op_api, otlp_url, otlp_service
+
+
+def _check_browser(
+    out: _Report,
+    base_url: str,
+    environ: Mapping[str, str],
+    *,
+    otlp_store_reader: Callable[[str], Reader] | None,
+) -> None:
+    """Read browser OTLP and OpenPanel settings from `/`, send one span and event with Origin,
+    and read both back."""
+    try:
+        html_text = _fetch(f"{base_url.rstrip('/')}/", headers=journey._gate_headers()).decode(
+            "utf-8", "replace"
+        )
+        client_id, op_api, otlp_url, otlp_service = _extract_browser_config(html_text)
+    except (_Unread, ValueError) as error:
+        detail = f"could not read page: {error}"
+        out.say(CANNOT_TELL, "browser", detail)
+        out.record_read_back("browser", CANNOT_TELL, detail)
+        return
+
+    missing_cfg = [
+        name
+        for name, val in (
+            ("OPENPANEL_CLIENT_ID", client_id),
+            ("OPENPANEL_API_URL", op_api),
+            ("NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT", otlp_url),
+        )
+        if not val
+    ]
+    if missing_cfg:
+        detail = f"page missing {', '.join(missing_cfg)}"
+        out.say(FAIL, "browser", detail)
+        out.record_read_back("browser", FAIL, detail)
+        return
+
+    parsed_base = urllib.parse.urlsplit(base_url)
+    origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
+    browser_trace_id = secrets.token_hex(16)
+    span_id = secrets.token_hex(8)
+    now_ns = str(int(time.time() * 1e9))
+
+    span_payload = {
+        "resourceSpans": [
+            {
+                "resource": {
+                    "attributes": [{"key": "service.name", "value": {"stringValue": otlp_service}}]
+                },
+                "scopeSpans": [
+                    {
+                        "scope": {"name": "canary-check-browser"},
+                        "spans": [
+                            {
+                                "traceId": browser_trace_id,
+                                "spanId": span_id,
+                                "name": BROWSER_SPAN,
+                                "kind": 1,
+                                "startTimeUnixNano": now_ns,
+                                "endTimeUnixNano": now_ns,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    event_payload = {
+        "type": "track",
+        "payload": {
+            "name": BROWSER_EVENT,
+            "properties": {"source": "frontend", "trace_id": browser_trace_id},
+        },
+    }
+
+    try:
+        span_status, span_headers, _ = _post_with_headers(
+            otlp_url, {"Origin": origin}, span_payload
+        )
+        ev_status, ev_headers, _ = _post_with_headers(
+            f"{op_api}/track",
+            {"Origin": origin, "openpanel-client-id": client_id},
+            event_payload,
+        )
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        detail = f"browser send failed ({type(error).__name__})"
+        out.say(FAIL, "browser", detail)
+        out.record_read_back("browser", FAIL, detail)
+        return
+
+    if not (200 <= span_status < 300):
+        detail = f"browser OTLP POST returned HTTP {span_status}"
+        out.say(FAIL, "browser", detail)
+        out.record_read_back("browser", FAIL, detail)
+        return
+    if not (200 <= ev_status < 300):
+        detail = f"browser OpenPanel POST returned HTTP {ev_status}"
+        out.say(FAIL, "browser", detail)
+        out.record_read_back("browser", FAIL, detail)
+        return
+    if "access-control-allow-origin" not in ev_headers:
+        detail = "browser OpenPanel POST missing Access-Control-Allow-Origin"
+        out.say(FAIL, "browser", detail)
+        out.record_read_back("browser", FAIL, detail)
+        return
+    if "access-control-allow-origin" not in span_headers:
+        detail = "browser OTLP POST missing Access-Control-Allow-Origin"
+        out.say(FAIL, "browser", detail)
+        out.record_read_back("browser", FAIL, detail)
+        return
+
+    op_reader_url = environ.get("TESTKIT_OPENPANEL_URL", "").strip().rstrip("/")
+    if not op_reader_url or otlp_store_reader is None:
+        reasons = []
+        if not op_reader_url:
+            reasons.append("TESTKIT_OPENPANEL_URL is not set")
+        if otlp_store_reader is None:
+            reasons.append("neither TESTKIT_OTLP_SIGNALS_URL nor CHECK_SIGNOZ_URL is set")
+        detail = "; ".join(reasons)
+        out.say(CANNOT_TELL, "browser", detail)
+        out.record_read_back("browser", CANNOT_TELL, detail)
+        return
+
+    readers = {
+        "events": _events(op_reader_url, browser_trace_id),
+        "spans": otlp_store_reader(browser_trace_id),
+    }
+    wanted = {"events": [BROWSER_EVENT], "spans": [ANY_SPAN]}
+    tries, pause = SIGNOZ_WAIT if environ.get("CHECK_SIGNOZ_URL", "").strip() else STANDIN_WAIT
+    found, unread, wrong = _wait(readers, wanted, tries, pause)
+    issues: list[str] = []
+    worst = PASS
+    for signal in ("events", "spans"):
+        if signal in wrong:
+            issues.append(f"{signal}: {wrong[signal]}")
+            worst = FAIL
+        elif not set(wanted[signal]) <= found[signal]:
+            if signal in unread:
+                issues.append(f"{signal}: {unread[signal]}")
+                worst = FAIL if worst == FAIL else CANNOT_TELL
+            else:
+                issues.append(f"{signal}: not found for trace {browser_trace_id}")
+                worst = FAIL
+    detail = f"trace {browser_trace_id}" if not issues else "; ".join(issues)
+    out.say(worst, "browser", detail)
+    out.record_read_back("browser", worst, detail)
+
+
 def _read_back(
     out: _Report,
+    base_url: str,
     environ: Mapping[str, str],
     run: Mapping[str, Any],
     *,
     read_only: bool,
     summary: bool,
+    health_service: str,
 ) -> None:
-    """Each thing that the journey of ``run`` should have left, where ``environ`` can read it."""
+    """Each thing that the journey of ``run`` should have left, derived from `COMPONENTS`."""
     trace_id = str(run["trace_id"])
     since = datetime.fromisoformat(str(run["started_at"]).replace("Z", "+00:00")).timestamp()
     steps = {step["name"]: step for step in run["steps"]}
     created = re.fullmatch(r"id=(\d+)", steps.get("create", {}).get("detail", ""))
 
-    skipped: dict[str, str] = {}  # actions that this run does not take, and why
+    skipped: dict[str, str] = {}
     if not summary:
         skipped["canary_report_generated"] = "the journey ran without --summary"
-    if steps.get("oauth_login", {}).get("not_checked"):
+    if steps.get("oauth_login", {}).get("not_checked") or steps.get("oauth_login", {}).get(
+        "cannot_tell"
+    ):
         skipped["canary_oauth_signed_in"] = "no sign-in at Google ran (journey oauth_login)"
+    if steps.get("verify_email", {}).get("cannot_tell"):
+        skipped["canary_user_verified"] = "cannot read verify mail token (journey verify_email)"
+    if steps.get("reset_password", {}).get("cannot_tell"):
+        skipped["canary_password_reset"] = "cannot read reset mail token (journey reset_password)"
     actions = [] if read_only else sorted(EVERY_OPERATION - set(skipped))
     reminds = REMINDER_DELIVERED in actions
-    wanted = {
+
+    wanted: dict[str, list[str]] = {
         "events": actions,
-        # The App logs an action, not a GET: a read-only run has no log line of its own.
         "logs": [] if read_only else [ANY_LINE, *actions],
         "metrics": actions,
         "spans": [ANY_SPAN, *([REMINDER_SPAN] if reminds else [])],
         "mail": [REMINDER_MAIL] if reminds else [],
+        "account_mails": [] if read_only else [VERIFY_MAIL, RESET_MAIL],
     }
 
     def variable(name: str) -> str:
         return environ.get(name, "").strip().rstrip("/")
 
     readers: dict[str, Reader] = {}
-    blocked: dict[str, str] = {}  # a read that cannot be taken as it is configured
-    nowhere: dict[str, str] = {}  # no place to read it
+    blocked: dict[str, str] = {}
+    nowhere: dict[str, str] = {}
     store = None
+    otlp_browser_reader: Callable[[str], Reader] | None = None
+
     if url := variable("TESTKIT_OPENPANEL_URL"):
         readers["events"] = _events(url, trace_id)
     else:
@@ -380,8 +865,11 @@ def _read_back(
         )
     if url := variable("TESTKIT_MAIL_URL"):
         readers["mail"] = _mail(url, created[1] if created else "")
+        readers["account_mails"] = _account_mails(url, trace_id)
     else:
-        nowhere["mail"] = "only the mail stand-in can be read (TESTKIT_MAIL_URL is not set)"
+        why_mail = "only the mail stand-in can be read (TESTKIT_MAIL_URL is not set)"
+        nowhere["mail"] = why_mail
+        nowhere["account_mails"] = why_mail
 
     of_store = ("CHECK_SIGNOZ_URL", "CHECK_SIGNOZ_API_KEY", "CHECK_SERVICE_NAME")
     telemetry = ("logs", "metrics", "spans")
@@ -392,23 +880,30 @@ def _read_back(
             raise _Unread("set TESTKIT_OTLP_SIGNALS_URL or the CHECK_SIGNOZ variables, not both")
         if standin:
             readers |= _otlp(standin, trace_id, int(since * 1e9))
+
+            def otlp_browser_reader(b_trace: str) -> Reader:
+                return _otlp(standin, b_trace, int(since * 1e9))["spans"]
         elif signoz:
             if missing := [name for name in of_store if not variable(name)]:
                 raise _Unread(f"{', '.join(missing)} not set")
             service = variable("CHECK_SERVICE_NAME")
-            if not re.fullmatch(r"[A-Za-z0-9._/-]+", service):  # it goes into a filter
+            if not re.fullmatch(r"[A-Za-z0-9._/-]+", service):
                 raise _Unread("CHECK_SERVICE_NAME is not a service name")
             sent = _headers(environ) | {"SIGNOZ-API-KEY": variable("CHECK_SIGNOZ_API_KEY")}
             since_ms = int(since * 1000)
 
-            def store(service: str, trace: str) -> dict[str, Reader]:
-                return _signoz(variable("CHECK_SIGNOZ_URL"), sent, service, trace, since_ms)
+            def store(service_name: str, trace: str) -> dict[str, Reader]:
+                return _signoz(variable("CHECK_SIGNOZ_URL"), sent, service_name, trace, since_ms)
 
             readers |= store(service, trace_id)
+
+            def otlp_browser_reader(b_trace: str) -> Reader:
+                return _signoz(variable("CHECK_SIGNOZ_URL"), sent, service, b_trace, since_ms)[
+                    "spans"
+                ]
         else:
             unset = "neither TESTKIT_OTLP_SIGNALS_URL nor CHECK_SIGNOZ_URL is set"
-            why = f"nowhere to read it ({unset})"
-            nowhere |= dict.fromkeys(telemetry, why)
+            nowhere |= dict.fromkeys(telemetry, f"nowhere to read it ({unset})")
     except _Unread as error:
         blocked |= dict.fromkeys(telemetry, str(error))
 
@@ -421,30 +916,123 @@ def _read_back(
     else:
         unproven = {}
 
-    for signal in SIGNALS:
+    for signal in ("events", "logs", "metrics", "spans", "mail", "account_mails"):
         if not wanted[signal]:
             out.say(NOT_CHECKED, signal, "a read-only run takes no action")
+            out.record_read_back(signal, NOT_CHECKED, "a read-only run takes no action")
         elif signal in blocked:
             out.say(CANNOT_TELL, signal, blocked[signal])
+            out.record_read_back(signal, CANNOT_TELL, blocked[signal])
         elif signal in nowhere:
-            out.say(NOT_CHECKED, f"{signal} of trace {trace_id}", nowhere[signal])
+            out.say(CANNOT_TELL, f"{signal} of trace {trace_id}", nowhere[signal])
+            out.record_read_back(signal, CANNOT_TELL, nowhere[signal])
         else:
             if signal in wrong:
                 out.say(FAIL, signal, wrong[signal])
+                out.record_read_back(signal, FAIL, wrong[signal])
             for thing in wanted[signal]:
                 subject = f"{signal} {thing}"
                 if signal in unproven:
                     out.say(CANNOT_TELL, subject, unproven[signal])
+                    out.record_read_back(signal, CANNOT_TELL, unproven[signal])
                 elif thing in found[signal]:
                     of_run = thing in (ANY_LINE, ANY_SPAN)
                     out.say(PASS, subject, f"trace {trace_id}" if of_run else "")
+                    out.record_read_back(signal, PASS)
                 elif signal in unread:
                     out.say(CANNOT_TELL, subject, unread[signal])
+                    out.record_read_back(signal, CANNOT_TELL, unread[signal])
                 else:
-                    out.say(FAIL, subject, f"not found for trace {trace_id}")
+                    detail = f"not found for trace {trace_id}"
+                    out.say(FAIL, subject, detail)
+                    out.record_read_back(signal, FAIL, detail)
             if signal in ("events", "logs", "metrics") and not read_only:
                 for action, why in sorted(skipped.items()):
                     out.say(NOT_CHECKED, f"{signal} {action}", why)
+
+    if read_only:
+        for rb, why in (
+            ("scheduled_job", "a read-only run takes no action"),
+            ("llm_replay", "a read-only run takes no action"),
+            ("browser", "a read-only run takes no action"),
+        ):
+            out.say(NOT_CHECKED, rb, why)
+            out.record_read_back(rb, NOT_CHECKED, why)
+    else:
+        service_name = (
+            variable("OTEL_SERVICE_NAME")
+            or variable("CHECK_SERVICE_NAME")
+            or health_service
+            or "platform-todo"
+        )
+        _check_scheduled_job(out, environ, service_name)
+        if summary:
+            _check_llm_replay(out, environ)
+        else:
+            out.say(NOT_CHECKED, "llm_replay", "the check ran without --summary")
+            out.record_read_back("llm_replay", NOT_CHECKED, "the check ran without --summary")
+        _check_browser(out, base_url, environ, otlp_store_reader=otlp_browser_reader)
+
+
+def _component_skipped(comp: Component, *, read_only: bool, summary: bool) -> str:
+    if read_only and comp.mode != "always":
+        return "a read-only run takes no action"
+    if not summary and comp.mode == "summary":
+        return "the check ran without --summary"
+    return ""
+
+
+def _summarize_components(
+    out: _Report,
+    run: Mapping[str, Any],
+    health: Mapping[str, Any],
+    *,
+    read_only: bool,
+    summary: bool,
+) -> None:
+    steps = {str(step["name"]): step for step in run["steps"]}
+    missing_by_comp: dict[str, list[str]] = {}
+    for verdict in health.get("verdicts") or ():
+        if isinstance(verdict, Mapping) and verdict.get("missing"):
+            missing_by_comp[str(verdict.get("name"))] = [
+                str(v) for v in (verdict.get("missing") or ())
+            ]
+
+    for comp in COMPONENTS:
+        subject = f"component {comp.name}"
+        if skip_why := _component_skipped(comp, read_only=read_only, summary=summary):
+            out.say(NOT_CHECKED, subject, skip_why)
+            continue
+
+        if missing := missing_by_comp.get(comp.name):
+            out.say(FAIL, subject, f"missing {', '.join(missing)}")
+            continue
+
+        failures: list[str] = []
+        uncertain: list[str] = []
+        for step_name in comp.steps:
+            entry = steps.get(step_name)
+            if entry is None:
+                failures.append(f"step {step_name} did not run")
+            elif not entry.get("ok"):
+                failures.append(f"{step_name}: {entry.get('detail') or 'failed'}")
+            elif why := (entry.get("cannot_tell") or entry.get("not_checked")):
+                uncertain.append(f"{step_name}: {why}")
+        for rb in comp.read_backs:
+            result = out.read_back_results.get(rb)
+            if result is None:
+                uncertain.append(f"{rb}: not read")
+            elif result[0] == FAIL:
+                failures.append(f"{rb}: {result[1] or 'failed'}")
+            elif result[0] == CANNOT_TELL:
+                uncertain.append(f"{rb}: {result[1] or 'cannot tell'}")
+
+        if failures:
+            out.say(FAIL, subject, "; ".join(failures))
+        elif uncertain:
+            out.say(CANNOT_TELL, subject, "; ".join(uncertain))
+        else:
+            out.say(PASS, subject)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -461,6 +1049,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     out = _Report()
+    health: dict[str, Any] = {}
+    try:
+        health = _fetch_health(args.base_url)
+    except (_Unread, ValueError) as error:
+        out.say(CANNOT_TELL, "health", str(error))
+
     try:
         run = journey.run(
             args.base_url,
@@ -473,13 +1067,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         return out.code()
     for step in run["steps"]:
         subject = f"journey {step['name']}"
-        if why := step.get("not_checked"):
+        if why := step.get("cannot_tell"):
+            if done := step["detail"].removesuffix(f"CANNOT TELL: {why}").rstrip("; "):
+                out.say(PASS, subject, done)
+            out.say(CANNOT_TELL, subject, why)
+        elif why := step.get("not_checked"):
             if done := step["detail"].removesuffix(f"NOT CHECKED: {why}").rstrip("; "):
                 out.say(PASS, subject, done)
             out.say(NOT_CHECKED, subject, why)
         else:
             out.say(PASS if step["ok"] else FAIL, subject, step["detail"])
-    _read_back(out, os.environ, run, read_only=args.read_only, summary=args.summary)
+
+    _read_back(
+        out,
+        args.base_url,
+        os.environ,
+        run,
+        read_only=args.read_only,
+        summary=args.summary,
+        health_service=str(health.get("service") or ""),
+    )
+    _summarize_components(out, run, health, read_only=args.read_only, summary=args.summary)
     return out.code()
 
 
