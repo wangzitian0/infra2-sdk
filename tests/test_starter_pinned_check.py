@@ -203,3 +203,65 @@ def test_checks_step_unsupported_by_pinned_release_fails(tmp_path: Path) -> None
     assert proc.returncode != 0
     assert "checks step" in proc.stderr
     assert "failed" in proc.stderr
+
+
+def test_reexports_manifest_only_when_shared_env_differs_from_pinned_tag(tmp_path: Path) -> None:
+    def _seed_shared_env(seed_dir: Path, remote: Path, tag: str, content: str) -> None:
+        seed_dir.mkdir()
+        (seed_dir / "scripts").mkdir()
+        (seed_dir / "scripts" / "app_images.py").write_text(
+            "raise SystemExit(0)\n", encoding="utf-8"
+        )
+        data_dir = seed_dir / "src" / "infra2_sdk" / "data"
+        data_dir.mkdir(parents=True)
+        (data_dir / "shared_env.yaml").write_text(content, encoding="utf-8")
+        _git(seed_dir, "init", "-b", "main")
+        _git(seed_dir, "add", ".")
+        _git(seed_dir, "commit", "-m", f"tag {tag}")
+        _git(seed_dir, "tag", tag)
+        _git(seed_dir, "remote", "add", "origin", str(remote))
+        _git(seed_dir, "push", "origin", f"refs/tags/{tag}")
+
+    log_file = tmp_path / "uv.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_uv = bin_dir / "uv"
+    fake_uv.write_text(f'#!/usr/bin/env bash\necho "$*" >> {log_file}\nexit 0\n', encoding="utf-8")
+    fake_uv.chmod(fake_uv.stat().st_mode | stat.S_IXUSR)
+    fake_npm = bin_dir / "npm"
+    fake_npm.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_npm.chmod(fake_npm.stat().st_mode | stat.S_IXUSR)
+    extra_env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+    # Case 1: shared_env.yaml differs from pinned tag -> re-export runs before jobs.checks.
+    repo1, remote1 = _make_repo(tmp_path / "c1")
+    tag = _pinned_tag()
+    data1 = repo1 / "src" / "infra2_sdk" / "data"
+    data1.mkdir(parents=True)
+    (data1 / "shared_env.yaml").write_text(
+        "groups:\n  analytics:\n    - name: NEW_VAR\n", encoding="utf-8"
+    )
+    _git(repo1, "add", ".")
+    _git(repo1, "commit", "-m", "add shared_env")
+    _seed_shared_env(tmp_path / "seed1", remote1, tag, "groups:\n  analytics: []\n")
+
+    proc1 = _run_check(repo1, remote1, extra_env=extra_env)
+    assert "re-export env.manifest.json" in proc1.stdout
+    logged1 = log_file.read_text(encoding="utf-8")
+    assert "config export settings:Settings --json env.manifest.json" in logged1
+
+    # Case 2: shared_env.yaml matches pinned tag -> re-export is skipped.
+    log_file.write_text("", encoding="utf-8")
+    repo2, remote2 = _make_repo(tmp_path / "c2")
+    data2 = repo2 / "src" / "infra2_sdk" / "data"
+    data2.mkdir(parents=True)
+    same = "groups:\n  analytics: []\n"
+    (data2 / "shared_env.yaml").write_text(same, encoding="utf-8")
+    _git(repo2, "add", ".")
+    _git(repo2, "commit", "-m", "add shared_env")
+    _seed_shared_env(tmp_path / "seed2", remote2, tag, same)
+
+    proc2 = _run_check(repo2, remote2, extra_env=extra_env)
+    assert "re-export env.manifest.json" not in proc2.stdout
+    logged2 = log_file.read_text(encoding="utf-8")
+    assert "config export settings:Settings --json env.manifest.json" not in logged2
