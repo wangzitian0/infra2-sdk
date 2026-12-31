@@ -248,6 +248,8 @@ def test_readme_and_module_documents_match_the_code() -> None:
     starter_ci = (ROOT / "starter" / "ci.yml").read_text(encoding="utf-8")
     for workflow in ("app-images-verify.yml", "app-images-publish.yml", "app-release-tag.yml"):
         assert f"wangzitian0/infra2-sdk/.github/workflows/{workflow}@v{version}" in starter_ci
+    starter_sandbox = (ROOT / "starter" / "sandbox.yml").read_text(encoding="utf-8")
+    assert f"wangzitian0/infra2-sdk/.github/workflows/sandbox.yml@v{version}" in starter_sandbox
     image = f"${{TESTKIT_IMAGE:-ghcr.io/wangzitian0/infra2-testkit:v{version}}}"
     testkit = (ROOT / "src/infra2_sdk/data/testkit.yaml").read_text(encoding="utf-8")
     services = yaml.safe_load(testkit)["services"]

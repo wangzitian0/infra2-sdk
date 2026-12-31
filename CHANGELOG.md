@@ -2,6 +2,15 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Unreleased
+
+### Added
+- `starter/sandbox.yml`: workflow template calling `.github/workflows/sandbox.yml@v4.19.10` (#676).
+
+### Changed
+- `infra2_sdk.config`: `EnvironmentManifest.validate_offline()` now rejects fields missing `source` when `sensitive`, `required_in`, or without a default, and `from_model()` always populates `source` from `shared_env.yaml` when unset (#680).
+- `starter/settings.py`, `starter/env.manifest.json`, `starter/ci.yml`: trim `starter/settings.py` to App-specific fields and overrides (`WEBHOOK_SECRET` with `source: external`), load `env.manifest.json` in `starter/app.py`, and export/check all shared groups with `source` (#680).
+
 ## [4.19.10] - 2026-12-31
 
 ### Added

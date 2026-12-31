@@ -58,7 +58,7 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen --group dev
       - run: uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
-      - run: uv run --no-sync python -m infra2_sdk.config check settings:Settings --json env.manifest.json
+      - run: uv run --no-sync python -m infra2_sdk.config check settings:Settings --json env.manifest.json --include-shared-env runtime_identity telemetry browser_telemetry analytics storage llm jobs notify auth
       - run: uv run --no-sync python -m infra2_sdk.delivery check-tasks tasks.json
       - env:
           DATABASE_URL: postgresql://testkit:testkit-postgres@127.0.0.1:25432/testkit

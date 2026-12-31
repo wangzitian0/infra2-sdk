@@ -79,6 +79,16 @@ else:
                 f"starter/ci.yml pins app-{name}.yml@{seen[name]}, expected @{tag}"
             )
 
+sandbox_yml = (repo / "starter" / "sandbox.yml").read_text(encoding="utf-8")
+sandbox_matches = re.findall(
+    r"wangzitian0/infra2-sdk/\.github/workflows/sandbox\.yml@([^\s\"']+)",
+    sandbox_yml,
+)
+if sandbox_matches != [tag]:
+    errors.append(
+        f"starter/sandbox.yml pins sandbox.yml to {sandbox_matches!r}, expected [{tag!r}]"
+    )
+
 if errors:
     for err in errors:
         print(f"::error::{err}", file=sys.stderr)

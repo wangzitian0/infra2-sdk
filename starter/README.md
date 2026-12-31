@@ -5,13 +5,13 @@ replace the three placeholder names of step 2.
 
 ## Start a new App
 
-1. Copy all files from `starter/` to the repository root and move `ci.yml` to `.github/workflows/ci.yml`.
+1. Copy all files from `starter/` to the repository root and move `ci.yml` and `sandbox.yml` to `.github/workflows/ci.yml` and `.github/workflows/sandbox.yml`.
 2. Replace `starter-app` and `ghcr.io/OWNER/starter-app` in `app.py` and `.github/workflows/ci.yml`.
 3. Update `settings.py` and `schema.py`, then generate the lockfile and manifest:
 
    ```bash
    uv lock
-   uv run python -m infra2_sdk.config export settings:Settings --json env.manifest.json
+   uv run python -m infra2_sdk.config export settings:Settings --json env.manifest.json --include-shared-env runtime_identity telemetry browser_telemetry analytics storage llm jobs notify auth
    uv run pytest tests
    ```
 

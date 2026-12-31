@@ -78,11 +78,15 @@ def test_manifest_from_model_fingerprint_and_offline_validation(tmp_path: Path) 
         optional_flag: str = Field(default="", json_schema_extra={"empty_ok": True})
         dev_default_req: str = Field(
             default="local-secret",
-            json_schema_extra={"required": True, "sensitive": True},
+            json_schema_extra={"required": True, "sensitive": True, "source": "external"},
         )
         prod_token: str = Field(
             default="",
-            json_schema_extra={"empty_ok": True, "required_in": ["staging", "production"]},
+            json_schema_extra={
+                "empty_ok": True,
+                "required_in": ["staging", "production"],
+                "source": "external",
+            },
         )
 
     with pytest.raises(TypeError, match="BaseModel"):
@@ -225,6 +229,7 @@ def test_assert_env_enforces_required_and_registers_redaction(
                     "env": "MY_SERVICE_SECRET",
                     "sensitive": True,
                     "empty_ok": True,
+                    "source": "external",
                 },
             ],
         }
@@ -268,7 +273,13 @@ def test_a_later_assert_env_or_telemetry_init_keeps_the_earlier_secrets(
         {
             "source": "svc",
             "fields": [
-                {"field": "token", "env": "MY_SERVICE_SECRET", "sensitive": True, "required": True}
+                {
+                    "field": "token",
+                    "env": "MY_SERVICE_SECRET",
+                    "sensitive": True,
+                    "required": True,
+                    "source": "external",
+                }
             ],
         }
     )
@@ -304,7 +315,13 @@ def _declare(env: dict[str, str], *, secret: tuple[str, ...] = ()) -> Environmen
         {
             "source": "svc",
             "fields": [
-                {"field": name.lower(), "env": name, "sensitive": name in secret, "empty_ok": True}
+                {
+                    "field": name.lower(),
+                    "env": name,
+                    "sensitive": name in secret,
+                    "empty_ok": True,
+                    "source": "external" if name in secret else "platform",
+                }
                 for name in env
             ],
         }
@@ -670,7 +687,7 @@ def test_assert_env_tier_aware_code_defaults_and_fail_closed() -> None:
     class _TierSettings(BaseModel):
         jwt_secret: str = Field(
             default="local-only-jwt-secret",
-            json_schema_extra={"required": True, "sensitive": True},
+            json_schema_extra={"required": True, "sensitive": True, "source": "generated"},
         )
         database_url: str = Field(json_schema_extra={"sensitive": True})
 
@@ -774,6 +791,7 @@ def test_required_in_and_tolerant_read_strict_author(
                     "sensitive": True,
                     "empty_ok": True,
                     "required_in": ["staging", "production"],
+                    "source": "external",
                 },
             ],
         }
@@ -906,8 +924,15 @@ def test_config_cli_assert_and_include_shared_env(
                     "required": False,
                     "has_default": True,
                     "required_in": ["preview", "staging", "production"],
+                    "source": "platform",
                 },
-                {"field": "db", "env": "DATABASE_URL", "sensitive": True, "required": True},
+                {
+                    "field": "db",
+                    "env": "DATABASE_URL",
+                    "sensitive": True,
+                    "required": True,
+                    "source": "generated",
+                },
             ],
         }
     )
@@ -962,6 +987,7 @@ def test_config_cli_check_manifest_and_against_parity(
                         "sensitive": True,
                         "empty_ok": False,
                         "group": "storage",
+                        "source": "generated",
                     }
                 ],
             }
@@ -982,6 +1008,7 @@ def test_config_cli_check_manifest_and_against_parity(
                         "sensitive": True,
                         "empty_ok": False,
                         "group": "storage",
+                        "source": "generated",
                     }
                 ],
             }
@@ -1011,6 +1038,7 @@ def test_config_cli_check_manifest_and_against_parity(
                         "sensitive": True,
                         "empty_ok": True,
                         "group": "storage",
+                        "source": "generated",
                     }
                 ],
             }
@@ -1055,6 +1083,7 @@ def test_assert_env_exclude_envs_and_cli_fail_closed_on_unknown(
                     "has_default": False,
                     "sensitive": True,
                     "empty_ok": False,
+                    "source": "generated",
                 },
                 {
                     "field": "web_port",
@@ -1064,6 +1093,7 @@ def test_assert_env_exclude_envs_and_cli_fail_closed_on_unknown(
                     "sensitive": False,
                     "empty_ok": False,
                     "required_in": ["production"],
+                    "source": "platform",
                 },
             ],
         }
@@ -1310,3 +1340,28 @@ def test_manifest_source_round_trip_and_omits_unset() -> None:
     assert by_env["LLM_API_KEY"]["source"] == "external"
     assert "source" not in by_env["PLAIN_DEFAULT"]
     assert EnvironmentManifest.from_dict(payload) == manifest
+
+
+def test_offline_validation_rejects_missing_source() -> None:
+    manifest = EnvironmentManifest.from_dict(
+        {
+            "contract_version": 3,
+            "source": "svc",
+            "fields": [
+                {"field": "tok", "env": "API_TOKEN", "sensitive": True, "empty_ok": True},
+                {"field": "req", "env": "REQ_VAR", "has_default": False, "required": True},
+                {
+                    "field": "tier_var",
+                    "env": "TIER_VAR",
+                    "has_default": True,
+                    "required_in": ["production"],
+                },
+                {"field": "plain", "env": "PLAIN_VAR", "has_default": True},
+            ],
+        }
+    )
+    errors = manifest.validate_offline()
+    assert any("API_TOKEN" in e and "source is required" in e for e in errors)
+    assert any("REQ_VAR" in e and "source is required" in e for e in errors)
+    assert any("TIER_VAR" in e and "source is required" in e for e in errors)
+    assert not any("PLAIN_VAR" in e for e in errors)

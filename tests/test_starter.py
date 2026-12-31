@@ -29,7 +29,23 @@ def _runner_env() -> dict[str, str]:
 @pytest.mark.parametrize(
     "command",
     [
-        ("infra2_sdk.config", "check", "settings:Settings", "--json", "env.manifest.json"),
+        (
+            "infra2_sdk.config",
+            "check",
+            "settings:Settings",
+            "--json",
+            "env.manifest.json",
+            "--include-shared-env",
+            "runtime_identity",
+            "telemetry",
+            "browser_telemetry",
+            "analytics",
+            "storage",
+            "llm",
+            "jobs",
+            "notify",
+            "auth",
+        ),
         ("infra2_sdk.delivery", "check-tasks", "tasks.json"),
         ("pytest", "tests", "-q", "-p", "no:cacheprovider"),
     ],
@@ -46,6 +62,43 @@ def test_starter_passes_the_plain_steps_of_its_ci(command: tuple[str, ...]) -> N
         timeout=60,
     )
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_starter_manifest_declares_every_template_and_compose_variable_with_source() -> None:
+    manifest = json.loads((STARTER / "env.manifest.json").read_text(encoding="utf-8"))
+    declared = {f["env"] for f in manifest["fields"]}
+    by_env = {f["env"]: f for f in manifest["fields"]}
+
+    template = yaml.safe_load((ROOT / "src/infra2_sdk/data/testkit_app.yaml").read_text("utf-8"))
+    needed = set(template["x-settings"])
+    for compose_name in ("compose.yaml", "compose.prod.yaml"):
+        compose = yaml.safe_load((STARTER / compose_name).read_text("utf-8"))
+        for svc in (compose.get("services") or {}).values():
+            raw_env = svc.get("environment") or {}
+            keys = (
+                raw_env.keys()
+                if isinstance(raw_env, dict)
+                else (x.split("=", 1)[0] for x in raw_env)
+            )
+            for key in keys:
+                if not key.startswith(("TESTKIT_", "POSTGRES_", "REDIS_", "TLS_")) and key not in {
+                    "PREFECT_RUNNER_POLL_FREQUENCY",
+                }:
+                    needed.add(key)
+
+    missing = sorted(needed - declared)
+    assert missing == [], f"undeclared variables in starter/env.manifest.json: {missing}"
+
+    missing_source = [
+        f["env"]
+        for f in manifest["fields"]
+        if (f["sensitive"] or f["required_in"] or not f["has_default"]) and not f.get("source")
+    ]
+    assert missing_source == [], f"starter fields missing source: {missing_source}"
+    for key in ("DATABASE_URL", "REDIS_URL", "LLM_API_KEY", "WEBHOOK_SECRET"):
+        assert by_env[key].get("source"), key
+    sandbox_yml = (STARTER / "sandbox.yml").read_text(encoding="utf-8")
+    assert "wangzitian0/infra2-sdk/.github/workflows/sandbox.yml@" in sandbox_yml
 
 
 def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> None:
@@ -88,7 +141,11 @@ def test_starter_dockerfile_and_ci_stay_standalone_without_canary_drift() -> Non
     assert "26379:6379" in redis["ports"]
     runs = {str(step.get("run", "")): step for step in checks["steps"]}
     for wanted in (
-        "infra2_sdk.config check settings:Settings --json env.manifest.json",
+        (
+            "infra2_sdk.config check settings:Settings --json env.manifest.json"
+            " --include-shared-env runtime_identity telemetry browser_telemetry"
+            " analytics storage llm jobs notify auth"
+        ),
         "infra2_sdk.delivery check-tasks tasks.json",
         "pytest tests",
     ):

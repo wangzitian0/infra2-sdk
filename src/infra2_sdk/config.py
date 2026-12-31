@@ -139,6 +139,10 @@ class EnvironmentManifest(ContractModel):
         for f in self.fields:
             if f.sensitive and f.has_default and not f.required and not f.empty_ok:
                 errors.append(f"{f.env}: sensitive variable should be required or empty_ok")
+            if (f.sensitive or f.required_in or not f.has_default) and f.source is None:
+                errors.append(
+                    f"{f.env}: source is required (platform, generated, service, or external)"
+                )
         return errors
 
     def to_dict(self, *, reveal_secrets: bool = False) -> dict[str, Any]:
@@ -192,18 +196,6 @@ class EnvironmentManifest(ContractModel):
         prefix = cfg.get("env_prefix", "")
         prefix = prefix if isinstance(prefix, str) else ""
         shared_meta = shared_env_map()
-        infer_shared_source = (
-            bool(include_shared_env)
-            or any(
-                isinstance(i.json_schema_extra, Mapping)
-                and i.json_schema_extra.get("source") is not None
-                for i in model.model_fields.values()
-            )
-            or any(
-                isinstance(ov, Mapping) and ov.get("source") is not None
-                for ov in (overrides or {}).values()
-            )
-        )
         fields: list[_EnvironmentField] = []
         for name, info in model.model_fields.items():
             raw_alias = info.validation_alias
@@ -233,7 +225,7 @@ class EnvironmentManifest(ContractModel):
             ) or not isinstance(raw_required_in, Sequence):
                 raise ValueError(f"{name}: required_in must be a sequence of EnvironmentTier")
             raw_source = extra.get("source")
-            if infer_shared_source and raw_source is None and canonical in shared_meta:
+            if raw_source is None and canonical in shared_meta:
                 raw_source = shared_meta[canonical].get("source")
             fields.append(
                 _EnvironmentField(
@@ -266,8 +258,7 @@ class EnvironmentManifest(ContractModel):
                     changes["has_default"] = not bool(changes["required"])
                 merged_field = {**base_data, **changes}
                 if (
-                    infer_shared_source
-                    and "source" not in changes
+                    "source" not in changes
                     and merged_field.get("source") is None
                     and merged_field.get("env") in shared_meta
                 ):

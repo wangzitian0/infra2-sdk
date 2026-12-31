@@ -21,9 +21,8 @@ Each variable entry declares:
 - `required_in`: list of `ENVIRONMENT` tiers where the variable must be set and non-empty.
 - `empty_ok`: whether an explicitly empty string is permitted where optional.
 - `source`: who provides the value (`platform`, `generated`, `service`, or `external`). Required
-  for every field that is `sensitive`, has `required_in`, or has no default (strict
-  `validate_offline()` enforcement activates in `v4.19.11` once `starter/` pins `v4.19.10`). Plain
-  code defaults set by no deployment omit `source`.
+  for every field that is `sensitive`, has `required_in`, or has no default. Plain code defaults
+  set by no deployment omit `source`.
   - `platform`: derived from deployment topology (endpoints, environment tier, service identity).
   - `generated`: created once per environment and persisted (database/cache URLs, signing secrets).
   - `service`: created through a shared service API (analytics client IDs, object store keys).
