@@ -55,17 +55,8 @@ def test_canary_endpoints_and_probes(monkeypatch) -> None:
     monkeypatch.setattr(
         todo_mod, "_check_s3", lambda _c: {"status": "pass", "latency_ms": 1.0, "detail": "ok"}
     )
-    seen_urls: list[str] = []
     tracked_events: list[tuple[str, dict[str, Any]]] = []
 
-    def _fake_async_client(**_k: Any) -> httpx.AsyncClient:
-        def _handler(request: httpx.Request) -> httpx.Response:
-            seen_urls.append(str(request.url))
-            return httpx.Response(200)
-
-        return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
-
-    monkeypatch.setattr(todo_mod, "create_async_http_client", _fake_async_client)
     monkeypatch.setattr(
         todo_mod,
         "track_event",
@@ -73,9 +64,7 @@ def test_canary_endpoints_and_probes(monkeypatch) -> None:
             tracked_events.append((name, dict(properties or {}))) or True
         ),
     )
-    monkeypatch.setenv("AUTHENTIK_ENDPOINT", "https://auth.zitian.party/-/health/ready/")
     monkeypatch.setenv("OPENPANEL_API_URL", "https://openpanel.zitian.party/api")
-    monkeypatch.setenv("OPENPANEL_HEALTH_URL", "http://platform-openpanel-api:3000/healthcheck")
     monkeypatch.setenv("OPENPANEL_CLIENT_ID", "cid-1")
     monkeypatch.setenv("OPENPANEL_SCRIPT_URL", "https://openpanel.zitian.party/op1.js")
     monkeypatch.setenv("NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT", "https://otel.zitian.party")
@@ -90,9 +79,9 @@ def test_canary_endpoints_and_probes(monkeypatch) -> None:
     body = status_resp.json()
     assert body["ok"] is True
     assert body["service"] == SERVICE_KEY, "the status reports INFRA_SERVICE_ID"
-    assert "http://platform-openpanel-api:3000/healthcheck" in seen_urls
-    assert "https://openpanel.zitian.party/api" not in seen_urls
-    assert "https://auth.zitian.party/-/health/ready/" in seen_urls
+    assert "signoz" not in body["checks"] and "authentik" not in body["checks"]
+    assert body["checks"]["openpanel"]["status"] == "pass"
+    assert any(name == "canary_openpanel_status_check" for name, _props in tracked_events)
     assert body["capabilities"] == {
         "openpanel_configured": True,
         "openpanel_api_url_set": True,
@@ -353,13 +342,8 @@ def test_canary_slot_parameterization_and_sse_streaming(monkeypatch) -> None:
         "_check_postgres",
         lambda _u: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
     )
-    monkeypatch.setattr(
-        todo_mod,
-        "create_async_http_client",
-        lambda **_k: httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _req: httpx.Response(200))
-        ),
-    )
+    monkeypatch.setattr(todo_mod, "track_event", lambda *_a, **_k: True)
+    monkeypatch.setenv("OPENPANEL_CLIENT_ID", "cid-1")
     monkeypatch.setenv("REDIS_URL", "redis://:secret@redis:6379/0")
     monkeypatch.setenv("S3_ENDPOINT", "http://s3:9000")
     monkeypatch.setenv("S3_BUCKET", "canary")
@@ -521,23 +505,18 @@ def test_run_all_checks_reuses_http_client_and_records_stall_metrics(monkeypatch
         "_check_s3",
         lambda _c: {"status": "pass", "latency_ms": 1.0, "detail": "ok"},
     )
-    monkeypatch.setenv("AUTHENTIK_ENDPOINT", "https://auth.zitian.party/-/health/ready/")
-    monkeypatch.setenv("OPENPANEL_HEALTH_URL", "http://platform-openpanel-api:3000/healthcheck")
-    monkeypatch.setenv("SIGNOZ_OTEL_COLLECTOR", "http://signoz-otel-collector:4318")
+    monkeypatch.setenv("OPENPANEL_API_URL", "http://platform-openpanel-api:3000")
+    monkeypatch.setenv("OPENPANEL_CLIENT_ID", "cid-1")
 
-    client_creations = 0
-    seen_urls: list[str] = []
+    track_calls = 0
 
-    def _fake_async_client(**_k: Any) -> httpx.AsyncClient:
-        nonlocal client_creations
-        client_creations += 1
-        return httpx.AsyncClient(
-            transport=httpx.MockTransport(
-                lambda req: (seen_urls.append(str(req.url)), httpx.Response(200))[1]
-            )
-        )
+    def _fake_track(*_a: Any, **kwargs: Any) -> bool:
+        nonlocal track_calls
+        assert kwargs.get("background") is False
+        track_calls += 1
+        return True
 
-    monkeypatch.setattr(todo_mod, "create_async_http_client", _fake_async_client)
+    monkeypatch.setattr(todo_mod, "track_event", _fake_track)
 
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
@@ -546,8 +525,8 @@ def test_run_all_checks_reuses_http_client_and_records_stall_metrics(monkeypatch
 
     verdict = todo_mod.run_all_checks()
     assert verdict["ok"] is True
-    assert client_creations == 1
-    assert len(seen_urls) == 3
+    assert track_calls == 1
+    assert set(verdict["checks"]) == {"postgres", "redis", "s3", "openpanel"}
 
     spans_by_name = {
         span.name: dict(span.attributes or {}) for span in exporter.get_finished_spans()
@@ -556,13 +535,18 @@ def test_run_all_checks_reuses_http_client_and_records_stall_metrics(monkeypatch
     run_attrs = spans_by_name["canary.run"]
     for key in ("canary.max_loop_lag_ms", "canary.loop_cpu_ms"):
         assert isinstance(run_attrs[key], float) and math.isfinite(run_attrs[key]), key
-    for name in ("postgres", "redis", "s3", "signoz", "openpanel", "authentik"):
+    for name in ("postgres", "redis", "s3", "openpanel"):
         check_attrs = spans_by_name[f"canary.check.{name}"]
         assert (
             math.isfinite(check_attrs["canary.wall_ms"]) and check_attrs["canary.wall_ms"] >= 0.0
         ), name
     # The postgres fake sleeps 10 ms in its thread: the wall time measures the probe.
     assert spans_by_name["canary.check.postgres"]["canary.wall_ms"] >= 10.0
+
+    # Refused client id makes openpanel status fail.
+    monkeypatch.setattr(todo_mod, "track_event", lambda *_a, **_k: False)
+    refused_verdict = todo_mod.run_all_checks()
+    assert refused_verdict["checks"]["openpanel"]["status"] == "fail"
 
 
 def test_check_s3_executes_real_http_get_on_presigned_url_and_cleans_up(
@@ -710,13 +694,7 @@ def _stub_gating(monkeypatch, todo_mod, *, delay: float = 0.05, **outcomes: str)
     monkeypatch.setattr(todo_mod, "_check_postgres", lambda u: _answer("postgres", u))
     monkeypatch.setattr(todo_mod, "_check_redis", lambda u: _answer("redis", u))
     monkeypatch.setattr(todo_mod, "_check_s3", lambda c: _answer("s3", c))
-    monkeypatch.setattr(
-        todo_mod,
-        "create_async_http_client",
-        lambda **_k: httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _r: httpx.Response(200))
-        ),
-    )
+    monkeypatch.setattr(todo_mod, "track_event", lambda *_a, **_k: True)
     return ran
 
 
@@ -968,13 +946,7 @@ def test_a_hung_sync_probe_fails_at_the_deadline_and_does_not_hold_the_run(monke
         monkeypatch.setattr(
             todo_mod, name, lambda _a: {"status": "pass", "latency_ms": 1.0, "detail": "ok"}
         )
-    monkeypatch.setattr(
-        todo_mod,
-        "create_async_http_client",
-        lambda **_k: httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _r: httpx.Response(200))
-        ),
-    )
+    monkeypatch.setattr(todo_mod, "track_event", lambda *_a, **_k: True)
     started = time.monotonic()
     try:
         verdict = todo_mod.run_all_checks()
@@ -1229,58 +1201,3 @@ def test_delete_me_returns_503_on_postgres_outage_via_hook(monkeypatch) -> None:
     resp = client.request("DELETE", "/api/users/me", json={"password": account["password"]})
     assert resp.status_code == 503, (resp.status_code, resp.text)
     assert resp.json() == {"detail": "postgres_unavailable"}, resp.json()
-
-
-def test_check_scheduled_job_fails_when_runs_stay_scheduled(monkeypatch) -> None:
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "todo_stack_check_sched", TODO_DIR / "stack_check.py"
-    )
-    assert spec is not None and spec.loader is not None
-    stack_check = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(stack_check)
-
-    monkeypatch.setattr(stack_check, "_json_get", lambda _url: {"id": "dep-1"})
-    monkeypatch.setattr(
-        stack_check,
-        "_json_post",
-        lambda _url, _body: [
-            {"id": "run-1", "auto_scheduled": True, "state": {"type": "SCHEDULED"}}
-        ],
-    )
-    with pytest.raises(SystemExit, match="did not complete"):
-        stack_check.check_scheduled_job(
-            ["docker", "compose"], timeout_seconds=0.01, dump_logs_on_failure=False
-        )
-
-    monkeypatch.setattr(
-        stack_check,
-        "_json_post",
-        lambda _url, _body: [
-            {"id": "run-1", "auto_scheduled": False, "state": {"type": "COMPLETED"}}
-        ],
-    )
-    with pytest.raises(SystemExit, match="did not complete"):
-        stack_check.check_scheduled_job(
-            ["docker", "compose"], timeout_seconds=0.01, dump_logs_on_failure=False
-        )
-
-    monkeypatch.setattr(
-        stack_check,
-        "_json_post",
-        lambda _url, _body: [
-            {"id": "run-1", "auto_scheduled": True, "state": {"type": "COMPLETED"}}
-        ],
-    )
-    seen = stack_check.check_scheduled_job(
-        ["docker", "compose"], timeout_seconds=0.1, dump_logs_on_failure=False
-    )
-    assert seen == {"run-1"}
-    with pytest.raises(SystemExit, match="did not complete"):
-        stack_check.check_scheduled_job(
-            ["docker", "compose"],
-            timeout_seconds=0.01,
-            seen_completed_ids=seen,
-            dump_logs_on_failure=False,
-        )

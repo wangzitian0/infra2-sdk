@@ -17,7 +17,6 @@ import time
 import urllib.parse
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -25,7 +24,6 @@ import journey
 import pytest
 import reminders
 import uvicorn
-import yaml
 from conftest import load_todo_module, signed_in, wire_fake_redis, wire_fake_todo_pg
 from demo_data import TASKS
 from fastapi.routing import iter_route_contexts
@@ -69,7 +67,34 @@ FULL_JOURNEY = [
     "logout",
     "account_delete",
 ]
-FULL_JOURNEY[1:1] = ["register", "login"]
+FULL_JOURNEY[1:1] = ["register", "login", "verify_email", "reset_password"]
+
+
+@contextlib.contextmanager
+def _mail_standin() -> Iterator[tuple[int, str]]:
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "infra2_sdk.testkit",
+            "serve",
+            "mail",
+            "--port",
+            "0",
+            "--http-port",
+            "0",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.stdout is not None
+            match = re.search(r"port (\d+) http_port (\d+)", proc.stdout.readline())
+            assert match is not None
+            yield int(match.group(1)), f"http://127.0.0.1:{match.group(2)}"
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 @contextlib.contextmanager
@@ -91,12 +116,17 @@ def _oauth_standin() -> Iterator[str]:
 
 @pytest.fixture
 def stack(monkeypatch, request) -> Iterator[SimpleNamespace]:
-    with _oauth_standin() as oauth_url:
+    with _oauth_standin() as oauth_url, _mail_standin() as (smtp_port, mail_url):
         monkeypatch.setenv("APP_PUBLIC_URL", "http://127.0.0.1:8000")
         monkeypatch.setenv("AUTH_TOKEN_SECRET", "testkit-canary-oauth-token-secret-32chars")
         monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "canary-google-client")
         monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "canary-google-secret")
         monkeypatch.setenv("OAUTH_ENDPOINT", oauth_url)
+        monkeypatch.setenv(
+            "NOTIFY_URLS",
+            f"mail=mailto://127.0.0.1:{smtp_port}?from=noreply@example.com&to=sink@example.com",
+        )
+        monkeypatch.setenv("TESTKIT_MAIL_URL", mail_url)
         for name in getattr(request, "param", ()):  # what a platform does not set
             monkeypatch.delenv(name, raising=False)
         todo_mod = load_todo_module("todo_app_journey")
@@ -368,16 +398,15 @@ def test_a_header_that_cannot_be_sent_is_refused_without_showing_it(
 
 
 @pytest.mark.parametrize("stack", [("GOOGLE_OAUTH_CLIENT_ID",)], indirect=True)
-def test_google_sign_in_that_is_not_configured_is_not_checked(stack, capsys) -> None:
+def test_google_sign_in_that_is_not_configured_fails(stack, capsys) -> None:
     with _served(stack.app, []) as url:
         code, report = _run(capsys, url)
 
-    assert code == 0 and report["ok"] is True, report
+    assert code == 1 and report["ok"] is False, report
     steps = {step["name"]: step for step in report["steps"]}
-    assert [name for name, step in steps.items() if "not_checked" in step] == ["oauth_login"]
     oauth = steps["oauth_login"]
-    assert "not configured" in oauth["not_checked"] and "GOOGLE_OAUTH_CLIENT_ID" in oauth["detail"]
-    assert oauth["detail"].startswith("NOT CHECKED: ")
+    assert oauth["ok"] is False
+    assert "404" in oauth["detail"] and "GOOGLE_OAUTH_CLIENT_ID" in oauth["detail"]
 
 
 @pytest.mark.parametrize("stack", [("OAUTH_ENDPOINT",)], indirect=True)
@@ -388,10 +417,23 @@ def test_with_the_real_google_only_the_authorize_url_is_checked(stack, capsys) -
 
     assert code == 0, report
     oauth = next(step for step in report["steps"] if step["name"] == "oauth_login")
-    assert oauth["ok"] is True and "accounts.google.com" in oauth["not_checked"]
-    assert oauth["detail"].startswith("the App returns an authorize URL; NOT CHECKED: ")
+    assert oauth["ok"] is True and "accounts.google.com" in oauth["cannot_tell"]
+    assert oauth["detail"].startswith("the App returns an authorize URL; CANNOT TELL: ")
     assert not any(path.endswith("/callback") for _, path, _ in seen)
     assert _oauth_accounts(stack) == 0
+
+
+@pytest.mark.parametrize("stack", [("TESTKIT_MAIL_URL",)], indirect=True)
+def test_account_mails_without_mail_reader_cannot_tell(stack, capsys) -> None:
+    with _served(stack.app, []) as url:
+        code, report = _run(capsys, url)
+
+    assert code == 0, report
+    steps = {step["name"]: step for step in report["steps"]}
+    for name in ("verify_email", "reset_password"):
+        assert steps[name]["ok"] is True
+        assert "TESTKIT_MAIL_URL" in steps[name]["cannot_tell"]
+        assert steps[name]["detail"].startswith("requested account mail; CANNOT TELL: ")
 
 
 @pytest.mark.parametrize(
@@ -511,17 +553,6 @@ def test_without_prefect_the_reminder_steps_fail_and_nothing_waits(
     assert code == 1 and failed == {"remind", "reminder"}, report
     assert "prefect_unconfigured" in steps["remind"]["detail"]
     assert stack.todos.rows == []
-
-
-def test_each_component_of_the_testkit_has_a_step_of_the_journey() -> None:
-    """A new stand-in of the testkit needs a step here, or this fails."""
-    testkit = Path(journey.__file__).parents[2] / "src/infra2_sdk/data/testkit.yaml"
-    services = set(yaml.safe_load(testkit.read_text(encoding="utf-8"))["services"])
-    observers = {"otlp", "otlp-signals", "openpanel"}  # they watch every step
-    assert set(journey.COMPONENT_STEPS) == services - observers
-    names = set(FULL_JOURNEY) | {"seed", "summary"}
-    for component, steps in journey.COMPONENT_STEPS.items():
-        assert steps and set(steps) <= names, component
 
 
 def test_the_journey_takes_every_action_of_a_user(stack, monkeypatch, capsys) -> None:

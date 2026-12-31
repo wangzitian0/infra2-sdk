@@ -650,7 +650,7 @@ def _serve(
     client_id = os.environ.get("TESTKIT_OPENPANEL_CLIENT_ID", "testkit-client")
     post = partial(_openpanel, client_id) if kind == "openpanel" else None
 
-    _local_origin = re.compile(r"^http://(127\.0\.0\.1|localhost)(:\d+)?\Z")
+    _local_origin = re.compile(r"^https?://(127\.0\.0\.1|localhost|app)(:\d+)?\Z")
     _extra_origins = _parse_cors_patterns(os.environ.get("TESTKIT_CORS_ORIGINS", ""))
 
     class Handler(BaseHTTPRequestHandler):

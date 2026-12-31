@@ -298,7 +298,8 @@ In a sandbox with no container runtime, only tests that need no stand-in run:
   `standin_env` and non-stand-in URL refusal tests).
 - `starter/tests/test_app.py` (uses a mocked `Postgres` and `TestClient`).
 - Tests that require a container runtime: `tests/test_testkit_fixtures.py`, Postgres/Redis-backed
-  cases in `tests/test_auth.py`, `canary/todo/journeys/`, `canary/todo/stack_check.py`,
+  cases in `tests/test_auth.py`, `canary/todo/check.py` (component matrix in
+  `canary/todo/components.py`), `canary/todo/stack_check.py`,
   `scripts/starter_copy_check.sh`, and `devcontainer up` / `devcontainer exec`.
 
 ## Ephemeral sandboxes

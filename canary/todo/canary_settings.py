@@ -63,22 +63,42 @@ class CanarySettings(BaseModel):
     s3_access_key: str = _field("", "S3 access key.", sensitive=True, empty_ok=True, group="s3")
     s3_secret_key: str = _field("", "S3 secret key.", sensitive=True, empty_ok=True, group="s3")
 
-    # Informational liveness checks. They never gate the verdict.
-    signoz_otel_collector: str = _field(
-        "", "Health URL of the SigNoz collector.", empty_ok=True, group="liveness"
-    )
+    # Product analytics (OpenPanel).
     openpanel_api_url: str = _shared(
         RuntimeEnvKey.OPENPANEL_API_URL,
         "",
-        "OpenPanel API URL for liveness checks and event tracking.",
+        "OpenPanel API URL for status checks and event tracking.",
         empty_ok=True,
-        group="liveness",
+        group="analytics",
     )
-    openpanel_health_url: str = _field(
-        "", "Internal OpenPanel health URL for liveness checks.", empty_ok=True, group="liveness"
+    openpanel_client_id: str = _shared(
+        RuntimeEnvKey.OPENPANEL_CLIENT_ID,
+        "",
+        "OpenPanel client ID for product analytics events.",
+        empty_ok=True,
+        group="analytics",
     )
-    authentik_endpoint: str = _field(
-        "", "Liveness URL of Authentik.", empty_ok=True, group="liveness"
+    next_public_otel_exporter_otlp_endpoint: str = _shared(
+        RuntimeEnvKey.NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT,
+        "",
+        "Browser-facing OTLP HTTP endpoint rendered on the page.",
+        empty_ok=True,
+        group="browser_telemetry",
+    )
+    notify_urls: str = _shared(
+        RuntimeEnvKey.NOTIFY_URLS,
+        "",
+        "Apprise notification URLs by tag (including mail= for account mails).",
+        sensitive=True,
+        empty_ok=True,
+        group="notify",
+    )
+    llm_large_model: str = _shared(
+        RuntimeEnvKey.LLM_LARGE_MODEL,
+        "",
+        "Large LLM model identifier.",
+        empty_ok=True,
+        group="llm",
     )
 
     # The reminder: the App schedules a flow run, `reminders.py` serves it.

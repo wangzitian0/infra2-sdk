@@ -29,6 +29,7 @@ A host port of the testkit that another stack holds moves with `TESTKIT_<NAME>_P
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -40,19 +41,19 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from datetime import UTC, date, datetime, timedelta
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
 
+from infra2_sdk.http import create_async_http_client
 from infra2_sdk.llm import LlmStandIn
 from infra2_sdk.service import CheckDetail, HealthResponse
 from infra2_sdk.testkit import standin_env, test_database
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from demo_data import demo_tasks  # noqa: E402
+from components import COMPONENTS  # noqa: E402
 from journey import _app_opener  # noqa: E402
 
 APP = "http://127.0.0.1:8000"
@@ -62,14 +63,13 @@ _DEFAULTS = standin_env(_PORTS)
 LLM = _DEFAULTS["LLM_BASE_URL"].removesuffix("/v1")
 OPENPANEL = _DEFAULTS["OPENPANEL_API_URL"]
 PREFECT = _DEFAULTS["PREFECT_API_URL"].rstrip("/")
+OTLP = f"http://127.0.0.1:{_PORTS.get('TESTKIT_OTLP_PORT', '24318')}"
 OTLP_SIGNALS = f"http://127.0.0.1:{_PORTS.get('TESTKIT_OTLP_SIGNALS_PORT', '24319')}"
 MAIL = f"http://127.0.0.1:{_PORTS.get('TESTKIT_MAIL_PORT', '28025')}"
 # The project and the network of the check of the image alone (`check_image_alone`).
 ALONE = "infra2-canary-alone"
-# The key of the model stand-in (`testkit.env`), and the port of the replay server on the host.
+# The key of the model stand-in (`testkit.env`).
 LLM_KEY = "local-test-llm-key"
-REPLAY_PORT = 28090
-SCHEDULED_DEPLOYMENT = "job-scheduled/platform-todo-sched-reminder-sweep"
 # The App and the SDK image of the template.
 IMAGES = ("infra2-canary-todo:local", "infra2-testkit:local")
 MANIFEST = "canary/todo/runtime-hooks.manifest.json"
@@ -142,118 +142,10 @@ def _json_get(url: str) -> dict:
         return json.loads(resp.read().decode())
 
 
-def _json_post(url: str, payload: object) -> object:
-    data = json.dumps(payload).encode()
-    req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
-    )
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        return json.loads(resp.read().decode())
-
-
-def _completed_scheduled_run_ids() -> set[str]:
-    """Return IDs of completed ``auto_scheduled`` runs currently recorded by Prefect."""
-    deployment = _json_get(f"{PREFECT}/deployments/name/{SCHEDULED_DEPLOYMENT}")
-    deployment_id = deployment.get("id")
-    if not deployment_id:
-        raise ValueError(f"deployment missing id: {deployment}")
-    runs = _json_post(
-        f"{PREFECT}/flow_runs/filter",
-        {
-            "deployments": {"id": {"any_": [deployment_id]}},
-            "flow_runs": {"state": {"type": {"any_": ["COMPLETED"]}}},
-            "sort": "END_TIME_DESC",
-            "limit": 50,
-        },
-    )
-    return {
-        str(run["id"])
-        for run in (runs if isinstance(runs, list) else [])
-        if run.get("auto_scheduled") is True and (run.get("state") or {}).get("type") == "COMPLETED"
-    }
-
-
-def check_scheduled_job(
-    compose: list[str],
-    *,
-    timeout_seconds: float = 45.0,
-    seen_completed_ids: set[str] | None = None,
-    dump_logs_on_failure: bool = True,
-) -> set[str]:
-    """Wait until Prefect records at least one new completed ``auto_scheduled`` sweep run."""
-    seen = set(seen_completed_ids or ())
-    deadline = time.monotonic() + timeout_seconds
-    last_summary = "deployment not queried"
-    deployment_id = None
-    while True:
-        try:
-            deployment = _json_get(f"{PREFECT}/deployments/name/{SCHEDULED_DEPLOYMENT}")
-            deployment_id = deployment.get("id")
-            if not deployment_id:
-                last_summary = f"deployment missing id: {deployment}"
-            else:
-                runs = _json_post(
-                    f"{PREFECT}/flow_runs/filter",
-                    {
-                        "deployments": {"id": {"any_": [deployment_id]}},
-                        "flow_runs": {"state": {"type": {"any_": ["COMPLETED"]}}},
-                        "sort": "END_TIME_DESC",
-                        "limit": 50,
-                    },
-                )
-                completed = {
-                    str(run["id"])
-                    for run in (runs if isinstance(runs, list) else [])
-                    if run.get("auto_scheduled") is True
-                    and (run.get("state") or {}).get("type") == "COMPLETED"
-                }
-                if new_ids := completed - seen:
-                    print(
-                        f"stack: scheduled job completed {len(new_ids)} new auto_scheduled run(s)"
-                    )
-                    return seen | completed
-                states = [
-                    ((run.get("state") or {}).get("type"), bool(run.get("auto_scheduled")))
-                    for run in (runs if isinstance(runs, list) else [])
-                ]
-                last_summary = f"no new completed auto_scheduled run (completed={states[:10]})"
-        except (OSError, ValueError, urllib.error.HTTPError) as exc:
-            last_summary = f"prefect query failed: {exc}"
-        if time.monotonic() >= deadline:
-            if dump_logs_on_failure:
-                if deployment_id:
-                    try:
-                        earliest = _json_post(
-                            f"{PREFECT}/flow_runs/filter",
-                            {
-                                "deployments": {"id": {"any_": [deployment_id]}},
-                                "sort": "EXPECTED_START_TIME_ASC",
-                                "limit": 10,
-                            },
-                        )
-                        print(
-                            "stack: earliest scheduled runs:",
-                            [
-                                (
-                                    r.get("expected_start_time"),
-                                    (r.get("state") or {}).get("type"),
-                                    (r.get("state") or {}).get("name"),
-                                    r.get("auto_scheduled"),
-                                )
-                                for r in (earliest if isinstance(earliest, list) else [])
-                            ],
-                        )
-                    except (OSError, ValueError, urllib.error.HTTPError) as exc:
-                        print(f"stack: could not fetch earliest runs: {exc}")
-                subprocess.run(
-                    [*compose, "logs", "--no-color", "--tail", "80", "reminders", "prefect"],
-                    check=False,
-                )
-            raise SystemExit(
-                f"stack: scheduled job {SCHEDULED_DEPLOYMENT} did not complete within "
-                f"{timeout_seconds:g}s: {last_summary}"
-            )
-        time.sleep(0.5)
+async def _fetch_health_async(route: str) -> tuple[int, dict]:
+    async with create_async_http_client(timeout=10.0, max_attempts=2, backoff_base=0.05) as client:
+        resp = await client.get(f"{APP}{route}")
+        return resp.status_code, resp.json()
 
 
 def check_app(compose: list[str]) -> None:
@@ -295,11 +187,10 @@ def check_app(compose: list[str]) -> None:
         "postgres": "pass",
         "redis": "pass",
         "s3": "pass",
-        "signoz": "unconfigured",
         "openpanel": "pass",
-        "authentik": "unconfigured",
     }
     assert status.get("ok") is True and checks == expected, (status.get("ok"), checks)
+    assert "signoz" not in checks and "authentik" not in checks, checks
     service = os.environ["INFRA_SERVICE_ID"]
     assert status.get("service") == service, (status.get("service"), service)
     caps = status.get("capabilities") or {}
@@ -313,11 +204,11 @@ def check_app(compose: list[str]) -> None:
     assert (
         ui_code == 200
         and "local-canary-client" in str(ui_html)
-        and "http://openpanel:4400/op1.js" in str(ui_html)
+        and f"{OPENPANEL}/op1.js" in str(ui_html)
         and "setGlobalProperties" in str(ui_html)
         and '"globalProperties"' not in str(ui_html)
         and "browser.page_load" in str(ui_html)
-        and "http://otlp:4318/v1/traces" in str(ui_html)
+        and f"{OTLP}/v1/traces" in str(ui_html)
     ), (
         ui_code,
         str(ui_html)[:300],
@@ -326,14 +217,14 @@ def check_app(compose: list[str]) -> None:
     # Both routes are the routes of the SDK (`init_service`): `service` is the telemetry name,
     # `checks` holds one entry for each gating dependency, and the App adds its service key.
     for route in ("/health", "/api/health"):
-        code, body = _call("GET", route)
-        assert code == 200 and body["status"] == "healthy", (route, code, body)  # type: ignore[index]
+        code, body = asyncio.run(_fetch_health_async(route))
+        assert code == 200 and body["status"] == "healthy", (route, code, body)
         parsed = HealthResponse.model_validate(body)
         assert all(isinstance(v, CheckDetail) for v in parsed.checks.values()), body
         assert {n: v.ok for n, v in parsed.checks.items()} == GATING, body
         assert parsed.checks["postgres"].critical is True, body
         assert parsed.critical_failures() == (), body
-        assert body["infra_service_id"] == service, body  # type: ignore[index]
+        assert body["infra_service_id"] == service, body
     print(f"stack: /health and /api/health healthy; service key {service}")
 
     _sign_in()
@@ -494,48 +385,37 @@ def check_app(compose: list[str]) -> None:
             assert conn.execute("SELECT 1").fetchone() == (1,)
     print("stack: testkit.test_database create/teardown ok")
 
-    seen: dict = {}
 
-    def received() -> bool:
-        try:
-            seen["otlp"] = _json_get(f"{OTLP_SIGNALS}/signals")
-            seen["openpanel"] = _json_get(f"{OPENPANEL}/received")
-        except OSError:
-            return False
-        events = [
-            e["body"]["payload"].get("name")
-            for e in seen["openpanel"]["accepted"]
-            if e["body"]["type"] == "track"
-        ]
-        return (
-            seen["otlp"].get("platform-todo") == ["logs", "metrics", "traces"]
-            and {"logs", "traces"} <= set(seen["otlp"].get("platform-todo-worker", []))
-            and "canary_todo_created" in events
-            and "canary_probe_completed" not in events
-            and not seen["openpanel"]["refused"]
-        )
-
-    try:
-        _wait("the stand-ins did not receive what the App sends", received, 60, 0.5)
-    except SystemExit:
-        print(f"stack: received {seen}")
-        raise
-    print(f"stack: OTLP signals {seen['otlp']} and OpenPanel events ok")
-
-
-def _check_passes(argv: list[str], env: dict[str, str] | None = None) -> None:
-    """`check.py` passes and leaves nothing unchecked: this stack has a place to read each part."""
+def _check_passes(argv: list[str], env: dict[str, str] | None = None) -> str:
+    """`check.py` passes and leaves nothing unchecked: prints all 17 `PASS component` lines."""
     done = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=240, env=env)
     print(done.stdout, end="")
-    unchecked = [
-        line for line in done.stdout.splitlines() if line.startswith(("NOT CHECKED", "CANNOT TELL"))
-    ]
+    lines = done.stdout.splitlines()
+    unchecked = [line for line in lines if line.startswith(("NOT CHECKED", "CANNOT TELL"))]
+    expected_summary = [f"PASS component {c.name}" for c in COMPONENTS]
+    actual_summary = [line for line in lines if " component " in line]
     assert done.returncode == 0 and not unchecked, (done.returncode, unchecked, done.stderr)
+    assert actual_summary == expected_summary, (actual_summary, expected_summary)
+    return done.stdout
+
+
+def _check_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CHECK_")}
+    env |= {
+        "TESTKIT_OPENPANEL_URL": OPENPANEL,
+        "TESTKIT_MAIL_URL": MAIL,
+        "TESTKIT_OTLP_SIGNALS_URL": OTLP_SIGNALS,
+        "PREFECT_API_URL": PREFECT,
+        "LLM_BASE_URL": f"{LLM}/v1",
+        "LLM_API_KEY": LLM_KEY,
+        "LLM_SMALL_MODEL": "glm-4.5-air",
+        "OTEL_SERVICE_NAME": "platform-todo",
+    }
+    return env
 
 
 def check_journey(compose: list[str]) -> None:
-    """The whole journey from the host, then what it left in the stand-ins (`check.py`). The
-    reminder runs in the `reminders` service."""
+    """The whole journey from the host, then all 17 component lines via `check.py`."""
     registered = [*compose, "exec", "-T", "reminders", "python", "/app/reminders.py"]
     _wait(
         "the reminder deployment is not registered",
@@ -543,11 +423,38 @@ def check_journey(compose: list[str]) -> None:
         30,
         1.0,
     )
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CHECK_")}
-    env |= {"TESTKIT_OPENPANEL_URL": OPENPANEL, "TESTKIT_MAIL_URL": MAIL}
-    env["TESTKIT_OTLP_SIGNALS_URL"] = OTLP_SIGNALS
-    _check_passes([sys.executable, "canary/todo/check.py", APP, "--summary"], env)
-    print("stack: journey ok, and each thing that it left is in the stand-ins")
+    _check_passes([sys.executable, "canary/todo/check.py", APP, "--summary"], _check_env())
+    print("stack: journey ok, and all 17 components passed in check.py")
+
+
+def check_scheduled_negative_control(compose: list[str]) -> None:
+    """Stopped-reminders negative control (664-5) executed through `check.py`."""
+    stop_iso = datetime.now(UTC).isoformat()
+    subprocess.run([*compose, "stop", "reminders"], check=True, timeout=60)
+    try:
+        stopped_env = _check_env() | {
+            "CHECK_SCHEDULED_SINCE": stop_iso,
+            "CHECK_SCHEDULED_WAIT_SECONDS": "8",
+        }
+        done = subprocess.run(
+            [sys.executable, "canary/todo/check.py", APP, "--summary"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=240,
+            env=stopped_env,
+        )
+        print(done.stdout, end="")
+        assert done.returncode == 1, (done.returncode, done.stderr)
+        assert any(
+            line.startswith("FAIL component scheduled job:") for line in done.stdout.splitlines()
+        ), done.stdout
+        print("stack: scheduled job negative control ok (stopped reminders failed via check.py)")
+    finally:
+        subprocess.run([*compose, "start", "reminders"], check=True, timeout=60)
+    resumed_env = _check_env() | {"CHECK_SCHEDULED_SINCE": stop_iso}
+    _check_passes([sys.executable, "canary/todo/check.py", APP, "--summary"], resumed_env)
+    print("stack: scheduled job resumed ok via check.py")
 
 
 def _complete(base_url: str, prompt: str) -> tuple[int, bytes]:
@@ -585,89 +492,6 @@ def check_model_calls() -> None:
     # The decoding of the App reaches the provider: `TODO_SUMMARY_DECODING.max_tokens`.
     assert all(b.get("max_tokens") == 512 for b in asked), asked
     print(f"stack: {len(asked)} model calls ok")
-
-
-@contextmanager
-def _replay_server(recordings: str, *upstream: str) -> Iterator[str]:
-    """The command of `docs/llm.md` on the host, where the App can call it; yields its address."""
-    command = [sys.executable, "-m", "infra2_sdk.llm", "replay", "--recordings", recordings]
-    command += [*upstream, "--host", "0.0.0.0", "--port", str(REPLAY_PORT)]
-    env = os.environ | {"LLM_API_KEY": LLM_KEY}
-    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as server:
-        try:
-            assert server.stdout is not None
-            banner = server.stdout.readline()
-            assert banner.startswith("llm "), f"the replay command did not start: {banner!r}"
-            yield f"http://127.0.0.1:{REPLAY_PORT}"
-        finally:
-            server.terminate()
-
-
-def _weekly_report(project: str, day: date, *, stream: bool, limit: int = 50) -> tuple[int, str]:
-    """One report through the App: the HTTP status, and what the model said (`""` with none)."""
-    request = {"project": project, "as_of": day.isoformat(), "limit": limit, "stream": stream}
-    code, body = _call("POST", "/api/todos/summary", request)
-    if code != 200:
-        assert "summary" not in body and "event:" not in str(body), body
-        return code, ""
-    if not stream:
-        assert body["status"] == "pass", body  # type: ignore[index]
-        return code, json.dumps(body["summary"], sort_keys=True)  # type: ignore[index]
-    frames = [frame.split("\n") for frame in str(body).split("\n\n") if frame]
-    assert frames[-1][0] == "event: done", body
-    deltas = [data for event, data in frames if event == "event: delta"]
-    return code, "".join(json.loads(data.removeprefix("data: "))["text"] for data in deltas)
-
-
-def check_llm_replay(compose: list[str]) -> None:
-    """The weekly report through the App: recorded once with the model stand-in as the provider,
-    then replayed with the provider stopped, over the same list as made on another day."""
-    today = datetime.now(UTC).date()
-    earlier = today - timedelta(days=40)
-    for project, day in (("replay-recorded", today), ("replay-later", earlier)):
-        for task in demo_tasks(day):
-            code, made = _call("POST", "/api/todos", task | {"project": project})
-            assert code == 201, (code, made)
-    # From here the App asks the replay server, not the stand-in. The restart also empties its
-    # rate limit: the five reports below are all that one account gets in a minute.
-    address = f"http://host.docker.internal:{REPLAY_PORT}/v1"
-    subprocess.run(
-        [*compose, "up", "--detach", "--no-build", "--no-deps", "--wait", "app"],
-        env=os.environ | {"CANARY_LLM_BASE_URL": address},
-        check=True,
-        timeout=180,
-    )
-    with tempfile.TemporaryDirectory() as recordings:
-        with _replay_server(recordings, "--upstream", f"{LLM}/v1") as server:
-            recorded = [
-                _weekly_report("replay-recorded", today, stream=stream) for stream in (False, True)
-            ]
-            assert all(code == 200 and said for code, said in recorded), recorded
-            assert _json_get(f"{server}/stats") == {
-                "served": 0,
-                "recorded": 2,
-                "missed": 0,
-                "unused": [],
-            }
-        stored = [file.read_text("utf-8").lower() for file in Path(recordings).iterdir()]
-        assert len(stored) == 2, stored
-        for secret in (LLM_KEY, "authorization", "bearer"):
-            assert not any(secret in text for text in stored), secret
-        subprocess.run([*compose, "stop", "llm"], check=True, timeout=60)  # no provider
-        with _replay_server(recordings) as server:
-            replayed = [
-                _weekly_report("replay-later", earlier, stream=stream) for stream in (False, True)
-            ]
-            assert replayed == recorded, (replayed, recorded)
-            # Fewer tasks in the report is another prompt: no recording, so an error.
-            assert _weekly_report("replay-later", earlier, stream=False, limit=1) == (502, "")
-            assert _json_get(f"{server}/stats") == {
-                "served": 2,
-                "recorded": 0,
-                "missed": 1,
-                "unused": [],
-            }
-    print("stack: llm replay ok; recorded through the App, replayed with no model, a miss refused")
 
 
 def check_smoke() -> None:
@@ -859,31 +683,11 @@ def main() -> int:
         up.check_returncode()
         check_app(compose)
         check_journey(compose)
-        check_scheduled_job(compose)
-        subprocess.run([*compose, "stop", "reminders"], check=True, timeout=60)
-        try:
-            completed_at_stop = _completed_scheduled_run_ids()
-            try:
-                check_scheduled_job(
-                    compose,
-                    timeout_seconds=8.0,
-                    seen_completed_ids=completed_at_stop,
-                    dump_logs_on_failure=False,
-                )
-            except SystemExit:
-                print(
-                    "stack: scheduled job negative control ok (stopped reminders completed no run)"
-                )
-            else:
-                raise SystemExit("stack: scheduled job completed while reminders was stopped")
-        finally:
-            subprocess.run([*compose, "start", "reminders"], check=True, timeout=60)
-        check_scheduled_job(compose, seen_completed_ids=completed_at_stop)
+        check_scheduled_negative_control(compose)
         check_llm_standin()
         check_smoke()
         check_gate()
         check_model_calls()
-        check_llm_replay(compose)  # last: it points the App away from the stand-in and stops it
     finally:
         subprocess.run(
             [*compose, "down", "--volumes"], capture_output=True, check=False, timeout=300

@@ -58,14 +58,19 @@ def render_openpanel_script(
     script = _safe_http_url(script_url or f"{api.rstrip('/')}/op1.js")
     if not script:
         return ""
+    api_parts = urlsplit(api)
+    script_parts = urlsplit(script)
+    browser_api = api
+    if api_parts.hostname == "openpanel" and script_parts.netloc != api_parts.netloc:
+        browser_api = f"{script_parts.scheme}://{script_parts.netloc}"
     props = {"source": "frontend"}
     if environment.strip():
         props["deployment_environment"] = environment.strip()
     if service.strip():
         props["service"] = service.strip()
-    init_json = json.dumps({"clientId": cid, "apiUrl": api, "trackScreenViews": True}).replace(
-        "<", "\\u003c"
-    )
+    init_json = json.dumps(
+        {"clientId": cid, "apiUrl": browser_api, "trackScreenViews": True}
+    ).replace("<", "\\u003c")
     props_json = json.dumps(props).replace("<", "\\u003c")
     return (
         "<script>"

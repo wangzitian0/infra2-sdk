@@ -63,9 +63,7 @@ def _no_ambient_telemetry_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 DEPLOYMENT_ADDRESSES = {
     "REDIS_URL": "redis://platform-redis:6379/0",
-    "SIGNOZ_OTEL_COLLECTOR": "http://platform-signoz-otel-collector:13133",
-    "OPENPANEL_API_URL": "http://platform-openpanel-api:3000/healthcheck",
-    "AUTHENTIK_ENDPOINT": "http://platform-authentik-server:9000/-/health/live/",
+    "OPENPANEL_API_URL": "http://platform-openpanel-api:3000",
 }
 
 
