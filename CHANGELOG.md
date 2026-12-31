@@ -2,7 +2,7 @@
 
 Versions follow the [README Versions](README.md#versions) rule. Release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Unreleased
+## [4.19.11] - 2026-12-31
 
 ### Added
 - `starter/sandbox.yml`: workflow template calling `.github/workflows/sandbox.yml@v4.19.10` (#676).
