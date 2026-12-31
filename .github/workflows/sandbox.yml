@@ -1,0 +1,106 @@
+name: Sandbox
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit SHA, branch, or tag to run in a sandbox"
+        type: string
+        required: true
+      ttl:
+        description: "Sandbox TTL (e.g. 30m, 1h)"
+        type: string
+        default: "30m"
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit SHA, branch, or tag to run in a sandbox"
+        type: string
+        required: true
+      ttl:
+        description: "Sandbox TTL (e.g. 30m, 1h)"
+        type: string
+        default: "30m"
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Run App sandbox at requested ref
+        id: run
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_TTL: ${{ inputs.ttl }}
+        run: |
+          set -euo pipefail
+          commit_sha="$(git rev-parse --verify "${INPUT_REF}^{commit}")"
+          echo "SANDBOX_TARGET_COMMIT=$commit_sha"
+          sandbox_id="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "sandbox_id=$sandbox_id" >> "$GITHUB_OUTPUT"
+
+          if [ -f canary/todo/compose.yaml ]; then
+            echo "mode=canary" >> "$GITHUB_OUTPUT"
+            uv sync --frozen --group dev
+            mkdir -p dist
+            uv build --wheel --out-dir dist
+            docker build -t infra2-testkit:local -f testkit.Dockerfile .
+            prepare_cmd="rm -rf dist && uv build --wheel --out-dir dist"
+            (
+              cd canary/todo
+              env_json="$(
+                TESTKIT_IMAGE=infra2-testkit:local \
+                  uv run --no-sync python -m infra2_sdk.testkit sandbox up \
+                  --id "$sandbox_id" \
+                  --ttl "$INPUT_TTL" \
+                  --ref "$commit_sha" \
+                  --prepare "$prepare_cmd" \
+                  --json
+              )"
+              printf '%s\n' "$env_json"
+              app_url="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["APP_PUBLIC_URL"])' "$env_json")"
+              reported_commit="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("SANDBOX_COMMIT",""))' "$env_json")"
+              test "$reported_commit" = "$commit_sha"
+              health="$(curl -fsS --max-time 10 "${app_url}/health")"
+              echo "GET ${app_url}/health => $health"
+              python3 -c 'import json,sys; h=json.loads(sys.argv[1]); assert h.get("status")=="healthy", h; assert sys.argv[2] in json.dumps(h), h' "$health" "$commit_sha"
+              uv run --no-sync python -m infra2_sdk.testkit sandbox check --id "$sandbox_id"
+            )
+          elif [ -f compose.yaml ]; then
+            echo "mode=app" >> "$GITHUB_OUTPUT"
+            uv sync --frozen --group dev
+            env_json="$(
+              uv run --no-sync python -m infra2_sdk.testkit sandbox up \
+                --id "$sandbox_id" \
+                --ttl "$INPUT_TTL" \
+                --ref "$commit_sha" \
+                --json
+            )"
+            printf '%s\n' "$env_json"
+            app_url="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["APP_PUBLIC_URL"])' "$env_json")"
+            reported_commit="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("SANDBOX_COMMIT",""))' "$env_json")"
+            test "$reported_commit" = "$commit_sha"
+            health="$(curl -fsS --max-time 10 "${app_url}/health")"
+            echo "GET ${app_url}/health => $health"
+            python3 -c 'import json,sys; h=json.loads(sys.argv[1]); assert h.get("status")=="healthy", h; assert sys.argv[2] in json.dumps(h), h' "$health" "$commit_sha"
+            uv run --no-sync python -m infra2_sdk.testkit sandbox check --id "$sandbox_id"
+          else
+            echo "::error::no canary/todo/compose.yaml or compose.yaml found" >&2
+            exit 1
+          fi
+      - name: Tear down sandbox
+        if: always() && steps.run.outputs.sandbox_id != ''
+        env:
+          SANDBOX_ID: ${{ steps.run.outputs.sandbox_id }}
+        run: |
+          uv run --no-sync python -m infra2_sdk.testkit sandbox down --id "$SANDBOX_ID" || true

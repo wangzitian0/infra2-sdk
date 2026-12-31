@@ -214,7 +214,7 @@ def test_live_concurrent_sandboxes_and_ttl_reap(tmp_path: Path) -> None:
     dir_b.mkdir()
     try:
         up_a = subprocess.run(
-            [*cli, "up", "postgres", "redis", "--id", id_a, "--ttl", "1s", "--json"],
+            [*cli, "up", "postgres", "redis", "--id", id_a, "--ttl", "5m", "--json"],
             cwd=dir_a,
             capture_output=True,
             text=True,
@@ -295,3 +295,49 @@ def test_live_concurrent_sandboxes_and_ttl_reap(tmp_path: Path) -> None:
     finally:
         for sid in (id_a, id_b):
             subprocess.run([*cli, "down", "--id", sid], check=False, timeout=60)
+
+
+def test_live_sandbox_auto_reaper_cleans_up_without_reap(tmp_path: Path) -> None:
+    """A sandbox reaper container removes containers, volumes, and networks after TTL."""
+    import json
+    import shutil
+    import time
+    import uuid
+
+    if not shutil.which("docker"):
+        pytest.skip("docker not installed")
+    probe = subprocess.run(["docker", "info"], capture_output=True, check=False, timeout=10)
+    if probe.returncode != 0:
+        pytest.skip("docker daemon unavailable")
+
+    cli = [sys.executable, "-m", "infra2_sdk.testkit", "sandbox"]
+    sbx_id = f"reap-{uuid.uuid4().hex[:6]}"
+    try:
+        up = subprocess.run(
+            [*cli, "up", "redis", "--id", sbx_id, "--ttl", "5s", "--json"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        assert up.returncode == 0, up.stderr
+        assert json.loads(up.stdout)["SANDBOX_ID"] == sbx_id
+
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            leftovers = [
+                subprocess.run(
+                    ["docker", *args, "--filter", f"label=com.infra2_sdk.sandbox.id={sbx_id}"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                for args in (["ps", "-aq"], ["volume", "ls", "-q"], ["network", "ls", "-q"])
+            ]
+            if not any(leftovers):
+                return
+            time.sleep(1.0)
+        raise AssertionError(f"sandbox {sbx_id} leftovers after TTL: {leftovers}")
+    finally:
+        subprocess.run([*cli, "down", "--id", sbx_id], check=False, timeout=60)

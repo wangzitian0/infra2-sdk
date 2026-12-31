@@ -22,15 +22,18 @@ else
 fi
 
 name="starter-copy-$$"
+sbx_id="sc-${$}"
 work="$(mktemp -d)"
 app="$work/new-app"
-compose() { (cd "$app" && "$runtime" compose --project-name "$name" "$@"); }
+compose() { (cd "$app" && "$runtime" compose --project-name "infra2-sandbox-${sbx_id}" "$@"); }
 cleanup() {
-  [ ! -f "$work/template.yaml" ] || compose --profile openpanel --profile llm --profile prefect down --volumes >/dev/null 2>&1 || true
+  if [ -d "$app/.venv" ]; then
+    (cd "$app" && uv run --no-sync python -m infra2_sdk.testkit sandbox down --id "$sbx_id" >/dev/null 2>&1 || true)
+  fi
   if [ -d "$app" ] && [ -f "$app/compose.prod.yaml" ]; then
     (cd "$app" && "$runtime" compose --project-name "${name}-prod" -f compose.prod.yaml --profile tls down --volumes --remove-orphans >/dev/null 2>&1 || true)
   fi
-  "$runtime" rmi -f "$name-app" "$name-sdk" "${name}-prod-app" >/dev/null 2>&1 || true
+  "$runtime" rmi -f "infra2-sandbox-${sbx_id}-app" "$name-sdk" "${name}-prod-app" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -71,8 +74,8 @@ compose.write_text(text, encoding="utf-8")
 PY
 echo "::endgroup::"
 
-echo "::group::uv lock"
-(cd "$app" && uv lock)
+echo "::group::uv lock and sync"
+(cd "$app" && uv lock && uv sync --locked --no-dev)
 echo "::endgroup::"
 
 echo "::group::the SDK image and the App template of this tree"
@@ -90,25 +93,23 @@ fail() {
   exit 1
 }
 
-echo "::group::up --build --wait"
-# Free host ports: a stack of this machine does not stop the check. The S3 port is also part of
-# S3_PUBLIC_ENDPOINT, where 0 is no port, so it gets a number.
-for port in POSTGRES REDIS OTLP OTLP_GRPC OTLP_SIGNALS OPENPANEL LLM PREFECT APP; do
-  export "TESTKIT_${port}_PORT=0"
-done
-TESTKIT_S3_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-export TESTKIT_S3_PORT
-compose up --build --wait || fail "up --build --wait failed"
+echo "::group::sandbox up --id ${sbx_id} --json"
+(
+  cd "$app" && uv run --no-sync python -m infra2_sdk.testkit sandbox up \
+    --id "$sbx_id" --ttl 15m --json >"$work/sbx.json"
+) || fail "sandbox up failed"
+cat "$work/sbx.json"
 compose logs --no-log-prefix check
 running_services="$(compose ps --services)"
 for optional in openpanel llm prefect; do
   if printf '%s\n' "$running_services" | grep -qx "$optional"; then
-    fail "default up started optional stand-in '$optional'"
+    fail "default sandbox up started optional stand-in '$optional'"
   fi
 done
-port="$(compose port app 8000)"
-port="${port##*:}"
+port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["TESTKIT_APP_PORT"])' "$work/sbx.json")"
 [ -n "$port" ] || fail "no host port for the App container"
+(cd "$app" && uv run --no-sync python -m infra2_sdk.testkit sandbox check --id "$sbx_id") \
+  || fail "sandbox check failed"
 echo "::endgroup::"
 
 for route in /health /api/health; do
@@ -121,11 +122,11 @@ done
 items="$(curl -sS --max-time 10 "http://127.0.0.1:${port}/api/items" || true)"
 [ "$items" = "[]" ] || fail "GET /api/items gave '$items', not []: the migration did not run"
 echo "GET /api/items: []"
+(cd "$app" && uv run --no-sync python -m infra2_sdk.testkit sandbox down --id "$sbx_id")
 
 echo "::group::a third Alembic revision"
 (
   cd "$app"
-  uv sync --locked --no-dev
   uv run --no-sync alembic -c alembic.ini revision -m "third revision"
   count="$(find migrations/versions -name '*.py' | wc -l | tr -d ' ')"
   [ "$count" = 3 ] || { echo "::error::migrations/versions holds $count revisions, not 3"; exit 1; }

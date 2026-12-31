@@ -44,8 +44,17 @@ _SANDBOX_ID_LABEL = "com.infra2_sdk.sandbox.id"
 _SANDBOX_CREATED_LABEL = "com.infra2_sdk.sandbox.created_at"
 _SANDBOX_EXPIRES_LABEL = "com.infra2_sdk.sandbox.expires_at"
 _SANDBOX_PUBLIC_HOST_LABEL = "com.infra2_sdk.sandbox.public_host"
+_SANDBOX_COMMIT_LABEL = "com.infra2_sdk.sandbox.commit"
 _COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
 _COMPOSE_SERVICE_LABEL = "com.docker.compose.service"
+_REAPER_IMAGE = (
+    "docker.io/library/docker:28-cli"
+    "@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d"
+)
+_CADDY_IMAGE = (
+    "docker.io/library/caddy:2.9-alpine"
+    "@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0"
+)
 _SANDBOX_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,39}\Z")
 _TTL_RE = re.compile(r"\A([1-9][0-9]*)([smh]?)\Z")
 _TTL_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600}
@@ -63,6 +72,7 @@ _SANDBOX_PORT_KEYS = (
     "MAIL",
     "OAUTH",
     "APP",
+    "TLS",
 )
 _SANDBOX_SERVICE_PORT_MAP = {
     ("postgres", "5432/tcp"): "TESTKIT_POSTGRES_PORT",
@@ -79,6 +89,7 @@ _SANDBOX_SERVICE_PORT_MAP = {
     ("oauth", "8085/tcp"): "TESTKIT_OAUTH_PORT",
     ("app", "8000/tcp"): "TESTKIT_APP_PORT",
     ("web", "3000/tcp"): "WEB_PORT",
+    ("tls", "8443/tcp"): "TESTKIT_TLS_PORT",
 }
 _SIGNALS = (("traces", "resourceSpans"), ("metrics", "resourceMetrics"), ("logs", "resourceLogs"))
 _OPENPANEL_FILES = {
@@ -931,12 +942,41 @@ def _extract_published_ports(containers: Sequence[dict[str, Any]]) -> dict[str, 
         bindings = (container.get("NetworkSettings") or {}).get("Ports") or {}
         for proto_port, mapped in bindings.items():
             env_key = _SANDBOX_SERVICE_PORT_MAP.get((service, str(proto_port)))
+            if not env_key and service == "tls" and str(proto_port).endswith("/tcp"):
+                env_key = "TESTKIT_TLS_PORT"
             if not env_key or not isinstance(mapped, list) or not mapped:
                 continue
             host_port = str(mapped[0].get("HostPort") or "").strip()
             if host_port:
                 ports[env_key] = host_port
     return ports
+
+
+def _is_ip_literal(host: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(host.strip().strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host.strip().strip("[]").lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+def _read_dotenv_value(env_path: Path, key: str) -> str:
+    if not env_path.is_file():
+        return ""
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        name, sep, value = line.strip().partition("=")
+        if sep and not name.startswith("#") and name.strip() == key:
+            val = value.strip()
+            if len(val) > 1 and val[0] == val[-1] and val[0] in "'\"":
+                val = val[1:-1]
+            return val
+    return ""
 
 
 def _read_sandbox_env(runtime: str, sandbox_id: str) -> dict[str, str] | None:
@@ -946,6 +986,8 @@ def _read_sandbox_env(runtime: str, sandbox_id: str) -> dict[str, str] | None:
             item
             for item in _sandbox_containers(runtime, project=project)
             if (item.get("State") or {}).get("Running")
+            and ((item.get("Config") or {}).get("Labels") or {}).get(_COMPOSE_SERVICE_LABEL)
+            != "reaper"
         ),
         key=lambda item: str(item.get("Name") or item.get("Id") or ""),
     )
@@ -955,6 +997,7 @@ def _read_sandbox_env(runtime: str, sandbox_id: str) -> dict[str, str] | None:
     public_host = "127.0.0.1"
     public_host_seen = False
     expires_at = 0
+    commit_sha = ""
     for container in containers:
         labels = (container.get("Config") or {}).get("Labels") or {}
         raw_exp = str(labels.get(_SANDBOX_EXPIRES_LABEL) or "").strip()
@@ -963,13 +1006,18 @@ def _read_sandbox_env(runtime: str, sandbox_id: str) -> dict[str, str] | None:
         if not public_host_seen and labels.get(_SANDBOX_PUBLIC_HOST_LABEL):
             public_host = str(labels[_SANDBOX_PUBLIC_HOST_LABEL])
             public_host_seen = True
+        if not commit_sha and labels.get(_SANDBOX_COMMIT_LABEL):
+            commit_sha = str(labels[_SANDBOX_COMMIT_LABEL])
     url_host = _format_url_host(public_host)
+    non_loopback = not _is_loopback_host(public_host)
     values = standin_env({**ports, "TESTKIT_PUBLIC_HOST": public_host})
     values.update(ports)
     values["ENVIRONMENT"] = "sandbox"
     values["SANDBOX_ID"] = sandbox_id
     values["COMPOSE_PROJECT_NAME"] = project
     values["TESTKIT_PUBLIC_HOST"] = public_host
+    if commit_sha:
+        values["SANDBOX_COMMIT"] = commit_sha
     if expires_at:
         values["SANDBOX_EXPIRES_AT"] = str(expires_at)
     if "TESTKIT_S3_PORT" in ports:
@@ -978,11 +1026,16 @@ def _read_sandbox_env(runtime: str, sandbox_id: str) -> dict[str, str] | None:
         values["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"] = (
             f"http://{url_host}:{ports['TESTKIT_OTLP_PORT']}"
         )
+    if "TESTKIT_OAUTH_PORT" in ports:
+        values["OAUTH_PUBLIC_ENDPOINT"] = f"http://{url_host}:{ports['TESTKIT_OAUTH_PORT']}"
     values["NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT"] = "sandbox"
     values["OPENPANEL_ENVIRONMENT"] = "sandbox"
-    app_port = ports.get("WEB_PORT") or ports.get("TESTKIT_APP_PORT")
-    if app_port:
-        values["APP_PUBLIC_URL"] = f"http://{url_host}:{app_port}"
+    if non_loopback and "TESTKIT_TLS_PORT" in ports:
+        values["APP_PUBLIC_URL"] = f"https://{url_host}:{ports['TESTKIT_TLS_PORT']}"
+    else:
+        app_port = ports.get("WEB_PORT") or ports.get("TESTKIT_APP_PORT")
+        if app_port:
+            values["APP_PUBLIC_URL"] = f"http://{url_host}:{app_port}"
     return values
 
 
@@ -1081,6 +1134,363 @@ def _destroy_sandbox_project(runtime: str, project: str) -> None:
         subprocess.run([runtime, "volume", "rm", *vols], check=False, stdout=sys.stderr)
 
 
+_REAPER_SCRIPT = """
+set -eu
+PROJECT="$1"
+EXPIRES_AT="$2"
+REAPER_NAME="$3"
+while :; do
+  NOW="$(date +%s)"
+  REM="$((EXPIRES_AT - NOW))"
+  if [ "$REM" -le 0 ]; then
+    break
+  fi
+  if [ "$REM" -gt 30 ]; then
+    sleep 30
+  else
+    sleep "$REM"
+  fi
+done
+PF="label=com.docker.compose.project=${PROJECT}"
+SF="label=com.infra2_sdk.sandbox.id"
+CIDS="$(docker ps -aq --filter "$PF" --filter "$SF" || true)"
+for cid in $CIDS; do
+  cname="$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null || true)"
+  if [ "$cname" != "/${REAPER_NAME}" ]; then
+    docker rm -f -v "$cid" >/dev/null 2>&1 || true
+  fi
+done
+NIDS="$(docker network ls -q --filter "$PF" --filter "$SF" || true)"
+for nid in $NIDS; do
+  docker network rm "$nid" >/dev/null 2>&1 || true
+done
+VOLS="$(docker volume ls -q --filter "$PF" --filter "$SF" || true)"
+for vol in $VOLS; do
+  docker volume rm "$vol" >/dev/null 2>&1 || true
+done
+docker rm -f -v "$REAPER_NAME" >/dev/null 2>&1 || true
+""".strip()
+
+_SANDBOX_CHECK_RUNNER = """
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import urllib.request
+
+cfg = json.loads(sys.argv[1])
+forwards = cfg.get("forwards", [])
+env = dict(os.environ)
+env.update(cfg.get("env", {}))
+
+
+def _pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for sock in (src, dst):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _serve_forward(listen_port, target_host, target_port):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", listen_port))
+    srv.listen(64)
+
+    def _loop():
+        while True:
+            try:
+                client, _ = srv.accept()
+            except OSError:
+                break
+            try:
+                upstream = socket.create_connection((target_host, target_port), timeout=5)
+            except OSError:
+                client.close()
+                continue
+            threading.Thread(target=_pipe, args=(client, upstream), daemon=True).start()
+            threading.Thread(target=_pipe, args=(upstream, client), daemon=True).start()
+
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+for item in forwards:
+    try:
+        _serve_forward(int(item["listen_port"]), str(item["host"]), int(item["port"]))
+    except OSError:
+        pass
+
+ca_pem = cfg.get("ca_pem") or ""
+if ca_pem:
+    ca_path = "/tmp/sandbox-ca.pem"
+    parts = []
+    for sys_ca in ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"):
+        if os.path.isfile(sys_ca):
+            with open(sys_ca, encoding="utf-8", errors="replace") as fh:
+                parts.append(fh.read())
+            break
+    parts.append(ca_pem)
+    with open(ca_path, "w", encoding="utf-8") as fh:
+        fh.write("\\n".join(parts))
+    env["SSL_CERT_FILE"] = ca_path
+
+base_url = cfg.get("base_url") or "http://127.0.0.1:8000"
+if os.path.isfile("/app/check.py"):
+    proc = subprocess.run(
+        [sys.executable, "/app/check.py", base_url, "--summary"],
+        env=env,
+    )
+    raise SystemExit(proc.returncode)
+
+failed = 0
+for route, label in (("/health", "health"), ("/api/health", "api_health")):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:8000{route}", timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        if resp.status != 200 or body.get("status") != "healthy":
+            print(f"FAIL component {label}: HTTP {resp.status} body={body}")
+            failed += 1
+        else:
+            print(f"PASS component {label}")
+            for name, info in sorted((body.get("checks") or {}).items()):
+                if isinstance(info, dict) and info.get("ok") is True:
+                    print(f"PASS component {name}")
+                elif isinstance(info, dict) and info.get("ok") is False:
+                    print(f"FAIL component {name}: {info.get('detail', '')}")
+                    failed += 1
+    except Exception as exc:
+        print(f"FAIL component {label}: {exc}")
+        failed += 1
+raise SystemExit(1 if failed else 0)
+""".strip()
+
+
+def _start_sandbox_reaper(
+    runtime: str,
+    project: str,
+    labels: Mapping[str, str],
+    expires_at: int,
+) -> None:
+    reaper_name = f"{project}-reaper"
+    subprocess.run(
+        [runtime, "rm", "-f", reaper_name],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    cmd = [
+        runtime,
+        "run",
+        "-d",
+        "--name",
+        reaper_name,
+        "--restart",
+        "unless-stopped",
+        "-v",
+        "/var/run/docker.sock:/var/run/docker.sock",
+        *[item for k, v in labels.items() for item in ("--label", f"{k}={v}")],
+        "--label",
+        f"{_COMPOSE_PROJECT_LABEL}={project}",
+        "--label",
+        f"{_COMPOSE_SERVICE_LABEL}=reaper",
+        _REAPER_IMAGE,
+        "sh",
+        "-ec",
+        _REAPER_SCRIPT,
+        "--",
+        project,
+        str(expires_at),
+        reaper_name,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"failed to start sandbox reaper: {proc.stderr.strip()}")
+
+
+def _run_sandbox_check(runtime: str, sandbox_id: str) -> int:
+    from infra2_sdk import _testkit_fragment as parts
+
+    project = _sandbox_project(sandbox_id)
+    values = _read_sandbox_env(runtime, sandbox_id)
+    if values is None:
+        print(f"sandbox {sandbox_id!r} ({project}) is not running", file=sys.stderr)
+        return 1
+    containers = _sandbox_containers(runtime, project=project)
+    app_container = next(
+        (
+            str(c.get("Id") or "")
+            for c in containers
+            if (c.get("State") or {}).get("Running")
+            and ((c.get("Config") or {}).get("Labels") or {}).get(_COMPOSE_SERVICE_LABEL) == "app"
+        ),
+        "",
+    )
+    if not app_container:
+        print(f"sandbox {sandbox_id!r} ({project}) has no running app container", file=sys.stderr)
+        return 1
+
+    env_file_vars: dict[str, str] = {}
+    cat_proc = subprocess.run(
+        [runtime, "exec", app_container, "cat", str(parts.APP_ENV_FILE)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if cat_proc.returncode == 0 and cat_proc.stdout.strip():
+        for line in cat_proc.stdout.splitlines():
+            name, sep, val = line.strip().partition("=")
+            if sep and not name.startswith("#"):
+                raw = val.strip()
+                if len(raw) > 1 and raw[0] == raw[-1] and raw[0] in "'\"":
+                    raw = raw[1:-1]
+                env_file_vars[name.strip()] = raw
+
+    frag_inputs = {
+        **env_file_vars,
+        **{
+            k: v
+            for k, v in values.items()
+            if (k.startswith("TESTKIT_") and k.endswith("_PORT")) or k == "TESTKIT_PUBLIC_HOST"
+        },
+    }
+    frag_env = parts.variables(_STANDINS, frag_inputs)
+    check_env = {
+        k: v
+        for k, v in frag_env.items()
+        if k.startswith("TESTKIT_")
+        and k.endswith("_URL")
+        or k in {"PREFECT_API_URL", "LLM_BASE_URL", "LLM_API_KEY"}
+    }
+    if "TESTKIT_PREFECT_URL" not in check_env and "PREFECT_API_URL" in frag_env:
+        check_env["TESTKIT_PREFECT_URL"] = frag_env["PREFECT_API_URL"]
+
+    forwards: list[dict[str, object]] = []
+    if _is_loopback_host(values.get("TESTKIT_PUBLIC_HOST", "127.0.0.1")):
+        forward_targets = (
+            ("TESTKIT_APP_PORT", "127.0.0.1", 8000),
+            ("TESTKIT_S3_PORT", "s3", 9000),
+            ("TESTKIT_OTLP_PORT", "otlp", 4318),
+            ("TESTKIT_OTLP_SIGNALS_PORT", "otlp-signals", 4319),
+            ("TESTKIT_OPENPANEL_PORT", "openpanel", 4400),
+            ("TESTKIT_LLM_PORT", "llm", 8081),
+            ("TESTKIT_OAUTH_PORT", "oauth", 8085),
+            ("TESTKIT_MAIL_PORT", "mail", 8025),
+            ("TESTKIT_PREFECT_PORT", "prefect", 4200),
+        )
+        for key, host, target_port in forward_targets:
+            raw_port = values.get(key, "").strip()
+            if raw_port.isdigit():
+                forwards.append({"listen_port": int(raw_port), "host": host, "port": target_port})
+
+    ca_pem = ""
+    if not _is_loopback_host(values.get("TESTKIT_PUBLIC_HOST", "127.0.0.1")):
+        tls_container = next(
+            (
+                str(c.get("Id") or "")
+                for c in containers
+                if (c.get("State") or {}).get("Running")
+                and ((c.get("Config") or {}).get("Labels") or {}).get(_COMPOSE_SERVICE_LABEL)
+                == "tls"
+            ),
+            "",
+        )
+        if tls_container:
+            ca_proc = subprocess.run(
+                [
+                    runtime,
+                    "exec",
+                    tls_container,
+                    "cat",
+                    "/data/caddy/pki/authorities/local/root.crt",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if ca_proc.returncode == 0 and "BEGIN CERTIFICATE" in ca_proc.stdout:
+                ca_pem = ca_proc.stdout
+
+    base_url = values.get("APP_PUBLIC_URL") or "http://127.0.0.1:8000"
+    payload = json.dumps(
+        {"base_url": base_url, "env": check_env, "forwards": forwards, "ca_pem": ca_pem}
+    )
+    proc = subprocess.run(
+        [runtime, "exec", app_container, "python", "-c", _SANDBOX_CHECK_RUNNER, payload],
+        check=False,
+    )
+    return proc.returncode
+
+
+def _resolve_git_ref(ref: str, project: str, prepare: str | None) -> tuple[str, Path, Path]:
+    sha_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if sha_proc.returncode != 0:
+        raise ValueError(f"cannot resolve git ref {ref!r}: {sha_proc.stderr.strip()}")
+    commit_sha = sha_proc.stdout.strip()
+    root_proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if root_proc.returncode != 0:
+        raise ValueError(f"not inside a git repository: {root_proc.stderr.strip()}")
+    prefix_proc = subprocess.run(
+        ["git", "rev-parse", "--show-prefix"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if prefix_proc.returncode != 0:
+        raise ValueError(f"cannot determine git prefix: {prefix_proc.stderr.strip()}")
+    git_root = Path(root_proc.stdout.strip())
+    subdir_prefix = prefix_proc.stdout.strip()
+    archive_dir = Path(tempfile.mkdtemp(prefix=f"{project}-src-"))
+    try:
+        arch = subprocess.Popen(
+            ["git", "-C", str(git_root), "archive", "--format=tar", commit_sha],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert arch.stdout is not None
+        extract = subprocess.run(
+            ["tar", "-x", "-C", str(archive_dir)],
+            stdin=arch.stdout,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        arch.stdout.close()
+        arch_stderr = arch.stderr.read().decode("utf-8", errors="replace") if arch.stderr else ""
+        arch_rc = arch.wait()
+        if arch_rc != 0 or extract.returncode != 0:
+            raise RuntimeError(f"git archive failed: {arch_stderr} {extract.stderr}".strip())
+        if prepare:
+            prep = subprocess.run(["sh", "-ec", prepare], cwd=archive_dir, check=False)
+            if prep.returncode != 0:
+                raise RuntimeError(f"--prepare exited {prep.returncode}")
+    except Exception:
+        shutil.rmtree(archive_dir, ignore_errors=True)
+        raise
+    return commit_sha, archive_dir, (archive_dir / subdir_prefix if subdir_prefix else archive_dir)
+
+
 def _format_env(values: Mapping[str, str], *, as_json: bool) -> str:
     if as_json:
         return json.dumps(dict(sorted(values.items())), indent=2)
@@ -1126,6 +1536,8 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
     if action == "down":
         _destroy_sandbox_project(runtime, project)
         return 0
+    if action == "check":
+        return _run_sandbox_check(runtime, sandbox_id)
     if action == "env":
         values = _read_sandbox_env(runtime, sandbox_id)
         if values is None:
@@ -1149,222 +1561,373 @@ def _handle_sandbox(parser: argparse.ArgumentParser, args: argparse.Namespace) -
         args.public_host or os.environ.get("TESTKIT_PUBLIC_HOST", "") or default_public_host
     ).strip()
 
-    explicit_files = list(args.file)
-    names = list(args.names)
-    if not explicit_files:
-        if not names:
-            names = ["postgres", "redis", "s3", "otlp"]
-        invalid = [name for name in names if name not in _STANDINS]
-        if invalid:
-            parser.error(f"invalid stand-in name(s): {', '.join(invalid)}")
-        file_args = ["--file", str(_compose_file())]
-        services: list[str] = []
-        profiles = list(dict.fromkeys(args.profile))
-        for name in names:
-            services.extend(["otlp", "otlp-signals"] if name == "otlp" else [name])
-            if name in _PROFILES and name not in profiles:
-                profiles.append(name)
-    else:
-        file_args = [item for path in explicit_files for item in ("--file", path)]
-        services = names
-        raw_profiles = (
-            list(args.profile)
-            if args.profile
-            else [p.strip() for p in os.environ.get("COMPOSE_PROFILES", "").split(",") if p.strip()]
-        )
-        profiles = list(dict.fromkeys(raw_profiles))
-    profile_args = [item for name in profiles for item in ("--profile", name)]
+    commit_sha = ""
+    archive_dir: Path | None = None
+    work_cwd = Path.cwd().resolve()
+    if args.ref:
+        try:
+            commit_sha, archive_dir, work_cwd = _resolve_git_ref(args.ref, project, args.prepare)
+        except (ValueError, RuntimeError) as exc:
+            print(f"sandbox up: {exc}", file=sys.stderr)
+            return 1
 
-    existing_ports = _extract_published_ports(_sandbox_containers(runtime, project=project))
-    ports: dict[str, str] = {}
-    need_alloc: list[str] = []
-    for key in _SANDBOX_PORT_KEYS:
-        env_name = f"TESTKIT_{key}_PORT"
-        preset = os.environ.get(env_name, "").strip() or existing_ports.get(env_name, "")
-        if preset:
-            ports[key] = preset
-        else:
-            need_alloc.append(key)
-    for key, port in zip(need_alloc, _allocate_free_ports(bind_host, len(need_alloc)), strict=True):
-        ports[key] = str(port)
-
-    url_host = _format_url_host(public_host)
-    raw_cors: list[str] = list(args.cors_origin)
-    if env_cors := os.environ.get("TESTKIT_CORS_ORIGINS", "").strip():
-        raw_cors.append(env_cors)
-    if public_host not in {"127.0.0.1", "localhost"}:
-        raw_cors.append(f"http://{url_host}:*")
-    cors_origins = _sanitize_cors_origins(raw_cors)
-
-    run_env = dict(os.environ)
-    run_env.update(
-        {
-            "ENVIRONMENT": "sandbox",
-            "COMPOSE_PROJECT_NAME": project,
-            "COMPOSE_PROFILES": ",".join(profiles),
-            "TESTKIT_BIND_HOST": bind_host,
-            "TESTKIT_PUBLIC_HOST": public_host,
-            "S3_PUBLIC_ENDPOINT": f"http://{url_host}:{ports['S3']}",
-            "NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT": f"http://{url_host}:{ports['OTLP']}",
-            "NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT": "sandbox",
-            "OPENPANEL_ENVIRONMENT": "sandbox",
-            "TESTKIT_CORS_ORIGINS": ",".join(cors_origins),
-        }
-    )
-    for key, port in ports.items():
-        run_env[f"TESTKIT_{key}_PORT"] = port
-
-    config_cmd = [
-        runtime,
-        "compose",
-        "--project-name",
-        project,
-        *file_args,
-        *profile_args,
-        "config",
-        "--format",
-        "json",
-    ]
-    cfg_proc = subprocess.run(config_cmd, env=run_env, capture_output=True, text=True, check=False)
-    if cfg_proc.returncode != 0:
-        sys.stderr.write(cfg_proc.stderr)
-        return cfg_proc.returncode
-    config_data = json.loads(cfg_proc.stdout)
-
-    now = int(time.time())
-    labels = {
-        _SANDBOX_ID_LABEL: sandbox_id,
-        _SANDBOX_CREATED_LABEL: str(now),
-        _SANDBOX_EXPIRES_LABEL: str(now + ttl_seconds),
-        _SANDBOX_PUBLIC_HOST_LABEL: public_host,
-    }
-    override_services: dict[str, Any] = {}
-    port_overrides: dict[str, list[dict[str, Any]]] = {}
-    for svc_name, svc_cfg in (config_data.get("services") or {}).items():
-        svc_override: dict[str, Any] = {"labels": labels}
-        if svc_name == "dev":
-            svc_override["environment"] = {
-                "ENVIRONMENT": "sandbox",
-                "S3_PUBLIC_ENDPOINT": run_env["S3_PUBLIC_ENDPOINT"],
-            }
-        elif svc_name == "otlp" and cors_origins:
-            orig_otel = str(((svc_cfg or {}).get("environment") or {}).get("TESTKIT_OTELCOL") or "")
-            if orig_otel and "allowed_origins:" in orig_otel:
-                updated_otel = re.sub(
-                    r'(?m)^(?P<indent>\s*)-\s*"http://localhost:\*"',
-                    lambda m: (
-                        m.group(0)
-                        + "\n"
-                        + "\n".join(f"{m.group('indent')}- {json.dumps(o)}" for o in cors_origins)
-                    ),
-                    orig_otel,
-                    count=1,
-                )
-                svc_override["environment"] = {"TESTKIT_OTELCOL": updated_otel}
-        if bind_host != "127.0.0.1":
-            raw_ports = (svc_cfg or {}).get("ports") or []
-            rewritten: list[dict[str, Any]] = []
-            for entry in raw_ports:
-                if not isinstance(entry, Mapping):
-                    continue
-                target = entry.get("target")
-                protocol = str(entry.get("protocol") or "tcp").lower()
-                published = str(entry.get("published") or "")
-                env_key = (
-                    _SANDBOX_SERVICE_PORT_MAP.get((svc_name, f"{target}/tcp"))
-                    if protocol == "tcp"
-                    else None
-                )
-                if env_key and env_key in run_env:
-                    published = run_env[env_key]
-                rewritten.append(
-                    {
-                        "host_ip": bind_host.strip("[]"),
-                        "published": published,
-                        "target": target,
-                        "protocol": protocol,
-                    }
-                )
-            if rewritten:
-                port_overrides[svc_name] = rewritten
-        override_services[svc_name] = svc_override
-    override: dict[str, Any] = {"services": override_services}
-    vols = {
-        name: {"labels": labels}
-        for name, cfg in (config_data.get("volumes") or {}).items()
-        if not (isinstance(cfg, Mapping) and cfg.get("external"))
-    }
-    if vols:
-        override["volumes"] = vols
-    nets = {
-        name: {"labels": labels}
-        for name, cfg in (config_data.get("networks") or {}).items()
-        if not (isinstance(cfg, Mapping) and cfg.get("external"))
-    }
-    if nets:
-        override["networks"] = nets
-
-    override_path = ""
-    recordings_path: Path | None = None
     try:
-        # Mount when Compose would hand ``llm`` a path of this host, also with `-f` files. It
-        # prints "$" as "$$".
-        llm = (config_data.get("services") or {}).get("llm") or {}
-        passed = str((llm.get("environment") or {}).get("TESTKIT_LLM_RECORDINGS") or "")
-        recordings = os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip()
-        if recordings and passed.replace("$$", "$").strip() == recordings:
-            recordings_path = _llm_recordings_override()
-        recordings_args = ["--file", str(recordings_path)] if recordings_path else []
-        if port_overrides:
-            # Emit YAML with `!override` on `ports` so Compose replaces the default 127.0.0.1
-            # bindings instead of appending duplicate port mappings. Every scalar uses json.dumps.
-            lines = ["services:"]
-            for svc_name, svc_override in override_services.items():
-                lines.append(f"  {json.dumps(svc_name)}:")
-                for field, value in svc_override.items():
-                    lines.append(f"    {field}: {json.dumps(value)}")
-                if svc_name in port_overrides:
-                    lines.append("    ports: !override")
-                    for entry in port_overrides[svc_name]:
-                        lines.append(f"      - {json.dumps(entry)}")
-            for section in ("volumes", "networks"):
-                if section in override:
-                    lines.append(f"{section}: {json.dumps(override[section])}")
-            suffix = ".yaml"
-            payload = "\n".join(lines) + "\n"
+        explicit_files = list(args.file)
+        names = list(args.names)
+        auto_whole_stack = (
+            not explicit_files and not names and (work_cwd / "compose.yaml").is_file()
+        )
+        use_build = bool(args.build or auto_whole_stack)
+        if explicit_files:
+            resolved_files = [
+                str(Path(path) if Path(path).is_absolute() else (work_cwd / path))
+                for path in explicit_files
+            ]
+            file_args = [item for path in resolved_files for item in ("--file", path)]
+            services = names
+            raw_profiles = (
+                list(args.profile)
+                if args.profile
+                else [
+                    p.strip()
+                    for p in (
+                        os.environ.get("COMPOSE_PROFILES", "")
+                        or _read_dotenv_value(work_cwd / ".env", "COMPOSE_PROFILES")
+                    ).split(",")
+                    if p.strip()
+                ]
+            )
+            profiles = list(dict.fromkeys(raw_profiles))
+        elif auto_whole_stack:
+            file_args = ["--file", str(work_cwd / "compose.yaml")]
+            services = []
+            raw_profiles = (
+                list(args.profile)
+                if args.profile
+                else [
+                    p.strip()
+                    for p in (
+                        os.environ.get("COMPOSE_PROFILES", "")
+                        or _read_dotenv_value(work_cwd / ".env", "COMPOSE_PROFILES")
+                    ).split(",")
+                    if p.strip()
+                ]
+            )
+            profiles = list(dict.fromkeys(raw_profiles))
         else:
-            suffix = ".json"
-            payload = json.dumps(override)
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=suffix, prefix=f"{project}-", encoding="utf-8", delete=False
-        ) as handle:
-            handle.write(payload)
-            override_path = handle.name
-        up_flags = ["--build"] if args.build else ["--force-recreate"]
-        up_cmd = [
+            if not names:
+                names = ["postgres", "redis", "s3", "otlp"]
+            invalid = [name for name in names if name not in _STANDINS]
+            if invalid:
+                parser.error(f"invalid stand-in name(s): {', '.join(invalid)}")
+            file_args = ["--file", str(_compose_file())]
+            services = []
+            profiles = list(dict.fromkeys(args.profile))
+            for name in names:
+                services.extend(["otlp", "otlp-signals"] if name == "otlp" else [name])
+                if name in _PROFILES and name not in profiles:
+                    profiles.append(name)
+        profile_args = [item for name in profiles for item in ("--profile", name)]
+
+        existing_ports = _extract_published_ports(_sandbox_containers(runtime, project=project))
+        ports: dict[str, str] = {}
+        need_alloc: list[str] = []
+        for key in _SANDBOX_PORT_KEYS:
+            env_name = f"TESTKIT_{key}_PORT"
+            preset = os.environ.get(env_name, "").strip() or existing_ports.get(env_name, "")
+            if preset:
+                ports[key] = preset
+            else:
+                need_alloc.append(key)
+        for key, port in zip(
+            need_alloc, _allocate_free_ports(bind_host, len(need_alloc)), strict=True
+        ):
+            ports[key] = str(port)
+
+        url_host = _format_url_host(public_host)
+        non_loopback = not _is_loopback_host(public_host)
+        raw_cors: list[str] = list(args.cors_origin)
+        if env_cors := os.environ.get("TESTKIT_CORS_ORIGINS", "").strip():
+            raw_cors.append(env_cors)
+        if public_host not in {"127.0.0.1", "localhost"}:
+            raw_cors.append(f"http://{url_host}:*")
+        if non_loopback:
+            raw_cors.append(f"https://{url_host}:*")
+        cors_origins = _sanitize_cors_origins(raw_cors)
+
+        app_public_url = (
+            f"https://{url_host}:{ports['TLS']}"
+            if non_loopback
+            else f"http://{url_host}:{ports['APP']}"
+        )
+        oauth_public_endpoint = f"http://{url_host}:{ports['OAUTH']}"
+
+        run_env = dict(os.environ)
+        run_env.update(
+            {
+                "ENVIRONMENT": "sandbox",
+                "COMPOSE_PROJECT_NAME": project,
+                "COMPOSE_PROFILES": ",".join(profiles),
+                "TESTKIT_BIND_HOST": bind_host,
+                "TESTKIT_PUBLIC_HOST": public_host,
+                "S3_PUBLIC_ENDPOINT": f"http://{url_host}:{ports['S3']}",
+                "NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT": f"http://{url_host}:{ports['OTLP']}",
+                "NEXT_PUBLIC_DEPLOYMENT_ENVIRONMENT": "sandbox",
+                "OPENPANEL_ENVIRONMENT": "sandbox",
+                "APP_PUBLIC_URL": app_public_url,
+                "OAUTH_PUBLIC_ENDPOINT": oauth_public_endpoint,
+                "TESTKIT_CORS_ORIGINS": ",".join(cors_origins),
+            }
+        )
+        run_env.setdefault("CANARY_TODO_IMAGE", f"{project}-canary-todo")
+        if commit_sha:
+            run_env["GIT_COMMIT_SHA"] = commit_sha
+        for key, port in ports.items():
+            run_env[f"TESTKIT_{key}_PORT"] = port
+
+        config_cmd = [
             runtime,
             "compose",
             "--project-name",
             project,
             *file_args,
-            *recordings_args,
-            "--file",
-            override_path,
             *profile_args,
-            "up",
-            "--detach",
-            "--wait",
-            *up_flags,
-            *services,
+            "config",
+            "--format",
+            "json",
         ]
-        rc = subprocess.run(up_cmd, env=run_env, stdout=sys.stderr, check=False).returncode
-        if rc != 0:
-            return rc
+        cfg_proc = subprocess.run(
+            config_cmd, cwd=work_cwd, env=run_env, capture_output=True, text=True, check=False
+        )
+        if cfg_proc.returncode != 0:
+            sys.stderr.write(cfg_proc.stderr)
+            return cfg_proc.returncode
+        config_data = json.loads(cfg_proc.stdout)
+        cfg_services = config_data.get("services") or {}
+
+        now = int(time.time())
+        expires_at = now + ttl_seconds
+        labels: dict[str, str] = {
+            _SANDBOX_ID_LABEL: sandbox_id,
+            _SANDBOX_CREATED_LABEL: str(now),
+            _SANDBOX_EXPIRES_LABEL: str(expires_at),
+            _SANDBOX_PUBLIC_HOST_LABEL: public_host,
+        }
+        if commit_sha:
+            labels[_SANDBOX_COMMIT_LABEL] = commit_sha
+        override_services: dict[str, Any] = {}
+        port_overrides: dict[str, list[dict[str, Any]]] = {}
+        for svc_name, svc_cfg in cfg_services.items():
+            svc_override: dict[str, Any] = {"labels": labels}
+            svc_env: dict[str, str] = {}
+            if commit_sha and isinstance(svc_cfg, Mapping) and svc_cfg.get("build"):
+                svc_override["build"] = {"args": {"GIT_COMMIT_SHA": commit_sha}}
+            if commit_sha and svc_name in {"app", "worker", "reminders"}:
+                svc_env["GIT_COMMIT_SHA"] = commit_sha
+            if svc_name == "dev":
+                svc_env["ENVIRONMENT"] = "sandbox"
+                svc_env["S3_PUBLIC_ENDPOINT"] = run_env["S3_PUBLIC_ENDPOINT"]
+            elif svc_name == "app":
+                svc_env["APP_PUBLIC_URL"] = app_public_url
+                svc_env["OAUTH_PUBLIC_ENDPOINT"] = oauth_public_endpoint
+                if non_loopback:
+                    svc_env["OPENPANEL_SCRIPT_URL"] = (
+                        f"http://{url_host}:{ports['OPENPANEL']}/op1.js"
+                    )
+                    svc_env["NEXT_PUBLIC_OTEL_EXPORTER_OTLP_ENDPOINT"] = (
+                        f"http://{url_host}:{ports['OTLP']}"
+                    )
+                    existing_fai = str(
+                        ((svc_cfg or {}).get("environment") or {}).get("FORWARDED_ALLOW_IPS") or ""
+                    )
+                    fai_items = [x.strip() for x in existing_fai.split(",") if x.strip()]
+                    if "tls" not in fai_items:
+                        fai_items.append("tls")
+                    svc_env["FORWARDED_ALLOW_IPS"] = ",".join(fai_items)
+            elif svc_name == "web" and non_loopback:
+                existing_fai = str(
+                    ((svc_cfg or {}).get("environment") or {}).get("FORWARDED_ALLOW_IPS") or ""
+                )
+                fai_items = [x.strip() for x in existing_fai.split(",") if x.strip()]
+                if "tls" not in fai_items:
+                    fai_items.append("tls")
+                svc_env["FORWARDED_ALLOW_IPS"] = ",".join(fai_items)
+            elif svc_name == "otlp" and cors_origins:
+                orig_otel = str(
+                    ((svc_cfg or {}).get("environment") or {}).get("TESTKIT_OTELCOL") or ""
+                )
+                if orig_otel and "allowed_origins:" in orig_otel:
+                    updated_otel = re.sub(
+                        r'(?m)^(?P<indent>\s*)-\s*"http://localhost:\*"',
+                        lambda m: (
+                            m.group(0)
+                            + "\n"
+                            + "\n".join(
+                                f"{m.group('indent')}- {json.dumps(o)}" for o in cors_origins
+                            )
+                        ),
+                        orig_otel,
+                        count=1,
+                    )
+                    svc_env["TESTKIT_OTELCOL"] = updated_otel
+            if svc_env:
+                svc_override["environment"] = svc_env
+            if bind_host != "127.0.0.1":
+                raw_ports = (svc_cfg or {}).get("ports") or []
+                rewritten: list[dict[str, Any]] = []
+                for entry in raw_ports:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    target = entry.get("target")
+                    protocol = str(entry.get("protocol") or "tcp").lower()
+                    published = str(entry.get("published") or "")
+                    env_key = (
+                        _SANDBOX_SERVICE_PORT_MAP.get((svc_name, f"{target}/tcp"))
+                        if protocol == "tcp"
+                        else None
+                    )
+                    if env_key and env_key in run_env:
+                        published = run_env[env_key]
+                    rewritten.append(
+                        {
+                            "host_ip": bind_host.strip("[]"),
+                            "published": published,
+                            "target": target,
+                            "protocol": protocol,
+                        }
+                    )
+                if rewritten:
+                    port_overrides[svc_name] = rewritten
+            override_services[svc_name] = svc_override
+
+        if non_loopback and ("app" in cfg_services or "web" in cfg_services):
+            upstream = "web:3000" if "web" in cfg_services else "app:8000"
+            dep_svc = "web" if "web" in cfg_services else "app"
+            caddy_host = public_host.strip("[]")
+            tls_port_int = int(ports["TLS"])
+            caddy_addr = f"https://{url_host}:{tls_port_int}"
+            caddyfile = (
+                f"{caddy_addr} {{\n"
+                "  tls internal\n"
+                f"  reverse_proxy {upstream} {{\n"
+                "    header_up Host {http.request.hostport}\n"
+                "    header_up X-Forwarded-Proto https\n"
+                "  }\n"
+                "}\n"
+            )
+            tls_svc: dict[str, Any] = {
+                "image": _CADDY_IMAGE,
+                "labels": labels,
+                "command": [
+                    "sh",
+                    "-ec",
+                    'printf \'%s\' "$$SANDBOX_CADDYFILE" > /tmp/Caddyfile && '
+                    "exec caddy run --config /tmp/Caddyfile --adapter caddyfile",
+                ],
+                "environment": {"SANDBOX_CADDYFILE": caddyfile},
+                "depends_on": {dep_svc: {"condition": "service_healthy"}},
+            }
+            if not _is_ip_literal(caddy_host) and "app" in override_services:
+                existing_hosts = list((cfg_services.get("app") or {}).get("extra_hosts") or [])
+                mapping = f"{caddy_host}:host-gateway"
+                if mapping not in existing_hosts:
+                    existing_hosts.append(mapping)
+                override_services["app"]["extra_hosts"] = existing_hosts
+            override_services["tls"] = tls_svc
+            port_overrides["tls"] = [
+                {
+                    "host_ip": bind_host.strip("[]"),
+                    "published": ports["TLS"],
+                    "target": tls_port_int,
+                    "protocol": "tcp",
+                }
+            ]
+
+        override: dict[str, Any] = {"name": project, "services": override_services}
+        vols = {
+            name: {"labels": labels}
+            for name, cfg in (config_data.get("volumes") or {}).items()
+            if not (isinstance(cfg, Mapping) and cfg.get("external"))
+        }
+        if vols:
+            override["volumes"] = vols
+        nets = {
+            name: {"labels": labels}
+            for name, cfg in (config_data.get("networks") or {}).items()
+            if not (isinstance(cfg, Mapping) and cfg.get("external"))
+        }
+        if nets:
+            override["networks"] = nets
+
+        override_path = ""
+        recordings_path: Path | None = None
+        try:
+            # Mount when Compose would hand ``llm`` a path of this host, also with `-f` files. It
+            # prints "$" as "$$".
+            llm = cfg_services.get("llm") or {}
+            passed = str((llm.get("environment") or {}).get("TESTKIT_LLM_RECORDINGS") or "")
+            recordings = os.environ.get("TESTKIT_LLM_RECORDINGS", "").strip()
+            if recordings and passed.replace("$$", "$").strip() == recordings:
+                recordings_path = _llm_recordings_override()
+            recordings_args = ["--file", str(recordings_path)] if recordings_path else []
+            if port_overrides:
+                # Emit YAML with `!override` on `ports` so Compose replaces the default 127.0.0.1
+                # bindings instead of appending duplicate port mappings. Every scalar uses
+                # json.dumps.
+                lines = [f"name: {json.dumps(project)}", "services:"]
+                for svc_name, svc_override in override_services.items():
+                    lines.append(f"  {json.dumps(svc_name)}:")
+                    for field, value in svc_override.items():
+                        lines.append(f"    {field}: {json.dumps(value)}")
+                    if svc_name in port_overrides:
+                        lines.append("    ports: !override")
+                        for entry in port_overrides[svc_name]:
+                            lines.append(f"      - {json.dumps(entry)}")
+                for section in ("volumes", "networks"):
+                    if section in override:
+                        lines.append(f"{section}: {json.dumps(override[section])}")
+                suffix = ".yaml"
+                payload = "\n".join(lines) + "\n"
+            else:
+                suffix = ".json"
+                payload = json.dumps(override)
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=suffix, prefix=f"{project}-", encoding="utf-8", delete=False
+            ) as handle:
+                handle.write(payload)
+                override_path = handle.name
+            up_flags = ["--build"] if use_build else ["--force-recreate"]
+            up_cmd = [
+                runtime,
+                "compose",
+                "--project-name",
+                project,
+                *file_args,
+                *recordings_args,
+                "--file",
+                override_path,
+                *profile_args,
+                "up",
+                "--detach",
+                "--wait",
+                *up_flags,
+                *services,
+            ]
+            rc = subprocess.run(
+                up_cmd, cwd=work_cwd, env=run_env, stdout=sys.stderr, check=False
+            ).returncode
+            if rc != 0:
+                return rc
+        finally:
+            if override_path:
+                Path(override_path).unlink(missing_ok=True)
+            if recordings_path is not None:
+                recordings_path.unlink(missing_ok=True)
+
+        _start_sandbox_reaper(runtime, project, labels, expires_at)
     finally:
-        if override_path:
-            Path(override_path).unlink(missing_ok=True)
-        if recordings_path is not None:
-            recordings_path.unlink(missing_ok=True)
+        if archive_dir is not None:
+            shutil.rmtree(archive_dir, ignore_errors=True)
 
     values = _read_sandbox_env(runtime, sandbox_id)
     if values is None:
@@ -1446,8 +2009,21 @@ def _main(argv: Sequence[str] | None = None) -> int:
     sb_up.add_argument(
         "--profile", action="append", default=[], help="compose profile to enable (repeatable)"
     )
+    sb_up.add_argument(
+        "--ref", default=None, help="git commit/ref to archive and run instead of the working tree"
+    )
+    sb_up.add_argument(
+        "--prepare",
+        default=None,
+        help="shell command run inside the archived repo root before compose build (with --ref)",
+    )
     sb_up.add_argument("--build", action="store_true", help="build services instead of recreating")
     sb_up.add_argument("--json", action="store_true", help="print resolved env as JSON")
+
+    sb_check = sb_sub.add_parser(
+        "check", help="run /app/check.py (or health probes) inside the sandbox app container"
+    )
+    sb_check.add_argument("--id", default=None, help="sandbox slug (default: derived from cwd)")
 
     sb_env = sb_sub.add_parser("env", help="print resolved env for a running sandbox")
     sb_env.add_argument("--id", default=None, help="sandbox slug (default: derived from cwd)")
