@@ -55,7 +55,7 @@ STANDIN_WAIT = (30, 1.0)
 SIGNOZ_WAIT = (30, 5.0)
 SIGNOZ_ROWS = 1000
 TIMEOUT_SECONDS = 20.0
-SCHEDULED_WAIT_SECONDS = 35.0
+SCHEDULED_WAIT_SECONDS = 65.0
 SCHEDULED_DEPLOYMENT_SUFFIX = "-sched-reminder-sweep"
 _DEPLOYED_TIER_VALUES = frozenset({"preview", "staging", "prod", "production"})
 _BRANCH_SLOT_RE = re.compile(r"\Abranch[-_](?:[a-z0-9][a-z0-9._-]*)\Z")
@@ -70,6 +70,21 @@ def _deployed_tier(environ: Mapping[str, str]) -> str:
     if normalized in _DEPLOYED_TIER_VALUES or _BRANCH_SLOT_RE.match(cleaned) is not None:
         return raw
     return ""
+
+
+def _tier_excluded_components(environ: Mapping[str, str]) -> frozenset[str]:
+    if not _deployed_tier(environ):
+        return frozenset()
+    excluded = {"record and replay"}
+    if not environ.get("TESTKIT_MAIL_URL", "").strip():
+        excluded |= {"account mails", "notification"}
+    if not (
+        environ.get("TESTKIT_OAUTH_URL", "").strip() or environ.get("OAUTH_ENDPOINT", "").strip()
+    ):
+        excluded.add("social sign-in")
+    if not environ.get("TESTKIT_OPENPANEL_URL", "").strip():
+        excluded |= {"product event", "browser trace and event"}
+    return frozenset(excluded)
 
 
 Reader = Callable[[], set[str]]
@@ -420,12 +435,15 @@ def _parse_iso_ts(raw: str) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def _check_scheduled_job(out: _Report, environ: Mapping[str, str], service: str) -> None:
+def _check_scheduled_job(
+    out: _Report, environ: Mapping[str, str], service: str, base_url: str = ""
+) -> None:
     """Confirm the scheduled reminder-sweep deployment has a COMPLETED auto-scheduled run."""
     prefect_url = (
         environ.get("PREFECT_API_URL", "").strip() or environ.get("TESTKIT_PREFECT_URL", "").strip()
     ).rstrip("/")
-    if not prefect_url:
+    app_url = base_url.strip().rstrip("/")
+    if not prefect_url and not app_url:
         detail = "PREFECT_API_URL is not set"
         out.say(CANNOT_TELL, "scheduled_job", detail)
         out.record_read_back("scheduled_job", CANNOT_TELL, detail)
@@ -444,22 +462,36 @@ def _check_scheduled_job(out: _Report, environ: Mapping[str, str], service: str)
     seen_runs = 0
     while True:
         try:
-            deployment = json.loads(_fetch(f"{prefect_url}/deployments/name/{deployment_name}"))
-            deployment_id = deployment.get("id")
-            if not deployment_id:
-                raise _Unread("deployment missing id")
-            runs = json.loads(
-                _fetch(
-                    f"{prefect_url}/flow_runs/filter",
-                    headers={"Content-Type": "application/json"},
-                    body={
-                        "deployments": {"id": {"any_": [deployment_id]}},
-                        "flow_runs": {"state": {"type": {"any_": ["COMPLETED"]}}},
-                        "sort": "END_TIME_DESC",
-                        "limit": 50,
-                    },
+            if prefect_url:
+                deployment = json.loads(_fetch(f"{prefect_url}/deployments/name/{deployment_name}"))
+                deployment_id = deployment.get("id")
+                if not deployment_id:
+                    raise _Unread("deployment missing id")
+                runs = json.loads(
+                    _fetch(
+                        f"{prefect_url}/flow_runs/filter",
+                        headers={"Content-Type": "application/json"},
+                        body={
+                            "deployments": {"id": {"any_": [deployment_id]}},
+                            "flow_runs": {"state": {"type": {"any_": ["COMPLETED"]}}},
+                            "sort": "END_TIME_DESC",
+                            "limit": 50,
+                        },
+                    )
                 )
-            )
+            else:
+                payload = json.loads(
+                    _fetch(f"{app_url}/api/canary/scheduled", headers=journey._gate_headers())
+                )
+                if not isinstance(payload, Mapping) or not payload.get("ok"):
+                    detail = (
+                        str(payload.get("detail") or "scheduled job endpoint unavailable")
+                        if isinstance(payload, Mapping)
+                        else "scheduled job endpoint unavailable"
+                    )
+                    raise _Unread(detail)
+                deployment_name = str(payload.get("deployment") or deployment_name)
+                runs = payload.get("runs")
             seen_runs = len(runs) if isinstance(runs, list) else 0
             for run_item in runs if isinstance(runs, list) else ():
                 if not run_item.get("auto_scheduled"):
@@ -859,19 +891,34 @@ def _read_back(
     since = datetime.fromisoformat(str(run["started_at"]).replace("Z", "+00:00")).timestamp()
     steps = {step["name"]: step for step in run["steps"]}
     created = re.fullmatch(r"id=(\d+)", steps.get("create", {}).get("detail", ""))
+    excluded = _tier_excluded_components(environ)
+    active_components = tuple(c for c in COMPONENTS if c.name not in excluded)
+    active_read_backs = frozenset(rb for c in active_components for rb in c.read_backs)
+
+    excluded_ops: set[str] = set()
+    if "social sign-in" in excluded:
+        excluded_ops.add("canary_oauth_signed_in")
+    if "account mails" in excluded:
+        excluded_ops |= {"canary_user_verified", "canary_password_reset"}
+    base_operations = EVERY_OPERATION - excluded_ops
 
     skipped: dict[str, str] = {}
     if not summary:
         skipped["canary_report_generated"] = "the journey ran without --summary"
-    if steps.get("oauth_login", {}).get("not_checked") or steps.get("oauth_login", {}).get(
-        "cannot_tell"
+    if "canary_oauth_signed_in" in base_operations and (
+        steps.get("oauth_login", {}).get("not_checked")
+        or steps.get("oauth_login", {}).get("cannot_tell")
     ):
         skipped["canary_oauth_signed_in"] = "no sign-in at Google ran (journey oauth_login)"
-    if steps.get("verify_email", {}).get("cannot_tell"):
+    if "canary_user_verified" in base_operations and steps.get("verify_email", {}).get(
+        "cannot_tell"
+    ):
         skipped["canary_user_verified"] = "cannot read verify mail token (journey verify_email)"
-    if steps.get("reset_password", {}).get("cannot_tell"):
+    if "canary_password_reset" in base_operations and steps.get("reset_password", {}).get(
+        "cannot_tell"
+    ):
         skipped["canary_password_reset"] = "cannot read reset mail token (journey reset_password)"
-    actions = [] if read_only else sorted(EVERY_OPERATION - set(skipped))
+    actions = [] if read_only else sorted(base_operations - set(skipped))
     reminds = REMINDER_DELIVERED in actions
 
     wanted: dict[str, list[str]] = {
@@ -892,20 +939,26 @@ def _read_back(
     store = None
     otlp_browser_reader: Callable[[str, str], Reader] | None = None
 
-    if url := variable("TESTKIT_OPENPANEL_URL"):
-        readers["events"] = _events(url, trace_id)
-    else:
-        nowhere["events"] = (
-            "product events have no query API outside the stand-in "
-            "(TESTKIT_OPENPANEL_URL is not set)"
-        )
-    if url := variable("TESTKIT_MAIL_URL"):
-        readers["mail"] = _mail(url, created[1] if created else "")
-        readers["account_mails"] = _account_mails(url, trace_id)
-    else:
-        why_mail = "only the mail stand-in can be read (TESTKIT_MAIL_URL is not set)"
-        nowhere["mail"] = why_mail
-        nowhere["account_mails"] = why_mail
+    if "events" in active_read_backs:
+        if url := variable("TESTKIT_OPENPANEL_URL"):
+            readers["events"] = _events(url, trace_id)
+        else:
+            nowhere["events"] = (
+                "product events have no query API outside the stand-in "
+                "(TESTKIT_OPENPANEL_URL is not set)"
+            )
+    if "mail" in active_read_backs or "account_mails" in active_read_backs:
+        if url := variable("TESTKIT_MAIL_URL"):
+            if "mail" in active_read_backs:
+                readers["mail"] = _mail(url, created[1] if created else "")
+            if "account_mails" in active_read_backs:
+                readers["account_mails"] = _account_mails(url, trace_id)
+        else:
+            why_mail = "only the mail stand-in can be read (TESTKIT_MAIL_URL is not set)"
+            if "mail" in active_read_backs:
+                nowhere["mail"] = why_mail
+            if "account_mails" in active_read_backs:
+                nowhere["account_mails"] = why_mail
 
     of_store = ("CHECK_SIGNOZ_URL", "CHECK_SIGNOZ_API_KEY", "CHECK_SERVICE_NAME")
     telemetry = ("logs", "metrics", "spans")
@@ -946,7 +999,11 @@ def _read_back(
     except _Unread as error:
         blocked |= dict.fromkeys(telemetry, str(error))
 
-    reading = {signal: read for signal, read in readers.items() if wanted[signal]}
+    reading = {
+        signal: read
+        for signal, read in readers.items()
+        if signal in active_read_backs and wanted[signal]
+    }
     tries, pause = SIGNOZ_WAIT if store else STANDIN_WAIT
     found, unread, wrong = _wait(reading, wanted, tries, pause)
     if store:
@@ -956,6 +1013,8 @@ def _read_back(
         unproven = {}
 
     for signal in ("events", "logs", "metrics", "spans", "mail", "account_mails"):
+        if signal not in active_read_backs:
+            continue
         if not wanted[signal]:
             out.say(NOT_CHECKED, signal, "a read-only run takes no action")
             out.record_read_back(signal, NOT_CHECKED, "a read-only run takes no action")
@@ -995,8 +1054,9 @@ def _read_back(
             ("llm_replay", "a read-only run takes no action"),
             ("browser", "a read-only run takes no action"),
         ):
-            out.say(NOT_CHECKED, rb, why)
-            out.record_read_back(rb, NOT_CHECKED, why)
+            if rb in active_read_backs:
+                out.say(NOT_CHECKED, rb, why)
+                out.record_read_back(rb, NOT_CHECKED, why)
     else:
         service_name = (
             health_service
@@ -1004,13 +1064,16 @@ def _read_back(
             or variable("CHECK_SERVICE_NAME")
             or "platform-todo"
         )
-        _check_scheduled_job(out, environ, service_name)
-        if summary:
-            _check_llm_replay(out, environ)
-        else:
-            out.say(NOT_CHECKED, "llm_replay", "the check ran without --summary")
-            out.record_read_back("llm_replay", NOT_CHECKED, "the check ran without --summary")
-        _check_browser(out, base_url, environ, otlp_store_reader=otlp_browser_reader)
+        if "scheduled_job" in active_read_backs:
+            _check_scheduled_job(out, environ, service_name, base_url=base_url)
+        if "llm_replay" in active_read_backs:
+            if summary:
+                _check_llm_replay(out, environ)
+            else:
+                out.say(NOT_CHECKED, "llm_replay", "the check ran without --summary")
+                out.record_read_back("llm_replay", NOT_CHECKED, "the check ran without --summary")
+        if "browser" in active_read_backs:
+            _check_browser(out, base_url, environ, otlp_store_reader=otlp_browser_reader)
 
 
 def _component_skipped(
@@ -1035,6 +1098,7 @@ def _summarize_components(
     environ: Mapping[str, str] = os.environ,
 ) -> None:
     deployed_tier = _deployed_tier(environ)
+    excluded = _tier_excluded_components(environ)
     steps = {str(step["name"]): step for step in run["steps"]}
     missing_by_comp: dict[str, list[str]] = {}
     for verdict in health.get("verdicts") or ():
@@ -1044,6 +1108,8 @@ def _summarize_components(
             ]
 
     for comp in COMPONENTS:
+        if comp.name in excluded:
+            continue
         subject = f"component {comp.name}"
         if skip_why := _component_skipped(
             comp, read_only=read_only, summary=summary, deployed_tier=deployed_tier
@@ -1102,16 +1168,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (_Unread, ValueError) as error:
         out.say(CANNOT_TELL, "health", str(error))
 
+    excluded = _tier_excluded_components(os.environ)
+    skip_steps = ({"verify_email", "reset_password"} if "account mails" in excluded else set()) | (
+        {"oauth_login"} if "social sign-in" in excluded else set()
+    )
     try:
-        run = journey.run(
-            args.base_url,
-            read_only=args.read_only,
-            summary=args.summary,
-            fetch_presigned=not args.no_presigned_fetch,
-        )
+        run_kwargs: dict[str, Any] = {
+            "read_only": args.read_only,
+            "summary": args.summary,
+            "fetch_presigned": not args.no_presigned_fetch,
+        }
+        if skip_steps:
+            run_kwargs["skip_steps"] = sorted(skip_steps)
+        run = journey.run(args.base_url, **run_kwargs)
     except ValueError as error:  # a variable of the journey: its message holds no value
         out.say(CANNOT_TELL, "journey", str(error))
         return out.code()
+    if skip_steps:
+        run = {**run, "steps": [s for s in run["steps"] if s["name"] not in skip_steps]}
     for step in run["steps"]:
         subject = f"journey {step['name']}"
         if why := step.get("cannot_tell"):

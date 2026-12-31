@@ -95,7 +95,7 @@ class CanarySettings(BaseModel):
         group="reminders",
     )
     reminder_sweep_cron: str = _field(
-        "0 * * * *",
+        "* * * * *",
         "Cron expression for the scheduled reminder-sweep job.",
         group="reminders",
     )

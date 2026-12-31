@@ -627,6 +627,7 @@ def test_each_route_that_does_something_has_a_name_in_the_table(stack) -> None:
         "/api/todos/mine",
         "/api/key/todos/{todo_id}",
         "/api/canary/status",
+        "/api/canary/scheduled",
         "/api/auth/me",
         "/api/health",
         "/api/users/me",
@@ -696,3 +697,43 @@ def test_completing_a_done_task_again_keeps_its_day(stack) -> None:
     opened = client.patch(f"/api/todos/{todo_id}", json={"completed": False}).json()
     assert opened["completed_at"] is None
     assert client.patch(f"/api/todos/{todo_id}", json={"completed": True}).json()["completed_at"]
+
+
+def test_oauth_404_is_cannot_tell_without_oauth_endpoint_and_fails_with_it(
+    monkeypatch,
+) -> None:
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_a: object) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/health":
+                body = b'{"status":"healthy"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        monkeypatch.delenv("TESTKIT_OAUTH_URL", raising=False)
+        monkeypatch.delenv("OAUTH_ENDPOINT", raising=False)
+        monkeypatch.delenv("TESTKIT_MAIL_URL", raising=False)
+        report = journey.run(url, skip_steps=["register", "login"])
+        oauth_step = next(s for s in report["steps"] if s["name"] == "oauth_login")
+        assert oauth_step["ok"] is True and oauth_step.get("cannot_tell")
+
+        monkeypatch.setenv("TESTKIT_OAUTH_URL", "http://oauth:8085")
+        report_with = journey.run(url, skip_steps=["register", "login"])
+        oauth_step_with = next(s for s in report_with["steps"] if s["name"] == "oauth_login")
+        assert oauth_step_with["ok"] is False
+    finally:
+        server.shutdown()
+        server.server_close()

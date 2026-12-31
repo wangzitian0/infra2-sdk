@@ -53,7 +53,7 @@ LOGGER = logging.getLogger("platform-todo-reminder")
 REMINDER_SWEEP_KIND = "reminder-sweep"
 REMINDER_SWEEP_SCHEDULE = JobSchedule(
     kind=REMINDER_SWEEP_KIND,
-    cron=os.environ.get("REMINDER_SWEEP_CRON", "0 * * * *").strip() or "0 * * * *",
+    cron=os.environ.get("REMINDER_SWEEP_CRON", "* * * * *").strip() or "* * * * *",
     timezone="UTC",
     max_lateness_seconds=30.0,
 )

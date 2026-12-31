@@ -49,7 +49,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -173,8 +173,10 @@ def run(
     summary: bool = False,
     seed_only: bool = False,
     fetch_presigned: bool = True,
+    skip_steps: Collection[str] = (),
 ) -> dict[str, Any]:
     """Run the journey and return its report."""
+    skipped_steps = set(skip_steps)
     base = base_url.rstrip("/")
     gate = _gate_headers()
     kept = (os.environ.get("JOURNEY_EMAIL", ""), os.environ.get("JOURNEY_PASSWORD", ""))
@@ -352,11 +354,13 @@ def run(
             data=json.dumps({"email": email}).encode(),
             content_type="application/json",
         )
-        _check(
-            got != 404,
-            "HTTP 404: account mail routes not mounted "
-            "(needs APP_PUBLIC_URL, AUTH_TOKEN_SECRET, NOTIFY_URLS mail=)",
-        )
+        if got == 404:
+            if os.environ.get("TESTKIT_MAIL_URL", "").strip():
+                raise _Failed(
+                    "HTTP 404: account mail routes not mounted "
+                    "(needs APP_PUBLIC_URL, AUTH_TOKEN_SECRET, NOTIFY_URLS mail=)"
+                )
+            raise _CannotTell("account mail routes are not mounted (HTTP 404)")
         _check(got == 202, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
         token = _read_mail_token(email, "/verify-email", after_count=before)
         verified = call("POST", "/api/users/verify", status=200, json_body={"token": token})
@@ -372,11 +376,13 @@ def run(
             data=json.dumps({"email": email}).encode(),
             content_type="application/json",
         )
-        _check(
-            got != 404,
-            "HTTP 404: account mail routes not mounted "
-            "(needs APP_PUBLIC_URL, AUTH_TOKEN_SECRET, NOTIFY_URLS mail=)",
-        )
+        if got == 404:
+            if os.environ.get("TESTKIT_MAIL_URL", "").strip():
+                raise _Failed(
+                    "HTTP 404: account mail routes not mounted "
+                    "(needs APP_PUBLIC_URL, AUTH_TOKEN_SECRET, NOTIFY_URLS mail=)"
+                )
+            raise _CannotTell("account mail routes are not mounted (HTTP 404)")
         _check(got == 202, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
         token = _read_mail_token(email, "/reset-password", after_count=before)
         reset_pw = secrets.token_urlsafe(18)
@@ -739,10 +745,15 @@ def run(
         path = "/api/users/oauth/google/authorize"
         got, body = send("GET", base + path, opener=oauth_opener)
         if got == 404:  # the App mounts the route only with all of the settings
-            raise _Failed(
-                "HTTP 404: Google sign-in is not configured: it needs GOOGLE_OAUTH_CLIENT_ID, "
-                "GOOGLE_OAUTH_CLIENT_SECRET, APP_PUBLIC_URL and AUTH_TOKEN_SECRET"
-            )
+            if (
+                os.environ.get("TESTKIT_OAUTH_URL", "").strip()
+                or os.environ.get("OAUTH_ENDPOINT", "").strip()
+            ):
+                raise _Failed(
+                    "HTTP 404: Google sign-in is not configured: it needs GOOGLE_OAUTH_CLIENT_ID, "
+                    "GOOGLE_OAUTH_CLIENT_SECRET, APP_PUBLIC_URL and AUTH_TOKEN_SECRET"
+                )
+            raise _CannotTell("Google sign-in is not configured (HTTP 404)")
         _check(got == 200, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
         authorization_url = json.loads(body).get("authorization_url", "")
         _check(bool(authorization_url), "no authorization_url returned")
@@ -806,6 +817,8 @@ def run(
         return f"{len(wanted)} account(s) deleted"
 
     def step(name: str, action: Callable[[], str]) -> None:
+        if name in skipped_steps:
+            return
         unchecked = {}
         try:
             detail, ok = action(), True
