@@ -267,6 +267,7 @@ class EnvironmentManifest(ContractModel):
                 merged_field = {**base_data, **changes}
                 if (
                     infer_shared_source
+                    and "source" not in changes
                     and merged_field.get("source") is None
                     and merged_field.get("env") in shared_meta
                 ):
