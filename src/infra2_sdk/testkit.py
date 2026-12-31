@@ -2,6 +2,8 @@
 
 ``python -m infra2_sdk.testkit up postgres s3 otlp`` starts them on 127.0.0.1, ``down`` removes
 them, and ``compose-file`` prints the file that an App includes in its own compose file.
+``fragment`` and ``fragment-env`` print the same stand-ins and their variables for a platform
+that has only the image of an App (``_testkit_fragment``).
 
 ``serve`` is the receiver of OpenPanel, of the model (delegated to ``infra2_sdk._llm_standin``),
 and of the collector's file. The image of the testkit (testkit.Dockerfile) holds this file as
@@ -697,6 +699,11 @@ def _serve(
                 found = _signals(signals_file).items()
                 mine = self.path == "/checks"
                 self._json(200, {n: s for n, s in found if n.startswith(_CHECK) == mine})
+            elif kind == "otlp" and self.path == "/records":
+                # The collector appends while this reads: a line without its end is for later.
+                written = signals_file.read_bytes() if signals_file.is_file() else b""
+                whole = written[: written.rfind(b"\n") + 1]
+                self._send(200, "application/x-ndjson", whole)
             elif kind != "otlp" and self.path == "/received":
                 self._json(200, {"accepted": accepted, "refused": refused})
             elif kind != "otlp" and self.path == "/checks":
@@ -1381,6 +1388,22 @@ def _main(argv: Sequence[str] | None = None) -> int:
     )
     commands.add_parser("down", help="remove the stand-ins and their data")
     commands.add_parser("compose-file", help="print the path of the compose file")
+    for command, text in (
+        ("fragment", "print a compose file of the named stand-ins, for a platform's network"),
+        ("fragment-env", "print the variables that point at them, as export lines"),
+    ):
+        printed = commands.add_parser(command, help=text)
+        printed.add_argument(
+            "names", nargs="+", choices=_STANDINS, metavar="NAME", help=", ".join(_STANDINS)
+        )
+        printed.add_argument(
+            "--env-file",
+            type=Path,
+            default=None,
+            help="what only the App knows (default: /app/testkit.env, when it is there)",
+        )
+        if command == "fragment":
+            printed.add_argument("--network", required=True, help="an existing network")
     serve = commands.add_parser("serve", help="run one receiver (the compose file does this)")
     serve.add_argument("kind", choices=("openpanel", "llm", "otlp", "mail", "oauth"))
     serve.add_argument("--host", default="127.0.0.1")
@@ -1457,6 +1480,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
             parser.error(str(exc))
     elif args.command == "compose-file":
         print(_compose_file())
+    elif args.command in ("fragment", "fragment-env"):
+        return _print_fragment(parser, args)
     elif args.command == "down":
         # A service of a profile is removed only when its profile is named.
         profiles = [item for name in _PROFILES for item in ("--profile", name)]
@@ -1479,6 +1504,24 @@ def _main(argv: Sequence[str] | None = None) -> int:
         finally:
             if override_path is not None:
                 override_path.unlink(missing_ok=True)
+    return 0
+
+
+def _print_fragment(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    from infra2_sdk import _testkit_fragment as parts  # needs PyYAML: not the receivers' image
+
+    path = args.env_file or parts.APP_ENV_FILE
+    try:
+        env = parts.read_env_file(path) if args.env_file or path.is_file() else {}
+        if not env:
+            print(f"no {path}: the stand-ins run with their defaults", file=sys.stderr)
+        if args.command == "fragment":
+            text = parts.fragment(args.names, args.network, env)
+        else:
+            text = parts.export_lines(parts.variables(args.names, env))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    print(text, end="")
     return 0
 
 

@@ -15,7 +15,14 @@ for the account of `JOURNEY_EMAIL` and `JOURNEY_PASSWORD`, which it keeps. The s
 opened too, unless `--no-presigned-fetch` says that this machine cannot reach the object store.
 
 The accounts of a run are new ones, `journey-...@example.com`, with random passwords, and the run
-deletes them: it leaves no task, file or account behind.
+deletes them: it leaves no task, file or account behind. `JOURNEY_ADDRESS` gives another form of
+the address, with `{name}` before the `@`: a real mail provider refuses `example.com`, so a
+deployed slot names a test inbox of its provider, such as `delivered+{name}@resend.dev`.
+
+Google sign-in depends on what the App has. With a stand-in provider the step `oauth_login` takes
+the whole round trip. With the real Google it only asks the App for an authorize URL: a script
+cannot sign in on that page. A step, or a part of it, that a run cannot check is never silent: its
+detail says `NOT CHECKED` and its `not_checked` says why.
 
 Behind an access gate that wants request headers, put them in `JOURNEY_HEADERS` as a JSON object
 of strings. They go to the origin of <base_url> only.
@@ -24,7 +31,8 @@ Each request carries a W3C `traceparent` with the trace id of the run, sampled, 
 server spans of the run can be found in the monitoring. The health route makes no span.
 
 Prints one JSON line, `{"trace_id", "started_at", "finished_at", "ok",
-"steps": [{"name", "ok", "detail"}]}`. Exit 0 when each step passed, else 1.
+"steps": [{"name", "ok", "detail", "not_checked"?}]}`. Exit 0 when no step failed, else 1.
+`check.py` runs this and then reads back what the run left.
 """
 
 from __future__ import annotations
@@ -53,7 +61,7 @@ except ImportError:
     from demo_data import PROJECT, TASKS, demo_tasks
 
 # The steps that exercise each stand-in of the testkit. The two observers, `otlp` and
-# `openpanel`, watch every step; `stack_check.py` asks them.
+# `openpanel`, watch every step; `check.py` asks them.
 COMPONENT_STEPS = {
     "postgres": (
         "register",
@@ -86,10 +94,22 @@ DEMO_FRESH_DAYS = 7
 TIMEOUT_SECONDS = 30.0
 SUMMARY_TIMEOUT_SECONDS = 90.0
 USER_AGENT = "canary-todo-journey/1.0"
+ADDRESS_FORM = "{name}@example.com"
+# The authorize page of the real Google. Another host is a stand-in: the round trip is taken.
+GOOGLE_HOST = "accounts.google.com"
 
 
 class _Failed(Exception):
     """A step did not get what it wants. The message is the detail of the step."""
+
+
+class _NotChecked(Exception):
+    """This run cannot check a step, or a part of it. The message says why; ``done`` says what of
+    the step it did check."""
+
+    def __init__(self, why: str, done: str = "") -> None:
+        super().__init__(why)
+        self.done = done
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -139,6 +159,15 @@ def _gate_headers() -> dict[str, str]:
     return value
 
 
+def _address_form() -> str:
+    """`JOURNEY_ADDRESS`, or `ADDRESS_FORM`. ``{name}`` keeps the accounts of a run apart."""
+    form = os.environ.get("JOURNEY_ADDRESS", "").strip() or ADDRESS_FORM
+    local, _, domain = form.partition("@")
+    if local.count("{name}") != 1 or not domain or "@" in domain or "{name}" in domain:
+        raise ValueError("JOURNEY_ADDRESS is an address with {name} once before the @")
+    return form
+
+
 def _app_opener() -> urllib.request.OpenerDirector:
     """A client with its own cookies. The session cookie of the App is `Secure`, and a run inside
     the container meets the App on plain HTTP, so the jar sends it there too. This client is for
@@ -171,10 +200,15 @@ def run(
     password_of: dict[str, str] = {}  # the password of an account that changed its own
     steps: list[dict[str, Any]] = []
     app_opener, other_opener, stranger = _app_opener(), _app_opener(), _app_opener()
+    form = _address_form()
+
+    def address(name: str) -> str:
+        return form.replace("{name}", name)
+
     # The accounts of this run. `--seed` uses the one that it keeps.
-    email, password = kept if seed_only else (f"journey-{trace_id}@example.com", "")
+    email, password = kept if seed_only else (address(f"journey-{trace_id}"), "")
     password = password or secrets.token_urlsafe(18)
-    other_email = f"journey-other-{trace_id}@example.com"
+    other_email = address(f"journey-other-{trace_id}")
     name = f"Journey {trace_id[:6]}"
 
     def send_full(
@@ -512,8 +546,8 @@ def run(
 
     def sign_in_limit() -> str:
         # An email with no account: the App counts the attempts, and no account is locked.
-        form = {"username": f"journey-limit-{trace_id}@example.com", "password": "not the one"}
-        data = urllib.parse.urlencode(form).encode()
+        wrong = {"username": address(f"journey-limit-{trace_id}"), "password": "not the one"}
+        data = urllib.parse.urlencode(wrong).encode()
         kind = "application/x-www-form-urlencoded"
         for attempt in range(1, 31):
             got, body = send(
@@ -621,9 +655,21 @@ def run(
 
     def oauth_login() -> str:
         oauth_opener = _app_opener()
-        auth_body = call("GET", "/api/users/oauth/google/authorize", opener=oauth_opener)
-        authorization_url = auth_body.get("authorization_url", "")
+        path = "/api/users/oauth/google/authorize"
+        got, body = send("GET", base + path, opener=oauth_opener)
+        if got == 404:  # the App mounts the route only with all of the settings
+            raise _NotChecked(
+                "Google sign-in is not configured: it needs GOOGLE_OAUTH_CLIENT_ID, "
+                "GOOGLE_OAUTH_CLIENT_SECRET, APP_PUBLIC_URL and AUTH_TOKEN_SECRET"
+            )
+        _check(got == 200, f"HTTP {got}: {body[:200].decode('utf-8', 'replace')}")
+        authorization_url = json.loads(body).get("authorization_url", "")
         _check(bool(authorization_url), "no authorization_url returned")
+        if urllib.parse.urlsplit(authorization_url).hostname == GOOGLE_HOST:
+            raise _NotChecked(
+                f"the round trip: a script cannot sign in on the page of {GOOGLE_HOST}",
+                done="the App returns an authorize URL",
+            )
         got, headers, body = send_full("GET", authorization_url, opener=_OPENER)
         _check(
             got == 302,
@@ -679,14 +725,19 @@ def run(
         return f"{len(wanted)} account(s) deleted"
 
     def step(name: str, action: Callable[[], str]) -> None:
+        unchecked = {}
         try:
             detail, ok = action(), True
+        except _NotChecked as exc:
+            checked = f"{exc.done}; " if exc.done else ""
+            detail, ok = f"{checked}NOT CHECKED: {exc}", True
+            unchecked = {"not_checked": str(exc)}
         except _Failed as exc:
             detail, ok = str(exc), False
         except Exception as exc:  # noqa: BLE001 - a failed step, and the journey goes on
             # A transport error can quote the URL: keep a presigned signature out of the report.
             detail, ok = re.sub(r"\?[^\s'\"]+", "?...", f"{type(exc).__name__}: {exc}"), False
-        steps.append({"name": name, "ok": ok, "detail": detail})
+        steps.append({"name": name, "ok": ok, "detail": detail, **unchecked})
 
     step("health", health)
     if read_only:

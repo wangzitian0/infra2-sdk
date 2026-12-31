@@ -1,7 +1,7 @@
 """What a user does with the Canary Todo, in one table.
 
 Each route that does something has one name. The App uses that name in the metric, in the log line
-and in the product event, and `stack_check.py` asks the stand-ins for each of them.
+and in the product event, and `check.py` reads each of them back.
 """
 
 from __future__ import annotations

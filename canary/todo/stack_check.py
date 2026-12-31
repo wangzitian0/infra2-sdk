@@ -15,10 +15,16 @@ CI runs it, from the repository root: `python3 canary/todo/stack_check.py`.
    the LLM summary and its SSE stream, `journey.py --read-only` in the image, the worker,
    `alembic check`, `delivery check-schema`, and what the stand-ins received: OTLP signals by
    service name, OpenPanel events, model calls.
+   `check.py` runs the journey and reads back what it left; nothing may stay unchecked.
    The weekly report is recorded once through the App and replayed with the model stopped.
 3. Check it as after a deploy: poll its health route for the release of the stack, then run the
    row `preview_gate` of the hooks manifest.
-The stack is removed at the end, also after a failure.
+4. With that stack removed, check the image as a platform that has only the image: the stand-ins
+   and variables that `python -m infra2_sdk.testkit fragment` and `fragment-env` print from it,
+   plus PostgreSQL, Redis, S3 and Prefect.
+Each stack is removed at the end, also after a failure.
+
+A host port of the testkit that another stack holds moves with `TESTKIT_<NAME>_PORT`.
 """
 
 from __future__ import annotations
@@ -39,6 +45,8 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+import yaml
+
 from infra2_sdk.llm import LlmStandIn
 from infra2_sdk.service import CheckDetail, HealthResponse
 from infra2_sdk.testkit import standin_env, test_database
@@ -46,16 +54,18 @@ from infra2_sdk.testkit import standin_env, test_database
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from demo_data import demo_tasks  # noqa: E402
 from journey import _app_opener  # noqa: E402
-from operations import EVERY_OPERATION, OPERATION_METRIC  # noqa: E402
 
 APP = "http://127.0.0.1:8000"
-# The default host ports of the testkit.
-_DEFAULTS = standin_env({})
+# The host ports of the testkit: its defaults, or `TESTKIT_<NAME>_PORT`, as compose reads them.
+_PORTS = {k: v for k, v in os.environ.items() if k.startswith("TESTKIT_") and k.endswith("_PORT")}
+_DEFAULTS = standin_env(_PORTS)
 LLM = _DEFAULTS["LLM_BASE_URL"].removesuffix("/v1")
 OPENPANEL = _DEFAULTS["OPENPANEL_API_URL"]
 PREFECT = _DEFAULTS["PREFECT_API_URL"].rstrip("/")
-OTLP_SIGNALS = "http://127.0.0.1:24319"
-MAIL = "http://127.0.0.1:28025"
+OTLP_SIGNALS = f"http://127.0.0.1:{_PORTS.get('TESTKIT_OTLP_SIGNALS_PORT', '24319')}"
+MAIL = f"http://127.0.0.1:{_PORTS.get('TESTKIT_MAIL_PORT', '28025')}"
+# The project and the network of the check of the image alone (`check_image_alone`).
+ALONE = "infra2-canary-alone"
 # The key of the model stand-in (`testkit.env`), and the port of the replay server on the host.
 LLM_KEY = "local-test-llm-key"
 REPLAY_PORT = 28090
@@ -513,66 +523,19 @@ def check_app(compose: list[str]) -> None:
     print(f"stack: OTLP signals {seen['otlp']} and OpenPanel events ok")
 
 
-def _records(compose: list[str]) -> list[dict]:
-    """Each whole OTLP record of the collector's file. The collector appends while this reads: a
-    tail without its newline is a record that the next read gets."""
-    code = (
-        "import sys; sys.stdout.write("
-        "open('/data/signals.jsonl', encoding='utf-8', errors='replace').read())"
-    )
-    shown = subprocess.run(
-        [*compose, "exec", "-T", "otlp-signals", "python", "-c", code],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    )
-    whole = shown.stdout.split("\n")[:-1]
-    return [json.loads(line) for line in whole if line.startswith("{")]
-
-
-def _seen_operations(compose: list[str], trace_id: str) -> dict[str, set[str]]:
-    """The actions of `OPERATIONS` in each of the three signals, for the trace of one journey.
-    A metric has no trace: it names the action only."""
-    events = {
-        e["body"]["payload"]["name"]
-        for e in _json_get(f"{OPENPANEL}/received")["accepted"]
-        if e["body"]["type"] == "track"
-        and e["body"]["payload"].get("properties", {}).get("trace_id") == trace_id
-    }
-    logs: set[str] = set()
-    metrics: set[str] = set()
-    delivery: set[str] = set()
-    for record in _records(compose):
-        for resource in record.get("resourceLogs", []):
-            for scope in resource["scopeLogs"]:
-                for entry in scope["logRecords"]:
-                    words = str(entry.get("body", {}).get("stringValue", "")).split()
-                    ours = entry.get("traceId") == trace_id and words[:2] == ["todo", "operation"]
-                    if ours and words[-1] == "outcome=ok":
-                        logs.add(words[2])
-        for resource in record.get("resourceMetrics", []):
-            for scope in resource["scopeMetrics"]:
-                for metric in scope["metrics"]:
-                    if metric["name"] != OPERATION_METRIC:
-                        continue
-                    for point in metric["sum"]["dataPoints"]:
-                        labels = {
-                            a["key"]: a["value"].get("stringValue") for a in point["attributes"]
-                        }
-                        if labels.get("outcome") == "ok":
-                            metrics.add(labels["operation"])
-        for resource in record.get("resourceSpans", []):
-            for scope in resource["scopeSpans"]:
-                delivery |= {
-                    span["name"] for span in scope["spans"] if span.get("traceId") == trace_id
-                }
-    return {"events": events, "logs": logs, "metrics": metrics, "spans": delivery}
+def _check_passes(argv: list[str], env: dict[str, str] | None = None) -> None:
+    """`check.py` passes and leaves nothing unchecked: this stack has a place to read each part."""
+    done = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=240, env=env)
+    print(done.stdout, end="")
+    unchecked = [
+        line for line in done.stdout.splitlines() if line.startswith(("NOT CHECKED", "CANNOT TELL"))
+    ]
+    assert done.returncode == 0 and not unchecked, (done.returncode, unchecked, done.stderr)
 
 
 def check_journey(compose: list[str]) -> None:
-    """The whole journey from the host, then each action of it in the stand-ins: the product
-    event, the log line and the metric. The reminder runs in the `reminders` service."""
+    """The whole journey from the host, then what it left in the stand-ins (`check.py`). The
+    reminder runs in the `reminders` service."""
     registered = [*compose, "exec", "-T", "reminders", "python", "/app/reminders.py"]
     _wait(
         "the reminder deployment is not registered",
@@ -580,47 +543,11 @@ def check_journey(compose: list[str]) -> None:
         30,
         1.0,
     )
-    done = subprocess.run(
-        [sys.executable, "canary/todo/journey.py", APP, "--summary"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=150,
-    )
-    assert done.returncode == 0, done.stdout + done.stderr
-    report = json.loads(done.stdout)
-    missing: dict[str, list[str]] = {}
-
-    def complete() -> bool:
-        seen = _seen_operations(compose, report["trace_id"])
-        missing.clear()
-        for signal in ("events", "logs", "metrics"):
-            if lost := EVERY_OPERATION - seen[signal]:
-                missing[signal] = sorted(lost)
-        if "canary.reminder.deliver" not in seen["spans"]:
-            missing["spans"] = ["canary.reminder.deliver"]
-        try:
-            mail_received = _json_get(f"{MAIL}/received")
-        except OSError:
-            missing["mail"] = ["mail receiver unreachable"]
-        else:
-            if mail_received.get("refused"):
-                missing["mail"] = [f"refused: {mail_received['refused']}"]
-            elif not any(
-                "Reminder: todo #" in json.dumps(msg) for msg in mail_received.get("messages", [])
-            ):
-                missing["mail"] = ["reminder email"]
-        return not missing
-
-    try:
-        _wait("actions of the journey are not in the stand-ins", complete, 30, 1.0)
-    except SystemExit:
-        print(f"stack: missing {missing}")
-        raise
-    print(
-        f"stack: journey ok; {len(EVERY_OPERATION)} actions in events, logs and metrics "
-        f"(trace {report['trace_id']})"
-    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CHECK_")}
+    env |= {"TESTKIT_OPENPANEL_URL": OPENPANEL, "TESTKIT_MAIL_URL": MAIL}
+    env["TESTKIT_OTLP_SIGNALS_URL"] = OTLP_SIGNALS
+    _check_passes([sys.executable, "canary/todo/check.py", APP, "--summary"], env)
+    print("stack: journey ok, and each thing that it left is in the stand-ins")
 
 
 def _complete(base_url: str, prompt: str) -> tuple[int, bytes]:
@@ -774,6 +701,139 @@ def check_gate() -> None:
     print("stack: preview_gate ok")
 
 
+def check_image_alone(runtime: str) -> None:
+    """A platform that has only the image of the App. It brings PostgreSQL, Redis, S3 and Prefect,
+    asks the image for the other stand-ins (`testkit fragment`) and for their variables
+    (`testkit fragment-env`), writes the variables of the App to one file, and checks it."""
+    image = IMAGES[0]
+    stand_ins = ["otlp", "openpanel", "llm", "mail", "oauth"]
+
+    def printed(*command: str) -> str:
+        argv = [runtime, "run", "--rm", image, "python", "-m", "infra2_sdk.testkit", *command]
+        done = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=60)
+        return done.stdout
+
+    fragment = printed("fragment", "--network", ALONE, *stand_ins)
+    of_standins = printed("fragment-env", *stand_ins)
+    shown = [runtime, "image", "inspect", "--format", "{{json .Config.Cmd}}", image]
+    command = json.loads(subprocess.run(shown, capture_output=True, check=True).stdout)
+
+    # The platform's own variables: who the App is, its stores, its job server and its URL.
+    platform_env = {
+        "ENVIRONMENT": "staging",
+        "INFRA_SERVICE_ID": os.environ["INFRA_SERVICE_ID"],
+        "SERVICE_VERSION": "image-alone",
+        "OTEL_SERVICE_NAME": "platform-todo",
+        "DATABASE_URL": "postgresql://testkit:testkit-postgres@postgres:5432/testkit",
+        "REDIS_URL": "redis://:testkit-redis@redis:6379/0",
+        "S3_ENDPOINT": "http://s3:9000",
+        "S3_BUCKET": "canary-todo",
+        "S3_ACCESS_KEY": "testkit-s3",
+        "S3_SECRET_KEY": "testkit-s3-secret",
+        "PREFECT_API_URL": "http://prefect:4200/api",
+        "PREFECT_RUNNER_POLL_FREQUENCY": "2",
+        "REMINDER_SWEEP_CRON": "* * * * * */5",
+        "APP_PUBLIC_URL": "http://app:8000",
+        "AUTH_TOKEN_SECRET": secrets.token_urlsafe(32),
+    }
+    written = of_standins + "".join(f"export {k}='{v}'\n" for k, v in platform_env.items())
+
+    # The platform's services, with no port of the host.
+    testkit = yaml.safe_load(Path("src/infra2_sdk/data/testkit.yaml").read_text("utf-8"))
+    template = yaml.safe_load(Path("src/infra2_sdk/data/testkit_app.yaml").read_text("utf-8"))
+    services = {}
+    for name in ("postgres", "redis", "s3", "prefect"):
+        service = testkit["services"][name]
+        services[name] = {k: v for k, v in service.items() if k not in ("ports", "profiles")}
+        services[name]["networks"] = ["standins"]
+
+    def process(run: list[str], **more: object) -> dict:
+        """A process of the App, which reads its variables from the file of the platform."""
+        sourced = ["sh", "-c", '. /run/app.env && exec "$$@"', "sh"]
+        words = [word.replace("$", "$$") for word in run]
+        return {"image": image, "command": sourced + words, "networks": ["standins"], **more}
+
+    healthy = {"condition": "service_healthy"}
+    bucket = "from infra2_sdk.storage import S3; S3.from_env().ensure_bucket()"
+    with tempfile.TemporaryDirectory() as directory:
+        app_env = Path(directory, "app.env")
+        app_env.write_text(written, encoding="utf-8")
+        app_env.chmod(0o644)  # the user of the image reads it
+        mounted = [f"{app_env}:/run/app.env:ro"]
+        services["bucket"] = process(
+            ["python", "-c", bucket], volumes=mounted, depends_on={"s3": healthy}, restart="no"
+        )
+        services["app"] = process(
+            command,
+            volumes=mounted,
+            healthcheck=template["services"]["app"]["healthcheck"],
+            depends_on={
+                "bucket": {"condition": "service_completed_successfully"},
+                "postgres": healthy,
+                "redis": healthy,
+                "prefect": healthy,
+                "otlp-signals": healthy,
+                "openpanel": healthy,
+                "llm": healthy,
+                "mail": healthy,
+                "oauth": healthy,
+            },
+        )
+        registered = ["CMD", "sh", "-c", ". /run/app.env && python /app/reminders.py --registered"]
+        services["reminders"] = process(
+            ["python", "/app/reminders.py"],
+            volumes=mounted,
+            healthcheck={"test": registered, "interval": "5s", "timeout": "30s", "retries": 30},
+            depends_on={"app": healthy, "prefect": healthy},
+        )
+        platform = {
+            "services": services,
+            "volumes": {"postgres-data": {}, "redis-data": {}, "s3-data": {}},
+            "networks": {"standins": {"name": ALONE, "external": True}},
+        }
+        files = [Path(directory, "standins.yaml"), Path(directory, "platform.yaml")]
+        files[0].write_text(fragment, encoding="utf-8")
+        files[1].write_text(yaml.safe_dump(platform), encoding="utf-8")
+        compose = [runtime, "compose", "-p", ALONE, "-f", str(files[0]), "-f", str(files[1])]
+        # Nothing of this shell reaches the stack. The image of the stand-ins is the one that CI
+        # built from this tree, as for the other stack.
+        kept = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "XDG_RUNTIME_DIR")
+        env = {k: os.environ[k] for k in kept if k in os.environ} | {"TESTKIT_IMAGE": IMAGES[1]}
+        down = [*compose, "down", "--volumes"]
+        subprocess.run(down, env=env, capture_output=True, check=False, timeout=300)
+        subprocess.run([runtime, "network", "rm", ALONE], capture_output=True, check=False)
+        subprocess.run([runtime, "network", "create", ALONE], capture_output=True, check=True)
+        try:
+            up = subprocess.run(
+                [*compose, "up", "--detach", "--no-build", "--wait", "--wait-timeout", "240"],
+                env=env,
+                check=False,
+                timeout=360,
+            )
+            if up.returncode != 0:
+                logs = [*compose, "logs", "--no-color", "--tail", "40"]
+                subprocess.run(logs, env=env, check=False)
+                up.check_returncode()
+            checked = ". /run/app.env && python /app/check.py http://app:8000 --summary"
+            _check_passes([*compose, "exec", "-T", "app", "sh", "-c", checked], env)
+            # What a run against production leaves: the same program, read-only.
+            read_only = checked.replace("--summary", "--read-only")
+            done = subprocess.run(
+                [*compose, "exec", "-T", "app", "sh", "-c", read_only],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=240,
+            )
+            print(done.stdout, end="")
+            assert done.returncode == 0, (done.returncode, done.stderr)
+        finally:
+            subprocess.run(down, env=env, capture_output=True, check=False, timeout=300)
+            subprocess.run([runtime, "network", "rm", ALONE], capture_output=True, check=False)
+    print("stack: the image alone ok: its stand-ins and the four services of a platform")
+
+
 def main() -> int:
     # The stack plays the platform: compose gives the key to the App container, and `check_gate`
     # gives it to the gate.
@@ -828,6 +888,7 @@ def main() -> int:
         subprocess.run(
             [*compose, "down", "--volumes"], capture_output=True, check=False, timeout=300
         )
+    check_image_alone(runtime)
     print("stack: passed")
     return 0
 

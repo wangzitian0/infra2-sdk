@@ -196,6 +196,22 @@ def test_the_collector_file_reads_as_service_and_signal(tmp_path: Path) -> None:
         assert post(f"{url}/v1/traces", b"{}", {}) == 404
 
 
+def test_the_collector_records_are_read_in_whole_lines_only(tmp_path: Path) -> None:
+    file = tmp_path / "signals.jsonl"
+
+    def records(url: str) -> bytes:
+        with urllib.request.urlopen(f"{url}/records", timeout=10) as response:
+            return response.read()
+
+    with receiver("otlp", "--signals-file", str(file)) as url:
+        assert records(url) == b""  # the collector has written nothing yet
+        whole = '{"resourceLogs":[{"name":"gr\u00fcn"}]}\n'.encode()
+        # The collector appends while this reads: a line cut in the middle of a character stays
+        # for the next read.
+        file.write_bytes(whole + '{"resourceSpans":"\u00fc'.encode()[:-1])
+        assert records(url) == whole
+
+
 def test_the_check_names_what_is_broken_and_an_app_test_does_not_see_its_requests() -> None:
     """The check of the App template against real receivers, with the other stand-ins absent."""
     nowhere = "127.0.0.1:1"

@@ -41,6 +41,7 @@ EXPECTED_PRIVATE_MODULES = {
     "_schema_gate",
     "_telemetry_runtime",
     "_testkit_check",
+    "_testkit_fragment",
     "_testkit_pytest",
 }
 
@@ -57,6 +58,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "_schema_gate": {"_core"},
     "_telemetry_runtime": {"_core"},
     "_testkit_check": {"analytics", "llm", "notify", "storage", "telemetry"},
+    "_testkit_fragment": set(),
     "_testkit_pytest": {"testkit"},
     "config": {"_core"},
     "telemetry": {"_core", "_telemetry_runtime", "config"},
@@ -69,7 +71,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, set[str]] = {
     "jobs": {"_core", "telemetry"},
     "notify": {"_core"},
     "delivery": {"_core", "_schema_gate"},
-    "testkit": {"_llm_standin"},
+    "testkit": {"_llm_standin", "_testkit_fragment"},
 }
 
 EXPECTED_EXTRAS = frozenset(
