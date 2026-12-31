@@ -104,14 +104,7 @@ def test_starter_manifest_declares_every_template_and_compose_variable_with_sour
     assert devcontainer["forwardPorts"] == [8000]
     dev_compose = yaml.safe_load((STARTER / ".devcontainer/compose.yaml").read_text("utf-8"))
     dev_env = dev_compose["services"]["dev"]["environment"]
-    for key in (
-        "JOBS_QUEUE",
-        "NOTIFY_URLS",
-        "TESTKIT_OTLP_SIGNALS_URL",
-        "TESTKIT_OPENPANEL_URL",
-        "TESTKIT_MAIL_URL",
-        "TESTKIT_OAUTH_URL",
-    ):
+    for key in ("JOBS_QUEUE", "NOTIFY_URLS"):
         assert dev_env.get(key), f"starter/.devcontainer/compose.yaml missing {key}"
 
 

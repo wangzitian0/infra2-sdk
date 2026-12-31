@@ -1023,9 +1023,14 @@ def test_devenv_env_defaults_match_testkit_app_and_devcontainers_avoid_copies() 
         (root / "src/infra2_sdk/data/testkit_app.yaml").read_text(encoding="utf-8")
     )
     x_settings: dict[str, str] = template["x-settings"]
+    check_env: dict[str, str] = template["services"]["check"]["environment"]
+    testkit_urls = {
+        k: v for k, v in check_env.items() if k.startswith("TESTKIT_") and k.endswith("_URL")
+    }
+    assert len(testkit_urls) == 4
     # NOTIFY_URLS is multi-line and cannot be represented in Dockerfile ENV without breaking
     # infra2_sdk.notify line splitting.
-    assert set(devenv_env) == (set(x_settings) - {"NOTIFY_URLS"}) | {"NO_PROXY"}
+    assert set(devenv_env) == (set(x_settings) - {"NOTIFY_URLS"}) | set(testkit_urls) | {"NO_PROXY"}
     overrides = {
         "ENVIRONMENT": "local_test",
         "S3_PUBLIC_ENDPOINT": "http://127.0.0.1:29000",
@@ -1034,13 +1039,19 @@ def test_devenv_env_defaults_match_testkit_app_and_devcontainers_avoid_copies() 
         "NO_PROXY": "*",
     }
     for key, value in devenv_env.items():
-        expected = overrides.get(key, x_settings.get(key))
+        expected = overrides.get(key, x_settings.get(key, testkit_urls.get(key)))
         assert value == expected, f"devenv.Dockerfile ENV {key}={value!r} != {expected!r}"
 
     starter_compose = yaml.safe_load(
         (root / "starter/.devcontainer/compose.yaml").read_text(encoding="utf-8")
     )
-    assert not (starter_compose["services"]["dev"].get("environment") or {})
+    starter_dev_env: dict[str, str] = starter_compose["services"]["dev"].get("environment") or {}
+    starter_duplicated = {k: v for k, v in starter_dev_env.items() if devenv_env.get(k) == v}
+    assert not starter_duplicated, (
+        f"starter/.devcontainer/compose.yaml duplicates ENV: {starter_duplicated}"
+    )
+    assert set(starter_dev_env) == {"JOBS_QUEUE", "NOTIFY_URLS"}
+    assert starter_dev_env["NOTIFY_URLS"] == x_settings["NOTIFY_URLS"]
 
     canary_compose = yaml.safe_load(
         (root / "canary/todo/.devcontainer/compose.yaml").read_text(encoding="utf-8")
