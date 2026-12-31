@@ -544,7 +544,7 @@ def check_image_alone(runtime: str) -> None:
 
     # The platform's own variables: who the App is, its stores, its job server and its URL.
     platform_env = {
-        "ENVIRONMENT": "staging",
+        "ENVIRONMENT": "github_ci",
         "INFRA_SERVICE_ID": os.environ["INFRA_SERVICE_ID"],
         "SERVICE_VERSION": "image-alone",
         "OTEL_SERVICE_NAME": "platform-todo",
